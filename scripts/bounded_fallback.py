@@ -17,6 +17,7 @@ def main():
     parser.add_argument("module")
     parser.add_argument("invariant")
     parser.add_argument("--init")
+    parser.add_argument("--limit", type=int, default=180)
     parser.add_argument("--reason", required=True)
     args = parser.parse_args()
     if not args.reason.strip():
@@ -48,7 +49,7 @@ def main():
     command = ["mise", "exec", "java@temurin-21.0.13.1+2.0.LTS", "--", "bin/raven", "quint",
                "verify", cfg["spec"], "--backend", "apalache", *opts, "--max-steps", str(cfg["depth"]),
                *matches[0].get("options", cfg.get("apalache_options", []))]
-    row = verification.run(ROOT, store, command, [cfg["spec"]], reason=f"{key} {args.reason}")
+    row = verification.run(ROOT, store, command, [cfg["spec"]], limit=args.limit, reason=f"{key} {args.reason}")
     text = Path(row["log"]).read_text(errors="replace")
     ok, detail, _ = cov.verify_apalache_succeeded(row["exit"], text, "", None, "")
     print("Veil no verdict", key, "bounded check", row["result"], detail, row["log"])
