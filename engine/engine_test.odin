@@ -234,6 +234,33 @@ build_mock_dict :: proc(
 	}
 	m.value_tok_offsets = make([]u32, int(nvals) + 1)
 	m.value_tok_indices = make([]u32, len(m.tokens))
+	{
+		counts := make([]u32, int(nvals))
+		defer delete(counts)
+		for raw_tok in m.tokens {
+			tok := dict.unpack_token(raw_tok)
+			if tok.value_idx < nvals {
+				counts[tok.value_idx] += 1
+			}
+		}
+		acc: u32 = 0
+		for vi in 0 ..< int(nvals) {
+			m.value_tok_offsets[vi] = acc
+			acc += counts[vi]
+		}
+		m.value_tok_offsets[nvals] = acc
+		cursors := make([]u32, int(nvals))
+		defer delete(cursors)
+		copy(cursors, m.value_tok_offsets[:nvals])
+		for raw_tok, ti in m.tokens {
+			tok := dict.unpack_token(raw_tok)
+			if tok.value_idx < nvals {
+				pos := cursors[tok.value_idx]
+				m.value_tok_indices[pos] = u32(ti)
+				cursors[tok.value_idx] = pos + 1
+			}
+		}
+	}
 
 	pos_sq := int(pos_count * pos_count)
 	m.connections = make([]i16, pos_sq)

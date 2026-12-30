@@ -4,7 +4,7 @@ package konbu_app
 import "core:fmt"
 import "core:strings"
 import "konbu:model"
-import zenz_metal "konbu:model/zenz/metal"
+import gpt2_metal "konbu:model/gpt2/metal"
 import "konbu:settings"
 import "konbu:worker"
 
@@ -21,16 +21,13 @@ resolve_model_config :: proc(
 	switch choice {
 	case .None:
 		return worker.Model_Config{}, ""
-	case .Zenz_V3_5_XSmall:
+	case .Genmai_90M, .Genmai_310M:
 		name := settings.model_name(choice)
 		dir := format_model_dir(models_dir, name, dir_buf)
 		return worker.Model_Config{
-			adapter = zenz_metal.adapter(),
+			adapter = gpt2_metal.adapter(),
 			dir     = dir,
 		}, name
-	case .Nagamochi_V1_Stage2:
-		// Second model adapter is wired in S12; report unavailable cleanly until then.
-		return worker.Model_Config{}, settings.model_name(choice)
 	}
 	return worker.Model_Config{}, ""
 }
@@ -46,5 +43,5 @@ format_model_dir :: proc(models_dir: string, name: string, buf: []u8) -> string 
 
 @(private = "file")
 _keep_model_import :: proc() -> model.Adapter {
-	return zenz_metal.adapter()
+	return gpt2_metal.adapter()
 }

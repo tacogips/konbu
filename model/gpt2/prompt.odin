@@ -10,15 +10,15 @@ TAG_INPUT :: "\uEE00"
 TAG_OUTPUT :: "\uEE01"
 TAG_LEFT :: "\uEE02"
 IDEOGRAPHIC_SPACE :: model.IDEOGRAPHIC_SPACE
-MAX_CONTEXT_RUNES :: model.MAX_CONTEXT_RUNES
 
 // Default Self-LM reranking weight and context window from genmai-90M config.json,
 // plus unit-weight causal Bayes right-context likelihood P_LM(right | left, cand).
 DEFAULT_SELF_LM_WEIGHT       :: f32(0.5)
 DEFAULT_SELF_LM_RIGHT_WEIGHT :: f32(1.0)
-SELF_LM_CTX_CHARS            :: model.MAX_CONTEXT_RUNES
-MAX_SELF_LM_RIGHT_RUNES      :: 24
 MAX_SELF_LM_TRIE_NODES       :: 512
+// Extended Self-LM trie node budget when context_range > 40 or "line" so long right
+// contexts are not artificially clipped to ~30 tokens before the 256-token budget.
+MAX_SELF_LM_TRIE_NODES_EXTENDED :: 2048
 
 // KKC-margin Self-LM pruning constants (flat 100%-agreement plateau across 6..15 nats on eval/ tune).
 // When lexical right context is absent and len(cands) > SELF_LM_PRUNE_MIN_CANDS, only candidates
@@ -29,8 +29,13 @@ SELF_LM_PRUNE_MIN_CANDS :: 4
 SELF_LM_PRUNE_MARGIN    :: f32(7.0)
 SELF_LM_SKIP_MIN_KKC_LP :: f32(-0.162519) // ln(0.85)
 
-// Active prompt KV capacity (covers 40-rune left + 64-rune reading + tags comfortably).
-MAX_ACTIVE_PROMPT :: 256
+// Total token budget enforced across prompt + candidates + context (design 8.3).
+MAX_TOTAL_TOKENS  :: 256
+MAX_ACTIVE_PROMPT :: MAX_TOTAL_TOKENS
+
+effective_total_tokens :: proc "contextless" (max_seq: int) -> int {
+	return min(MAX_TOTAL_TOKENS, max_seq)
+}
 
 @(private = "file")
 append_rune_utf8 :: proc(buf: []u8, n: ^int, r: rune) -> bool {
@@ -45,8 +50,99 @@ append_rune_utf8 :: proc(buf: []u8, n: ^int, r: rune) -> bool {
 	return true
 }
 
-sanitize_left :: proc(left: string, out_runes: []rune) -> int {
-	return model.sanitize_left(left, out_runes)
+sanitize_left :: proc(left: string, out_runes: []rune, cr: model.Context_Range = {}) -> int {
+	return model.sanitize_left(left, out_runes, cr)
+}
+
+// Selected left and right context runes after enforcing `cr` and symmetric farthest-first
+// trimming against a total token budget (design 8.3). Reading and candidates are never cut.
+Selected_Context :: struct {
+	left_runes:      [model.LINE_MAX_CONTEXT_RUNES]rune,
+	left_len:        int,
+	left_tok_count:  int,
+	right_runes:     [model.LINE_MAX_CONTEXT_RUNES]rune,
+	right_len:       int,
+	right_tok_count: int,
+}
+
+@(private = "file")
+encode_single_rune_toks :: proc(tok: ^bpe.Table, r: rune, out: []u32) -> (int, bool) {
+	enc, sz := utf8.encode_rune(r)
+	rbuf := enc
+	return bpe.encode(tok, string(rbuf[:sz]), out)
+}
+
+// Select the kept left and right context runes within `ctx_token_budget` tokens.
+// When the sanitized context exceeds `ctx_token_budget`, drops the rune farthest from the
+// cursor first across both sides (`left` from its start, `right` from its end), never
+// cutting the reading or candidates.
+select_context_pair :: proc(
+	tok: ^bpe.Table,
+	left: string,
+	right: string,
+	cr: model.Context_Range,
+	ctx_token_budget: int,
+) -> (Selected_Context, bool) {
+	out: Selected_Context
+	if tok == nil || ctx_token_budget <= 0 {
+		return out, true
+	}
+
+	raw_left: [model.LINE_MAX_CONTEXT_RUNES]rune
+	n_left := model.sanitize_left(left, raw_left[:], cr)
+	raw_right: [model.LINE_MAX_CONTEXT_RUNES]rune
+	n_right := model.sanitize_right(right, raw_right[:], cr)
+
+	l_lens: [model.LINE_MAX_CONTEXT_RUNES]int
+	r_lens: [model.LINE_MAX_CONTEXT_RUNES]int
+	tmp_ids: [8]u32
+
+	l_toks := 0
+	for i in 0 ..< n_left {
+		k, ok := encode_single_rune_toks(tok, raw_left[i], tmp_ids[:])
+		if !ok {
+			return Selected_Context{}, false
+		}
+		l_lens[i] = k
+		l_toks += k
+	}
+	r_toks := 0
+	for i in 0 ..< n_right {
+		k, ok := encode_single_rune_toks(tok, raw_right[i], tmp_ids[:])
+		if !ok {
+			return Selected_Context{}, false
+		}
+		r_lens[i] = k
+		r_toks += k
+	}
+
+	l_start := 0
+	r_end := n_right
+	for l_toks + r_toks > ctx_token_budget && (l_start < n_left || r_end > 0) {
+		l_dist := n_left - l_start
+		r_dist := r_end
+		if l_dist >= r_dist && l_start < n_left {
+			l_toks -= l_lens[l_start]
+			l_start += 1
+		} else if r_end > 0 {
+			r_end -= 1
+			r_toks -= r_lens[r_end]
+		} else {
+			break
+		}
+	}
+
+	out.left_len = n_left - l_start
+	out.left_tok_count = l_toks
+	if out.left_len > 0 {
+		copy(out.left_runes[:out.left_len], raw_left[l_start:n_left])
+	}
+	out.right_len = r_end
+	out.right_tok_count = r_toks
+	if out.right_len > 0 {
+		copy(out.right_runes[:out.right_len], raw_right[:r_end])
+	}
+	return out, true
 }
 
 sanitize_reading :: proc(reading: string, out_buf: []u8) -> (int, bool) {
@@ -131,7 +227,10 @@ encode_runes_with_tag :: proc(tok: ^bpe.Table, tag: string, runes: []rune, out: 
 
 // build_kkc_prompt builds the genmai conversion prompt:
 // <s> [EE02 left] EE00 reading_katakana EE01
-// Fits within both `max_prompt` (KV cache limit) and `max_seq - max_cand_tokens`.
+// Enforces the total 256-token budget (min(MAX_TOTAL_TOKENS, max_seq)), trimming farthest-from-cursor
+// context first across both sides while never cutting reading or candidates.
+// When `context_reserve_tokens > 0`, reserves room for a growing reading so the kept left context
+// stays identical across keystrokes in a composition.
 build_kkc_prompt :: proc(
 	tok: ^bpe.Table,
 	left: string,
@@ -140,6 +239,9 @@ build_kkc_prompt :: proc(
 	max_prompt: int,
 	max_seq: int,
 	out: []u32,
+	right: string = "",
+	cr: model.Context_Range = {},
+	context_reserve_tokens: u16 = 0,
 ) -> (int, bool) {
 	read_buf: [2048]u8
 	read_len, r_ok := sanitize_reading(reading, read_buf[:])
@@ -159,18 +261,30 @@ build_kkc_prompt :: proc(
 	if !ok3 { return 0, false }
 	n_read += k3
 
-	// 1 token for BOS (<s>).
-	prompt_cap := min(len(out), min(max_prompt, max_seq - max_cand_tokens))
+	total_cap := effective_total_tokens(max_seq)
+	// 1 token for BOS (<s>). Reading and candidates are never cut.
+	prompt_cap := min(len(out), min(max_prompt, total_cap - max_cand_tokens))
 	if 1 + n_read > prompt_cap {
 		return 0, false
 	}
-	budget := prompt_cap - 1 - n_read
+	kkc_budget := prompt_cap - 1 - n_read
 
-	left_runes_buf: [MAX_CONTEXT_RUNES]rune
-	n_left_r := sanitize_left(left, left_runes_buf[:])
-	left_slice := left_runes_buf[:n_left_r]
+	tag_left_ids: [4]u32
+	tag_left_len, ok_tl := bpe.encode(tok, TAG_LEFT, tag_left_ids[:])
+	if !ok_tl { return 0, false }
 
-	left_toks: [256]u32
+	actual_fixed := 1 + n_read + max_cand_tokens + tag_left_len
+	eff_reserve := min(int(context_reserve_tokens), total_cap / 2)
+	eff_fixed := max(actual_fixed, eff_reserve)
+	ctx_budget := max(0, total_cap - eff_fixed)
+
+	sel, ok_sel := select_context_pair(tok, left, right, cr, ctx_budget)
+	if !ok_sel {
+		return 0, false
+	}
+	left_slice := sel.left_runes[:sel.left_len]
+
+	left_toks: [1024]u32
 	n_left_t := 0
 	if len(left_slice) > 0 {
 		ok_l: bool
@@ -178,7 +292,7 @@ build_kkc_prompt :: proc(
 		if !ok_l {
 			return 0, false
 		}
-		for n_left_t > budget && len(left_slice) > 0 {
+		for n_left_t > kkc_budget && len(left_slice) > 0 {
 			left_slice = left_slice[1:]
 			if len(left_slice) == 0 {
 				n_left_t = 0
@@ -202,14 +316,15 @@ build_kkc_prompt :: proc(
 	return total, true
 }
 
-// request_fits checks whether `r` (including reading, left-context trimming, and every candidate)
-// fits within the open GPT-2 engine's prompt and sequence token budget using its compiled BPE
-// table, performing no inference, cache mutation, or GPU work.
+// request_fits checks whether `r` (including reading, context trimming, and every candidate)
+// fits within the open GPT-2 engine's 256-token budget using its compiled BPE table,
+// performing no inference, cache mutation, or GPU work.
 request_fits :: proc(tok: ^bpe.Table, max_prompt: int, max_seq: int, r: model.Request) -> bool {
 	if tok == nil || max_prompt <= 0 || max_seq <= 0 || len(r.candidates) > model.MAX_CANDIDATES {
 		return false
 	}
-	cand_lim := min(max_seq, 256)
+	total_cap := effective_total_tokens(max_seq)
+	cand_lim := min(total_cap, 256)
 	cand_ids: [256]u32
 	cand_offs: [256]i32
 	max_cand_tokens := 0
@@ -224,14 +339,19 @@ request_fits :: proc(tok: ^bpe.Table, max_prompt: int, max_seq: int, r: model.Re
 	}
 	prompt_buf: [MAX_ACTIVE_PROMPT]u32
 	n_kkc, p_ok := build_kkc_prompt(
-		tok, r.left, r.reading, max_cand_tokens, min(max_prompt, MAX_ACTIVE_PROMPT), max_seq, prompt_buf[:],
+		tok, r.left, r.reading, max_cand_tokens, min(max_prompt, MAX_ACTIVE_PROMPT), total_cap, prompt_buf[:],
+		r.right, r.context_range, r.context_reserve_tokens,
 	)
 	return p_ok && n_kkc > 0
 }
 
 // build_self_lm_prompt builds the genmai Self-LM reranking prompt:
-// <s> EE02 {last max(0, SELF_LM_CTX_CHARS - max_cand_runes) runes of sanitized left}
-// Candidates are scored immediately after this prompt with NO reading and NO EOS.
+// <s> EE02 {kept left context}
+// Candidates (and optional right context) are scored immediately after this prompt.
+// At default context_range = 40 (with reserve == 0), keeps `max(0, 40 - max_cand_runes)`
+// runes so every prompt and score at 40 is identical to before. For other ranges or
+// composition-reserved calls, keeps the exact farthest-first trimmed left context so the
+// Self-LM prompt prefix stays cached across keystrokes.
 build_self_lm_prompt :: proc(
 	tok: ^bpe.Table,
 	left: string,
@@ -240,21 +360,38 @@ build_self_lm_prompt :: proc(
 	max_prompt: int,
 	max_seq: int,
 	out: []u32,
+	right: string = "",
+	cr: model.Context_Range = {},
+	context_reserve_tokens: u16 = 0,
 ) -> (int, bool) {
-	prompt_cap := min(len(out), min(max_prompt, max_seq - max_cand_tokens))
+	total_cap := effective_total_tokens(max_seq)
+	prompt_cap := min(len(out), min(max_prompt, total_cap - max_cand_tokens))
 	if prompt_cap < 2 {
 		return 0, false
 	}
 
-	left_runes_buf: [MAX_CONTEXT_RUNES]rune
-	n_left_r := sanitize_left(left, left_runes_buf[:])
-	keep := max(0, SELF_LM_CTX_CHARS - max_cand_runes)
-	left_slice := left_runes_buf[:n_left_r]
-	if len(left_slice) > keep {
-		left_slice = left_slice[len(left_slice) - keep:]
+	tag_left_ids: [4]u32
+	tag_left_len, ok_tl := bpe.encode(tok, TAG_LEFT, tag_left_ids[:])
+	if !ok_tl { return 0, false }
+
+	actual_lm_fixed := 1 + tag_left_len + max_cand_tokens
+	eff_reserve := min(int(context_reserve_tokens), total_cap / 2)
+	eff_fixed := max(actual_lm_fixed, eff_reserve)
+	ctx_budget := max(0, total_cap - eff_fixed)
+
+	sel, ok_sel := select_context_pair(tok, left, right, cr, ctx_budget)
+	if !ok_sel {
+		return 0, false
+	}
+	left_slice := sel.left_runes[:sel.left_len]
+	if model.context_range_is_default_40(cr) && context_reserve_tokens == 0 {
+		keep := max(0, model.DEFAULT_CONTEXT_RANGE - max_cand_runes)
+		if len(left_slice) > keep {
+			left_slice = left_slice[len(left_slice) - keep:]
+		}
 	}
 
-	lm_toks: [256]u32
+	lm_toks: [1024]u32
 	n_lm, ok_lm := encode_runes_with_tag(tok, TAG_LEFT, left_slice, lm_toks[:])
 	if !ok_lm {
 		return 0, false
@@ -292,17 +429,34 @@ Candidate_Tokens :: struct {
 	node_ids:  [256]i32,
 }
 
-// Encode sanitized right context (up to MAX_SELF_LM_RIGHT_RUNES runes) into BPE tokens,
-// recording cumulative token offsets at each rune boundary so truncation never splits a character.
+// Encode sanitized right context into BPE tokens, recording cumulative token offsets at
+// each rune boundary so truncation never splits a character.
+// When `left` and `ctx_budget` are provided (>= 0), applies the same symmetric farthest-first
+// context selection used for `left` so both sides are trimmed symmetrically within 256 tokens.
 encode_right_context :: proc(
 	tok: ^bpe.Table,
 	right: string,
 	out_ids: []u32,
 	out_rune_tok_ends: []int,
+	cr: model.Context_Range = {},
+	left: string = "",
+	ctx_budget: int = -1,
 ) -> (n_toks: int, n_runes: int, ok: bool) {
-	right_runes_buf: [MAX_CONTEXT_RUNES]rune
-	n_raw := model.sanitize_right(right, right_runes_buf[:])
-	n_r := min(n_raw, min(MAX_SELF_LM_RIGHT_RUNES, len(out_rune_tok_ends)))
+	right_runes_buf: [model.LINE_MAX_CONTEXT_RUNES]rune
+	n_raw: int
+	if ctx_budget >= 0 {
+		sel, sel_ok := select_context_pair(tok, left, right, cr, ctx_budget)
+		if !sel_ok {
+			return 0, 0, false
+		}
+		n_raw = sel.right_len
+		if n_raw > 0 {
+			copy(right_runes_buf[:n_raw], sel.right_runes[:n_raw])
+		}
+	} else {
+		n_raw = model.sanitize_right(right, right_runes_buf[:], cr)
+	}
+	n_r := min(n_raw, len(out_rune_tok_ends))
 	n_out := 0
 	rbuf: [4]u8
 	for ri in 0 ..< n_r {
@@ -329,6 +483,7 @@ choose_right_token_count :: proc(
 	ids_cap: int,
 	n_cands: int,
 	cand_trie_nodes: int,
+	max_trie_nodes := MAX_SELF_LM_TRIE_NODES,
 ) -> int {
 	if len(rune_tok_ends) == 0 || n_cands <= 0 || max_cand_tokens <= 0 {
 		return 0
@@ -342,8 +497,8 @@ choose_right_token_count :: proc(
 	// With include_leaf = false in Self-LM, r_tok_len == 1 needs 0 extra trie nodes beyond
 	// the full candidate trie, and r_tok_len >= 2 adds at most n_cands * (r_tok_len - 1) nodes.
 	trie_tok_cap := 1
-	if cand_trie_nodes < MAX_SELF_LM_TRIE_NODES {
-		trie_tok_cap = 1 + (MAX_SELF_LM_TRIE_NODES - cand_trie_nodes) / n_cands
+	if cand_trie_nodes < max_trie_nodes {
+		trie_tok_cap = 1 + (max_trie_nodes - cand_trie_nodes) / n_cands
 	}
 	tok_cap = min(tok_cap, trie_tok_cap)
 	best := 0
@@ -355,6 +510,13 @@ choose_right_token_count :: proc(
 		}
 	}
 	return best
+}
+
+self_lm_trie_node_budget :: proc "contextless" (cr: model.Context_Range) -> int {
+	if model.context_range_limit(cr) > model.DEFAULT_CONTEXT_RANGE {
+		return MAX_SELF_LM_TRIE_NODES_EXTENDED
+	}
+	return MAX_SELF_LM_TRIE_NODES
 }
 
 // Append a uniform right-context token slice to every candidate, saving original lengths.

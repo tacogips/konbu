@@ -18,6 +18,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import odin_flags  # noqa: E402
+import stamped_build  # noqa: E402
 
 REQUIRED_LICENSES = (
     "MOZC.txt",
@@ -36,6 +37,7 @@ EXPECTED_MODES = (
     "dev.tacogips.inputmethod.konbu.Kana",
     "dev.tacogips.inputmethod.konbu.Roman",
 )
+EXPECTED_LOCALIZATIONS = ("en", "ja")
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -150,10 +152,13 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
     stage_root.mkdir(parents=True, exist_ok=True)
     bin_out = Path(".raven") / "bundle" / "konbu"
     ui_bin_out = Path(".raven") / "bundle" / "konbu-ui"
-    model_bin_out = Path(".raven") / "bundle" / "konbu-model"
+    model_bin_out = Path(".raven") / "konbu-model"
 
     print("[bundle] building app/konbu (release)", flush=True)
     flags = odin_flags.base_flags(release=True)
+    if "-o:speed" not in flags or "-no-bounds-check" in flags:
+        print(f"error: release flags must include -o:speed with bounds checks enabled: {flags}", file=sys.stderr)
+        return 1
     run([
         "odin",
         "build",
@@ -172,14 +177,16 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
         f"-out:{ui_bin_out}",
     ])
 
-    print("[bundle] building cmd/konbu-model (release)", flush=True)
-    run([
-        "odin",
-        "build",
-        "cmd/konbu-model",
-        *flags,
-        f"-out:{model_bin_out}",
-    ])
+    print("[bundle] ensuring cmd/konbu-model (release, stamped)", flush=True)
+    rc_model = stamped_build.build_stamped(
+        pkg="cmd/konbu-model",
+        out_bin=ROOT / model_bin_out,
+        flags=flags,
+        repo_root=ROOT,
+        label="konbu-model",
+    )
+    if rc_model != 0:
+        raise subprocess.CalledProcessError(rc_model, ["odin", "build", "cmd/konbu-model"])
 
     manifest_src = ROOT / "models" / "models.json"
     if not manifest_src.is_file():
@@ -212,6 +219,15 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
     shutil.copy2(dict_path, res_dir / "konbu.dict")
     shutil.copy2(manifest_src, res_dir / "models.json")
     generate_icns(res_dir / "konbu.icns")
+
+    for lang in EXPECTED_LOCALIZATIONS:
+        src_strings = ROOT / "app" / "bundle" / f"{lang}.lproj" / "InfoPlist.strings"
+        if not src_strings.is_file():
+            print(f"error: missing localization file {src_strings}", file=sys.stderr)
+            return 1
+        dst_lproj = res_dir / f"{lang}.lproj"
+        dst_lproj.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_strings, dst_lproj / "InfoPlist.strings")
 
     src_lic = ROOT / "licenses"
     for name in REQUIRED_LICENSES:
@@ -297,6 +313,40 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
             print(f"error: Info.plist ordered modes missing {m}", file=sys.stderr)
             return 1
 
+    # 1b. Localized readable mode names (en.lproj and ja.lproj InfoPlist.strings, G3).
+    print("[bundle:check] verifying localized InfoPlist.strings mode names", flush=True)
+    locs = pl.get("CFBundleLocalizations")
+    if not isinstance(locs, list) or not all(lang in locs for lang in EXPECTED_LOCALIZATIONS):
+        print(f"error: Info.plist CFBundleLocalizations missing {EXPECTED_LOCALIZATIONS}: {locs!r}", file=sys.stderr)
+        return 1
+    for lang in EXPECTED_LOCALIZATIONS:
+        strings_path = contents / "Resources" / f"{lang}.lproj" / "InfoPlist.strings"
+        if not strings_path.is_file():
+            print(f"error: missing bundled {strings_path}", file=sys.stderr)
+            return 1
+        run(["plutil", "-lint", str(strings_path)])
+        xml_out = run(["plutil", "-convert", "xml1", "-o", "-", str(strings_path)], capture=True)
+        parsed = plistlib.loads(xml_out.stdout.encode("utf-8"))
+        if not isinstance(parsed, dict):
+            print(f"error: {strings_path} did not parse to a dictionary", file=sys.stderr)
+            return 1
+        seen_names: set[str] = set()
+        for m in EXPECTED_MODES:
+            label = parsed.get(m)
+            if not isinstance(label, str) or not label.strip():
+                print(f"error: {strings_path} missing readable name for mode {m}", file=sys.stderr)
+                return 1
+            if label == m or label.startswith("dev.tacogips."):
+                print(f"error: {strings_path} exposes raw identifier {label!r} for {m}", file=sys.stderr)
+                return 1
+            if label in seen_names:
+                print(f"error: {strings_path} reuses duplicate mode name {label!r}", file=sys.stderr)
+                return 1
+            seen_names.add(label)
+            if lang == "ja" and not any("\u3040" <= ch <= "\u9fff" for ch in label):
+                print(f"error: {strings_path} mode {m} label {label!r} lacks Japanese text", file=sys.stderr)
+                return 1
+
     # 2. Icon header check.
     icon_bytes = icon_file.read_bytes()
     if len(icon_bytes) < 64 or icon_bytes[:4] != b"icns":
@@ -359,13 +409,22 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
             print("error: konbu binary does not link InputMethodKit.framework", file=sys.stderr)
             return 1
 
-    # 6. Run bundled binary --self-test (verifies selectors/encodings, lifecycle, eval/typing.tsv, scenarios).
+    # 6. Run bundled binary --self-test (verifies selectors/encodings, lifecycle, eval/typing.tsv, scenarios,
+    #    and when .raven/models/genmai-90M/konbu.weights is present, real-model settling & in-process reload).
     print("[bundle:check] running bundled konbu --self-test", flush=True)
-    st = run([str(exe), "--self-test", "--typing", str(typing_path)], capture=True)
+    st_cmd = [str(exe), "--self-test", "--typing", str(typing_path)]
+    default_model_dir = ROOT / ".raven" / "models" / "genmai-90M"
+    if (default_model_dir / "konbu.weights").is_file():
+        st_cmd.extend(["--model-dir", str(default_model_dir)])
+    st = run(st_cmd, capture=True)
     sys.stdout.write(st.stdout)
     if "selectors=12/12" not in st.stdout or "path_ok_failures=0" not in st.stdout or "PASS" not in st.stdout:
         print("error: unexpected --self-test output", file=sys.stderr)
         return 1
+    if (default_model_dir / "konbu.weights").is_file():
+        if "real_model=OK" not in st.stdout or "pause_changes=" not in st.stdout:
+            print("error: --self-test did not report real-model settling and pause_changes", file=sys.stderr)
+            return 1
 
     # The self-test uses a mock client, so the start of the real IMKServer is checked on its own.
     print("[bundle:check] creating the real IMKServer", flush=True)

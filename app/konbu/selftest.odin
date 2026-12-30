@@ -5,6 +5,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -18,6 +19,7 @@ import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:imk"
 import "konbu:model"
+import gpt2_metal "konbu:model/gpt2/metal"
 import "konbu:panel"
 import "konbu:worker"
 
@@ -50,7 +52,7 @@ send_key_event :: proc(ctrl: rawptr, k: engine.Key) -> bool {
 	return imk.controller_send_key_event(ctrl, ev)
 }
 
-@(private = "file")
+@(private = "package")
 trigger_menu_tag :: proc(ctrl: rawptr, tag: imk.Menu_Tag) -> bool {
 	pool := NS.AutoreleasePool.alloc()->init()
 	defer pool->drain()
@@ -1717,8 +1719,372 @@ check_range_correction :: proc(eng: ^engine.Engine) -> bool {
 	return true
 }
 
+// Verify G3 acceptance #2 & #4 with real genmai weights in one process:
+//   - Missing model converts with dictionary and names which model is missing in the menu.
+//   - Reload after earlier failures switches to genmai-90M (and genmai-310M if present) then none
+//     without blocking a key and returns the old model's memory.
+//   - Whole sentences typed with the real genmai-90M model settle cleanly without switching back
+//     and forth (0 dict flickers, 0 bounces, 0 settled changes), and reports pause change rate.
+@(private = "file")
+check_real_model_settling_and_reload :: proc(
+	eng: ^engine.Engine,
+	model_dir: string,
+) -> (ran: bool, pause_changed: int, pause_total: int, ok: bool) {
+	if len(model_dir) == 0 {
+		return false, 0, 0, true
+	}
+	wpath, werr := filepath.join({model_dir, "konbu.weights"}, context.allocator)
+	if werr != .None {
+		return false, 0, 0, false
+	}
+	defer delete(wpath)
+	if !os.exists(wpath) {
+		return false, 0, 0, true
+	}
+
+	if !imk.runtime_init(eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true) {
+		return true, 0, 0, false
+	}
+	defer imk.runtime_destroy()
+	st := imk.runtime_table()
+
+	// 1. Start with missing genmai-90M -> dictionary works and menu names the missing model.
+	if !imk.session_table_configure_model(st, imk.Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = gpt2_metal.adapter(), dir = "/nonexistent/konbu/genmai-90M"},
+		initial_model_name = "genmai-90M",
+		use_context        = true,
+	}) {
+		return true, 0, 0, false
+	}
+
+	fc: imk.Fake_Client
+	if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit"}) {
+		return true, 0, 0, false
+	}
+	defer imk.fake_client_destroy(&fc)
+	c := imk.fake_client_table(&fc)
+
+	ctrl := imk.create_controller_for_test()
+	if ctrl == nil {
+		return true, 0, 0, false
+	}
+	defer {
+		imk.controller_will_close(ctrl)
+		imk.release_controller(ctrl)
+	}
+	id := imk.controller_session_id(ctrl)
+	_ = imk.session_set_client_override(st, id, &c)
+	imk.controller_activate(ctrl)
+
+	w := imk.session_table_worker(st)
+	if w == nil {
+		fmt.eprintln("self-test FAIL: G3 worker not started")
+		return true, 0, 0, false
+	}
+	snap_miss, rok_miss := worker.wait_for_have(w, 1, 5 * time.Second)
+	if !rok_miss || snap_miss.model_state != request.Model.Off || snap_miss.last_open_error != .Not_Found {
+		fmt.eprintln("self-test FAIL: G3 missing model did not report Not_Found")
+		return true, 0, 0, false
+	}
+	{
+		pool := NS.AutoreleasePool.alloc()->init()
+		defer pool->drain()
+		menu_obj := imk.controller_menu(ctrl)
+		ms_item := intrinsics.objc_send(rawptr, (^NS.Object)(menu_obj), "itemWithTag:", NS.Integer(imk.Menu_Tag.Model_Status))
+		if ms_item == nil {
+			fmt.eprintln("self-test FAIL: G3 menu missing Model_Status")
+			return true, 0, 0, false
+		}
+		title_obj := intrinsics.objc_send(rawptr, (^NS.Object)(ms_item), "title")
+		title_cs := intrinsics.objc_send(cstring, (^NS.Object)(title_obj), "UTF8String") if title_obj != nil else nil
+		title := string(title_cs) if title_cs != nil else ""
+		if !strings.contains(title, "genmai-90M") || !strings.contains(title, "not installed") {
+			fmt.eprintf("self-test FAIL: G3 missing model menu title=%q\n", title)
+			return true, 0, 0, false
+		}
+	}
+
+	// Dictionary still converts while model is missing.
+	_ = send_ascii_keys(ctrl, "kyou")
+	_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+	if imk.fake_client_text(&fc) != "今日" {
+		fmt.eprintf("self-test FAIL: G3 dict fallback while missing got %q\n", imk.fake_client_text(&fc))
+		return true, 0, 0, false
+	}
+
+	// 2. Reload after earlier failure -> real genmai-90M without blocking a key.
+	t_rel0 := time.tick_now()
+	if imk.session_table_reload_model(st, worker.Model_Config{adapter = gpt2_metal.adapter(), dir = model_dir}, "genmai-90M") != .None {
+		fmt.eprintln("self-test FAIL: G3 reload to genmai-90M failed")
+		return true, 0, 0, false
+	}
+	// Type a key immediately while genmai-90M is opening to verify non-blocking reload.
+	_ = send_ascii_keys(ctrl, "a")
+	_ = send_key_event(ctrl, engine.Key{kind = .Backspace})
+	rel_ms := time.duration_milliseconds(time.tick_since(t_rel0))
+	if rel_ms > 200.0 {
+		fmt.eprintf("self-test FAIL: G3 reload+key blocked for %.2f ms\n", rel_ms)
+		return true, 0, 0, false
+	}
+	snap_90, rok_90 := worker.wait_for_have(w, 2, 20 * time.Second)
+	if !rok_90 || snap_90.model_state != request.Model.Ready {
+		fmt.eprintln("self-test FAIL: G3 genmai-90M did not reach Ready after reload")
+		return true, 0, 0, false
+	}
+
+	// 3. Whole-sentence live typing settling check with real genmai-90M through KonbuInputController.
+	//    Verify words chosen by the model do not flicker back to dict or bounce back and forth,
+	//    and measure how often the displayed text changes at a pause (full conversion).
+	St_Span_Key :: struct {
+		start: u32,
+		end:   u32,
+	}
+	St_Span_Hist :: struct {
+		surfaces:      [dynamic]string,
+		model_chosen:  bool,
+		model_surface: string,
+		dict_before:   string,
+		settled:       bool,
+		settled_surf:  string,
+	}
+	destroy_st_hist :: proc(h: ^map[St_Span_Key]St_Span_Hist) {
+		for _, &v in h^ {
+			for s in v.surfaces { delete(s) }
+			delete(v.surfaces)
+		}
+		delete(h^)
+	}
+	observe_ctrl_segs :: proc(
+		entry: ^imk.Session_Entry,
+		committed: u32,
+		from_model: bool,
+		hist: ^map[St_Span_Key]St_Span_Hist,
+		flickers: ^int,
+		bounces: ^int,
+		settled_changes: ^int,
+	) {
+		disp := engine.session_display_segs(&entry.sess)
+		if len(disp) < 2 {
+			return
+		}
+		for si in 0 ..< len(disp) - 1 {
+			sg := disp[si]
+			key := St_Span_Key{start = committed + u32(sg.start), end = committed + u32(sg.end)}
+			ent, ex := hist[key]
+			if !ex {
+				ent = St_Span_Hist{surfaces = make([dynamic]string, 0, 4)}
+			}
+			prev := ent.surfaces[len(ent.surfaces) - 1] if len(ent.surfaces) > 0 else ""
+			if ent.settled && sg.surface != ent.settled_surf {
+				settled_changes^ += 1
+			}
+			if sg.surface != prev {
+				if !from_model && ent.model_chosen && prev == ent.model_surface && sg.surface == ent.dict_before {
+					flickers^ += 1
+				}
+				if ent.model_chosen {
+					revisited := false
+					for old in ent.surfaces {
+						if old == sg.surface {
+							revisited = true
+							break
+						}
+					}
+					if revisited && len(ent.surfaces) >= 3 {
+						bounces^ += 1
+					}
+				}
+				cl, _ := strings.clone(sg.surface)
+				append(&ent.surfaces, cl)
+				if from_model && prev != "" {
+					ent.model_chosen = true
+					ent.dict_before = prev
+					ent.model_surface = cl
+				}
+			}
+			if sg.fixed && sg.end <= entry.sess.settled_end && !ent.settled {
+				ent.settled = true
+				ent.settled_surf = ent.surfaces[len(ent.surfaces) - 1]
+			}
+			hist[key] = ent
+		}
+	}
+
+	sentences := [10]string{
+		"hashiwowatattetaigannoekihemukatta.",
+		"hashiwojouzunitsukattemamewotsukanda.",
+		"kawagahanranshiteshuuhennodourogakansuishita.",
+		"kamiwomijikakukittesapparishita.",
+		"amegahageshikufuttekitanodekasawosashita.",
+		"kikaigakoshoushitekoujounoraingatomatta.",
+		"jishingahasseishitetatemonogaookikuyureta.",
+		"teineinitegamiwokakukotogasukidesu.",
+		"ryokousakidekinenshashinwotoruyoteidesu.",
+		"kyouhaiitenkidesunewatashimokouenheikimasu.",
+	}
+	entry, eok := imk.session_table_lookup(st, id)
+	if !eok {
+		return true, 0, 0, false
+	}
+
+	live_finals := make([dynamic]string, 0, len(sentences))
+	defer {
+		for s in live_finals { delete(s) }
+		delete(live_finals)
+	}
+	live_readings := make([dynamic]string, 0, len(sentences))
+	defer {
+		for s in live_readings { delete(s) }
+		delete(live_readings)
+	}
+
+	base_reqs := st.model_requests_published
+	base_applied := st.model_results_applied
+	flickers := 0
+	bounces := 0
+	settled_changes := 0
+	for sent in sentences {
+		fc_s: imk.Fake_Client
+		if !imk.fake_client_init(&fc_s, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit"}) {
+			return true, 0, 0, false
+		}
+		c_s := imk.fake_client_table(&fc_s)
+		_ = imk.session_set_client_override(st, id, &c_s)
+		imk.controller_deactivate(ctrl)
+		imk.controller_activate(ctrl)
+
+		hist := make(map[St_Span_Key]St_Span_Hist)
+		committed_runes := u32(0)
+		sent_rd: strings.Builder
+		strings.builder_init(&sent_rd)
+
+		for bi in 0 ..< len(sent) {
+			prev_reqs := st.model_requests_published
+			prev_res := st.model_results_received
+			prev_rd_len := entry.sess.comp.reading
+			_ = send_key_event(ctrl, engine.Key{kind = .Char, r = rune(sent[bi])})
+			if entry.sess.comp.reading < prev_rd_len {
+				committed_runes += u32(prev_rd_len - entry.sess.comp.reading)
+			}
+			if entry.sess.kana_state.pending_len == 0 {
+				observe_ctrl_segs(entry, committed_runes, false, &hist, &flickers, &bounces, &settled_changes)
+			}
+			if st.model_requests_published > prev_reqs {
+				dl := time.tick_add(time.tick_now(), 2 * time.Second)
+				for (st.model_results_received <= prev_res || entry.sess.comp.held) && time.tick_diff(time.tick_now(), dl) > 0 {
+					imk.pump_main_runloop(0.002)
+				}
+				if entry.sess.kana_state.pending_len == 0 {
+					observe_ctrl_segs(entry, committed_runes, true, &hist, &flickers, &bounces, &settled_changes)
+				}
+			}
+		}
+
+		// Record full sentence reading via kana automaton before Enter commits.
+		ks := engine.Session{kana_rules = entry.sess.kana_rules, kana_pool = entry.sess.kana_pool}
+		kbuf: [engine.MAX_KANA_EMIT_BYTES]u8
+		for bi in 0 ..< len(sent) {
+			olen, _, _ := engine.kana_feed_byte(ks.kana_rules, ks.kana_pool, &ks.kana_state, sent[bi], kbuf[:])
+			if olen > 0 { strings.write_bytes(&sent_rd, kbuf[:olen]) }
+		}
+		flen, _, _ := engine.kana_flush_state(ks.kana_rules, ks.kana_pool, &ks.kana_state, kbuf[:])
+		if flen > 0 { strings.write_bytes(&sent_rd, kbuf[:flen]) }
+
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		fin_clone, _ := strings.clone(imk.fake_client_text(&fc_s))
+		rd_clone, _ := strings.clone(strings.to_string(sent_rd))
+		append(&live_finals, fin_clone)
+		append(&live_readings, rd_clone)
+
+		strings.builder_destroy(&sent_rd)
+		destroy_st_hist(&hist)
+		imk.fake_client_destroy(&fc_s)
+	}
+
+	_ = imk.session_set_client_override(st, id, &c)
+
+	if st.model_requests_published <= base_reqs || st.model_results_applied <= base_applied {
+		fmt.eprintf(
+			"self-test FAIL: G3 real-model stability had no applied model revisions (published=%d applied=%d)\n",
+			st.model_requests_published - base_reqs,
+			st.model_results_applied - base_applied,
+		)
+		return true, 0, len(sentences), false
+	}
+
+	if flickers != 0 || bounces != 0 || settled_changes != 0 {
+		fmt.eprintf("self-test FAIL: G3 real-model stability flickers=%d bounces=%d settled_changes=%d\n", flickers, bounces, settled_changes)
+		return true, 0, len(sentences), false
+	}
+
+	// 4. Reload to genmai-310M if installed next to genmai-90M, then reload to none and verify
+	//    memory is released when the old model is unloaded (AC #2).
+	fp_loaded := read_proc_metrics()
+	parent_dir := filepath.dir(strings.trim_right(model_dir, "/"))
+	dir_310, _ := filepath.join({parent_dir, "genmai-310M"}, context.allocator)
+	defer delete(dir_310)
+	wpath_310, _ := filepath.join({dir_310, "konbu.weights"}, context.allocator)
+	defer delete(wpath_310)
+	next_have := u32(3)
+	if os.exists(wpath_310) {
+		if imk.session_table_reload_model(st, worker.Model_Config{adapter = gpt2_metal.adapter(), dir = dir_310}, "genmai-310M") != .None {
+			fmt.eprintln("self-test FAIL: G3 reload to genmai-310M failed")
+			return true, 0, len(sentences), false
+		}
+		_ = send_ascii_keys(ctrl, "a")
+		_ = send_key_event(ctrl, engine.Key{kind = .Backspace})
+		snap_310, rok_310 := worker.wait_for_have(w, next_have, 30 * time.Second)
+		if !rok_310 || snap_310.model_state != request.Model.Ready {
+			fmt.eprintln("self-test FAIL: G3 genmai-310M did not reach Ready")
+			return true, 0, len(sentences), false
+		}
+		next_have += 1
+	}
+
+	// Reload to none: closes active adapter and releases its GPU/weight buffers.
+	if imk.session_table_reload_model(st, worker.Model_Config{}, "") != .None {
+		fmt.eprintln("self-test FAIL: G3 reload to none failed")
+		return true, 0, len(sentences), false
+	}
+	snap_off, rok_off := worker.wait_for_have(w, next_have, 10 * time.Second)
+	if !rok_off || snap_off.model_state != request.Model.Off {
+		fmt.eprintln("self-test FAIL: G3 reload to none did not reach Off")
+		return true, 0, len(sentences), false
+	}
+	fp_unloaded := read_proc_metrics()
+	if fp_loaded.ok && fp_unloaded.ok && fp_unloaded.phys_footprint_bytes >= fp_loaded.phys_footprint_bytes {
+		fmt.eprintf(
+			"self-test FAIL: G3 unloading model did not reduce footprint (loaded=%d B, unloaded=%d B)\n",
+			fp_loaded.phys_footprint_bytes,
+			fp_unloaded.phys_footprint_bytes,
+		)
+		return true, 0, len(sentences), false
+	}
+
+	// 5. Measure how often the text changes at a pause (full conversion vs live-typed text).
+	adp := gpt2_metal.adapter()
+	h_pause, herr := adp.open(model_dir, context.allocator)
+	if herr == .None && h_pause != nil {
+		defer adp.close(h_pause)
+		pause_total = len(sentences)
+		for i in 0 ..< len(sentences) {
+			engine.reset(eng)
+			pr, perr := engine.convert_and_rank(eng, adp, h_pause, "", "", live_readings[i], engine.MAX_CANDIDATES, engine.default_rank_params(), 0, check_feas = false, live = false)
+			if perr == .None {
+				if len(pr.candidates) > 0 && pr.candidates[0].surface != live_finals[i] {
+					pause_changed += 1
+				}
+				engine.free_convert_and_rank_result(&pr)
+			}
+		}
+	}
+
+	return true, pause_changed, pause_total, true
+}
+
 // Run in-process controller self-test without creating any IMKServer (design 12).
-run_self_test :: proc(dict_path: string, typing_path: string) -> bool {
+run_self_test :: proc(dict_path: string, typing_path: string, model_dir: string = "") -> bool {
 	ensure_self_test_app()
 	// 1. Verify controller class selectors and type encodings.
 	sel_ok, bad_sel := imk.verify_controller_selectors()
@@ -1815,15 +2181,40 @@ run_self_test :: proc(dict_path: string, typing_path: string) -> bool {
 	}
 	scen_passed += 1
 
-	fmt.printf(
-		"konbu --self-test PASS: selectors=12/12 lifecycle=OK typing=%d/%d scenarios=%d/%d panel=%d/%d path_ok_failures=%d\n",
-		matched,
-		total_rows,
-		scen_passed,
-		scen_total,
-		panel_passed,
-		panel_total,
-		path_fails,
-	)
+	// 8. Real genmai model settling, pause-change reporting, and in-process reload / memory release (G3).
+	real_ran, pause_changed, pause_total, real_ok := check_real_model_settling_and_reload(eng, model_dir)
+	if !real_ok {
+		return false
+	}
+	if real_ran {
+		scen_total += 1
+		scen_passed += 1
+	}
+
+	if real_ran {
+		fmt.printf(
+			"konbu --self-test PASS: selectors=12/12 lifecycle=OK typing=%d/%d scenarios=%d/%d panel=%d/%d path_ok_failures=%d real_model=OK pause_changes=%d/%d\n",
+			matched,
+			total_rows,
+			scen_passed,
+			scen_total,
+			panel_passed,
+			panel_total,
+			path_fails,
+			pause_changed,
+			pause_total,
+		)
+	} else {
+		fmt.printf(
+			"konbu --self-test PASS: selectors=12/12 lifecycle=OK typing=%d/%d scenarios=%d/%d panel=%d/%d path_ok_failures=%d\n",
+			matched,
+			total_rows,
+			scen_passed,
+			scen_total,
+			panel_passed,
+			panel_total,
+			path_fails,
+		)
+	}
 	return true
 }

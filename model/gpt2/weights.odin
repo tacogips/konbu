@@ -16,6 +16,8 @@ PAGE_SIZE :: u64(16384)
 MAX_TENSORS :: 512
 MAX_LAYERS :: 32
 Q8_GROUP_SIZE :: 64
+Q6_GROUP_SIZE :: 64
+Q6_GROUP_BYTES :: 48
 
 SECTION_MATRICES_F16 :: 0
 SECTION_TOKENIZER :: 1
@@ -24,6 +26,13 @@ NUM_SECTIONS :: 2
 Storage_Dtype :: enum u8 {
 	F16    = 0,
 	Q8_G64 = 1,
+	Q6_G64 = 2,
+}
+
+Quant_Mode :: enum u8 {
+	None   = 0,
+	Q8_G64 = 1,
+	Q6_G64 = 2,
 }
 
 Tensor_Kind :: enum u8 {
@@ -79,7 +88,7 @@ Section_Desc :: struct #packed {
 Tensor_Desc :: struct #packed {
 	layer:      i16, // -1 for global tensors
 	kind:       Tensor_Kind,
-	dtype:      Storage_Dtype, // 0 = F16, 1 = Q8_G64
+	dtype:      Storage_Dtype, // 0 = F16, 1 = Q8_G64, 2 = Q6_G64
 	_pad:       [4]u8,
 	numel:      u64,
 	f16_offset: u64, // byte offset within SECTION_MATRICES_F16
@@ -108,9 +117,14 @@ Matrix_Weight :: struct {
 	f16_off:    u64,
 	// Valid when dtype == .Q8_G64 (cols % Q8_GROUP_SIZE == 0):
 	q8_data:    []u8,  // [rows * cols]
-	q8_scales:  []f16, // [rows * (cols / Q8_GROUP_SIZE)]
-	q8_biases:  []f16, // [rows * (cols / Q8_GROUP_SIZE)]
+	// Valid when dtype == .Q6_G64 (cols % Q6_GROUP_SIZE == 0):
+	// Each group of 64 weights is 48 bytes: ql[32] (low 4 bits, 2/byte) + qh[16] (high 2 bits, 4/byte).
+	q6_data:    []u8,  // [rows * (cols / Q6_GROUP_SIZE) * Q6_GROUP_BYTES]
+	// Valid when dtype == .Q8_G64 or .Q6_G64:
+	q8_scales:  []f16, // [rows * (cols / 64)]
+	q8_biases:  []f16, // [rows * (cols / 64)]
 	q8_off:     u64,
+	q6_off:     u64,
 	scales_off: u64,
 	biases_off: u64,
 }
@@ -153,16 +167,39 @@ Mapped_Weights :: struct {
 	tokenizer_map:    Mapped_Region,
 
 	tok:              bpe.Table,
-	wte:              []f16, // [V, C]
-	wpe:              []f16, // [max_seq, C]
-	ln_f_w:           []f16, // [C]
-	ln_f_b:           []f16, // [C]
+	wte_mat:          Matrix_Weight, // [V, C] (F16, Q8_G64, or Q6_G64)
+	wte:              []f16,         // [V, C] (populated when wte_mat.dtype == .F16)
+	wpe:              []f16,         // [max_seq, C]
+	ln_f_w:           []f16,         // [C]
+	ln_f_b:           []f16,         // [C]
 	layers:           []Layer_Weights,
 
 	wte_off:          u64,
 	wpe_off:          u64,
 	ln_f_w_off:       u64,
 	ln_f_b_off:       u64,
+}
+
+// Pure pack/unpack helpers for 6-bit group-64 weights (split 4+2 layout: ql[32] + qh[16]).
+pack_q6_group :: proc(q_vals: [Q6_GROUP_SIZE]u8, dst: []u8) {
+	for i in 0 ..< 32 {
+		lo := q_vals[2 * i] & 0xF
+		hi := q_vals[2 * i + 1] & 0xF
+		dst[i] = lo | (hi << 4)
+	}
+	for j in 0 ..< 16 {
+		h0 := (q_vals[4 * j + 0] >> 4) & 0x3
+		h1 := (q_vals[4 * j + 1] >> 4) & 0x3
+		h2 := (q_vals[4 * j + 2] >> 4) & 0x3
+		h3 := (q_vals[4 * j + 3] >> 4) & 0x3
+		dst[32 + j] = h0 | (h1 << 2) | (h2 << 4) | (h3 << 6)
+	}
+}
+
+unpack_q6_val :: proc(grp: []u8, idx: int) -> u8 {
+	lo := (grp[idx >> 1] >> uint((idx & 1) * 4)) & 0xF
+	hi := (grp[32 + (idx >> 2)] >> uint((idx & 3) * 2)) & 0x3
+	return lo | (hi << 4)
 }
 
 @(private)
@@ -297,6 +334,40 @@ slice_matrix_checked :: proc(r: Mapped_Region, td: Tensor_Desc, rows, cols: u64)
 			q8_scales  = mem.slice_ptr((^f16)(base + uintptr(scales_off)), int(n_groups)),
 			q8_biases  = mem.slice_ptr((^f16)(base + uintptr(biases_off)), int(n_groups)),
 			q8_off     = q8_off,
+			scales_off = scales_off,
+			biases_off = biases_off,
+		}, true
+	case .Q6_G64:
+		if r.ptr == nil || td.f16_offset % 64 != 0 || cols % Q6_GROUP_SIZE != 0 {
+			return {}, false
+		}
+		n_groups, ok_ng := mul_u64_checked(rows, cols / Q6_GROUP_SIZE)
+		q_bytes, ok_qb := mul_u64_checked(n_groups, Q6_GROUP_BYTES)
+		q_padded, ok_qp := align_up_checked(q_bytes, 64)
+		sb_bytes, ok_sb := mul_u64_checked(n_groups, 2)
+		sb_padded, ok_sbp := align_up_checked(sb_bytes, 64)
+		if !ok_ng || !ok_qb || !ok_qp || !ok_sb || !ok_sbp {
+			return {}, false
+		}
+		if td.f16_offset > u64(r.len) {
+			return {}, false
+		}
+		rem := u64(r.len) - td.f16_offset
+		if q_padded > rem || sb_padded > rem - q_padded || sb_bytes > rem - q_padded - sb_padded {
+			return {}, false
+		}
+		q6_off := td.f16_offset
+		scales_off := q6_off + q_padded
+		biases_off := scales_off + sb_padded
+		base := uintptr(r.ptr)
+		return Matrix_Weight{
+			dtype      = .Q6_G64,
+			rows       = int(rows),
+			cols       = int(cols),
+			q6_data    = mem.slice_ptr((^u8)(base + uintptr(q6_off)), int(q_bytes)),
+			q8_scales  = mem.slice_ptr((^f16)(base + uintptr(scales_off)), int(n_groups)),
+			q8_biases  = mem.slice_ptr((^f16)(base + uintptr(biases_off)), int(n_groups)),
+			q6_off     = q6_off,
 			scales_off = scales_off,
 			biases_off = biases_off,
 		}, true
@@ -445,6 +516,18 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 	for ti in 0 ..< int(hdr.tensor_count) {
 		td := hdr.tensors[ti]
 		if td.layer < 0 {
+			if td.kind == .Wte_Weight {
+				mw, ok_mw := slice_matrix_checked(out.matrices_f16_map, td, V, C)
+				if !ok_mw {
+					return Mapped_Weights{}, .Bad_Format
+				}
+				out.wte_mat = mw
+				if mw.dtype == .F16 {
+					out.wte = mw.f16_data
+					out.wte_off = mw.f16_off
+				}
+				continue
+			}
 			if td.dtype != .F16 {
 				return Mapped_Weights{}, .Bad_Format
 			}
@@ -453,9 +536,6 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 				return Mapped_Weights{}, .Bad_Format
 			}
 			switch td.kind {
-			case .Wte_Weight:
-				if td.numel != V * C { return Mapped_Weights{}, .Bad_Format }
-				out.wte = sl; out.wte_off = td.f16_offset
 			case .Wpe_Weight:
 				if td.numel != M * C { return Mapped_Weights{}, .Bad_Format }
 				out.wpe = sl; out.wpe_off = td.f16_offset
@@ -465,7 +545,7 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 			case .Ln_F_Bias:
 				if td.numel != C { return Mapped_Weights{}, .Bad_Format }
 				out.ln_f_b = sl; out.ln_f_b_off = td.f16_offset
-			case .Invalid, .Ln1_Weight, .Ln1_Bias, .Attn_C_Attn_Weight, .Attn_C_Attn_Bias,
+			case .Invalid, .Wte_Weight, .Ln1_Weight, .Ln1_Bias, .Attn_C_Attn_Weight, .Attn_C_Attn_Bias,
 			     .Attn_C_Proj_Weight, .Attn_C_Proj_Bias, .Ln2_Weight, .Ln2_Bias,
 			     .Mlp_C_Fc_Weight, .Mlp_C_Fc_Bias, .Mlp_C_Proj_Weight, .Mlp_C_Proj_Bias:
 				return Mapped_Weights{}, .Bad_Format
@@ -537,7 +617,7 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 		}
 	}
 
-	if out.wte == nil || out.wpe == nil || out.ln_f_w == nil || out.ln_f_b == nil {
+	if out.wte_mat.rows == 0 || out.wpe == nil || out.ln_f_w == nil || out.ln_f_b == nil {
 		return Mapped_Weights{}, .Bad_Format
 	}
 	for l in 0 ..< len(out.layers) {

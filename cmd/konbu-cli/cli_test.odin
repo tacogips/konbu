@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 import "konbu:correct"
 import "konbu:engine"
+import "konbu:model"
 
 @(test)
 test_parse_key_name :: proc(t: ^testing.T) {
@@ -47,12 +48,26 @@ test_parse_key_name :: proc(t: ^testing.T) {
 
 @(test)
 test_parse_check_args_and_format :: proc(t: ^testing.T) {
-	cfg, ok := parse_check_args([]string{"--no-model", "--left", "前文", "機械を逃す。"})
+	cfg, ok := parse_check_args([]string{"--no-model", "--left", "前文", "--context-range", "80", "機械を逃す。"})
 	testing.expect(t, ok, "valid check args")
 	testing.expect_value(t, cfg.no_model, true)
 	testing.expect_value(t, cfg.left_ctx, "前文")
+	want80, ok80 := model.context_range_chars(80)
+	testing.expect(t, ok80, "context_range_chars(80)")
+	testing.expect_value(t, cfg.context_range, want80)
 	testing.expect_value(t, cfg.has_text, true)
 	testing.expect_value(t, cfg.text, "機械を逃す。")
+
+	cfg_line, ok_line := parse_check_args([]string{"--context-range", "line", "機械を逃す。"})
+	testing.expect(t, ok_line, "valid --context-range line")
+	testing.expect_value(t, cfg_line.context_range, model.context_range_line())
+
+	_, ok = parse_check_args([]string{"--context-range", "0"})
+	testing.expect(t, !ok, "out-of-range context-range 0 rejected")
+	_, ok = parse_check_args([]string{"--context-range", "201"})
+	testing.expect(t, !ok, "out-of-range context-range 201 rejected")
+	_, ok = parse_check_args([]string{"--context-range", "bogus"})
+	testing.expect(t, !ok, "invalid context-range string rejected")
 
 	_, ok = parse_check_args([]string{"--model-dir"})
 	testing.expect(t, !ok, "missing flag value rejected")

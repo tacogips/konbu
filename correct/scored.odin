@@ -372,6 +372,7 @@ run_sync_scored :: proc(
 	prep_thresholds: Thresholds = DEFAULT_THRESHOLDS,
 	enforce_deadlines: bool = true,
 	allocator := context.allocator,
+	context_range: model.Context_Range = {},
 ) -> (Scored_Check, Error) {
 	sc := Scored_Check{allocator = allocator}
 	published := false
@@ -401,6 +402,8 @@ run_sync_scored :: proc(
 		allocator,
 		adapter.fits if has_model else nil,
 		handle if has_model else nil,
+		false,
+		context_range,
 	)
 	defer checker_destroy(&chk)
 	if ierr != .None {

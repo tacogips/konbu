@@ -810,7 +810,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 
 	ctx := Context_Result{}
 	if st.use_context {
-		ctx = read_context_around(fgc, sel.location, sel.location + sel.length, st.allocator)
+		ctx = read_context_around(fgc, sel.location, sel.location + sel.length, st.allocator, st.context_range)
 		if fix_callback_aborted(st, entry) {
 			delete(sel_text, st.allocator)
 			destroy_context_result(&ctx, st.allocator)
@@ -841,6 +841,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 		thresholds = correct.DEFAULT_THRESHOLDS,
 		allocator = st.allocator,
 		defer_token_limit_to_worker = true,
+		context_range = st.context_range,
 	)
 	if cerr != .None {
 		notice := "Selection exceeds 2,000-character limit." if cerr == .Text_Too_Long else "Check could not be started."

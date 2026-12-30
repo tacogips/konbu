@@ -1,0 +1,29 @@
+# Konbu Settings Reference
+
+Settings are stored in `~/Library/Application Support/konbu/settings.json` (or `$KONBU_HOME/settings.json` in tests) and edited from **Settings…** in the Konbu input menu (`konbu-ui`). Changes take effect in the input method at the next activation (`activateServer:`).
+
+## Keys in `settings.json`
+
+| Key | Allowed values | Default | Meaning |
+|---|---|---|---|
+| `live` | `true`, `false` | `true` | Convert hiragana automatically while typing (live conversion). |
+| `model` | `"genmai-90M"`, `"genmai-310M"`, `"none"` | `"genmai-90M"` | Language model for ranking and range correction. Retired model names load as `"genmai-90M"` with a note and are not overwritten until saved. |
+| `context` | `true`, `false` | `true` | Read surrounding text before and after the cursor when the app supports document access (never read under secure input or in Microsoft Word / Excel / PowerPoint). When `false`, no surrounding text is read or sent regardless of `context_range`. |
+| `context_range` | integer `1..=200` or `"line"` | `40` | Amount of surrounding text per side passed to the model and range correction check. See details and latency cost below. |
+| `punctuation` | `"kuten_touten"`, `"comma_period"`, `"kuten_period"`, `"comma_touten"` | `"kuten_touten"` | Punctuation style (`、。`, `，．`, `、．`, `，。`). |
+
+Missing keys fall back to their defaults. An invalid `context_range` value (outside `1..=200`, non-integer, or string other than `"line"`) falls back to `40` with a note in Settings and the input menu without overwriting `settings.json` until you save a change. Unknown keys are preserved when saving.
+
+## `context_range` Behavior and Cost of `"line"`
+
+- **Numeric (`1..=200`, default `40`)**:
+  - Reads up to `N` characters before the cursor within the current paragraph (stopping at a line break `\n` / `\r`).
+  - Reads up to `N` characters after the cursor up to the end of the current sentence (`。`, `！`, `？`, `!`, `?`, `\n`, `\r`).
+- **Whole line (`"line"`, shown as `Whole line` in Settings)**:
+  - Reads up to the line break (`\n` / `\r`) on **both** sides of the cursor, including across sentence-ending punctuation (`。`, `！`, `？`) on the same line.
+  - **Line break, not window wrap**: `"line"` stops at an actual newline character, not at where the application window visually wraps text.
+  - **Bounded read & 256-token budget**: Reading from the host app is strictly bounded to at most 256 characters per side in a single read at composition start without calling `length`, so very long single-line documents do not block keystrokes. The model takes at most 256 tokens total; if a long line exceeds the token budget, characters farthest from the cursor are dropped first on both sides while keeping the reading and candidates intact, and the kept prefix is held stable across keystrokes of a composition so the prompt KV cache is reused.
+- **Measured latency cost of `"line"` vs default `40`** (`genmai-90M`, Metal, Apple Silicon, tune halves — see [measurements.md](../design-docs/measurements.md)):
+  - **Conversion (`eval:context`, tune half)**: `"line"` improves context accuracy from `89.71%` (`40`) to `93.38%` (`+3.67 pts`, right context `89.13%` → `93.48%`) at a cost of higher per-request latency on long lines: p50 `14.31 ms` → `15.43 ms` (`+7.8%`), p95 `29.53 ms` → `34.69 ms` (`+17.4%`), and p99 `42.04 ms` → `90.63 ms` (`+115.6%`). Using `80` reaches `91.91%` (`+2.20 pts`) with p50 `15.68 ms` / p95 `34.11 ms` / p99 `80.29 ms`.
+  - **Range correction (`eval:check`, tune half)**: `"line"` improves planted-error recall from `86.30%` (`40`) to `89.04%` (`+2.74 pts`, unchanged `0.352/1k` false alarms and `0` auto false alarms) while increasing per-request p50 from `30.73 ms` → `33.25 ms` (`+8.2%`), p95 from `57.00 ms` → `74.44 ms` (`+30.6%`), and p99 from `68.83 ms` → `105.53 ms` (`+53.3%`).
+  - Because `"line"` adds noticeable tail latency on long single-line paragraphs (`p95`/`p99`), the default stays `40` so standard latency gates hold out of the box; choose `80` or `"line"` if you often write long single-line paragraphs and prefer wider disambiguation over lower tail latency.

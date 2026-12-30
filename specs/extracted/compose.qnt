@@ -1,26 +1,27 @@
 // raven-ir extract-quint (raven-ir/1 quint)
 // GENERATED from Odin source. Do not edit; regenerate with `raven-ir extract-quint`.
 // source: core/compose
-// source-file: compose.odin sha256=49929ffb1a8321fb640c590858952761efdfcdc8a012b1689cf5da6bc4cc14fd
+// source-file: compose.odin sha256=4419a615aa3effc60077e8b06e56481da555539de2d5061b2c4d930e96993c69
 // overflow-default: wrap
-// body-sha256: 0054638f824c42e56be97bbbe277df437a527d67b804ab9a5dcb053a6ce4b5bc
+// body-sha256: acf06eaa1609707d442f67fe49ff78ebb19017d63da9dfb05ab9badb50114dce
 module compose {
   // ---- fixed-width integer primitives (Quint `int` is unbounded) ----
   pure def in_u16(x: int): bool = x >= 0 and x <= 65535
   pure def in_u32(x: int): bool = x >= 0 and x <= 4294967295
   
-  // compose.odin:10:1
+  // compose.odin:11:1
   type Mode = Mode_Empty | Mode_Edit | Mode_Convert | Mode_Choose
-  // compose.odin:17:1
+  // compose.odin:18:1
   type Commit_Result = Commit_Result_Confirmed | Commit_Result_Failed | Commit_Result_Unknown
-  // compose.odin:23:1
-  type Compose = { mode: Mode, live: bool, secure: bool, reading: int, settled: int, gen: int, refined: int, held: bool, has_result: bool, escaped: bool, undo: int, undoing: bool, pending_insert: int, pending_undo: bool }
-  // compose.odin:40:1
+  // compose.odin:24:1
+  type Compose = { mode: Mode, live: bool, secure: bool, reading: int, settled: int, gen: int, refined: int, held: bool, has_result: bool, escaped: bool, undo: int, undoing: bool, pending_insert: int, pending_undo: bool, gen_cands: int }
+  // compose.odin:42:1
   type Effect = { insert: int, keep: int, convert: bool, request: bool, second: bool, apply: bool, accepted: bool, cancel: bool, close_list: bool, pass: bool, show_raw: bool }
   pure val MAX_READING = 64
   pure val MAX_GEN = 4294967295
+  pure val MAX_GEN_CANDS = 5
   
-  // compose.odin:58:1
+  // compose.odin:60:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def type_kana(state_in: Compose, n: int): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l1_commit_first: false, l2_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -122,25 +123,29 @@ module compose {
       f49
     }
     val f50 = if (f48.done) f48 else {
-      val f51 = { ...f48, l2_eff: { ...f48.l2_eff, keep: f48.st.reading } }
+      val f51 = { ...f48, st: { ...f48.st, gen_cands: 0 } }
       f51
     }
     val f52 = if (f50.done) f50 else {
-      val f53 = { ...f50, l2_eff: { ...f50.l2_eff, convert: (f50.st.live and (f50.st.reading >= 2)) } }
+      val f53 = { ...f50, l2_eff: { ...f50.l2_eff, keep: f50.st.reading } }
       f53
     }
     val f54 = if (f52.done) f52 else {
-      val f55 = { ...f52, l2_eff: { ...f52.l2_eff, request: (f52.st.reading >= 2) } }
+      val f55 = { ...f52, l2_eff: { ...f52.l2_eff, convert: (f52.st.live and (f52.st.reading >= 2)) } }
       f55
     }
     val f56 = if (f54.done) f54 else {
-      val f57 = { ...f54, ret: f54.l2_eff, done: true }
+      val f57 = { ...f54, l2_eff: { ...f54.l2_eff, request: (f54.st.reading >= 2) } }
       f57
     }
-    { st: if (f56.fault) state_in else f56.st, ret: f56.ret, fault: f56.fault }
+    val f58 = if (f56.done) f56 else {
+      val f59 = { ...f56, ret: f56.l2_eff, done: true }
+      f59
+    }
+    { st: if (f58.fault) state_in else f58.st, ret: f58.ret, fault: f58.fault }
   }
   
-  // compose.odin:102:1
+  // compose.odin:105:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def erase(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l0_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -182,45 +187,49 @@ module compose {
       f17
     }
     val f18 = if (f16.done) f16 else {
-      val f19 = if ((f16.st.reading == 0)) {
-        val f20 = { ...f16, st: { ...f16.st, mode: Mode_Empty } }
-        val f21 = { ...f20, st: { ...f20.st, refined: f20.st.gen } }
-        f21
+      val f19 = { ...f16, st: { ...f16.st, gen_cands: 0 } }
+      f19
+    }
+    val f20 = if (f18.done) f18 else {
+      val f21 = if ((f18.st.reading == 0)) {
+        val f22 = { ...f18, st: { ...f18.st, mode: Mode_Empty } }
+        val f23 = { ...f22, st: { ...f22.st, refined: f22.st.gen } }
+        f23
       } else {
-        val f22 = { ...f16, st: { ...f16.st, mode: Mode_Edit } }
-        val f23 = if ((f22.st.gen == MAX_GEN)) {
-          val f24 = { ...f22, st: { ...f22.st, gen: 1 } }
-          f24
+        val f24 = { ...f18, st: { ...f18.st, mode: Mode_Edit } }
+        val f25 = if ((f24.st.gen == MAX_GEN)) {
+          val f26 = { ...f24, st: { ...f24.st, gen: 1 } }
+          f26
         } else {
-          val t25 = (f22.st.gen + 1)
-          val e26 = not(in_u32(t25))
-          val f27 = if (e26) { ...f22, done: true, fault: true } else { ...f22, st: { ...f22.st, gen: t25 } }
-          f27
-        }
-        val f28 = if (f23.done) f23 else {
-          val f29 = { ...f23, st: { ...f23.st, refined: 0 } }
+          val t27 = (f24.st.gen + 1)
+          val e28 = not(in_u32(t27))
+          val f29 = if (e28) { ...f24, done: true, fault: true } else { ...f24, st: { ...f24.st, gen: t27 } }
           f29
         }
-        val f30 = if (f28.done) f28 else {
-          val f31 = { ...f28, l0_eff: { ...f28.l0_eff, keep: f28.st.reading } }
+        val f30 = if (f25.done) f25 else {
+          val f31 = { ...f25, st: { ...f25.st, refined: 0 } }
           f31
         }
         val f32 = if (f30.done) f30 else {
-          val f33 = { ...f30, l0_eff: { ...f30.l0_eff, convert: (f30.st.live and (f30.st.reading >= 2)) } }
+          val f33 = { ...f30, l0_eff: { ...f30.l0_eff, keep: f30.st.reading } }
           f33
         }
-        f32
+        val f34 = if (f32.done) f32 else {
+          val f35 = { ...f32, l0_eff: { ...f32.l0_eff, convert: (f32.st.live and (f32.st.reading >= 2)) } }
+          f35
+        }
+        f34
       }
-      f19
+      f21
     }
-    val f34 = if (f18.done) f18 else {
-      val f35 = { ...f18, ret: f18.l0_eff, done: true }
-      f35
+    val f36 = if (f20.done) f20 else {
+      val f37 = { ...f20, ret: f20.l0_eff, done: true }
+      f37
     }
-    { st: if (f34.fault) state_in else f34.st, ret: f34.ret, fault: f34.fault }
+    { st: if (f36.fault) state_in else f36.st, ret: f36.ret, fault: f36.fault }
   }
   
-  // compose.odin:136:1
+  // compose.odin:140:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def enter(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l0_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -280,13 +289,17 @@ module compose {
       f25
     }
     val f26 = if (f24.done) f24 else {
-      val f27 = { ...f24, ret: f24.l0_eff, done: true }
+      val f27 = { ...f24, st: { ...f24.st, gen_cands: 0 } }
       f27
     }
-    { st: if (f26.fault) state_in else f26.st, ret: f26.ret, fault: f26.fault }
+    val f28 = if (f26.done) f26 else {
+      val f29 = { ...f26, ret: f26.l0_eff, done: true }
+      f29
+    }
+    { st: if (f28.fault) state_in else f28.st, ret: f28.ret, fault: f28.fault }
   }
   
-  // compose.odin:166:1
+  // compose.odin:171:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def space(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l0_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -382,7 +395,7 @@ module compose {
     { st: if (f40.fault) state_in else f40.st, ret: f40.ret, fault: f40.fault }
   }
   
-  // compose.odin:211:1
+  // compose.odin:216:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def choose(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -422,7 +435,7 @@ module compose {
     { st: if (f12.fault) state_in else f12.st, ret: f12.ret, fault: f12.fault }
   }
   
-  // compose.odin:237:1
+  // compose.odin:242:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def escape(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -456,63 +469,69 @@ module compose {
         val f14 = { ...f13, st: { ...f13.st, held: false } }
         val f15 = { ...f14, st: { ...f14.st, has_result: false } }
         val f16 = { ...f15, st: { ...f15.st, escaped: true } }
-        val f17 = { ...f16, ret: { insert: 0, keep: f16.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
-        f17
+        val f17 = { ...f16, st: { ...f16.st, gen_cands: 0 } }
+        val f18 = { ...f17, ret: { insert: 0, keep: f17.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+        f18
       } else {
         f3
       }
       f10
     }
-    val f18 = if (f9.done) f9 else {
-      val f19 = if ((f9.st.live and not(f9.st.escaped))) {
-        val f20 = { ...f9, st: { ...f9.st, escaped: true } }
-        val f21 = { ...f20, st: { ...f20.st, settled: 0 } }
-        val f22 = { ...f21, st: { ...f21.st, refined: f21.st.gen } }
-        val f23 = { ...f22, st: { ...f22.st, held: false } }
-        val f24 = { ...f23, st: { ...f23.st, has_result: false } }
-        val f25 = { ...f24, ret: { insert: 0, keep: f24.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
-        f25
+    val f19 = if (f9.done) f9 else {
+      val f20 = if ((f9.st.live and not(f9.st.escaped))) {
+        val f21 = { ...f9, st: { ...f9.st, escaped: true } }
+        val f22 = { ...f21, st: { ...f21.st, settled: 0 } }
+        val f23 = { ...f22, st: { ...f22.st, refined: f22.st.gen } }
+        val f24 = { ...f23, st: { ...f23.st, held: false } }
+        val f25 = { ...f24, st: { ...f24.st, has_result: false } }
+        val f26 = { ...f25, st: { ...f25.st, gen_cands: 0 } }
+        val f27 = { ...f26, ret: { insert: 0, keep: f26.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+        f27
       } else {
         f9
       }
-      f19
+      f20
     }
-    val f26 = if (f18.done) f18 else {
-      val f27 = { ...f18, st: { ...f18.st, reading: 0 } }
-      f27
-    }
-    val f28 = if (f26.done) f26 else {
-      val f29 = { ...f26, st: { ...f26.st, settled: 0 } }
+    val f28 = if (f19.done) f19 else {
+      val f29 = { ...f19, st: { ...f19.st, reading: 0 } }
       f29
     }
     val f30 = if (f28.done) f28 else {
-      val f31 = { ...f28, st: { ...f28.st, mode: Mode_Empty } }
+      val f31 = { ...f28, st: { ...f28.st, settled: 0 } }
       f31
     }
     val f32 = if (f30.done) f30 else {
-      val f33 = { ...f30, st: { ...f30.st, refined: f30.st.gen } }
+      val f33 = { ...f30, st: { ...f30.st, mode: Mode_Empty } }
       f33
     }
     val f34 = if (f32.done) f32 else {
-      val f35 = { ...f32, st: { ...f32.st, held: false } }
+      val f35 = { ...f32, st: { ...f32.st, refined: f32.st.gen } }
       f35
     }
     val f36 = if (f34.done) f34 else {
-      val f37 = { ...f34, st: { ...f34.st, has_result: false } }
+      val f37 = { ...f34, st: { ...f34.st, held: false } }
       f37
     }
     val f38 = if (f36.done) f36 else {
-      val f39 = { ...f36, st: { ...f36.st, escaped: false } }
+      val f39 = { ...f36, st: { ...f36.st, has_result: false } }
       f39
     }
     val f40 = if (f38.done) f38 else {
-      val f41 = { ...f38, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+      val f41 = { ...f38, st: { ...f38.st, escaped: false } }
       f41
     }
-    { st: if (f40.fault) state_in else f40.st, ret: f40.ret, fault: f40.fault }
+    val f42 = if (f40.done) f40 else {
+      val f43 = { ...f40, st: { ...f40.st, gen_cands: 0 } }
+      f43
+    }
+    val f44 = if (f42.done) f42 else {
+      val f45 = { ...f42, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+      f45
+    }
+    { st: if (f44.fault) state_in else f44.st, ret: f44.ret, fault: f44.fault }
   }
   
-  // compose.odin:288:1
+  // compose.odin:296:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def finish(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l0_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -571,13 +590,17 @@ module compose {
       f26
     }
     val f27 = if (f25.done) f25 else {
-      val f28 = { ...f25, ret: f25.l0_eff, done: true }
+      val f28 = { ...f25, st: { ...f25.st, gen_cands: 0 } }
       f28
     }
-    { st: if (f27.fault) state_in else f27.st, ret: f27.ret, fault: f27.fault }
+    val f29 = if (f27.done) f27 else {
+      val f30 = { ...f27, ret: f27.l0_eff, done: true }
+      f30
+    }
+    { st: if (f29.fault) state_in else f29.st, ret: f29.ret, fault: f29.fault }
   }
   
-  // compose.odin:316:1
+  // compose.odin:325:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def settle(state_in: Compose, boundary: int): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -612,7 +635,7 @@ module compose {
     { st: if (f9.fault) state_in else f9.st, ret: f9.ret, fault: f9.fault }
   }
   
-  // compose.odin:331:1
+  // compose.odin:340:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def trim(state_in: Compose, boundary: int): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l1_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -674,48 +697,52 @@ module compose {
       f27
     }
     val f28 = if (f26.done) f26 else {
-      val f29 = if ((f26.st.reading == 0)) {
-        val f30 = { ...f26, st: { ...f26.st, mode: Mode_Empty } }
-        val f31 = { ...f30, st: { ...f30.st, refined: f30.st.gen } }
-        f31
+      val f29 = { ...f26, st: { ...f26.st, gen_cands: 0 } }
+      f29
+    }
+    val f30 = if (f28.done) f28 else {
+      val f31 = if ((f28.st.reading == 0)) {
+        val f32 = { ...f28, st: { ...f28.st, mode: Mode_Empty } }
+        val f33 = { ...f32, st: { ...f32.st, refined: f32.st.gen } }
+        f33
       } else {
-        val f32 = if ((f26.st.gen == MAX_GEN)) {
-          val f33 = { ...f26, st: { ...f26.st, gen: 1 } }
-          f33
+        val f34 = if ((f28.st.gen == MAX_GEN)) {
+          val f35 = { ...f28, st: { ...f28.st, gen: 1 } }
+          f35
         } else {
-          val t34 = (f26.st.gen + 1)
-          val e35 = not(in_u32(t34))
-          val f36 = if (e35) { ...f26, done: true, fault: true } else { ...f26, st: { ...f26.st, gen: t34 } }
-          f36
-        }
-        val f37 = if (f32.done) f32 else {
-          val f38 = { ...f32, st: { ...f32.st, refined: 0 } }
+          val t36 = (f28.st.gen + 1)
+          val e37 = not(in_u32(t36))
+          val f38 = if (e37) { ...f28, done: true, fault: true } else { ...f28, st: { ...f28.st, gen: t36 } }
           f38
         }
-        val f39 = if (f37.done) f37 else {
-          val f40 = { ...f37, l1_eff: { ...f37.l1_eff, keep: f37.st.reading } }
+        val f39 = if (f34.done) f34 else {
+          val f40 = { ...f34, st: { ...f34.st, refined: 0 } }
           f40
         }
         val f41 = if (f39.done) f39 else {
-          val f42 = { ...f39, l1_eff: { ...f39.l1_eff, convert: (f39.st.live and (f39.st.reading >= 2)) } }
+          val f42 = { ...f39, l1_eff: { ...f39.l1_eff, keep: f39.st.reading } }
           f42
         }
         val f43 = if (f41.done) f41 else {
-          val f44 = { ...f41, l1_eff: { ...f41.l1_eff, request: (f41.st.reading >= 2) } }
+          val f44 = { ...f41, l1_eff: { ...f41.l1_eff, convert: (f41.st.live and (f41.st.reading >= 2)) } }
           f44
         }
-        f43
+        val f45 = if (f43.done) f43 else {
+          val f46 = { ...f43, l1_eff: { ...f43.l1_eff, request: (f43.st.reading >= 2) } }
+          f46
+        }
+        f45
       }
-      f29
+      f31
     }
-    val f45 = if (f28.done) f28 else {
-      val f46 = { ...f28, ret: f28.l1_eff, done: true }
-      f46
+    val f47 = if (f30.done) f30 else {
+      val f48 = { ...f30, ret: f30.l1_eff, done: true }
+      f48
     }
-    { st: if (f45.fault) state_in else f45.st, ret: f45.ret, fault: f45.fault }
+    { st: if (f47.fault) state_in else f47.st, ret: f47.ret, fault: f47.fault }
   }
   
-  // compose.odin:375:1
+  // compose.odin:385:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def commit_done(state_in: Compose, status: Commit_Result): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -767,7 +794,7 @@ module compose {
     { st: if (f16.fault) state_in else f16.st, ret: f16.ret, fault: f16.fault }
   }
   
-  // compose.odin:397:1
+  // compose.odin:407:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def scores(state_in: Compose, gen: int, ok: bool, again: bool): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l3_have_res: false, l4_show_now: false }
@@ -824,7 +851,46 @@ module compose {
     { st: if (f21.fault) state_in else f21.st, ret: f21.ret, fault: f21.fault }
   }
   
-  // compose.odin:429:1
+  // compose.odin:439:1
+  // overflow mode: checked (arithmetic that leaves the type range sets fault)
+  pure def add_generated(state_in: Compose, gen: int, count: int): { st: Compose, ret: Effect, fault: bool } = {
+    val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
+    val f1 = if (f0.st.secure) {
+      val f2 = { ...f0, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: true, show_raw: false }, done: true }
+      f2
+    } else {
+      f0
+    }
+    val f3 = if (f1.done) f1 else {
+      val f4 = if ((((((f1.st.mode == Mode_Empty) or (f1.st.mode == Mode_Choose)) or (gen == 0)) or (gen != f1.st.gen)) or (f1.st.refined == f1.st.gen))) {
+        val f5 = { ...f1, ret: { insert: 0, keep: f1.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, done: true }
+        f5
+      } else {
+        f1
+      }
+      f4
+    }
+    val f6 = if (f3.done) f3 else {
+      val f7 = if ((((count == 0) or (count > MAX_GEN_CANDS)) or (f3.st.gen_cands > 0))) {
+        val f8 = { ...f3, ret: { insert: 0, keep: f3.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, done: true }
+        f8
+      } else {
+        f3
+      }
+      f7
+    }
+    val f9 = if (f6.done) f6 else {
+      val f10 = { ...f6, st: { ...f6.st, gen_cands: count } }
+      f10
+    }
+    val f11 = if (f9.done) f9 else {
+      val f12 = { ...f9, ret: { insert: 0, keep: f9.st.reading, convert: false, request: false, second: false, apply: false, accepted: true, cancel: false, close_list: false, pass: false, show_raw: false }, done: true }
+      f12
+    }
+    { st: if (f11.fault) state_in else f11.st, ret: f11.ret, fault: f11.fault }
+  }
+  
+  // compose.odin:460:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def pending_edit(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -868,13 +934,17 @@ module compose {
       f17
     }
     val f18 = if (f16.done) f16 else {
-      val f19 = { ...f16, ret: { insert: 0, keep: f16.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+      val f19 = { ...f16, st: { ...f16.st, gen_cands: 0 } }
       f19
     }
-    { st: if (f18.fault) state_in else f18.st, ret: f18.ret, fault: f18.fault }
+    val f20 = if (f18.done) f18 else {
+      val f21 = { ...f18, ret: { insert: 0, keep: f18.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+      f21
+    }
+    { st: if (f20.fault) state_in else f20.st, ret: f20.ret, fault: f20.fault }
   }
   
-  // compose.odin:454:1
+  // compose.odin:486:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def replace_last(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -922,13 +992,17 @@ module compose {
       f19
     }
     val f20 = if (f18.done) f18 else {
-      val f21 = { ...f18, ret: { insert: 0, keep: f18.st.reading, convert: (f18.st.live and (f18.st.reading >= 2)), request: (f18.st.reading >= 2), second: false, apply: false, accepted: true, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+      val f21 = { ...f18, st: { ...f18.st, gen_cands: 0 } }
       f21
     }
-    { st: if (f20.fault) state_in else f20.st, ret: f20.ret, fault: f20.fault }
+    val f22 = if (f20.done) f20 else {
+      val f23 = { ...f20, ret: { insert: 0, keep: f20.st.reading, convert: (f20.st.live and (f20.st.reading >= 2)), request: (f20.st.reading >= 2), second: false, apply: false, accepted: true, cancel: true, close_list: false, pass: false, show_raw: false }, done: true }
+      f23
+    }
+    { st: if (f22.fault) state_in else f22.st, ret: f22.ret, fault: f22.fault }
   }
   
-  // compose.odin:482:1
+  // compose.odin:515:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def undo_begin(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -958,7 +1032,7 @@ module compose {
     { st: if (f8.fault) state_in else f8.st, ret: f8.ret, fault: f8.fault }
   }
   
-  // compose.odin:499:1
+  // compose.odin:532:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def undo_done(state_in: Compose, ok: bool): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l1_restored: 0 }
@@ -1029,7 +1103,7 @@ module compose {
     { st: if (f27.fault) state_in else f27.st, ret: f27.ret, fault: f27.fault }
   }
   
-  // compose.odin:531:1
+  // compose.odin:564:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def set_secure(state_in: Compose, on: bool): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l1_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -1051,32 +1125,33 @@ module compose {
         val f12 = { ...f11, st: { ...f11.st, held: false } }
         val f13 = { ...f12, st: { ...f12.st, has_result: false } }
         val f14 = { ...f13, st: { ...f13.st, escaped: false } }
-        f14
+        val f15 = { ...f14, st: { ...f14.st, gen_cands: 0 } }
+        f15
       } else {
         f2
       }
-      val f15 = { ...f3, st: { ...f3.st, undo: 0 } }
-      val f16 = { ...f15, st: { ...f15.st, undoing: false } }
-      val f17 = { ...f16, st: { ...f16.st, pending_insert: 0 } }
-      val f18 = { ...f17, st: { ...f17.st, pending_undo: false } }
-      val f19 = { ...f18, st: { ...f18.st, secure: true } }
-      val f20 = { ...f19, ret: f19.l1_eff, done: true }
-      f20
+      val f16 = { ...f3, st: { ...f3.st, undo: 0 } }
+      val f17 = { ...f16, st: { ...f16.st, undoing: false } }
+      val f18 = { ...f17, st: { ...f17.st, pending_insert: 0 } }
+      val f19 = { ...f18, st: { ...f18.st, pending_undo: false } }
+      val f20 = { ...f19, st: { ...f19.st, secure: true } }
+      val f21 = { ...f20, ret: f20.l1_eff, done: true }
+      f21
     } else {
       f0
     }
-    val f21 = if (f1.done) f1 else {
-      val f22 = { ...f1, st: { ...f1.st, secure: false } }
-      f22
+    val f22 = if (f1.done) f1 else {
+      val f23 = { ...f1, st: { ...f1.st, secure: false } }
+      f23
     }
-    val f23 = if (f21.done) f21 else {
-      val f24 = { ...f21, ret: { insert: 0, keep: f21.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, done: true }
-      f24
+    val f24 = if (f22.done) f22 else {
+      val f25 = { ...f22, ret: { insert: 0, keep: f22.st.reading, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, done: true }
+      f25
     }
-    { st: if (f23.fault) state_in else f23.st, ret: f23.ret, fault: f23.fault }
+    { st: if (f24.fault) state_in else f24.st, ret: f24.ret, fault: f24.fault }
   }
   
-  // compose.odin:561:1
+  // compose.odin:595:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def set_live(state_in: Compose, on: bool): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -1146,7 +1221,7 @@ module compose {
     { st: if (f22.fault) state_in else f22.st, ret: f22.ret, fault: f22.fault }
   }
   
-  // compose.odin:600:1
+  // compose.odin:634:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def cancel_undo(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -1175,7 +1250,7 @@ module compose {
     { st: if (f9.fault) state_in else f9.st, ret: f9.ret, fault: f9.fault }
   }
   
-  // compose.odin:613:1
+  // compose.odin:647:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def abort_mark(state_in: Compose): { st: Compose, ret: Effect, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false }, l0_eff: { insert: 0, keep: 0, convert: false, request: false, second: false, apply: false, accepted: false, cancel: false, close_list: false, pass: false, show_raw: false } }
@@ -1227,10 +1302,14 @@ module compose {
       f21
     }
     val f22 = if (f20.done) f20 else {
-      val f23 = { ...f20, ret: f20.l0_eff, done: true }
+      val f23 = { ...f20, st: { ...f20.st, gen_cands: 0 } }
       f23
     }
-    { st: if (f22.fault) state_in else f22.st, ret: f22.ret, fault: f22.fault }
+    val f24 = if (f22.done) f22 else {
+      val f25 = { ...f22, ret: f22.l0_eff, done: true }
+      f25
+    }
+    { st: if (f24.fault) state_in else f24.st, ret: f24.ret, fault: f24.fault }
   }
   
 }

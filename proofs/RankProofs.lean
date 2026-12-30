@@ -1607,4 +1607,76 @@ theorem should_run_generation_ok_witness :
       ∃ (_ : scores.size ≤ MAX_CANDIDATES.toNat), True :=
   ⟨false, true, false, false, 0, #[], DEFAULT_BEAM_MASS_THRESHOLD_PPM, by decide, trivial⟩
 
+/-- Independent specification of when calm live 1-beam recovery should run (Round 20). -/
+def specShouldRunLiveGeneration (has_generator has_constraints has_deadline : Bool)
+    (remaining_ms : UInt32) (scores : Array Kkc_Score) : Prop :=
+  has_generator = true ∧
+  has_constraints = false ∧
+  (has_deadline = true → remaining_ms.toNat ≥ BEAM_MIN_REMAINING_MS.toNat) ∧
+  ¬ (scores.size > 0 ∧ specScoresValidFrom scores 0 ∧ specHasExactFrom scores 0)
+
+theorem should_run_live_generation_spec (has_generator has_constraints has_deadline : Bool)
+    (remaining_ms : UInt32) (scores : Array Kkc_Score)
+    (hcap : scores.size ≤ MAX_CANDIDATES.toNat) :
+    ∃ r : Bool,
+      should_run_live_generation has_generator has_constraints has_deadline remaining_ms scores = .ok r ∧
+      (r = true ↔ specShouldRunLiveGeneration has_generator has_constraints has_deadline remaining_ms scores) := by
+  have hbm : BEAM_MIN_REMAINING_MS.toNat = 60 := rfl
+  have h60 : (60 : UInt32).toNat = 60 := rfl
+  by_cases hgate : (!has_generator) || has_constraints
+  · refine ⟨false, ?_, ?_⟩
+    · unfold should_run_live_generation; simp [hgate, pure, Except.pure]
+    · unfold specShouldRunLiveGeneration
+      constructor
+      · intro h; cases h
+      · intro ⟨hg, hc, _, _⟩; simp [hg, hc] at hgate
+  · have hg : has_generator = true := by cases has_generator <;> simp at hgate ⊢
+    have hc : has_constraints = false := by cases has_constraints <;> simp [hg] at hgate ⊢
+    by_cases hdl : has_deadline && decide (remaining_ms < (60 : UInt32))
+    · refine ⟨false, ?_, ?_⟩
+      · unfold should_run_live_generation; simp [hgate, hdl, pure, Except.pure]
+      · unfold specShouldRunLiveGeneration
+        constructor
+        · intro h; cases h
+        · intro ⟨_, _, hrem, _⟩
+          have hd_t : has_deadline = true := by cases has_deadline <;> simp at hdl ⊢
+          have hlt : remaining_ms < (60 : UInt32) := by simpa [hd_t] using hdl
+          have := UInt32.lt_iff_toNat_lt.mp hlt
+          have := hrem hd_t; omega
+    · have hrem_ok : has_deadline = true → remaining_ms.toNat ≥ BEAM_MIN_REMAINING_MS.toNat := by
+        intro hd_t
+        have hnlt : ¬ (remaining_ms < (60 : UInt32)) := by
+          intro hlt; simp [hd_t, hlt] at hdl
+        by_cases hlt_nat : remaining_ms.toNat < BEAM_MIN_REMAINING_MS.toNat
+        · exfalso; exact hnlt (UInt32.lt_iff_toNat_lt.mpr (by omega))
+        · omega
+      obtain ⟨ax, hax_ok, hax_iff⟩ := any_exact_argmax_spec scores hcap
+      refine ⟨!ax, ?_, ?_⟩
+      · unfold should_run_live_generation
+        simp only [hgate, Bool.false_eq_true, ↓reduceIte, hdl, bind, Except.bind, hax_ok, pure, Except.pure]
+      · unfold specShouldRunLiveGeneration
+        cases hax : ax with
+        | false =>
+          have hnot : ¬ (scores.size > 0 ∧ specScoresValidFrom scores 0 ∧ specHasExactFrom scores 0) := by
+            intro h; have := hax_iff.mpr h; rw [hax] at this; cases this
+          exact ⟨fun _ => ⟨hg, hc, hrem_ok, hnot⟩, fun _ => rfl⟩
+        | true =>
+          have hyes : scores.size > 0 ∧ specScoresValidFrom scores 0 ∧ specHasExactFrom scores 0 :=
+            hax_iff.mp hax
+          constructor
+          · intro h; cases h
+          · intro ⟨_, _, _, hnot⟩; exact absurd hyes hnot
+
+theorem should_run_live_generation_ok (has_generator has_constraints has_deadline : Bool)
+    (remaining_ms : UInt32) (scores : Array Kkc_Score)
+    (hcap : scores.size ≤ MAX_CANDIDATES.toNat) :
+    should_run_live_generation_no_fault has_generator has_constraints has_deadline remaining_ms scores := by
+  obtain ⟨r, hr, _⟩ := should_run_live_generation_spec has_generator has_constraints has_deadline remaining_ms scores hcap
+  unfold should_run_live_generation_no_fault; rw [hr]; rfl
+
+theorem should_run_live_generation_ok_witness :
+    ∃ (_ _ _ : Bool) (_ : UInt32) (scores : Array Kkc_Score),
+      ∃ (_ : scores.size ≤ MAX_CANDIDATES.toNat), True :=
+  ⟨true, false, false, 0, #[], by decide, trivial⟩
+
 end Rank

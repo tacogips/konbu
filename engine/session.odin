@@ -903,58 +903,119 @@ upsert_constraint :: proc(s: ^Session, start: u16, end: u16, value: string, lid:
 }
 
 @(private = "package")
-sync_prev_segs_from_display :: proc(s: ^Session) -> runtime.Allocator_Error {
-	next_prev, derr := make([dynamic]Session_Segment, 0, len(s.display_segs), s.allocator)
-	if derr != .None do return derr
+clone_segs_slice :: proc(segs_slice: []Session_Segment, allocator: runtime.Allocator) -> ([dynamic]Session_Segment, runtime.Allocator_Error) {
+	next_prev, derr := make([dynamic]Session_Segment, 0, len(segs_slice), allocator)
+	if derr != .None do return nil, derr
 	ok := false
 	defer if !ok {
-		clear_session_segs(&next_prev, s.allocator)
+		clear_session_segs(&next_prev, allocator)
 		delete(next_prev)
 	}
-	for sg in s.display_segs {
-		cl, err := clone_session_seg(sg, s.allocator)
-		if err != .None do return err
+	for sg in segs_slice {
+		cl, err := clone_session_seg(sg, allocator)
+		if err != .None do return nil, err
 		if _, aerr := append(&next_prev, cl); aerr != .None {
-			free_session_seg(&cl, s.allocator)
-			return aerr
+			free_session_seg(&cl, allocator)
+			return nil, aerr
 		}
 	}
+	ok = true
+	return next_prev, .None
+}
+
+@(private = "package")
+sync_prev_segs_from_display :: proc(s: ^Session) -> runtime.Allocator_Error {
+	next_prev, err := clone_segs_slice(s.display_segs[:], s.allocator)
+	if err != .None do return err
 	clear_session_segs(&s.prev_segs, s.allocator)
 	delete(s.prev_segs)
 	s.prev_segs = next_prev
-	ok = true
 	return .None
 }
 
 @(private = "package")
-run_conversion :: proc(s: ^Session, apply_keep: bool) -> Error {
-	if s.comp.reading == 0 {
-		clear_session_segs(&s.display_segs, s.allocator)
-		clear_last_cands(s)
-		return .None
+Prepared_Conversion :: struct {
+	cands:         []Candidate_Output,
+	display_segs:  [dynamic]Session_Segment,
+	lattice_epoch: u64,
+	path_ok_fails: u32,
+	fpos:          u16,
+	has_fpos:      bool,
+}
+
+@(private = "package")
+free_prepared_conversion :: proc(p: ^Prepared_Conversion, allocator: runtime.Allocator) {
+	if p == nil {
+		return
 	}
+	for &c in p.cands {
+		free_candidate_output(&c, allocator)
+	}
+	if p.cands != nil {
+		delete(p.cands, allocator)
+		p.cands = nil
+	}
+	clear_session_segs(&p.display_segs, allocator)
+	delete(p.display_segs)
+	p^ = {}
+}
+
+// Transactional conversion preparation: allocates new candidates and display segments
+// and reserves `s.out_marked.buf` without mutating `s.last_cands` or `s.display_segs`.
+// On any allocation failure, `s`'s prior candidates and display remain completely intact.
+@(private = "package")
+prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversion, Error) {
 	rd := active_reading(s)
 	res, cerr := convert(s.eng, rd, s.constraints[:], s.bos_rid, MAX_CANDIDATES, false, s.allocator)
 	if cerr != .None {
-		return cerr
+		return {}, cerr
 	}
-	s.last_lattice_epoch = s.eng.lattice_epoch
-	s.last_path_ok_fails += res.path_ok_failures
-	clear_last_cands(s)
-	s.last_cands = res.candidates
-	res.candidates = nil
-
-	if len(s.last_cands) == 0 {
-		if err := set_raw_kana_display(s); err != .None do return .Out_Of_Memory
-		return .None
+	published := false
+	defer if !published {
+		free_convert_result(&res, s.allocator)
 	}
 
-	top := s.last_cands[0]
+	fpos, has_fpos := focused_reading_pos(s)
+	pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+
+	build_raw_fallback :: proc(s: ^Session, rd: string, pend_n: int) -> ([dynamic]Session_Segment, Error) {
+		seg, perr := prepare_raw_kana_seg(s, rd, s.comp.reading, pend_n)
+		if perr != .None {
+			return nil, .Out_Of_Memory
+		}
+		disp, derr := make([dynamic]Session_Segment, 0, 1, s.allocator)
+		if derr != .None {
+			free_session_seg(&seg, s.allocator)
+			return nil, .Out_Of_Memory
+		}
+		if _, aerr := append(&disp, seg); aerr != .None {
+			free_session_seg(&seg, s.allocator)
+			delete(disp)
+			return nil, .Out_Of_Memory
+		}
+		return disp, .None
+	}
+
+	if len(res.candidates) == 0 || len(res.candidates[0].segs) == 0 {
+		disp, rerr := build_raw_fallback(s, rd, pend_n)
+		if rerr != .None {
+			return {}, rerr
+		}
+		out := Prepared_Conversion{
+			cands         = res.candidates,
+			display_segs  = disp,
+			lattice_epoch = s.eng.lattice_epoch,
+			path_ok_fails = res.path_ok_failures,
+			fpos          = fpos,
+			has_fpos      = has_fpos,
+		}
+		res.candidates = nil
+		published = true
+		return out, .None
+	}
+
+	top := res.candidates[0]
 	m := len(top.segs)
-	if m == 0 {
-		if err := set_raw_kana_display(s); err != .None do return .Out_Of_Memory
-		return .None
-	}
 
 	new_core: [segs.MAX_SEGMENTS]segs.Segment
 	prev_core: [segs.MAX_SEGMENTS]segs.Segment
@@ -969,15 +1030,13 @@ run_conversion :: proc(s: ^Session, apply_keep: bool) -> Error {
 
 	next_disp, derr := make([dynamic]Session_Segment, 0, m_clamped, s.allocator)
 	if derr != .None {
-		return .Out_Of_Memory
+		return {}, .Out_Of_Memory
 	}
-	ok := false
-	defer if !ok {
+	disp_ok := false
+	defer if !disp_ok {
 		clear_session_segs(&next_disp, s.allocator)
 		delete(next_disp)
 	}
-
-	fpos, has_fpos := focused_reading_pos(s)
 
 	for i in 0 ..< m_clamped {
 		tsg := top.segs[i]
@@ -1010,11 +1069,11 @@ run_conversion :: proc(s: ^Session, apply_keep: bool) -> Error {
 		}
 
 		rc, rerr := strings.clone(tsg.reading, s.allocator)
-		if rerr != .None do return .Out_Of_Memory
+		if rerr != .None do return {}, .Out_Of_Memory
 		sc, serr := strings.clone(surf, s.allocator)
 		if serr != .None {
 			delete(rc, s.allocator)
-			return .Out_Of_Memory
+			return {}, .Out_Of_Memory
 		}
 		if _, aerr := append(&next_disp, Session_Segment{
 			start           = tsg.start,
@@ -1030,27 +1089,72 @@ run_conversion :: proc(s: ^Session, apply_keep: bool) -> Error {
 		}); aerr != .None {
 			delete(rc, s.allocator)
 			delete(sc, s.allocator)
-			return .Out_Of_Memory
+			return {}, .Out_Of_Memory
 		}
 	}
 
 	if !display_segs_valid(s, next_disp[:]) {
-		if err := set_raw_kana_display(s); err != .None do return .Out_Of_Memory
-		resolve_focused_seg(s, fpos, has_fpos)
-		return .None
+		disp, rerr := build_raw_fallback(s, rd, pend_n)
+		if rerr != .None {
+			return {}, rerr
+		}
+		out := Prepared_Conversion{
+			cands         = res.candidates,
+			display_segs  = disp,
+			lattice_epoch = s.eng.lattice_epoch,
+			path_ok_fails = res.path_ok_failures,
+			fpos          = fpos,
+			has_fpos      = has_fpos,
+		}
+		res.candidates = nil
+		published = true
+		return out, .None
 	}
 
-	pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
 	if rerr := reserve(&s.out_marked.buf, display_segs_surface_bytes(next_disp[:]) + pend_n); rerr != .None {
-		return .Out_Of_Memory
+		return {}, .Out_Of_Memory
 	}
 
+	out := Prepared_Conversion{
+		cands         = res.candidates,
+		display_segs  = next_disp,
+		lattice_epoch = s.eng.lattice_epoch,
+		path_ok_fails = res.path_ok_failures,
+		fpos          = fpos,
+		has_fpos      = has_fpos,
+	}
+	res.candidates = nil
+	disp_ok = true
+	published = true
+	return out, .None
+}
+
+@(private = "package")
+commit_prepared_conversion :: proc(s: ^Session, p: ^Prepared_Conversion) {
+	s.last_lattice_epoch = p.lattice_epoch
+	s.last_path_ok_fails += p.path_ok_fails
+	clear_last_cands(s)
+	s.last_cands = p.cands
+	p.cands = nil
 	clear_session_segs(&s.display_segs, s.allocator)
 	delete(s.display_segs)
-	s.display_segs = next_disp
-	ok = true
+	s.display_segs = p.display_segs
+	p.display_segs = nil
+	resolve_focused_seg(s, p.fpos, p.has_fpos)
+}
 
-	resolve_focused_seg(s, fpos, has_fpos)
+@(private = "package")
+run_conversion :: proc(s: ^Session, apply_keep: bool) -> Error {
+	if s.comp.reading == 0 {
+		clear_session_segs(&s.display_segs, s.allocator)
+		clear_last_cands(s)
+		return .None
+	}
+	prep, cerr := prepare_conversion(s, apply_keep)
+	if cerr != .None {
+		return cerr
+	}
+	commit_prepared_conversion(s, &prep)
 	return .None
 }
 

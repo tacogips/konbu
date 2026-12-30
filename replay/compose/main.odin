@@ -147,6 +147,12 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		}
 		s.last_eff = cmp.scores(&s.st, u32(act.gen), act.ok, act.again)
 		return true
+	case Action_AddGenerated:
+		if act.gen < 0 || act.gen > i64(max(u32)) || act.count < 0 || act.count > i64(max(u8)) {
+			return false
+		}
+		s.last_eff = cmp.add_generated(&s.st, u32(act.gen), u8(act.count))
+		return true
 	case Action_PendingEdit:
 		s.last_eff = cmp.pending_edit(&s.st)
 		return true
@@ -191,6 +197,7 @@ compare :: proc(s: ^Replay_State, expected: Expected, diffs: ^[dynamic]q.Field_D
 	ok = q.check_field(diffs, "st.undoing", expected.st.undoing, s.st.undoing) && ok
 	ok = q.check_field(diffs, "st.pending_insert", expected.st.pending_insert, i64(s.st.pending_insert)) && ok
 	ok = q.check_field(diffs, "st.pending_undo", expected.st.pending_undo, s.st.pending_undo) && ok
+	ok = q.check_field(diffs, "st.gen_cands", expected.st.gen_cands, i64(s.st.gen_cands)) && ok
 
 	ok = q.check_field(diffs, "last_eff.insert", expected.last_eff.insert, i64(s.last_eff.insert)) && ok
 	ok = q.check_field(diffs, "last_eff.keep", expected.last_eff.keep, i64(s.last_eff.keep)) && ok
@@ -219,8 +226,9 @@ action_name :: proc(a: Action) -> string {
 	case Action_Settle:     return "Settle"
 	case Action_Trim:       return "Trim"
 	case Action_CommitDone: return "CommitDone"
-	case Action_Scores:      return "Scores"
-	case Action_PendingEdit: return "PendingEdit"
+	case Action_Scores:       return "Scores"
+	case Action_AddGenerated: return "AddGenerated"
+	case Action_PendingEdit:  return "PendingEdit"
 	case Action_UndoBegin:   return "UndoBegin"
 	case Action_UndoDone:   return "UndoDone"
 	case Action_SetSecure:  return "SetSecure"

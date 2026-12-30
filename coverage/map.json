@@ -52,11 +52,15 @@
         "reload_lands_witness",
         "off_after_three_witness",
         "scores_delivered_witness",
-        "deliver_downgraded_witness"
+        "deliver_downgraded_witness",
+        "generate_done_witness",
+        "generate_cancelled_witness",
+        "generate_late_witness"
       ],
       "action_tags": {
         "do_publish": "Publish",
         "do_take": "Take",
+        "do_begin_generate": "BeginGenerate",
         "do_finish": "Finish",
         "do_reload": "Reload",
         "do_opened": "Opened",
@@ -98,6 +102,8 @@
         "classic_show_raw_witness",
         "cancel_undo_witness",
         "abort_mark_witness",
+        "generated_joined_witness",
+        "generated_frozen_in_choose_witness",
         "replace_last_witness"
       ],
       "action_tags": {
@@ -112,6 +118,7 @@
         "do_trim": "Trim",
         "do_commit_done": "CommitDone",
         "do_scores": "Scores",
+        "do_add_generated": "AddGenerated",
         "do_pending_edit": "PendingEdit",
         "do_undo_begin": "UndoBegin",
         "do_undo_done": "UndoDone",
@@ -446,6 +453,14 @@
       "no_fault": {
         "theorem": "Rank.should_run_generation_ok",
         "witness": "Rank.should_run_generation_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.should_run_live_generation": {
+      "lean": ["Rank.should_run_live_generation_spec"],
+      "no_fault": {
+        "theorem": "Rank.should_run_live_generation_ok",
+        "witness": "Rank.should_run_live_generation_ok_witness"
       },
       "proof": "proofs/RankProofs.lean"
     },
@@ -821,6 +836,10 @@
       "quint": ["do_take"],
       "spec": "specs/request_spec.qnt"
     },
+    "request.begin_generate": {
+      "quint": ["do_begin_generate"],
+      "spec": "specs/request_spec.qnt"
+    },
     "request.finish": {
       "quint": ["do_finish"],
       "spec": "specs/request_spec.qnt"
@@ -887,6 +906,10 @@
     },
     "compose.scores": {
       "quint": ["do_scores"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.add_generated": {
+      "quint": ["do_add_generated"],
       "spec": "specs/compose_spec.qnt"
     },
     "compose.pending_edit": {

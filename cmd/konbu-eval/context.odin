@@ -6,13 +6,14 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 import "core:unicode/utf8"
 import "konbu:core/dict"
 import "konbu:core/kana"
 import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:model"
-import zenz_metal "konbu:model/zenz/metal"
+import gpt2_metal "konbu:model/gpt2/metal"
 
 Context_Row :: struct {
 	pair_id:  string,
@@ -50,6 +51,9 @@ Mozc_Model_Stats :: struct {
 	round2_failed:           int,
 	round2_no_cands:         int,
 	round2_path_ok_failures: int,
+	beam_ran:                int,
+	beam_verified:           int,
+	beam_changed:            int,
 	reading_mismatches:      int,
 	protected_changed:       int,
 	path_ok_failures:        int,
@@ -95,6 +99,9 @@ Context_Model_Stats :: struct {
 	round2_failed:           int,
 	round2_no_cands:         int,
 	round2_path_ok_failures: int,
+	beam_ran:                int,
+	beam_verified:           int,
+	beam_changed:            int,
 	reading_mismatches:      int,
 	protected_changed:       int,
 	path_ok_failures:        int,
@@ -410,6 +417,15 @@ load_and_validate_context_tsv :: proc(
 }
 
 @(private)
+format_context_range_label :: proc(cr: model.Context_Range, buf: []u8) -> string {
+	r := model.resolve_context_range(cr)
+	if r.kind == .Line {
+		return "line"
+	}
+	return fmt.bprintf(buf, "%d", r.chars)
+}
+
+@(private)
 evaluate_mozc_with_model :: proc(
 	rows: []Eval_Row,
 	eng: ^engine.Engine,
@@ -419,6 +435,8 @@ evaluate_mozc_with_model :: proc(
 	deadline_ms: u16,
 	only_tune: bool,
 	timing: ^Model_Timing_Collector,
+	live: bool = false,
+	context_range: model.Context_Range = {},
 ) -> Mozc_Model_Stats {
 	st := Mozc_Model_Stats{}
 	for row in rows {
@@ -471,7 +489,7 @@ evaluate_mozc_with_model :: proc(
 			}
 		}
 
-		tr, rerr := engine.rank_two_round(eng, adp, handle, "", "", row.reading, res.candidates, nil, params, deadline_ms)
+		tr, rerr := engine.rank_two_round(eng, adp, handle, "", "", row.reading, res.candidates, nil, params, deadline_ms, context.allocator, live, context_range)
 		if rerr != .None {
 			st.round1_failed += 1
 			continue
@@ -503,6 +521,9 @@ evaluate_mozc_with_model :: proc(
 		if tr.round2_changed do st.round2_changed += 1
 		if tr.round2_dropped_time do st.round2_dropped_time += 1
 		if tr.round2_no_cands do st.round2_no_cands += 1
+		if tr.beam_ran do st.beam_ran += 1
+		st.beam_verified += int(tr.beam_verified)
+		if tr.beam_changed do st.beam_changed += 1
 
 		chosen := res.candidates[0]
 		if tr.has_chosen {
@@ -543,6 +564,8 @@ evaluate_context_with_model :: proc(
 	deadline_ms: u16,
 	only_tune: bool,
 	timing: ^Model_Timing_Collector,
+	live: bool = false,
+	context_range: model.Context_Range = {},
 ) -> Context_Model_Stats {
 	st := Context_Model_Stats{}
 	for row in rows {
@@ -615,7 +638,7 @@ evaluate_context_with_model :: proc(
 			}
 		}
 
-		tr, rerr := engine.rank_two_round(eng, adp, handle, row.left, row.right, row.reading, res.candidates, nil, params, deadline_ms)
+		tr, rerr := engine.rank_two_round(eng, adp, handle, row.left, row.right, row.reading, res.candidates, nil, params, deadline_ms, context.allocator, live, context_range)
 		if rerr != .None {
 			st.round1_failed += 1
 			continue
@@ -647,6 +670,9 @@ evaluate_context_with_model :: proc(
 		if tr.round2_changed do st.round2_changed += 1
 		if tr.round2_dropped_time do st.round2_dropped_time += 1
 		if tr.round2_no_cands do st.round2_no_cands += 1
+		if tr.beam_ran do st.beam_ran += 1
+		st.beam_verified += int(tr.beam_verified)
+		if tr.beam_changed do st.beam_changed += 1
 
 		chosen := res.candidates[0]
 		if tr.has_chosen {
@@ -697,6 +723,7 @@ verify_live_vs_classic :: proc(
 	adp: model.Adapter,
 	handle: model.Handle,
 	params: engine.Rank_Params,
+	context_range: model.Context_Range = {},
 ) -> Live_Classic_Stats {
 	st := Live_Classic_Stats{total = len(rows)}
 
@@ -749,7 +776,7 @@ verify_live_vs_classic :: proc(
 			live_final_scored = false
 			if step.effect.request {
 				st.live_requests += 1
-				mstep, info, merr := engine.session_score_sync(&sess_live, adp, handle, row.left, row.right, params, 0)
+				mstep, info, merr := engine.session_score_sync(&sess_live, adp, handle, row.left, row.right, params, 0, context_range = context_range)
 				st.path_ok_failures += int(mstep.path_ok_failures)
 				scored_ok := (merr == .None) &&
 					(info.status == .Done) &&
@@ -803,7 +830,7 @@ verify_live_vs_classic :: proc(
 			classic_final_scored = false
 			if step.effect.request {
 				st.classic_requests += 1
-				mstep, info, merr := engine.session_score_sync(&sess_classic, adp, handle, row.left, row.right, params, 0)
+				mstep, info, merr := engine.session_score_sync(&sess_classic, adp, handle, row.left, row.right, params, 0, context_range = context_range)
 				st.path_ok_failures += int(mstep.path_ok_failures)
 				scored_ok := (merr == .None) &&
 					(info.status == .Done) &&
@@ -899,6 +926,7 @@ verify_model_typing_stability :: proc(
 	handle: model.Handle,
 	params: engine.Rank_Params,
 	verbose: bool = false,
+	context_range: model.Context_Range = {},
 ) -> Model_Typing_Stability_Stats {
 	// Whole natural Japanese sentences written for konbu covering homophones and multi-clause typing.
 	sentences := [?]string{
@@ -937,11 +965,20 @@ verify_model_typing_stability :: proc(
 		committed_runes: u32,
 		from_model: bool,
 		hist: ^map[Span_Key]Span_History,
+		prev_spans: ^map[Span_Key]bool,
 		st: ^Model_Typing_Stability_Stats,
 		sent_idx: int,
 		verbose: bool,
 	) {
 		disp := engine.session_display_segs(sess)
+		cur_spans := make(map[Span_Key]bool, len(disp))
+		defer {
+			clear(prev_spans)
+			for k, v in cur_spans {
+				prev_spans[k] = v
+			}
+			delete(cur_spans)
+		}
 		if len(disp) < 2 {
 			return
 		}
@@ -952,6 +989,8 @@ verify_model_typing_stability :: proc(
 				start = committed_runes + u32(sg.start),
 				end   = committed_runes + u32(sg.end),
 			}
+			cur_spans[key] = true
+			in_prev_disp := prev_spans[key]
 			entry, exists := hist[key]
 			if !exists {
 				entry = Span_History{surfaces = make([dynamic]string, 0, 4)}
@@ -967,8 +1006,10 @@ verify_model_typing_stability :: proc(
 			}
 
 			if sg.surface != prev_surf {
-				// Check for dict flicker right after model chose a surface.
-				if !from_model && entry.model_chosen && prev_surf == entry.model_surface && sg.surface == entry.dict_before {
+				// Check for dict flicker right after model chose a surface on an unchanged boundary
+				// (design 7.2: `keep_surface` holds a kept span's displayed surface; only the last
+				// segment and changed boundaries take the dictionary's text).
+				if !from_model && in_prev_disp && entry.model_chosen && prev_surf == entry.model_surface && sg.surface == entry.dict_before {
 					st.model_dict_flickers += 1
 					fmt.eprintf(
 						"stability FAIL (dict flicker) sent=%d span=[%d,%d): model=%q reverted to dict=%q\n",
@@ -1040,6 +1081,8 @@ verify_model_typing_stability :: proc(
 
 		hist := make(map[Span_Key]Span_History)
 		defer destroy_span_histories(&hist)
+		prev_spans := make(map[Span_Key]bool)
+		defer delete(prev_spans)
 
 		for bi in 0 ..< len(keys) {
 			stability_tracker_capture_pre(&tracker, engine.session_display_segs(&sess))
@@ -1055,20 +1098,20 @@ verify_model_typing_stability :: proc(
 				strings.write_string(&doc_read, step.inserted_reading)
 				stability_tracker_record_commit(&tracker, step.inserted, step.inserted_reading)
 			}
-			if step.pending == "" {
-				observe_segs(&sess, tracker.committed_runes, false, &hist, &st, sent_idx, verbose)
+			if step.pending == "" || step.effect.convert {
+				observe_segs(&sess, tracker.committed_runes, false, &hist, &prev_spans, &st, sent_idx, verbose)
 			}
 			if step.effect.request {
 				st.model_requests += 1
 				left_ctx := strings.to_string(doc)
-				mstep, _, merr := engine.session_score_sync(&sess, adp, handle, left_ctx, "", params, 0)
+				mstep, _, merr := engine.session_score_sync(&sess, adp, handle, left_ctx, "", params, 0, true, context_range = context_range)
 				if merr != .None {
 					st.path_ok_failures += 1
 					continue
 				}
 				st.path_ok_failures += int(mstep.path_ok_failures)
-				if mstep.pending == "" {
-					observe_segs(&sess, tracker.committed_runes, true, &hist, &st, sent_idx, verbose)
+				if mstep.pending == "" || mstep.effect.apply {
+					observe_segs(&sess, tracker.committed_runes, true, &hist, &prev_spans, &st, sent_idx, verbose)
 				}
 			}
 			// Sample non-final segments after model scoring, excluding pending-consonant repetitions.
@@ -1134,7 +1177,7 @@ verify_model_typing_stability :: proc(
 	return st
 }
 
-@(private = "file")
+@(private)
 percentiles_ms :: proc(latencies_ns: []i64) -> (p50_ms: f64, p95_ms: f64, p99_ms: f64, mean_ms: f64) {
 	if len(latencies_ns) == 0 {
 		return 0, 0, 0, 0
@@ -1157,16 +1200,147 @@ percentiles_ms :: proc(latencies_ns: []i64) -> (p50_ms: f64, p95_ms: f64, p99_ms
 	return
 }
 
+Spacing_120ms_Stats :: struct {
+	measured:            bool,
+	requests:            int,
+	within_deadline:     int,
+	deadline_missed:     int,
+	failed:              int,
+	within_deadline_pct: f64,
+	deadline_ms:         u16,
+	p50_ms:              f64,
+	p95_ms:              f64,
+	p99_ms:              f64,
+}
+
+@(private = "file")
+measure_120ms_spacing :: proc(
+	eval_dir: string,
+	eng: ^engine.Engine,
+	adp: model.Adapter,
+	handle: model.Handle,
+	deadline_ms: u16,
+	context_range: model.Context_Range,
+	experimental: bool,
+) -> Spacing_120ms_Stats {
+	st := Spacing_120ms_Stats{deadline_ms = deadline_ms}
+	typing_path, jerr := filepath.join({eval_dir, "typing.tsv"}, context.allocator)
+	if jerr != .None {
+		return st
+	}
+	defer delete(typing_path)
+
+	want_rows := 0 if experimental else CANONICAL_TYPING_ROWS
+	rows, raw_buf, ok := load_typing_tsv(typing_path, want_rows)
+	if !ok || len(rows) == 0 {
+		return st
+	}
+	defer delete(rows)
+	defer delete(raw_buf)
+
+	SPACING_TARGET_REQS :: 30
+	lat_ns := make([dynamic]i64, 0, SPACING_TARGET_REQS)
+	defer delete(lat_ns)
+
+	sess, serr := engine.session_init(eng, true)
+	if serr != .None {
+		return st
+	}
+	defer engine.session_destroy(&sess)
+
+	// Collect up to 30 realistic live-typing model requests spaced at 120 ms.
+	for row in rows {
+		if st.requests >= SPACING_TARGET_REQS {
+			break
+		}
+		engine.session_reset(&sess)
+		for bi in 0 ..< len(row.keys) {
+			if st.requests >= SPACING_TARGET_REQS {
+				break
+			}
+			ch := row.keys[bi]
+			key := engine.Key{kind = .Char, r = rune(ch)}
+			res, kerr := engine.session_key(&sess, key)
+			if kerr != .None {
+				continue
+			}
+			if !res.effect.request || len(res.reading) < 6 {
+				continue
+			}
+
+			// Build candidate list from engine for this live prefix and score under adapter deadline.
+			cands_res, cerr := engine.convert(eng, res.reading, nil, 0, engine.MAX_CANDIDATES, false)
+			if cerr != .None || len(cands_res.candidates) == 0 {
+				continue
+			}
+			defer engine.free_convert_result(&cands_res)
+
+			cand_strs: [model.MAX_CANDIDATES]string
+			n_cands := min(len(cands_res.candidates), int(model.MAX_CANDIDATES))
+			for ci in 0 ..< n_cands {
+				cand_strs[ci] = cands_res.candidates[ci].surface
+			}
+
+			t0 := time.tick_now()
+			req := model.Request{
+				reading       = res.reading,
+				candidates    = cand_strs[:n_cands],
+				context_range = context_range,
+			}
+			if deadline_ms > 0 {
+				req.deadline = time.tick_add(t0, time.Duration(deadline_ms) * time.Millisecond)
+			}
+			scores: [model.MAX_CANDIDATES]model.Score
+			cancel_flag: u32 = 0
+			status := adp.score(handle, req, &cancel_flag, scores[:n_cands])
+			dt := time.tick_since(t0)
+			dt_ns := time.duration_nanoseconds(dt)
+
+			st.requests += 1
+			append(&lat_ns, dt_ns)
+			if status == .Done && (deadline_ms == 0 || dt_ns <= i64(deadline_ms) * 1_000_000) {
+				st.within_deadline += 1
+			} else if status == .Deadline || (deadline_ms > 0 && dt_ns > i64(deadline_ms) * 1_000_000) {
+				st.deadline_missed += 1
+			} else {
+				st.failed += 1
+			}
+
+			// Pace to 120 ms key spacing.
+			if st.requests < SPACING_TARGET_REQS {
+				target_dur := 120 * time.Millisecond
+				if dt < target_dur {
+					time.sleep(target_dur - dt)
+				}
+			}
+		}
+	}
+
+	st.measured = st.requests > 0
+	st.within_deadline_pct = pct(st.within_deadline, st.requests)
+	st.p50_ms, st.p95_ms, st.p99_ms, _ = percentiles_ms(lat_ns[:])
+	return st
+}
+
 run_context_eval :: proc(args: []string) {
 	dict_path := ".raven/konbu.dict"
-	model_dir := ".raven/models/zenz-v3.5-xsmall"
+	model_dir := ".raven/models/genmai-90M"
+	adapter_kind := "gpt2"
 	eval_dir := "eval"
 	out_path := ".raven/eval/context.json"
 	params := engine.default_rank_params()
+	dict_weight_explicit := false
+	ctx_weight_explicit := false
+	all_sets := false
+	include_extra_sets := false
+	second_model := false
+	measure_120ms := false
 	tune_sweep := false
+	tune_only := false
 	no_deadline := false
 	verbose := false
 	experimental := false
+	context_range := model.default_context_range()
 
 	i := 0
 	for i < len(args) {
@@ -1179,6 +1353,14 @@ run_context_eval :: proc(args: []string) {
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			model_dir = args[i + 1]
 			i += 2
+		case "--adapter":
+			if i + 1 >= len(args) { print_usage(); os.exit(2) }
+			adapter_kind = args[i + 1]
+			if adapter_kind != "gpt2" {
+				fmt.eprintf("error: --adapter must be gpt2, got %q\n", adapter_kind)
+				os.exit(2)
+			}
+			i += 2
 		case "--eval-dir":
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			eval_dir = args[i + 1]
@@ -1187,6 +1369,18 @@ run_context_eval :: proc(args: []string) {
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			out_path = args[i + 1]
 			i += 2
+		case "--context-range":
+			if i + 1 >= len(args) { print_usage(); os.exit(2) }
+			cr, cr_ok := model.parse_context_range(args[i + 1])
+			if !cr_ok {
+				fmt.eprintf("error: --context-range must be 1..200 or line, got %q\n", args[i + 1])
+				os.exit(2)
+			}
+			context_range = cr
+			i += 2
+		case "--tune-only":
+			tune_only = true
+			i += 1
 		case "--lm-weight":
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			v, ok := strconv.parse_i64(args[i + 1])
@@ -1204,7 +1398,22 @@ run_context_eval :: proc(args: []string) {
 				os.exit(2)
 			}
 			params.dict_weight = i32(v)
+			dict_weight_explicit = true
 			i += 2
+		case "--context-dict-weight":
+			if i + 1 >= len(args) { print_usage(); os.exit(2) }
+			v, ok := strconv.parse_i64(args[i + 1])
+			if !ok || v < i64(-engine.MAX_RANK_WEIGHT) || v > i64(engine.MAX_RANK_WEIGHT) {
+				fmt.eprintf("error: --context-dict-weight must be in [%d, %d]\n", -engine.MAX_RANK_WEIGHT, engine.MAX_RANK_WEIGHT)
+				os.exit(2)
+			}
+			params.context_dict_weight = i32(v)
+			params.use_context_weight = true
+			ctx_weight_explicit = true
+			i += 2
+		case "--no-context-weight":
+			params.use_context_weight = false
+			i += 1
 		case "--name-margin":
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			v, ok := strconv.parse_i64(args[i + 1])
@@ -1214,6 +1423,18 @@ run_context_eval :: proc(args: []string) {
 			}
 			params.name_margin = v
 			i += 2
+		case "--all-sets":
+			all_sets = true
+			i += 1
+		case "--include-extra-sets":
+			include_extra_sets = true
+			i += 1
+		case "--second-model":
+			second_model = true
+			i += 1
+		case "--measure-120ms":
+			measure_120ms = true
+			i += 1
 		case "--tune-sweep":
 			tune_sweep = true
 			i += 1
@@ -1230,6 +1451,9 @@ run_context_eval :: proc(args: []string) {
 			print_usage()
 			os.exit(2)
 		}
+	}
+	if dict_weight_explicit && !ctx_weight_explicit {
+		params.use_context_weight = false
 	}
 
 	// 1. Load and validate eval/context.tsv and eval/mozc.tsv before running or writing reports (LE12).
@@ -1271,48 +1495,159 @@ run_context_eval :: proc(args: []string) {
 	}
 	defer engine.destroy(&eng)
 
-	adp := zenz_metal.adapter()
+	adp := gpt2_metal.adapter()
 	handle, merr := adp.open(model_dir, context.allocator)
 	if merr != .None {
-		fmt.eprintf("failed to open default model %s: %v\n", model_dir, merr)
+		fmt.eprintf("failed to open model %s (adapter=%s): %v\n", model_dir, adapter_kind, merr)
 		os.exit(1)
 	}
 	defer adp.close(handle)
 
 	minfo := adp.info(handle)
 	deadline_ms := u16(0) if no_deadline else minfo.rank_deadline_ms
+	cr_buf: [16]u8
+	cr_label := format_context_range_label(context_range, cr_buf[:])
 
 	// Warm up adapter once so cold pipeline compilation does not skew the first timed row.
 	{
 		warm_cands := [1]string{"今日"}
 		warm_scores: [1]model.Score
-		_ = adp.score(handle, model.Request{reading = "きょう", candidates = warm_cands[:]}, nil, warm_scores[:])
+		_ = adp.score(handle, model.Request{reading = "きょう", candidates = warm_cands[:], context_range = context_range}, nil, warm_scores[:])
+	}
+
+	// Optional tune-only evaluation (NEVER touches test half! Used for S08c context_range comparison).
+	if tune_only {
+		timing_t: Model_Timing_Collector
+		model_timing_collector_init(&timing_t, len(mozc_rows) + len(ctx_rows))
+		defer model_timing_collector_destroy(&timing_t)
+
+		ms := evaluate_mozc_with_model(mozc_rows[:], &eng, adp, handle, params, deadline_ms, true, &timing_t, false, context_range)
+		cs := evaluate_context_with_model(ctx_rows[:], &eng, adp, handle, params, deadline_ms, true, &timing_t, false, context_range)
+		req_p50, req_p95, req_p99, req_mean := percentiles_ms(timing_t.request_ns[:])
+		metrics_t := read_process_metrics()
+
+		fmt.printf(
+			"TUNE ONLY context_range=%s model=%s backend=%s deadline_ms=%d\n",
+			cr_label, minfo.name, minfo.backend, deadline_ms,
+		)
+		fmt.printf(
+			"  mozc_tune:    %d/%d (%.2f%%) [dict=%d/%d %.2f%%, broken=%d]\n",
+			ms.tune_model_hits, ms.tune_total, pct(ms.tune_model_hits, ms.tune_total),
+			ms.tune_dict_hits, ms.tune_total, pct(ms.tune_dict_hits, ms.tune_total),
+			ms.broken_dict_correct,
+		)
+		fmt.printf(
+			"  context_tune: %d/%d (%.2f%%) [dict=%d/%d %.2f%%, right=%d/%d %.2f%%, broken=%d]\n",
+			cs.tune_model_hits, cs.tune_total, pct(cs.tune_model_hits, cs.tune_total),
+			cs.tune_dict_hits, cs.tune_total, pct(cs.tune_dict_hits, cs.tune_total),
+			cs.tune_right_model, cs.tune_right_total, pct(cs.tune_right_model, cs.tune_right_total),
+			cs.broken_dict_correct,
+		)
+		fmt.printf(
+			"  timing (%d reqs; r1_dl=%d r1_fail=%d r2_dl=%d r2_fail=%d): p50=%.3f ms p95=%.3f ms p99=%.3f ms mean=%.3f ms load=%.2f/%.2f/%.2f\n",
+			len(timing_t.request_ns),
+			timing_t.round1_deadline, timing_t.round1_failed,
+			timing_t.round2_deadline, timing_t.round2_failed,
+			req_p50, req_p95, req_p99, req_mean,
+			metrics_t.load_1m, metrics_t.load_5m, metrics_t.load_15m,
+		)
+		return
 	}
 
 	// Optional tune-only parameter sweep (NEVER touches test half!).
 	if tune_sweep {
-		fmt.printf("model=%s backend=%s deadline_ms=%d (TUNE HALF ONLY)\n", minfo.name, minfo.backend, deadline_ms)
-		fmt.println("lm_w\tdict_w\tmargin\tmozc_tune_pct\tmozc_broken\tctx_tune_pct\tctx_tune_right_pct\tctx_broken")
-		dict_weights := [?]i32{3, 5, 6, 7, 8, 10, 12}
-		margins := [?]i64{0, 10000, 15000, 20000}
+		fmt.printf("model=%s backend=%s adapter=%s deadline_ms=%d (TUNE HALF ONLY)\n", minfo.name, minfo.backend, adapter_kind, deadline_ms)
+		fmt.println("lm_w\tdict_w\tctx_w\tbeam_p\tmozc_tune_pct\tctx_tune_pct\tctx_tune_right_pct\tmozc_broken\tctx_broken")
+		dict_weights := [?]i32{4, 6, 8}
+		ctx_weights := [?]i32{0, 2, 4, 6}
 		for dw in dict_weights {
-			for mg in margins {
-				tp := engine.Rank_Params{
-					lm_weight   = 10,
-					dict_weight = dw,
-					name_margin = mg,
-				}
+			for cw in ctx_weights {
+				if cw > dw do continue
+				tp := engine.default_rank_params()
+				tp.dict_weight = dw
+				tp.context_dict_weight = cw
+				tp.use_context_weight = (cw != dw)
 				ms := evaluate_mozc_with_model(mozc_rows[:], &eng, adp, handle, tp, deadline_ms, true, nil)
 				cs := evaluate_context_with_model(ctx_rows[:], &eng, adp, handle, tp, deadline_ms, true, nil)
 				fmt.printf(
-					"%d\t%d\t%d\t%.2f\t%d/%d\t%.2f\t%.2f\t%d/%d\n",
-					tp.lm_weight, tp.dict_weight, tp.name_margin,
-					pct(ms.tune_model_hits, ms.tune_total), ms.broken_dict_correct, ms.tune_dict_hits,
+					"%d\t%d\t%d\t%d\t%.2f\t%.2f\t%.2f\t%d/%d\t%d/%d\n",
+					tp.lm_weight, tp.dict_weight, tp.context_dict_weight, tp.beam_dict_penalty,
+					pct(ms.tune_model_hits, ms.tune_total),
 					pct(cs.tune_model_hits, cs.tune_total),
 					pct(cs.tune_right_model, cs.tune_right_total),
+					ms.broken_dict_correct, ms.tune_dict_hits,
 					cs.broken_dict_correct, cs.tune_dict_hits,
 				)
 			}
+		}
+		return
+	}
+
+	// Optional all-5-set development accuracy report (mozc, context, names, mixed, short; full & live).
+	if all_sets {
+		extra_names := [3]string{"names", "mixed", "short"}
+		extra_files := [3]string{"names.tsv", "mixed.tsv", "short.tsv"}
+		extra_counts := [3]int{CANONICAL_NAMES_ROWS, CANONICAL_MIXED_ROWS, CANONICAL_SHORT_ROWS}
+		extra_rows: [3][dynamic]Eval_Row
+		extra_bufs: [3][]u8
+		defer {
+			for s in 0 ..< 3 {
+				delete(extra_rows[s])
+				delete(extra_bufs[s])
+			}
+		}
+		for s in 0 ..< 3 {
+			ep, ej := filepath.join({eval_dir, extra_files[s]}, context.allocator)
+			if ej != .None { os.exit(1) }
+			defer delete(ep)
+			want := 0 if experimental else extra_counts[s]
+			rows, buf, ok := load_tsv(ep, want)
+			if !ok { os.exit(1) }
+			extra_rows[s] = rows
+			extra_bufs[s] = buf
+		}
+
+		modes := [2]bool{false, true}
+		mode_labels := [2]string{"full", "live"}
+		for live_mode, mi in modes {
+			ms := evaluate_mozc_with_model(mozc_rows[:], &eng, adp, handle, params, deadline_ms, false, nil, live_mode)
+			cs := evaluate_context_with_model(ctx_rows[:], &eng, adp, handle, params, deadline_ms, false, nil, live_mode)
+			tune_hits := ms.tune_model_hits + cs.tune_model_hits
+			tune_tot := ms.tune_total + cs.tune_total
+			test_hits := ms.test_model_hits + cs.test_model_hits
+			test_tot := ms.test_total + cs.test_total
+			all_hits := ms.model_top1_hits + cs.model_top1_hits
+			all_tot := ms.total + cs.total
+			fmt.printf("all-sets [%s] model=%s dict_w=%d ctx_w=%d use_ctx=%v:\n",
+				mode_labels[mi], minfo.name, params.dict_weight, params.context_dict_weight, params.use_context_weight)
+			fmt.printf("  %-7s: all=%d/%d (%.2f%%) tune=%d/%d (%.2f%%) test=%d/%d (%.2f%%) beam_ran=%d beam_ver=%d beam_chg=%d\n",
+				"mozc", ms.model_top1_hits, ms.total, pct(ms.model_top1_hits, ms.total),
+				ms.tune_model_hits, ms.tune_total, pct(ms.tune_model_hits, ms.tune_total),
+				ms.test_model_hits, ms.test_total, pct(ms.test_model_hits, ms.test_total),
+				ms.beam_ran, ms.beam_verified, ms.beam_changed)
+			fmt.printf("  %-7s: all=%d/%d (%.2f%%) tune=%d/%d (%.2f%%) test=%d/%d (%.2f%%) right_test=%.2f%%\n",
+				"context", cs.model_top1_hits, cs.total, pct(cs.model_top1_hits, cs.total),
+				cs.tune_model_hits, cs.tune_total, pct(cs.tune_model_hits, cs.tune_total),
+				cs.test_model_hits, cs.test_total, pct(cs.test_model_hits, cs.test_total),
+				pct(cs.test_right_model, cs.test_right_total))
+			for s in 0 ..< 3 {
+				es := evaluate_mozc_with_model(extra_rows[s][:], &eng, adp, handle, params, deadline_ms, false, nil, live_mode)
+				tune_hits += es.tune_model_hits
+				tune_tot += es.tune_total
+				test_hits += es.test_model_hits
+				test_tot += es.test_total
+				all_hits += es.model_top1_hits
+				all_tot += es.total
+				fmt.printf("  %-7s: all=%d/%d (%.2f%%) tune=%d/%d (%.2f%%) test=%d/%d (%.2f%%) beam_ran=%d beam_ver=%d beam_chg=%d\n",
+					extra_names[s], es.model_top1_hits, es.total, pct(es.model_top1_hits, es.total),
+					es.tune_model_hits, es.tune_total, pct(es.tune_model_hits, es.tune_total),
+					es.test_model_hits, es.test_total, pct(es.test_model_hits, es.test_total),
+					es.beam_ran, es.beam_verified, es.beam_changed)
+			}
+			fmt.printf("  TOTAL  : all=%d/%d (%.2f%%) tune=%d/%d (%.2f%%) test=%d/%d (%.2f%%)\n",
+				all_hits, all_tot, pct(all_hits, all_tot),
+				tune_hits, tune_tot, pct(tune_hits, tune_tot),
+				test_hits, test_tot, pct(test_hits, test_tot))
 		}
 		return
 	}
@@ -1322,14 +1657,39 @@ run_context_eval :: proc(args: []string) {
 	model_timing_collector_init(&timing, len(mozc_rows) + len(ctx_rows) + 128)
 	defer model_timing_collector_destroy(&timing)
 
-	mozc_st := evaluate_mozc_with_model(mozc_rows[:], &eng, adp, handle, params, deadline_ms, false, &timing)
-	ctx_st := evaluate_context_with_model(ctx_rows[:], &eng, adp, handle, params, deadline_ms, false, &timing)
+	mozc_st := evaluate_mozc_with_model(mozc_rows[:], &eng, adp, handle, params, deadline_ms, false, &timing, false, context_range)
+	ctx_st := evaluate_context_with_model(ctx_rows[:], &eng, adp, handle, params, deadline_ms, false, &timing, false, context_range)
+
+	// 3b. Optional extra sets (names, mixed, short) for full `mise run eval` reporting.
+	extra_names := [3]string{"names", "mixed", "short"}
+	extra_files := [3]string{"names.tsv", "mixed.tsv", "short.tsv"}
+	extra_counts := [3]int{CANONICAL_NAMES_ROWS, CANONICAL_MIXED_ROWS, CANONICAL_SHORT_ROWS}
+	extra_stats: [3]Mozc_Model_Stats
+	if include_extra_sets {
+		for s in 0 ..< 3 {
+			ep, ej := filepath.join({eval_dir, extra_files[s]}, context.allocator)
+			if ej != .None { os.exit(1) }
+			defer delete(ep)
+			want := 0 if experimental else extra_counts[s]
+			rows, buf, ok := load_tsv(ep, want)
+			if !ok { os.exit(1) }
+			defer delete(rows)
+			defer delete(buf)
+			extra_stats[s] = evaluate_mozc_with_model(rows[:], &eng, adp, handle, params, deadline_ms, false, &timing, false, context_range)
+		}
+	}
 
 	// 4. Live vs classic session equivalence on every row of eval/context.tsv (AC #4, LE3).
-	lc_st := verify_live_vs_classic(ctx_rows[:], &eng, adp, handle, params)
+	lc_st := verify_live_vs_classic(ctx_rows[:], &eng, adp, handle, params, context_range)
 
 	// 5. Whole-sentence typing stability with the real model (AC #5).
-	stab_st := verify_model_typing_stability(&eng, adp, handle, params, verbose)
+	stab_st := verify_model_typing_stability(&eng, adp, handle, params, verbose, context_range)
+
+	// 5b. Optional 120 ms key-spacing deadline measurement (design 16).
+	spacing_st := Spacing_120ms_Stats{}
+	if measure_120ms {
+		spacing_st = measure_120ms_spacing(eval_dir, &eng, adp, handle, deadline_ms, context_range, experimental)
+	}
 
 	// 6. Latency (per-request AND whole-ranking) & memory metrics (LE11).
 	req_p50_ms, req_p95_ms, req_p99_ms, req_mean_ms := percentiles_ms(timing.request_ns[:])
@@ -1356,9 +1716,20 @@ run_context_eval :: proc(args: []string) {
 	total_path_ok_err := mozc_st.path_ok_failures + ctx_st.path_ok_failures + stab_st.path_ok_failures + lc_st.path_ok_failures
 	total_feas_err := mozc_st.feasible_failures + ctx_st.feasible_failures
 	total_opt_cert_err := mozc_st.optimal_cert_failures + ctx_st.optimal_cert_failures
+	if include_extra_sets {
+		for s in 0 ..< 3 {
+			total_reading_err += extra_stats[s].reading_mismatches
+			total_prot_err += extra_stats[s].protected_changed
+			total_path_ok_err += extra_stats[s].path_ok_failures
+			total_feas_err += extra_stats[s].feasible_failures
+			total_opt_cert_err += extra_stats[s].optimal_cert_failures
+		}
+	}
 
 	gate_mozc_79 := mozc_model_pct >= 79.0
 	target_mozc_82 := mozc_model_pct >= 82.0
+	gate_mozc_85 := mozc_model_pct >= 85.0
+	target_mozc_87 := mozc_model_pct >= 87.0
 	target_mozc_broken_3 := mozc_broken_pct <= 3.0
 	gate_ctx_test_60 := ctx_model_test_pct >= 60.0
 	target_ctx_test_70 := ctx_model_test_pct >= 70.0
@@ -1381,10 +1752,19 @@ run_context_eval :: proc(args: []string) {
 	gate_ranking_op_p50 := len(timing.ranking_op_ns) > 0 && op_p50_ms <= 20.0
 	gate_footprint := fp.gate_passed
 
-	all_gates_pass := gate_mozc_79 && gate_ctx_test_60 && gate_ctx_gain_15 &&
-		gate_zero_reading && gate_zero_prot && gate_zero_path_ok && gate_zero_feas &&
-		gate_zero_opt_cert && gate_live_classic && gate_no_osc &&
-		gate_req_p50 && gate_ranking_op_p50 && gate_footprint
+	all_gates_pass: bool
+	if second_model {
+		// Design 16 second-model gates: Mozc >= 85%, context pairs, live/classic equivalence,
+		// stability, and zero invariant failures; latency/footprint are reported without default-model caps.
+		all_gates_pass = gate_mozc_85 && gate_ctx_test_60 && gate_ctx_gain_15 &&
+			gate_zero_reading && gate_zero_prot && gate_zero_path_ok && gate_zero_feas &&
+			gate_zero_opt_cert && gate_live_classic && gate_no_osc
+	} else {
+		all_gates_pass = gate_mozc_79 && gate_ctx_test_60 && gate_ctx_gain_15 &&
+			gate_zero_reading && gate_zero_prot && gate_zero_path_ok && gate_zero_feas &&
+			gate_zero_opt_cert && gate_live_classic && gate_no_osc &&
+			gate_req_p50 && gate_ranking_op_p50 && gate_footprint
+	}
 
 	// 8. Write JSON report.
 	out_dir := filepath.dir(out_path)
@@ -1397,14 +1777,20 @@ run_context_eval :: proc(args: []string) {
 	defer strings.builder_destroy(&jb)
 
 	dataset_mode := "experimental" if experimental else "canonical"
+	model_role := "second" if second_model else "default"
 	fmt.sbprintln(&jb, "{")
 	fmt.sbprintf(&jb, "  \"dataset_mode\": \"%s\",\n", dataset_mode)
+	fmt.sbprintf(&jb, "  \"model_role\": \"%s\",\n", model_role)
 	fmt.sbprintf(&jb, "  \"model\": \"%s\",\n", minfo.name)
 	fmt.sbprintf(&jb, "  \"backend\": \"%s\",\n", minfo.backend)
+	fmt.sbprintf(&jb, "  \"context_range\": \"%s\",\n", cr_label)
 	fmt.sbprintf(&jb, "  \"rank_deadline_ms\": %d,\n", deadline_ms)
 	fmt.sbprintln(&jb, "  \"rank_params\": {")
 	fmt.sbprintf(&jb, "    \"lm_weight\": %d,\n", params.lm_weight)
 	fmt.sbprintf(&jb, "    \"dict_weight\": %d,\n", params.dict_weight)
+	fmt.sbprintf(&jb, "    \"context_dict_weight\": %d,\n", params.context_dict_weight)
+	fmt.sbprintf(&jb, "    \"use_context_weight\": %v,\n", params.use_context_weight)
+	fmt.sbprintf(&jb, "    \"beam_dict_penalty\": %d,\n", params.beam_dict_penalty)
 	fmt.sbprintf(&jb, "    \"name_margin\": %d\n", params.name_margin)
 	fmt.sbprintln(&jb, "  },")
 	fmt.sbprintln(&jb, "  \"mozc\": {")
@@ -1542,6 +1928,43 @@ run_context_eval :: proc(args: []string) {
 	fmt.sbprintf(&jb, "    \"load_avg_5m\": %.2f,\n", metrics.load_5m)
 	fmt.sbprintf(&jb, "    \"load_avg_15m\": %.2f\n", metrics.load_15m)
 	fmt.sbprintln(&jb, "  },")
+	if include_extra_sets {
+		fmt.sbprintln(&jb, "  \"extra_sets\": {")
+		for s in 0 ..< 3 {
+			es := extra_stats[s]
+			comma := "," if s < 2 else ""
+			fmt.sbprintf(&jb, "    \"%s\": {{\n", extra_names[s])
+			fmt.sbprintf(&jb, "      \"total\": %d,\n", es.total)
+			fmt.sbprintf(&jb, "      \"dict_top1_hits\": %d,\n", es.dict_top1_hits)
+			fmt.sbprintf(&jb, "      \"dict_top1_pct\": %.2f,\n", pct(es.dict_top1_hits, es.total))
+			fmt.sbprintf(&jb, "      \"model_top1_hits\": %d,\n", es.model_top1_hits)
+			fmt.sbprintf(&jb, "      \"model_top1_pct\": %.2f,\n", pct(es.model_top1_hits, es.total))
+			fmt.sbprintf(&jb, "      \"tune_total\": %d,\n", es.tune_total)
+			fmt.sbprintf(&jb, "      \"tune_model_pct\": %.2f,\n", pct(es.tune_model_hits, es.tune_total))
+			fmt.sbprintf(&jb, "      \"test_total\": %d,\n", es.test_total)
+			fmt.sbprintf(&jb, "      \"test_model_pct\": %.2f,\n", pct(es.test_model_hits, es.test_total))
+			fmt.sbprintf(&jb, "      \"reading_mismatches\": %d,\n", es.reading_mismatches)
+			fmt.sbprintf(&jb, "      \"protected_changed\": %d,\n", es.protected_changed)
+			fmt.sbprintf(&jb, "      \"path_ok_failures\": %d\n", es.path_ok_failures)
+			fmt.sbprintf(&jb, "    }}%s\n", comma)
+		}
+		fmt.sbprintln(&jb, "  },")
+	}
+	if measure_120ms {
+		fmt.sbprintln(&jb, "  \"spacing_120ms\": {")
+		fmt.sbprintf(&jb, "    \"measured\": %v,\n", spacing_st.measured)
+		fmt.sbprintf(&jb, "    \"deadline_ms\": %d,\n", spacing_st.deadline_ms)
+		fmt.sbprintf(&jb, "    \"requests\": %d,\n", spacing_st.requests)
+		fmt.sbprintf(&jb, "    \"within_deadline\": %d,\n", spacing_st.within_deadline)
+		fmt.sbprintf(&jb, "    \"deadline_missed\": %d,\n", spacing_st.deadline_missed)
+		fmt.sbprintf(&jb, "    \"failed\": %d,\n", spacing_st.failed)
+		fmt.sbprintf(&jb, "    \"within_deadline_pct\": %.2f,\n", spacing_st.within_deadline_pct)
+		fmt.sbprintf(&jb, "    \"target_95pct\": \"%s\",\n", "met" if (spacing_st.measured && spacing_st.within_deadline_pct >= 95.0) else "missed")
+		fmt.sbprintf(&jb, "    \"p50_ms\": %.4f,\n", spacing_st.p50_ms)
+		fmt.sbprintf(&jb, "    \"p95_ms\": %.4f,\n", spacing_st.p95_ms)
+		fmt.sbprintf(&jb, "    \"p99_ms\": %.4f\n", spacing_st.p99_ms)
+		fmt.sbprintln(&jb, "  },")
+	}
 	fmt.sbprintln(&jb, "  \"memory\": {")
 	fmt.sbprintf(&jb, "    \"available\": %v,\n", fp.available)
 	fmt.sbprintf(&jb, "    \"phys_footprint_bytes\": %d,\n", fp.phys_footprint_bytes)
@@ -1550,8 +1973,13 @@ run_context_eval :: proc(args: []string) {
 	fmt.sbprintf(&jb, "    \"rss_mb\": %.2f\n", fp.rss_mb)
 	fmt.sbprintln(&jb, "  },")
 	fmt.sbprintln(&jb, "  \"gates\": {")
-	fmt.sbprintf(&jb, "    \"mozc_model_top1_ge_79\": %v,\n", gate_mozc_79)
-	fmt.sbprintf(&jb, "    \"mozc_model_target_82\": \"%s\",\n", "met" if target_mozc_82 else "missed")
+	if second_model {
+		fmt.sbprintf(&jb, "    \"mozc_second_top1_ge_85\": %v,\n", gate_mozc_85)
+		fmt.sbprintf(&jb, "    \"mozc_second_target_87\": \"%s\",\n", "met" if target_mozc_87 else "missed")
+	} else {
+		fmt.sbprintf(&jb, "    \"mozc_model_top1_ge_79\": %v,\n", gate_mozc_79)
+		fmt.sbprintf(&jb, "    \"mozc_model_target_82\": \"%s\",\n", "met" if target_mozc_82 else "missed")
+	}
 	fmt.sbprintf(&jb, "    \"mozc_broken_target_3\": \"%s\",\n", "met" if target_mozc_broken_3 else "missed")
 	fmt.sbprintf(&jb, "    \"context_test_top1_ge_60\": %v,\n", gate_ctx_test_60)
 	fmt.sbprintf(&jb, "    \"context_test_target_70\": \"%s\",\n", "met" if target_ctx_test_70 else "missed")
@@ -1582,8 +2010,8 @@ run_context_eval :: proc(args: []string) {
 
 	// 9. Print human-readable summary.
 	fmt.printf("dataset_mode: %s\n", dataset_mode)
-	fmt.printf("model: %s (backend=%s, deadline=%d ms, lm_w=%d, dict_w=%d, name_margin=%d)\n",
-		minfo.name, minfo.backend, deadline_ms, params.lm_weight, params.dict_weight, params.name_margin)
+	fmt.printf("model: %s (backend=%s, context_range=%s, deadline=%d ms, lm_w=%d, dict_w=%d, ctx_w=%d, use_ctx=%v, name_margin=%d)\n",
+		minfo.name, minfo.backend, cr_label, deadline_ms, params.lm_weight, params.dict_weight, params.context_dict_weight, params.use_context_weight, params.name_margin)
 	fmt.printf("mozc (%d rows): dict=%.2f%% (%d/%d) -> model=%.2f%% (%d/%d, tune=%.2f%%, test=%.2f%%) [gate >=79%%: %s; target >=82%%: %s]\n",
 		mozc_st.total, mozc_dict_pct, mozc_st.dict_top1_hits, mozc_st.total,
 		mozc_model_pct, mozc_st.model_top1_hits, mozc_st.total,

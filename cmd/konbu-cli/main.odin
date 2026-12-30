@@ -5,18 +5,19 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "konbu:core/lattice"
 import "konbu:correct"
 import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:model"
-import zenz_metal "konbu:model/zenz/metal"
+import gpt2_metal "konbu:model/gpt2/metal"
 
 print_usage :: proc() {
 	fmt.eprintln("usage:")
 	fmt.eprintln("  konbu-cli convert [--dict PATH] [--limit N] READING")
 	fmt.eprintln("  konbu-cli segments [--dict PATH] READING")
 	fmt.eprintln("  konbu-cli type [--dict PATH] [--classic] [KEY ...]")
-	fmt.eprintln("  konbu-cli check [--dict PATH] [--model-dir DIR] [--no-model] [--left TEXT] [--right TEXT] [TEXT]")
+	fmt.eprintln("  konbu-cli check [--dict PATH] [--model-dir DIR] [--no-model] [--left TEXT] [--right TEXT] [--context-range N|line] [TEXT]")
 }
 
 parse_key_name :: proc(tok: string) -> (engine.Key, bool) {
@@ -189,19 +190,20 @@ run_type_command :: proc(args: []string) {
 }
 
 Check_Args :: struct {
-	dict_path:  string,
-	model_dir:  string,
-	no_model:   bool,
-	left_ctx:   string,
-	right_ctx:  string,
-	text:       string,
-	has_text:   bool,
+	dict_path:     string,
+	model_dir:     string,
+	no_model:      bool,
+	left_ctx:      string,
+	right_ctx:     string,
+	context_range: model.Context_Range,
+	text:          string,
+	has_text:      bool,
 }
 
 parse_check_args :: proc(args: []string) -> (Check_Args, bool) {
 	out := Check_Args{
 		dict_path = ".raven/konbu.dict",
-		model_dir = ".raven/models/zenz-v3.5-xsmall",
+		model_dir = ".raven/models/genmai-90M",
 	}
 	i := 0
 	for i < len(args) {
@@ -225,6 +227,12 @@ parse_check_args :: proc(args: []string) -> (Check_Args, bool) {
 		case "--right":
 			if i + 1 >= len(args) do return Check_Args{}, false
 			out.right_ctx = args[i + 1]
+			i += 2
+		case "--context-range":
+			if i + 1 >= len(args) do return Check_Args{}, false
+			cr, cr_ok := model.parse_context_range(args[i + 1])
+			if !cr_ok do return Check_Args{}, false
+			out.context_range = cr
 			i += 2
 		case:
 			if out.has_text do return Check_Args{}, false
@@ -314,7 +322,7 @@ run_check_command :: proc(args: []string) {
 	}
 	defer dictfile.close(&df)
 
-	adp := zenz_metal.adapter()
+	adp := gpt2_metal.adapter()
 	handle, merr := adp.open(cfg.model_dir, context.allocator)
 	if merr != .None {
 		res, _ := correct.run_sync(df.v, model.Adapter{}, nil, input_text, cfg.left_ctx, cfg.right_ctx)
@@ -327,7 +335,7 @@ run_check_command :: proc(args: []string) {
 	defer adp.close(handle)
 
 	thr := correct.default_thresholds()
-	res, cerr := correct.run_sync(df.v, adp, handle, input_text, cfg.left_ctx, cfg.right_ctx, thr, true)
+	res, cerr := correct.run_sync(df.v, adp, handle, input_text, cfg.left_ctx, cfg.right_ctx, thr, true, context.allocator, cfg.context_range)
 	defer correct.free_result(&res)
 	if cerr != .None {
 		fmt.eprintf("check error: %v\n", cerr)
@@ -424,6 +432,26 @@ main :: proc() {
 
 	switch subcmd {
 	case "convert":
+		if utf8.rune_count_in_string(reading) > int(lattice.MAX_READING) {
+			res, cerr := engine.convert_and_rank(&eng, model.Adapter{}, nil, "", "", reading, limit, engine.default_rank_params(), 0, true)
+			if cerr != .None {
+				fmt.eprintf("conversion error: %v\n", cerr)
+				os.exit(1)
+			}
+			defer engine.free_convert_and_rank_result(&res)
+			fmt.printf("reading: %s\n", reading)
+			for cand, idx in res.candidates {
+				fmt.printf("%2d\tcost=%d\t%s\t[", idx + 1, cand.cost, cand.surface)
+				for sg, si in cand.segs {
+					if si > 0 {
+						fmt.print(" | ")
+					}
+					fmt.printf("%s:%s", sg.reading, sg.surface)
+				}
+				fmt.println("]")
+			}
+			return
+		}
 		res, cerr := engine.convert(&eng, reading, nil, 0, limit, true)
 		if cerr != .None {
 			fmt.eprintf("conversion error: %v\n", cerr)

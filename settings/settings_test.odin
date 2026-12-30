@@ -27,24 +27,33 @@ test_defaults_and_roundtrip_all_variants :: proc(t: ^testing.T) {
 	testing.expect_value(t, missing.settings, defaults())
 	testing.expect(t, !os.exists(paths.settings_file), "load on missing file must not create file")
 
-	// Round-trip every combination of live, model, use_context, punctuation.
-	models := [?]Model_Choice{.Zenz_V3_5_XSmall, .Nagamochi_V1_Stage2, .None}
+	// Round-trip every combination of live, model, use_context, punctuation, and context_range samples.
+	models := [?]Model_Choice{.Genmai_90M, .Genmai_310M, .None}
 	puncts := [?]Punctuation{.Kuten_Touten, .Comma_Period, .Kuten_Period, .Comma_Touten}
+	ranges := [?]Context_Range{
+		{kind = .Chars, chars = 1},
+		default_context_range(),
+		{kind = .Chars, chars = 80},
+		{kind = .Chars, chars = 200},
+		context_range_line(),
+	}
 	for live in ([2]bool{true, false}) {
 		for ctx in ([2]bool{true, false}) {
 			for m in models {
 				for p in puncts {
 					want := Settings{
-						live        = live,
-						model       = m,
-						use_context = ctx,
-						punctuation = p,
+						live          = live,
+						model         = m,
+						use_context   = ctx,
+						context_range = ranges[int(p) % len(ranges)],
+						punctuation   = p,
 					}
 					serr := save(paths.settings_file, want, context.allocator)
 					testing.expect_value(t, serr, Error.None)
 
 					got := load(paths.settings_file, context.allocator)
 					testing.expect_value(t, got.status, Load_Status.Ok)
+					testing.expect_value(t, got.invalid_context_range, false)
 					testing.expect_value(t, got.settings, want)
 					testing.expect(t, got.has_mtime, "mtime populated on load")
 				}
@@ -76,7 +85,7 @@ test_unknown_fields_preserved_across_save :: proc(t: ^testing.T) {
 
 	initial := `{
   "live": true,
-  "model": "zenz-v3.5-xsmall",
+  "model": "genmai-90M",
   "context": true,
   "punctuation": "kuten_touten",
   "future_flag": true,
@@ -89,13 +98,15 @@ test_unknown_fields_preserved_across_save :: proc(t: ^testing.T) {
 
 	loaded := load(sf, context.allocator)
 	testing.expect_value(t, loaded.status, Load_Status.Ok)
+	testing.expect_value(t, loaded.legacy_model, Legacy_Model.None)
 	testing.expect_value(t, loaded.settings, defaults())
 
 	updated := Settings{
-		live        = false,
-		model       = .Nagamochi_V1_Stage2,
-		use_context = false,
-		punctuation = .Comma_Period,
+		live          = false,
+		model         = .Genmai_310M,
+		use_context   = false,
+		context_range = context_range_line(),
+		punctuation   = .Comma_Period,
 	}
 	testing.expect_value(t, save(sf, updated, context.allocator), Error.None)
 
@@ -115,7 +126,7 @@ test_unknown_fields_preserved_across_save :: proc(t: ^testing.T) {
 	testing.expect(t, is_obj, "root is json object")
 	if is_obj {
 		testing.expect_value(t, obj["live"].(json.Boolean), json.Boolean(false))
-		testing.expect_value(t, obj["model"].(json.String), json.String("nagamochi-v1-stage2"))
+		testing.expect_value(t, obj["model"].(json.String), json.String("genmai-310M"))
 		testing.expect_value(t, obj["context"].(json.Boolean), json.Boolean(false))
 		testing.expect_value(t, obj["punctuation"].(json.String), json.String("comma_period"))
 
@@ -172,7 +183,7 @@ test_broken_file_returns_defaults_and_is_not_overwritten :: proc(t: ^testing.T) 
 	}
 
 	// Explicit save after user action replaces a broken file atomically with valid JSON.
-	want := Settings{live = false, model = .None, use_context = true, punctuation = .Kuten_Period}
+	want := Settings{live = false, model = .None, use_context = true, context_range = default_context_range(), punctuation = .Kuten_Period}
 	testing.expect_value(t, save(sf, want, context.allocator), Error.None)
 	ok_res := load(sf, context.allocator)
 	testing.expect_value(t, ok_res.status, Load_Status.Ok)
@@ -214,7 +225,7 @@ test_resolve_paths_respects_konbu_home :: proc(t: ^testing.T) {
 	res := load(paths.settings_file, context.allocator)
 	testing.expect_value(t, res.status, Load_Status.Ok)
 	testing.expect_value(t, res.settings.live, false)
-	testing.expect_value(t, res.settings.model, Model_Choice.Zenz_V3_5_XSmall)
+	testing.expect_value(t, res.settings.model, Model_Choice.Genmai_90M)
 	testing.expect_value(t, res.settings.use_context, true)
 	testing.expect_value(t, res.settings.punctuation, Punctuation.Kuten_Touten)
 
@@ -257,7 +268,7 @@ test_lp14_unreadable_file_and_large_unknown_numbers :: proc(t: ^testing.T) {
 	defer delete(sf_num)
 	initial_num := `{
   "live": true,
-  "model": "zenz-v3.5-xsmall",
+  "model": "genmai-90M",
   "context": true,
   "punctuation": "kuten_touten",
   "future_u64": 18446744073709551615,
@@ -305,7 +316,7 @@ test_lp14_unreadable_file_and_large_unknown_numbers :: proc(t: ^testing.T) {
 	defer delete(sf_merge)
 	seed_merge := `{
   "live": true,
-  "model": "zenz-v3.5-xsmall",
+  "model": "genmai-90M",
   "context": true,
   "punctuation": "kuten_touten",
   "nested": {"big": 18446744073709551615, "dec": 0.12345678901234567890, "arr": [1, "日本語", null, true]}
@@ -340,4 +351,163 @@ test_lp14_unreadable_file_and_large_unknown_numbers :: proc(t: ^testing.T) {
 	defer delete(sf_concat)
 	testing.expect(t, os.write_entire_file(sf_concat, transmute([]u8)string(`{"live":true}{"live":false}`)) == nil, "seed concat")
 	testing.expect_value(t, load(sf_concat, context.allocator).status, Load_Status.Broken)
+}
+
+@(test)
+test_g3_legacy_models_migrate_to_genmai_without_overwriting_until_save :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-g3-legacy-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	Case :: struct {
+		raw_name: string,
+		want:     Legacy_Model,
+	}
+	cases := [?]Case{
+		{"zenz-v3.5-xsmall", .Zenz_V3_5_XSmall},
+		{"nagamochi-v1-stage2", .Nagamochi_V1_Stage2},
+	}
+
+	for tc in cases {
+		sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+		defer delete(sf)
+
+		raw_in := strings.concatenate({
+			`{"live": false, "model": "`,
+			tc.raw_name,
+			`", "context": false, "punctuation": "comma_period", "unknown_u64": 18446744073709551615, "custom_note": "keep"}`,
+		})
+		defer delete(raw_in)
+		testing.expect(t, os.write_entire_file(sf, transmute([]u8)raw_in) == nil, "seed legacy settings")
+
+		lr := load(sf, context.allocator)
+		testing.expect_value(t, lr.status, Load_Status.Ok)
+		testing.expect_value(t, lr.legacy_model, tc.want)
+		testing.expect_value(t, legacy_model_name(lr.legacy_model), tc.raw_name)
+		testing.expect_value(t, lr.settings.model, Model_Choice.Genmai_90M)
+		testing.expect_value(t, lr.settings.live, false)
+		testing.expect_value(t, lr.settings.use_context, false)
+		testing.expect_value(t, lr.settings.punctuation, Punctuation.Comma_Period)
+
+		// File on disk MUST NOT be overwritten by load().
+		after_load, rerr := os.read_entire_file_from_path(sf, context.allocator)
+		testing.expect(t, rerr == nil, "read file after load")
+		testing.expect_value(t, string(after_load), raw_in)
+		delete(after_load)
+
+		// Saving an unrelated field persists the migrated genmai-90M and keeps other + unknown fields.
+		want_cfg := lr.settings
+		want_cfg.live = true
+		merged, serr := save_fields(sf, want_cfg, {.Live}, context.allocator)
+		testing.expect_value(t, serr, Error.None)
+		testing.expect_value(t, merged.model, Model_Choice.Genmai_90M)
+		testing.expect_value(t, merged.live, true)
+		testing.expect_value(t, merged.use_context, false)
+		testing.expect_value(t, merged.punctuation, Punctuation.Comma_Period)
+
+		reloaded := load(sf, context.allocator)
+		testing.expect_value(t, reloaded.status, Load_Status.Ok)
+		testing.expect_value(t, reloaded.legacy_model, Legacy_Model.None)
+		testing.expect_value(t, reloaded.settings, merged)
+
+		after_save, rerr2 := os.read_entire_file_from_path(sf, context.allocator)
+		testing.expect(t, rerr2 == nil, "read file after save")
+		defer delete(after_save)
+		s := string(after_save)
+		testing.expect(t, strings.contains(s, `"genmai-90M"`), "saved model migrated to genmai-90M")
+		testing.expect(t, strings.contains(s, "18446744073709551615"), "unknown u64 preserved")
+		testing.expect(t, strings.contains(s, `"custom_note": "keep"`), "unknown string preserved")
+	}
+}
+
+@(test)
+test_s08c_context_range_parsing_validation_and_note :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-ctxrange-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// 1. Missing context_range defaults to 40 with no note.
+	missing_raw := `{"live": false, "model": "genmai-310M", "context": true, "punctuation": "kuten_touten"}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)missing_raw) == nil)
+	lr0 := load(sf, context.allocator)
+	testing.expect_value(t, lr0.status, Load_Status.Ok)
+	testing.expect_value(t, lr0.invalid_context_range, false)
+	testing.expect_value(t, lr0.settings.context_range, default_context_range())
+	testing.expect_value(t, lr0.settings.live, false)
+	testing.expect_value(t, lr0.settings.model, Model_Choice.Genmai_310M)
+
+	// 2. Valid boundary values (1, 40, 200, "line").
+	valid_cases := [?]struct {
+		raw:  string,
+		want: Context_Range,
+	}{
+		{`{"context_range": 1}`, Context_Range{kind = .Chars, chars = 1}},
+		{`{"context_range": 40}`, default_context_range()},
+		{`{"context_range": 80}`, Context_Range{kind = .Chars, chars = 80}},
+		{`{"context_range": 200}`, Context_Range{kind = .Chars, chars = 200}},
+		{`{"context_range": "line"}`, context_range_line()},
+	}
+	for vc in valid_cases {
+		testing.expect(t, os.write_entire_file(sf, transmute([]u8)vc.raw) == nil)
+		lr := load(sf, context.allocator)
+		testing.expect_value(t, lr.status, Load_Status.Ok)
+		testing.expect_value(t, lr.invalid_context_range, false)
+		testing.expect_value(t, lr.settings.context_range, vc.want)
+	}
+
+	// 3. Invalid context_range gives 40 and a note, keeps other valid fields, and does NOT overwrite the file.
+	bad_values := [?]string{
+		`0`, `-1`, `201`, `40.5`, `40.0`, `1e2`, `"40"`, `"LINE"`, `"paragraph"`, `true`, `null`, `[]`, `{}`,
+	}
+	for bv in bad_values {
+		raw_in := strings.concatenate({`{"live": false, "context": false, "context_range": `, bv, `, "extra": 99}`})
+		defer delete(raw_in)
+		testing.expect(t, os.write_entire_file(sf, transmute([]u8)raw_in) == nil)
+
+		lr := load(sf, context.allocator)
+		testing.expect_value(t, lr.status, Load_Status.Ok)
+		testing.expect_value(t, lr.invalid_context_range, true)
+		testing.expect_value(t, lr.settings.context_range, default_context_range())
+		testing.expect_value(t, lr.settings.live, false)
+		testing.expect_value(t, lr.settings.use_context, false)
+
+		after, rerr := os.read_entire_file_from_path(sf, context.allocator)
+		testing.expect(t, rerr == nil)
+		testing.expect_value(t, string(after), raw_in)
+		delete(after)
+	}
+
+	// 4. Saving merges context_range cleanly and clears the invalid note while preserving unknown fields.
+	save_cfg := defaults()
+	save_cfg.context_range = context_range_line()
+	merged, serr := save_fields(sf, save_cfg, {.Context_Range}, context.allocator)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, merged.context_range, context_range_line())
+	testing.expect_value(t, merged.live, false)
+	testing.expect_value(t, merged.use_context, false)
+
+	reloaded := load(sf, context.allocator)
+	testing.expect_value(t, reloaded.status, Load_Status.Ok)
+	testing.expect_value(t, reloaded.invalid_context_range, false)
+	testing.expect_value(t, reloaded.settings.context_range, context_range_line())
+	raw_saved, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(raw_saved)
+	testing.expect(t, strings.contains(string(raw_saved), `"context_range": "line"`))
+	testing.expect(t, strings.contains(string(raw_saved), `"extra": 99`))
+
+	// 5. Saving an invalid context_range is rejected with .Invalid_Argument.
+	bad_cfg := defaults()
+	bad_cfg.context_range = Context_Range{kind = .Chars, chars = 0}
+	testing.expect_value(t, save(sf, bad_cfg, context.allocator), Error.Invalid_Argument)
+	bad_cfg.context_range = Context_Range{kind = .Chars, chars = 201}
+	testing.expect_value(t, save(sf, bad_cfg, context.allocator), Error.Invalid_Argument)
 }

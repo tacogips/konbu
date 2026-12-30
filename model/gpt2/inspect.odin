@@ -98,6 +98,26 @@ matrix_fits :: proc(sec_len: u64, td: Tensor_Desc, rows, cols: u64) -> bool {
 			return false
 		}
 		return true
+	case .Q6_G64:
+		if sec_len == 0 || td.f16_offset % 64 != 0 || cols % Q6_GROUP_SIZE != 0 {
+			return false
+		}
+		n_groups, ok_ng := mul_u64_checked(rows, cols / Q6_GROUP_SIZE)
+		q_bytes, ok_qb := mul_u64_checked(n_groups, Q6_GROUP_BYTES)
+		q_padded, ok_qp := align_up_checked(q_bytes, 64)
+		sb_bytes, ok_sb := mul_u64_checked(n_groups, 2)
+		sb_padded, ok_sbp := align_up_checked(sb_bytes, 64)
+		if !ok_ng || !ok_qb || !ok_qp || !ok_sb || !ok_sbp {
+			return false
+		}
+		if td.f16_offset > sec_len {
+			return false
+		}
+		rem := sec_len - td.f16_offset
+		if q_padded > rem || sb_padded > rem - q_padded || sb_bytes > rem - q_padded - sb_padded {
+			return false
+		}
+		return true
 	case:
 		return false
 	}
@@ -189,13 +209,15 @@ inspect_weights :: proc(dir: string, allocator := context.allocator) -> model.Er
 	for ti in 0 ..< int(hdr.tensor_count) {
 		td := hdr.tensors[ti]
 		if td.layer < 0 {
+			if td.kind == .Wte_Weight {
+				if !matrix_fits(f16_len, td, V, C) { return .Bad_Format }
+				has_wte = true
+				continue
+			}
 			if td.dtype != .F16 {
 				return .Bad_Format
 			}
 			switch td.kind {
-			case .Wte_Weight:
-				if td.numel != V * C || !offset_fits_f16(f16_len, td.f16_offset, td.numel) { return .Bad_Format }
-				has_wte = true
 			case .Wpe_Weight:
 				if td.numel != M * C || !offset_fits_f16(f16_len, td.f16_offset, td.numel) { return .Bad_Format }
 				has_wpe = true
@@ -205,7 +227,7 @@ inspect_weights :: proc(dir: string, allocator := context.allocator) -> model.Er
 			case .Ln_F_Bias:
 				if td.numel != C || !offset_fits_f16(f16_len, td.f16_offset, td.numel) { return .Bad_Format }
 				has_lnf_b = true
-			case .Invalid, .Ln1_Weight, .Ln1_Bias, .Attn_C_Attn_Weight, .Attn_C_Attn_Bias,
+			case .Invalid, .Wte_Weight, .Ln1_Weight, .Ln1_Bias, .Attn_C_Attn_Weight, .Attn_C_Attn_Bias,
 			     .Attn_C_Proj_Weight, .Attn_C_Proj_Bias, .Ln2_Weight, .Ln2_Bias,
 			     .Mlp_C_Fc_Weight, .Mlp_C_Fc_Bias, .Mlp_C_Proj_Weight, .Mlp_C_Proj_Bias:
 				return .Bad_Format

@@ -17,9 +17,10 @@ CANONICAL_NAMES_ROWS   :: 30
 CANONICAL_MIXED_ROWS   :: 24
 CANONICAL_SHORT_ROWS   :: 30
 CANONICAL_TYPING_ROWS  :: 50
-CANONICAL_CONTEXT_ROWS :: 230
-CANONICAL_CORRECT_ROWS :: 120
-CANONICAL_PLANTED_ROWS :: 100
+CANONICAL_CONTEXT_ROWS :: 270
+CANONICAL_CORRECT_ROWS :: 136
+CANONICAL_PLANTED_ROWS :: 116
+CANONICAL_LONG_ROWS    :: 40
 
 Tsv_Load_Error_Kind :: enum u8 {
 	None,
@@ -85,8 +86,10 @@ print_usage :: proc() {
 	fmt.eprintln("usage:")
 	fmt.eprintln("  konbu-eval dict [--dict PATH] [--eval-dir DIR] [--out PATH] [--experimental]")
 	fmt.eprintln("  konbu-eval typing [--dict PATH] [--eval-dir DIR] [--out PATH] [--experimental]")
-	fmt.eprintln("  konbu-eval context [--dict PATH] [--model-dir DIR] [--eval-dir DIR] [--out PATH] [--lm-weight N] [--dict-weight N] [--name-margin N] [--tune-sweep] [--experimental]")
-	fmt.eprintln("  konbu-eval check [--dict PATH] [--model-dir DIR] [--eval-dir DIR] [--out PATH] [--tune-sweep] [--verbose] [--experimental]")
+	fmt.eprintln("  konbu-eval context [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--second-model] [--include-extra-sets] [--measure-120ms] [--tune-only] [--lm-weight N] [--dict-weight N] [--context-dict-weight N] [--no-context-weight] [--all-sets] [--tune-sweep] [--experimental]")
+	fmt.eprintln("  konbu-eval check [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--tune-only] [--tune-sweep] [--verbose] [--experimental]")
+	fmt.eprintln("  konbu-eval long [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--deadline-ms N] [--experimental]")
+	fmt.eprintln("  konbu-eval external --dict PATH --tsv PATH --name LABEL [--model-dir DIR] [--adapter gpt2] [--deadline-ms N] [--out PATH]")
 }
 
 load_tsv :: proc(
@@ -380,6 +383,14 @@ main :: proc() {
 	}
 	if args[0] == "check" {
 		run_check_eval(args[1:])
+		return
+	}
+	if args[0] == "long" {
+		run_long_eval(args[1:])
+		return
+	}
+	if args[0] == "external" {
+		run_external_eval(args[1:])
 		return
 	}
 	if args[0] != "dict" {

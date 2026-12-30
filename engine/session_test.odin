@@ -5451,42 +5451,103 @@ test_k1_direct_kana_voicing_and_punctuation :: proc(t: ^testing.T) {
 		testing.expect(t, strings.has_suffix(st_v.reading, "が"), "last kana voiced after settled part")
 	}
 
-	// 5. OOM during voicing leaves active composition and reading intact with zero corruption.
+	// 5. OOM at ANY allocation site during voicing rolls back ALL state cleanly (K1 low finding #2).
+	//    Sweeps every allocation index fail_at = 0, 1, ..., N in live mode, live+settling mode, and classic mode.
 	{
-		fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
-		alloc := l1_fail_allocator(&fa)
+		sweep_voicing_oom :: proc(t: ^testing.T, eng: ^Engine, live: bool, setup_kana: []rune, want_read_before, want_marked_before, want_read_after, want_marked_after: string) {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+			alloc := l1_fail_allocator(&fa)
 
-		sess, serr := session_init(&eng, live = true, model_off = true, allocator = alloc)
-		testing.expect_value(t, serr, runtime.Allocator_Error.None)
-		defer {
-			fa.armed = false
-			fa.fail_at = -1
-			session_destroy(&sess)
+			sess, serr := session_init(eng, live = live, model_off = true, allocator = alloc)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer {
+				fa.armed = false
+				fa.fail_at = -1
+				session_destroy(&sess)
+			}
+
+			last_st: Step_Output
+			for r in setup_kana {
+				st, err := session_key(&sess, Key{kind = .Char, r = r, jis_kana = true})
+				testing.expect_value(t, err, Error.None)
+				last_st = st
+			}
+			testing.expect_value(t, active_reading(&sess), want_read_before)
+			testing.expect_value(t, last_st.marked, want_marked_before)
+
+			// Snapshot all observable session state before voicing.
+			comp_before := sess.comp
+			settled_before := sess.settled_end
+			focused_before := sess.focused_seg
+			raw_last_before := sess.raw_last_seg
+			invalid_gen_before := sess.scores_invalid_gen
+			epoch_before := sess.last_lattice_epoch
+			fails_before := sess.last_path_ok_fails
+			cands_len_before := len(sess.last_cands)
+			top_cand_before := ""
+			if cands_len_before > 0 {
+				top_cand_before = strings.clone(sess.last_cands[0].surface, context.allocator)
+			}
+			defer if top_cand_before != "" do delete(top_cand_before, context.allocator)
+			disp_len_before := len(sess.display_segs)
+			disp_top_before := ""
+			if disp_len_before > 0 {
+				disp_top_before = strings.clone(sess.display_segs[disp_len_before - 1].surface, context.allocator)
+			}
+			defer if disp_top_before != "" do delete(disp_top_before, context.allocator)
+			prev_len_before := len(sess.prev_segs)
+			constraints_len_before := len(sess.constraints)
+
+			// Probe every single allocation site until voicing succeeds cleanly.
+			probed_ooms := 0
+			succeeded := false
+			for fail_idx in 0 ..< 256 {
+				fa.count = 0
+				fa.fail_at = fail_idx
+				fa.armed = true
+				st_v, ev := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+				fa.armed = false
+				if ev == .None {
+					testing.expect_value(t, st_v.reading, want_read_after)
+					testing.expect_value(t, st_v.marked, want_marked_after)
+					succeeded = true
+					break
+				}
+				testing.expect_value(t, ev, Error.Out_Of_Memory)
+				probed_ooms += 1
+
+				// Verify complete rollback of EVERY session field on failed allocation.
+				testing.expect_value(t, active_reading(&sess), want_read_before)
+				testing.expect_value(t, sess.comp, comp_before)
+				testing.expect_value(t, sess.settled_end, settled_before)
+				testing.expect_value(t, sess.focused_seg, focused_before)
+				testing.expect_value(t, sess.raw_last_seg, raw_last_before)
+				testing.expect_value(t, sess.scores_invalid_gen, invalid_gen_before)
+				testing.expect_value(t, sess.last_lattice_epoch, epoch_before)
+				testing.expect_value(t, sess.last_path_ok_fails, fails_before)
+				testing.expect_value(t, len(sess.last_cands), cands_len_before)
+				if cands_len_before > 0 && len(sess.last_cands) > 0 {
+					testing.expect_value(t, sess.last_cands[0].surface, top_cand_before)
+				}
+				testing.expect_value(t, len(sess.display_segs), disp_len_before)
+				if disp_len_before > 0 && len(sess.display_segs) > 0 {
+					testing.expect_value(t, sess.display_segs[len(sess.display_segs) - 1].surface, disp_top_before)
+				}
+				testing.expect_value(t, len(sess.prev_segs), prev_len_before)
+				testing.expect_value(t, len(sess.constraints), constraints_len_before)
+			}
+			testing.expect(t, succeeded, "voicing sweep eventually succeeds once fail_at exceeds allocation count")
+			testing.expect(t, probed_ooms >= 3, "voicing sweep exercised multiple allocation sites")
 		}
 
-		_, e1 := session_key(&sess, Key{kind = .Char, r = 'き', jis_kana = true})
-		testing.expect_value(t, e1, Error.None)
-		st2, e2 := session_key(&sess, Key{kind = .Char, r = 'か', jis_kana = true})
-		testing.expect_value(t, e2, Error.None)
-		testing.expect_value(t, st2.marked, "気化")
-		gen_before := sess.comp.gen
+		live_kana := [?]rune{'き', 'か'}
+		sweep_voicing_oom(t, &eng, true, live_kana[:], "きか", "気化", "きが", "飢餓")
 
-		// Fail allocation 0 during voicing: state must roll back cleanly.
-		fa.count = 0
-		fa.fail_at = 0
-		fa.armed = true
-		_, ev := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
-		fa.armed = false
-		testing.expect_value(t, ev, Error.Out_Of_Memory)
-		testing.expect_value(t, active_reading(&sess), "きか")
-		testing.expect_value(t, sess.comp.gen, gen_before)
+		settle_kana := [?]rune{'き', 'ょ', 'う', 'い', 'い', 'き', 'か'}
+		sweep_voicing_oom(t, &eng, true, settle_kana[:], "きょういいきか", "今日いい気化", "きょういいきが", "今日いい飢餓")
 
-		// Recovery once memory is available again.
-		fa.fail_at = -1
-		st3, e3 := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
-		testing.expect_value(t, e3, Error.None)
-		testing.expect_value(t, st3.reading, "きが")
-		testing.expect_value(t, st3.marked, "飢餓")
+		classic_kana := [?]rune{'き', 'か'}
+		sweep_voicing_oom(t, &eng, false, classic_kana[:], "きか", "きか", "きが", "きが")
 	}
 
 	// 6. Direct JIS kana punctuation (、/。) honors configured punctuation style and sentence-end rollover,

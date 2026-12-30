@@ -258,3 +258,24 @@ should_run_generation :: proc(
 	}
 	return mass < u64(mass_threshold_ppm)
 }
+
+// Decide whether calm speculative 1-beam (greedy) generation should run in `live` mode
+// after Round 1 lattice scoring (Round 20 zero-constant rule).
+// Requires an available generator, no user segment constraints, remaining deadline budget
+// >= BEAM_MIN_REMAINING_MS (when a deadline is set), and `!any_exact_argmax(scores)`.
+@(raven_checked)
+should_run_live_generation :: proc(
+	has_generator: bool,
+	has_constraints: bool,
+	has_deadline: bool,
+	remaining_ms: u32,
+	scores: []Kkc_Score,
+) -> bool {
+	if !has_generator || has_constraints {
+		return false
+	}
+	if has_deadline && remaining_ms < BEAM_MIN_REMAINING_MS {
+		return false
+	}
+	return !any_exact_argmax(scores)
+}

@@ -215,8 +215,11 @@ def run_serial_group(root: Path, group_name: str, group_cfg: dict, test_flags: l
 
     for san in group_cfg.get("sanitizers", []):
         env = dict(os.environ)
+        extra_san_flags: list[str] = []
         if san == "address":
             env["ASAN_OPTIONS"] = "detect_stack_use_after_return=1"
+            if entry != "worker":
+                extra_san_flags.append("-define:KONBU_ASAN_SHIM=true")
         san_cmd = [
             sys.executable,
             "-B",
@@ -226,6 +229,7 @@ def run_serial_group(root: Path, group_name: str, group_cfg: dict, test_flags: l
             *test_flags,
             "-debug",
             f"-sanitize:{san}",
+            *extra_san_flags,
             *inline_flags,
         ]
         res_s = subprocess.run(san_cmd, cwd=str(root), env=env)

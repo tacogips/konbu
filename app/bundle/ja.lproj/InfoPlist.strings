@@ -1,0 +1,6 @@
+/* Readable input method and input mode names for System Settings and the Input Menu (Japanese). */
+"CFBundleName" = "Konbu";
+"CFBundleDisplayName" = "Konbu";
+"dev.tacogips.inputmethod.konbu.Japanese" = "Konbu（ローマ字）";
+"dev.tacogips.inputmethod.konbu.Kana" = "Konbu（かな）";
+"dev.tacogips.inputmethod.konbu.Roman" = "Konbu（英数）";

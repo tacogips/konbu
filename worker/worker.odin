@@ -617,9 +617,19 @@ gated_on_result :: proc(res: ^Result, sink_ctx: rawptr) {
 			res.delivery = .Drop
 			res.status = .Stale
 			res.score_count = 0
+			if res.generated_count > 0 {
+				n := min(res.generated_count, model.MAX_BEAMS)
+				model.free_generated_candidates(res.generated[:n], res._allocator)
+				res.generated_count = 0
+			}
 		case .Status:
 			res.delivery = .Status
 			res.score_count = 0
+			if res.generated_count > 0 {
+				n := min(res.generated_count, model.MAX_BEAMS)
+				model.free_generated_candidates(res.generated[:n], res._allocator)
+				res.generated_count = 0
+			}
 			obsolete_model := (slots.model != .Ready || slots.have != slots.want || res.model_version != slots.want)
 			if res.status == .Scores {
 				res.status = .Cancelled if obsolete_model else .Deadline
@@ -724,6 +734,13 @@ handle_open :: proc(w: ^Worker, open_ver: u32, spec: ^Open_Spec) {
 @(private = "file")
 handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 	raw_scores: [model.MAX_CANDIDATES]model.Score
+	gen_buf: [model.MAX_BEAMS]model.Generated_Candidate
+	gen_count := 0
+	gen_status: model.Status = .Invalid
+	gen_owned := true
+	defer if gen_owned && gen_count > 0 {
+		model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+	}
 	n_cands := 0
 	mstatus: model.Status = .Failed
 	too_long := false
@@ -738,11 +755,14 @@ handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 			mstatus = .Failed
 		} else {
 			mreq := model.Request{
-				left       = run_job.left,
-				right      = run_job.right,
-				reading    = run_job.reading,
-				candidates = run_job.candidates,
-				deadline   = run_job.deadline,
+				left                   = run_job.left,
+				right                  = run_job.right,
+				reading                = run_job.reading,
+				candidates             = run_job.candidates,
+				deadline               = run_job.deadline,
+				allow_self_lm_skip     = run_job.allow_self_lm_skip,
+				context_range          = run_job.context_range,
+				context_reserve_tokens = run_job.context_reserve_tokens,
 			}
 			// LM1: Check exact tokenizer budget before calling score. Oversized inputs
 			// are reported as .Too_Long and never count toward the three-failure rule.
@@ -773,6 +793,64 @@ handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 					break
 				}
 			}
+		}
+	}
+
+	// Optional score-then-generate phase on the same running Rank ticket (guarded by core/request.begin_generate).
+	if mstatus == .Done && run_job != nil && run_job.kind == .Rank && run_job.meta.allow_generate && w.active_adapter.generate != nil {
+		sync.mutex_lock(&w.mu)
+		can_gen := request.begin_generate(&w.slots)
+		sync_gate_locked(w)
+		sync.mutex_unlock(&w.mu)
+
+		if can_gen {
+			if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
+				gen_status = .Cancelled
+				mstatus = .Cancelled
+			} else if deadline_passed(run_job.deadline) {
+				gen_status = .Deadline
+				mstatus = .Deadline
+			} else {
+				nbeams := int(run_job.meta.num_beams)
+				if nbeams <= 0 || nbeams > model.MAX_BEAMS {
+					nbeams = model.MAX_BEAMS
+				}
+				greq := model.Generate_Request{
+					left                   = run_job.left,
+					right                  = run_job.right,
+					reading                = run_job.reading,
+					num_beams              = nbeams,
+					deadline               = run_job.deadline,
+					context_range          = run_job.context_range,
+					context_reserve_tokens = run_job.context_reserve_tokens,
+				}
+				gn, gst := w.active_adapter.generate(
+					w.active_handle,
+					greq,
+					&w.cancel,
+					gen_buf[:nbeams],
+					w.allocator,
+				)
+				if gn < 0 {
+					gn = 0
+				} else if gn > nbeams {
+					gn = nbeams
+				}
+				gen_count = gn
+				if gst == .Done && deadline_passed(run_job.deadline) {
+					gst = .Deadline
+				}
+				gen_status = gst
+				if gst != .Done {
+					if gen_count > 0 {
+						model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+						gen_count = 0
+					}
+					mstatus = .Failed if gst == .Invalid else gst
+				}
+			}
+		} else if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
+			mstatus = .Cancelled
 		}
 	}
 
@@ -839,6 +917,15 @@ handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 	if res == nil {
 		free_job(run_job)
 	} else {
+		res.generated_status = gen_status
+		if fin.delivery == .Scores && gen_count > 0 {
+			for gi in 0 ..< gen_count {
+				res.generated[gi] = gen_buf[gi]
+				gen_buf[gi] = {}
+			}
+			res.generated_count = gen_count
+			gen_owned = false
+		}
 		deliver_result(w, res)
 	}
 

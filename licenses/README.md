@@ -11,9 +11,9 @@ data combines:
 
 Downloadable language models are fetched directly by the user from Hugging Face
 and are never bundled inside `Konbu.app`. Their licences, attributions, base-model
-provenance, and local 8-bit conversion notices are documented in:
+provenance, and local quantization/conversion notices are documented in:
 
-- [MODELS.md](MODELS.md): Model attributions, pinned revisions, base models, and local 8-bit conversion notes (`genmai-90M`, `genmai-310M`, `zenz-v3.5-xsmall`, `nagamochi-v1-stage2`)
+- [MODELS.md](MODELS.md): Model attributions, pinned revisions, base models, and local conversion notes (`genmai-90M`, `genmai-310M`)
 - [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt): Creative Commons Attribution-ShareAlike 4.0 International Public License
 
 These notices are bundled in `Konbu.app/Contents/Resources/licenses/`.

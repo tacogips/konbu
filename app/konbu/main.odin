@@ -4,6 +4,7 @@ package konbu_app
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:imk"
@@ -45,10 +46,12 @@ main :: proc() {
 	args := os.args[1:]
 	self_test := false
 	bench_mode := false
+	soak_mode := false
+	soak_keys := 200_000
 	server_check := false
 	dict_arg := ""
 	typing_arg := "eval/typing.tsv"
-	model_dir_arg := ".raven/models/zenz-v3.5-xsmall"
+	model_dir_arg := ".raven/models/genmai-90M"
 	out_arg := ".raven/eval/keys.json"
 
 	i := 0
@@ -63,6 +66,14 @@ main :: proc() {
 		} else if a == "--bench" {
 			bench_mode = true
 			i += 1
+		} else if a == "--soak" {
+			soak_mode = true
+			i += 1
+		} else if a == "--soak-keys" && i + 1 < len(args) {
+			if v, ok := strconv.parse_int(args[i + 1]); ok && v > 0 {
+				soak_keys = v
+			}
+			i += 2
 		} else if a == "--dict" && i + 1 < len(args) {
 			dict_arg = args[i + 1]
 			i += 2
@@ -86,7 +97,18 @@ main :: proc() {
 	}
 
 	if self_test {
-		ok := run_keys_bench(dict_path, typing_arg, model_dir_arg, out_arg) if bench_mode else run_self_test(dict_path, typing_arg)
+		ok: bool
+		if soak_mode {
+			soak_out := out_arg
+			if soak_out == ".raven/eval/keys.json" {
+				soak_out = ".raven/eval/soak.json"
+			}
+			ok = run_soak_test(dict_path, typing_arg, model_dir_arg, soak_out, soak_keys)
+		} else if bench_mode {
+			ok = run_keys_bench(dict_path, typing_arg, model_dir_arg, out_arg)
+		} else {
+			ok = run_self_test(dict_path, typing_arg, model_dir_arg)
+		}
 		if !ok {
 			os.exit(1)
 		}

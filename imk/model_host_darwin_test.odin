@@ -1337,7 +1337,7 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	init_set := settings.defaults()
 	init_set.live = false
 	init_set.use_context = true
-	init_set.model = .Zenz_V3_5_XSmall
+	init_set.model = .Genmai_90M
 	testing.expect_value(t, settings.save(set_path, init_set), settings.Error.None)
 
 	Multi_Resolver_Ctx :: struct {
@@ -1550,4 +1550,150 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	testing.expect(t, rok_off)
 	testing.expect_value(t, snap_off.model_state, request.Model.Off)
 	pump_main_runloop(0.02)
+}
+
+// G3 acceptance #1 & #2:
+//   - Missing genmai-90M falls back to dictionary conversion and names the missing model in menu.
+//   - Reloading after an earlier failure (3 consecutive failures -> Off) switches models in one
+//     process without blocking keys and closes the old adapter before opening the new one.
+@(test)
+test_g3_missing_model_and_reload_after_failure_releases_old_adapter :: proc(t: ^testing.T) {
+	md, eng, ok := build_hashi_test_engine()
+	testing.expect(t, ok)
+	defer {
+		engine.destroy(&eng)
+		test_mock_dict_destroy(&md)
+	}
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	ev_mu: sync.Mutex
+	events := make([dynamic]Host_Adapter_Event, 0, 16)
+	defer delete(events)
+
+	ctrl_missing := Host_Mock_Ctrl{
+		id            = 1,
+		open_fail     = .Not_Found,
+		events_mu     = &ev_mu,
+		shared_events = &events,
+	}
+	k_missing, s_missing := host_mock_register(&ctrl_missing)
+	defer host_mock_unregister(s_missing)
+
+	ctrl_fail := Host_Mock_Ctrl{
+		id            = 2,
+		mode          = .Always_Fail,
+		events_mu     = &ev_mu,
+		shared_events = &events,
+	}
+	k_fail, s_fail := host_mock_register(&ctrl_fail)
+	defer host_mock_unregister(s_fail)
+
+	ctrl_good := Host_Mock_Ctrl{
+		id            = 3,
+		mode          = .Context_Hashi,
+		open_gate     = true,
+		events_mu     = &ev_mu,
+		shared_events = &events,
+	}
+	k_good, s_good := host_mock_register(&ctrl_good)
+	defer {
+		host_release_open(&ctrl_good)
+		host_mock_unregister(s_good)
+	}
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = host_mock_adapter(200), dir = k_missing},
+		initial_model_name = "genmai-90M",
+		use_context        = true,
+	}))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "ご飯を食べる", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fake_client_set_cursor_byte(&fc, u32(len("ご飯を")))
+	c := fake_client_table(&fc)
+
+	ctrl := create_controller_for_test()
+	testing.expect(t, ctrl != nil)
+	defer {
+		controller_will_close(ctrl)
+		release_controller(ctrl)
+	}
+	id := controller_session_id(ctrl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	controller_activate(ctrl)
+
+	w := session_table_worker(st)
+	testing.expect(t, w != nil)
+	snap1, rok1 := worker.wait_for_have(w, 1, 2 * time.Second)
+	testing.expect(t, rok1)
+	testing.expect_value(t, snap1.model_state, request.Model.Off)
+	testing.expect_value(t, snap1.last_open_error, model.Error.Not_Found)
+
+	// Menu must name the missing model explicitly while dictionary conversion keeps working.
+	title_buf: [128]u8
+	title, tok := read_menu_item_title(ctrl, .Model_Status, title_buf[:])
+	testing.expect(t, tok)
+	testing.expect_value(t, title, "Model: genmai-90M not installed (dictionary only)")
+	testing.expect(t, send_ascii_string(ctrl, "kyou"))
+	testing.expect(t, controller_send_key_event(ctrl, make_key_event(engine.Key{kind = .Enter})))
+	testing.expect(t, strings.contains(fake_client_text(&fc), "今日"))
+
+	// Load failing adapter and provoke 3 consecutive failures -> Off.
+	testing.expect_value(t, session_table_reload_model(st, worker.Model_Config{adapter = host_mock_adapter(200), dir = k_fail}, "genmai-90M"), worker.Error.None)
+	snap2, rok2 := worker.wait_for_have(w, 2, 2 * time.Second)
+	testing.expect(t, rok2)
+	testing.expect_value(t, snap2.model_state, request.Model.Ready)
+	for _ in 0 ..< 3 {
+		rb := st.model_results_received
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		testing.expect(t, pump_until_results(st, rb + 1, 2 * time.Second))
+		testing.expect(t, controller_send_key_event(ctrl, make_key_event(engine.Key{kind = .Enter})))
+	}
+	testing.expect_value(t, worker.snapshot(w).model_state, request.Model.Off)
+	testing.expect_value(t, worker.snapshot(w).fails, u8(3))
+
+	// Reload to gated working model: returns immediately without blocking a key, and closes old
+	// adapter (id=2) BEFORE opening new adapter (id=3).
+	testing.expect_value(t, session_table_reload_model(st, worker.Model_Config{adapter = host_mock_adapter(200), dir = k_good}, "genmai-310M"), worker.Error.None)
+	testing.expect(t, host_wait_open_entered(&ctrl_good, 2 * time.Second))
+
+	// Keys must NOT block while the new model is opening.
+	testing.expect(t, send_ascii_string(ctrl, "kyou"))
+	testing.expect(t, controller_send_key_event(ctrl, make_key_event(engine.Key{kind = .Enter})))
+
+	host_release_open(&ctrl_good)
+	snap3, rok3 := worker.wait_for_have(w, 3, 2 * time.Second)
+	testing.expect(t, rok3)
+	testing.expect_value(t, snap3.model_state, request.Model.Ready)
+	testing.expect_value(t, snap3.fails, u8(0))
+
+	// Verify Close(id=2) preceded Open(id=3) so two models were never in memory together.
+	close_2_idx := -1
+	open_3_idx := -1
+	sync.mutex_lock(&ev_mu)
+	for ev, i in events {
+		if ev.kind == .Close && ev.id == 2 && close_2_idx < 0 {
+			close_2_idx = i
+		}
+		if ev.kind == .Open && ev.id == 3 && open_3_idx < 0 {
+			open_3_idx = i
+		}
+	}
+	sync.mutex_unlock(&ev_mu)
+	testing.expect(t, close_2_idx >= 0 && open_3_idx > close_2_idx, "old adapter closed before new model opened")
+
+	// Reload to none closes adapter 3 and enters Off cleanly.
+	testing.expect_value(t, session_table_reload_model(st, worker.Model_Config{}, ""), worker.Error.None)
+	snap4, rok4 := worker.wait_for_have(w, 4, 2 * time.Second)
+	testing.expect(t, rok4)
+	testing.expect_value(t, snap4.model_state, request.Model.Off)
+	sync.mutex_lock(&ctrl_good.mu)
+	closed3 := ctrl_good.close_calls
+	sync.mutex_unlock(&ctrl_good.mu)
+	testing.expect_value(t, closed3, 1)
 }

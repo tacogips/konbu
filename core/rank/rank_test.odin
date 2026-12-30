@@ -131,4 +131,15 @@ test_generation_gating_live_and_full :: proc(t: ^testing.T) {
 	testing.expect(t, should_run_generation(false, true, false, false, 0, invalid_scores[:], DEFAULT_BEAM_MASS_THRESHOLD_PPM))
 	testing.expect(t, should_run_generation(false, true, false, false, 0, oob_scores[:], DEFAULT_BEAM_MASS_THRESHOLD_PPM))
 	testing.expect(t, should_run_generation(false, true, false, false, 0, nil, DEFAULT_BEAM_MASS_THRESHOLD_PPM))
+
+	// Live 1-beam recovery (Round 20): runs iff generator present, no constraints, budget ok, and !any_exact_argmax.
+	testing.expect(t, !should_run_live_generation(false, false, false, 0, high_non_exact[:]))
+	testing.expect(t, !should_run_live_generation(true, true, false, 0, high_non_exact[:]))
+	testing.expect(t, !should_run_live_generation(true, false, true, BEAM_MIN_REMAINING_MS - 1, high_non_exact[:]))
+	testing.expect(t, !should_run_live_generation(true, false, true, BEAM_MIN_REMAINING_MS, high_exact[:]))
+	testing.expect(t, !should_run_live_generation(true, false, false, 0, low_exact[:]))
+	testing.expect(t, should_run_live_generation(true, false, true, BEAM_MIN_REMAINING_MS, high_non_exact[:]))
+	testing.expect(t, should_run_live_generation(true, false, false, 0, invalid_scores[:]))
+	testing.expect(t, should_run_live_generation(true, false, false, 0, oob_scores[:]))
+	testing.expect(t, should_run_live_generation(true, false, false, 0, nil))
 }

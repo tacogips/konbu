@@ -165,27 +165,29 @@ Result :: struct {
 }
 
 Batch :: struct {
-	part_idx:     u16,
-	batch_idx:    u16,
-	in_part_idx:  u8,
-	last_of_part: bool,
-	left:         string, // borrowed from active Sentence_Analysis
-	right:        string, // borrowed from active Sentence_Analysis
-	reading:      string, // borrowed from active Sentence_Analysis
-	candidates:   [model.MAX_CANDIDATES]string, // owned by Checker until next batch / destroy
-	cand_count:   u8,
-	alt_indices:  [MAX_ALTS_PER_BATCH]u32,
+	part_idx:      u16,
+	batch_idx:     u16,
+	in_part_idx:   u8,
+	last_of_part:  bool,
+	left:          string, // borrowed from active Sentence_Analysis
+	right:         string, // borrowed from active Sentence_Analysis
+	reading:       string, // borrowed from active Sentence_Analysis
+	context_range: model.Context_Range,
+	candidates:    [model.MAX_CANDIDATES]string, // owned by Checker until next batch / destroy
+	cand_count:    u8,
+	alt_indices:   [MAX_ALTS_PER_BATCH]u32,
 }
 
 Checker :: struct {
-	allocator:             runtime.Allocator,
-	dict:                  dictfile.View,
-	selected:              string, // borrowed from caller for lifetime of Checker
-	left_ctx:              string, // borrowed from caller for lifetime of Checker
-	right_ctx:             string, // borrowed from caller for lifetime of Checker
-	thresholds:            Thresholds,
-	max_tokens:            int,
-	has_model:             bool,
+	allocator:                   runtime.Allocator,
+	dict:                        dictfile.View,
+	selected:                    string, // borrowed from caller for lifetime of Checker
+	left_ctx:                    string, // borrowed from caller for lifetime of Checker
+	right_ctx:                   string, // borrowed from caller for lifetime of Checker
+	context_range:               model.Context_Range,
+	thresholds:                  Thresholds,
+	max_tokens:                  int,
+	has_model:                   bool,
 	fits_proc:                   proc(h: model.Handle, r: model.Request) -> bool,
 	fits_handle:                 model.Handle,
 	defer_token_limit_to_worker: bool,
@@ -289,6 +291,7 @@ checker_init :: proc(
 	fits_proc: proc(h: model.Handle, r: model.Request) -> bool = nil,
 	fits_handle: model.Handle = nil,
 	defer_token_limit_to_worker: bool = false,
+	context_range: model.Context_Range = {},
 ) -> Error {
 	c^ = Checker{
 		allocator                   = allocator,
@@ -296,6 +299,7 @@ checker_init :: proc(
 		selected                    = selected,
 		left_ctx                    = left_ctx,
 		right_ctx                   = right_ctx,
+		context_range               = model.resolve_context_range(context_range),
 		thresholds                  = thresholds,
 		max_tokens                  = max_tokens if max_tokens > 0 else DEFAULT_MAX_TOKENS,
 		has_model                   = has_model,
@@ -359,10 +363,11 @@ sentence_fits_model :: proc(c: ^Checker, a: ^Sentence_Analysis, capped: int) -> 
 	if c.fits_proc != nil && c.fits_handle != nil {
 		orig_cands := [1]string{a.sentence}
 		req0 := model.Request{
-			left       = a.left_ctx,
-			right      = a.right_ctx,
-			reading    = a.reading,
-			candidates = orig_cands[:],
+			left          = a.left_ctx,
+			right         = a.right_ctx,
+			reading       = a.reading,
+			candidates    = orig_cands[:],
+			context_range = c.context_range,
 		}
 		if !c.fits_proc(c.fits_handle, req0) {
 			return false, .None
@@ -382,10 +387,11 @@ sentence_fits_model :: proc(c: ^Checker, a: ^Sentence_Analysis, capped: int) -> 
 				return true
 			}
 			req := model.Request{
-				left       = a.left_ctx,
-				right      = a.right_ctx,
-				reading    = a.reading,
-				candidates = buf[:buf_len^],
+				left          = a.left_ctx,
+				right         = a.right_ctx,
+				reading       = a.reading,
+				candidates    = buf[:buf_len^],
+				context_range = c.context_range,
 			}
 			ok := c.fits_proc(c.fits_handle, req)
 			for i in 0 ..< buf_len^ {
@@ -570,6 +576,7 @@ prepare_next_part :: proc(c: ^Checker) -> bool {
 			c.thresholds,
 			c.allocator,
 			&c.work,
+			c.context_range,
 		)
 		if aerr != .None {
 			c.last_error = aerr
@@ -690,14 +697,15 @@ next_batch :: proc(c: ^Checker) -> (^Batch, bool) {
 	}
 
 	b := Batch{
-		part_idx     = a.part_idx,
-		batch_idx    = u16(c.stats.batches_built),
-		in_part_idx  = u8(b_in_part),
-		last_of_part = (b_in_part + 1 == c.active_batch_num),
-		left         = a.left_ctx,
-		right        = a.right_ctx,
-		reading      = a.reading,
-		cand_count   = 1,
+		part_idx      = a.part_idx,
+		batch_idx     = u16(c.stats.batches_built),
+		in_part_idx   = u8(b_in_part),
+		last_of_part  = (b_in_part + 1 == c.active_batch_num),
+		left          = a.left_ctx,
+		right         = a.right_ctx,
+		reading       = a.reading,
+		context_range = c.context_range,
+		cand_count    = 1,
 	}
 	b.candidates[0] = orig_copy
 
@@ -726,11 +734,12 @@ next_batch :: proc(c: ^Checker) -> (^Batch, bool) {
 // Construct a borrowed `model.Request` for `b` with the given deadline.
 batch_request :: proc(b: ^Batch, deadline: time.Tick) -> model.Request {
 	return model.Request{
-		left       = b.left,
-		right      = b.right,
-		reading    = b.reading,
-		candidates = b.candidates[:b.cand_count],
-		deadline   = deadline,
+		left          = b.left,
+		right         = b.right,
+		reading       = b.reading,
+		candidates    = b.candidates[:b.cand_count],
+		deadline      = deadline,
+		context_range = b.context_range,
 	}
 }
 
@@ -889,6 +898,7 @@ run_sync :: proc(
 	thresholds: Thresholds = DEFAULT_THRESHOLDS,
 	enforce_deadlines: bool = true,
 	allocator := context.allocator,
+	context_range: model.Context_Range = {},
 ) -> (Result, Error) {
 	has_model := (handle != nil && adapter.score != nil)
 	max_toks := DEFAULT_MAX_TOKENS
@@ -912,6 +922,8 @@ run_sync :: proc(
 		allocator,
 		adapter.fits if has_model else nil,
 		handle if has_model else nil,
+		false,
+		context_range,
 	)
 	defer checker_destroy(&chk)
 	if ierr != .None {

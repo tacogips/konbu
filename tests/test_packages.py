@@ -62,8 +62,8 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
             "core/lattice", "core/segs", "core/rank", "dictfile", "model",
         },
         "forbid": {
-            "core/request", "model/bpe", "model/zenz", "model/zenz/metal",
-            "model/rwkv", "model/rwkv/metal", "vendor/raven/cli", "quint-odin", "vendor/gekko",
+            "core/request", "model/bpe", "model/gpt2", "model/gpt2/metal",
+            "vendor/raven/cli", "quint-odin", "vendor/gekko",
         },
         "forbid_tests_under": {"core", "dictfile", "engine", "model"},
     },
@@ -71,7 +71,7 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
         "require": {"core/dict", "core/rank", "core/text", "dictfile", "model"},
         "forbid": {
             "core/request", "core/compose", "core/kana", "imk", "worker", "panel",
-            "model/bpe", "model/zenz", "model/zenz/metal", "model/rwkv", "model/rwkv/metal",
+            "model/bpe", "model/gpt2", "model/gpt2/metal",
             "vendor/raven/cli", "quint-odin", "vendor/gekko",
         },
         "forbid_tests_under": {"core", "dictfile", "correct", "model"},
@@ -82,9 +82,9 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
         "forbid_tests_under": {"core", "dictfile", "cmd/konbu-dict"},
     },
     "cmd/konbu-cli": {
-        "require": {"dictfile", "engine", "correct", "model", "model/zenz", "model/zenz/metal"},
+        "require": {"dictfile", "engine", "correct", "model", "model/gpt2", "model/gpt2/metal"},
         "forbid": {
-            "core/request", "imk", "model/rwkv", "model/rwkv/metal",
+            "core/request", "imk",
             "vendor/raven/cli", "quint-odin", "vendor/gekko",
         },
         "forbid_tests_under": {"core", "dictfile", "engine", "correct", "model", "cmd/konbu-cli"},
@@ -92,10 +92,10 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
     "cmd/konbu-eval": {
         "require": {
             "core/dict", "core/lattice", "dictfile", "engine", "correct",
-            "model", "model/zenz", "model/zenz/metal",
+            "model", "model/gpt2", "model/gpt2/metal",
         },
         "forbid": {
-            "core/request", "imk", "model/rwkv", "model/rwkv/metal",
+            "core/request", "imk",
             "vendor/raven/cli", "quint-odin", "vendor/gekko",
         },
         "forbid_tests_under": {"core", "dictfile", "engine", "correct", "model", "cmd/konbu-eval"},
@@ -127,46 +127,35 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
     },
     "model": {
         "require": set(),
-        "forbid": {"core", "model/bpe", "model/zenz", "model/rwkv", "vendor/raven", "vendor/gekko"},
+        "forbid": {"core", "model/bpe", "model/gpt2", "vendor/raven", "vendor/gekko"},
         "forbid_tests_under": {"model"},
     },
     "model/bpe": {
         "require": set(),
-        "forbid": {"core", "model/zenz", "model/rwkv", "vendor/raven", "vendor/gekko"},
+        "forbid": {"core", "model/gpt2", "vendor/raven", "vendor/gekko"},
         "forbid_tests_under": {"model"},
     },
-    "model/zenz": {
+    "model/gpt2": {
         "require": {"model", "model/bpe"},
-        "forbid": {"core", "model/zenz/metal", "model/rwkv", "model/rwkv/metal", "vendor/raven", "vendor/gekko"},
+        "forbid": {"core", "model/gpt2/metal", "vendor/raven", "vendor/gekko"},
         "forbid_tests_under": {"model"},
     },
-    "model/zenz/metal": {
-        "require": {"model", "model/bpe", "model/zenz"},
-        "forbid": {"core", "model/rwkv", "model/rwkv/metal", "vendor/raven", "vendor/gekko"},
-        "forbid_tests_under": {"model"},
-    },
-    "model/rwkv": {
-        "require": {"model", "model/bpe"},
-        "forbid": {"core", "model/rwkv/metal", "model/zenz", "model/zenz/metal", "vendor/raven", "vendor/gekko"},
-        "forbid_tests_under": {"model"},
-    },
-    "model/rwkv/metal": {
-        "require": {"model", "model/bpe", "model/rwkv"},
-        "forbid": {"core", "model/zenz", "model/zenz/metal", "vendor/raven", "vendor/gekko"},
+    "model/gpt2/metal": {
+        "require": {"model", "model/bpe", "model/gpt2"},
+        "forbid": {"core", "vendor/raven", "vendor/gekko"},
         "forbid_tests_under": {"model"},
     },
     "model/fetch": {
-        "require": {"model", "model/bpe", "model/zenz", "model/rwkv"},
+        "require": {"model", "model/bpe", "model/gpt2"},
         "forbid": {
             "core", "dictfile", "engine", "worker", "imk", "panel",
-            "model/zenz/metal", "model/rwkv/metal", "vendor/raven", "vendor/gekko",
+            "model/gpt2/metal", "vendor/raven", "vendor/gekko",
         },
         "forbid_tests_under": {"model"},
     },
     "cmd/konbu-model": {
         "require": {
-            "model", "model/bpe", "model/fetch", "model/zenz",
-            "model/zenz/metal", "model/rwkv", "model/rwkv/metal",
+            "model", "model/bpe", "model/fetch", "model/gpt2", "model/gpt2/metal",
         },
         "forbid": {"core", "vendor/raven", "vendor/gekko"},
         "forbid_tests_under": {"cmd", "model"},
@@ -181,22 +170,22 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
     },
     "imk": {
         "require": {"core/text", "engine"},
-        "forbid": {"model/zenz", "model/rwkv", "vendor/raven/cli", "quint-odin"},
+        "forbid": {"model/gpt2", "model/gpt2/metal", "vendor/raven/cli", "quint-odin"},
         "forbid_tests_under": {"core", "engine", "imk"},
     },
     "app/konbu": {
         "require": {
             "dictfile", "engine", "imk", "worker", "settings",
-            "model", "model/zenz", "model/zenz/metal",
+            "model", "model/gpt2", "model/gpt2/metal",
         },
-        "forbid": {"model/rwkv", "vendor/raven/cli", "quint-odin"},
+        "forbid": {"vendor/raven/cli", "quint-odin"},
         "forbid_tests_under": {"core", "dictfile", "engine", "imk", "app/konbu"},
     },
     "worker": {
         "require": {"core/request", "model"},
         "forbid": _other_core({"core/request"}) | {
-            "dictfile", "engine", "model/bpe", "model/zenz", "model/zenz/metal",
-            "model/rwkv", "model/rwkv/metal", "vendor/raven/cli", "quint-odin", "vendor/gekko",
+            "dictfile", "engine", "model/bpe", "model/gpt2", "model/gpt2/metal",
+            "vendor/raven/cli", "quint-odin", "vendor/gekko",
         },
         "forbid_tests_under": {"worker", "core", "model"},
     },
@@ -216,7 +205,7 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
             "settings", "model/fetch",
             "vendor/gekko/ui", "vendor/gekko/window", "vendor/gekko/scene_paint",
         },
-        "forbid": {"imk", "model/zenz/metal", "model/rwkv/metal", "vendor/raven/cli", "quint-odin"},
+        "forbid": {"imk", "vendor/raven/cli", "quint-odin"},
         "forbid_tests_under": {"app/konbu-ui", "settings", "model"},
     },
 }

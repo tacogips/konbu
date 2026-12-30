@@ -2,6 +2,7 @@
 package konbu_eval
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -12,6 +13,7 @@ import "konbu:core/dict"
 import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:model"
+import "konbu:model/gpt2"
 
 // Build a synthetic dictionary with 18 homophone entries for "はし" ("橋00".."橋17")
 // plus multi-word phrases so round-1 (max 16 candidates) leaves unseen paths for round-2.
@@ -813,4 +815,20 @@ test_le12_strict_tsv_loading_rejects_malformed_empty_and_wrong_counts :: proc(t:
 		}
 	}
 	_ = strings.has_prefix
+}
+
+// G4 cross-package invariant: the Self-LM single-survivor skip threshold in model/gpt2
+// must strictly cover engine's beam-generation mass threshold so Pass 1 can never skip
+// Self-LM on a call that subsequently triggers 5-beam generation (preserving score scale).
+@(test)
+test_g4_self_lm_skip_threshold_exceeds_beam_mass_threshold :: proc(t: ^testing.T) {
+	skip_mass := math.exp(f64(gpt2.SELF_LM_SKIP_MIN_KKC_LP))
+	beam_mass := f64(engine.DEFAULT_BEAM_MASS_THRESHOLD)
+	testing.expectf(
+		t,
+		skip_mass >= beam_mass,
+		"exp(SELF_LM_SKIP_MIN_KKC_LP)=%.6f must be >= DEFAULT_BEAM_MASS_THRESHOLD=%.6f",
+		skip_mass,
+		beam_mass,
+	)
 }

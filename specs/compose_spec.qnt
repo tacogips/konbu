@@ -14,6 +14,7 @@ module compose_spec {
     | Trim(int)
     | CommitDone(m::Commit_Result)
     | Scores({ gen: int, ok: bool, again: bool })
+    | AddGenerated({ gen: int, count: int })
     | PendingEdit
     | UndoBegin
     | UndoDone(bool)
@@ -52,6 +53,7 @@ module compose_spec {
     undoing: false,
     pending_insert: 0,
     pending_undo: false,
+    gen_cands: 0,
   }
 
   pure def init_compose(k: int): m::Compose =
@@ -104,10 +106,11 @@ module compose_spec {
   var saw_classic_show_raw: bool
   var saw_cancel_undo: bool
   var saw_abort_mark: bool
+  var saw_generated_joined: bool
+  var saw_generated_frozen_in_choose: bool
   var saw_replace_last: bool
 
-  action init = {
-    nondet k = Set(0, 1, 2, 3, 4, 5).oneOf()
+  action init_k(k: int): bool = {
     val z = init_compose(k)
     val init_typed = if (k == 2 or k == 5) 3 else if (k == 3) 5 else if (k == 4) 2 else 0
     val init_inserted = if (k == 4) 2 else 0
@@ -145,9 +148,17 @@ module compose_spec {
       saw_classic_show_raw' = false,
       saw_cancel_undo' = false,
       saw_abort_mark' = false,
+      saw_generated_joined' = false,
+      saw_generated_frozen_in_choose' = false,
       saw_replace_last' = false,
     }
   }
+
+  action init = {
+    nondet k = Set(0, 1, 2, 3, 4, 5).oneOf()
+    init_k(k)
+  }
+
 
   action apply_type_kana(n: int): bool = {
     val r = m::type_kana(st, n)
@@ -188,6 +199,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -235,6 +248,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -277,6 +292,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -320,6 +337,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -362,6 +381,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -404,6 +425,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -446,6 +469,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -488,6 +513,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -531,6 +558,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -577,6 +606,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -622,6 +653,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -664,6 +697,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -674,6 +709,58 @@ module compose_spec {
     nondet ok_flag = Set(true, false).oneOf()
     nondet again_flag = Set(true, false).oneOf()
     apply_scores(g, ok_flag, again_flag)
+  }
+
+  action apply_add_generated(g: int, c: int): bool = {
+    val r = m::add_generated(st, g, c)
+    val no_f = not(r.fault)
+    val joined = normal_start and no_f and r.ret.accepted and r.st.gen_cands > 0
+    val frozen_rej = no_f and not(st.secure) and st.mode == m::Mode_Choose and g == st.gen and g != 0 and c > 0 and c <= m::MAX_GEN_CANDS and not(r.ret.accepted)
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = AddGenerated({ gen: g, count: c }),
+      last_eff' = r.ret,
+      faulted' = (faulted or r.fault),
+      steps' = steps + 1,
+      typed' = typed,
+      erased' = erased,
+      inserted' = inserted,
+      unknown_inserted' = unknown_inserted,
+      restored' = restored,
+      prev_applied_this_gen' = applied_this_gen,
+      applied_this_gen' = applied_this_gen,
+      undo_available' = undo_available,
+      pending_enter' = pending_enter,
+      pending_failed_once' = pending_failed_once,
+      normal_start' = normal_start,
+      req_issued_gen' = req_issued_gen,
+      space_converted_gen' = space_converted_gen,
+      round2_requested_gen' = round2_requested_gen,
+      saw_restored_commit' = saw_restored_commit,
+      saw_stale_ignored' = (saw_stale_ignored or (no_f and not(st.secure) and st.mode != m::Mode_Empty and st.mode != m::Mode_Choose and g != st.gen)),
+      saw_trim_commit' = saw_trim_commit,
+      saw_choice' = saw_choice,
+      saw_round2_fail_applied' = saw_round2_fail_applied,
+      saw_classic_before_space' = saw_classic_before_space,
+      saw_classic_after_space' = saw_classic_after_space,
+      saw_commit_failed_then_confirmed' = saw_commit_failed_then_confirmed,
+      saw_commit_unknown' = saw_commit_unknown,
+      saw_pending_invalidated_held' = saw_pending_invalidated_held,
+      saw_classic_show_raw' = saw_classic_show_raw,
+      saw_cancel_undo' = saw_cancel_undo,
+      saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = (saw_generated_joined or joined),
+      saw_generated_frozen_in_choose' = (saw_generated_frozen_in_choose or frozen_rej),
+      saw_replace_last' = saw_replace_last,
+    }
+  }
+
+  action do_add_generated = {
+    val stale_gen = if (st.gen > 0) st.gen - 1 else 0
+    nondet g = Set(stale_gen, st.gen).oneOf()
+    nondet c = Set(0, 1, m::MAX_GEN_CANDS + 1).oneOf()
+    apply_add_generated(g, c)
   }
 
   action do_undo_begin = {
@@ -713,6 +800,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -757,6 +846,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -800,6 +891,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -843,6 +936,8 @@ module compose_spec {
       saw_classic_show_raw' = (saw_classic_show_raw or did_show_raw),
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -886,6 +981,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = (saw_cancel_undo or cleared_undo),
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -928,6 +1025,8 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = (saw_abort_mark or aborted),
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
     }
   }
@@ -970,13 +1069,18 @@ module compose_spec {
       saw_classic_show_raw' = saw_classic_show_raw,
       saw_cancel_undo' = saw_cancel_undo,
       saw_abort_mark' = saw_abort_mark,
+      saw_generated_joined' = saw_generated_joined,
+      saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = (saw_replace_last or accepted),
     }
   }
 
   action step = any {
     do_type_kana,
-    do_scores,
+    any {
+      do_scores,
+      do_add_generated,
+    },
     do_space,
     any {
       do_enter,
@@ -987,18 +1091,28 @@ module compose_spec {
       do_undo_done,
     },
     any {
-      do_escape,
-      do_erase,
-      do_choose,
-      do_finish,
-      do_settle,
       do_trim,
-      do_pending_edit,
-      do_set_secure,
-      do_set_live,
-      do_cancel_undo,
-      do_abort_mark,
       do_replace_last,
+      any {
+        do_escape,
+        do_erase,
+      },
+      any {
+        do_choose,
+        do_finish,
+      },
+      any {
+        do_settle,
+        do_pending_edit,
+      },
+      any {
+        do_set_secure,
+        do_set_live,
+      },
+      any {
+        do_cancel_undo,
+        do_abort_mark,
+      },
     },
   }
 
@@ -1019,6 +1133,9 @@ module compose_spec {
     | Scores(p) =>
         (not(prev.secure) and p.gen != prev.gen) implies
           (st == prev and not(last_eff.apply) and not(last_eff.second) and not(last_eff.accepted))
+    | AddGenerated(p) =>
+        (not(prev.secure) and p.gen != prev.gen) implies
+          (st == prev and not(last_eff.apply) and not(last_eff.second) and not(last_eff.accepted))
     | _ => true
   }
 
@@ -1026,6 +1143,10 @@ module compose_spec {
     | Scores(_) => and {
         last_eff.apply implies not(prev_applied_this_gen),
         (prev.refined == prev.gen and prev.gen != 0) implies (not(last_eff.apply) and not(last_eff.second) and not(last_eff.accepted)),
+      }
+    | AddGenerated(_) => and {
+        not(last_eff.apply),
+        (prev.refined == prev.gen and prev.gen != 0) implies not(last_eff.accepted),
       }
     | _ => true
   }
@@ -1049,6 +1170,9 @@ module compose_spec {
 
   val choice_frozen = match last {
     | Scores(_) =>
+        (not(prev.secure) and prev.mode == m::Mode_Choose) implies
+          (st == prev and not(last_eff.apply) and not(last_eff.second) and not(last_eff.accepted))
+    | AddGenerated(_) =>
         (not(prev.secure) and prev.mode == m::Mode_Choose) implies
           (st == prev and not(last_eff.apply) and not(last_eff.second) and not(last_eff.accepted))
     | _ => true
@@ -1079,11 +1203,11 @@ module compose_spec {
 
   val empty_is_empty = and {
     (st.mode == m::Mode_Empty) == (st.reading == 0),
-    st.mode == m::Mode_Empty implies (st.settled == 0 and not(st.held) and not(st.has_result)),
+    st.mode == m::Mode_Empty implies (st.settled == 0 and not(st.held) and not(st.has_result) and not(st.escaped) and st.gen_cands == 0),
   }
 
   val secure_silent = and {
-    st.secure implies (st.mode == m::Mode_Empty and st.reading == 0 and st.pending_insert == 0 and not(st.pending_undo) and not(last_eff.request) and not(last_eff.convert)),
+    st.secure implies (st.mode == m::Mode_Empty and st.reading == 0 and st.pending_insert == 0 and not(st.pending_undo) and st.gen_cands == 0 and not(last_eff.request) and not(last_eff.convert)),
     prev.secure implies match last {
       | SetSecure(on) => on implies last_eff.pass
       | _ => not(last_eff.request) and not(last_eff.convert) and last_eff.pass
@@ -1098,7 +1222,17 @@ module compose_spec {
     st.undoing implies (st.undo > 0 and st.pending_insert == 0 and st.mode == m::Mode_Empty and not(st.secure)),
   }
 
-  val bounded = st.reading <= m::MAX_READING and st.reading >= 0 and st.settled >= 0 and st.undo <= m::MAX_READING and st.pending_insert <= m::MAX_READING and st.pending_insert >= 0
+  val bounded = st.reading <= m::MAX_READING and st.reading >= 0 and st.settled >= 0 and st.undo <= m::MAX_READING and st.pending_insert <= m::MAX_READING and st.pending_insert >= 0 and st.gen_cands >= 0 and st.gen_cands <= m::MAX_GEN_CANDS
+
+  val generated_list_safe = and {
+    st.gen_cands >= 0 and st.gen_cands <= m::MAX_GEN_CANDS,
+    st.mode == m::Mode_Empty implies st.gen_cands == 0,
+    st.gen_cands > 0 implies st.gen != 0,
+    match last {
+      | AddGenerated(_) => not(last_eff.apply) and not(last_eff.second)
+      | _ => true
+    }
+  }
 
   // Independent per-action transition contract (ensures every branch and output field is verified)
   val transition_contract = match last {
@@ -1130,6 +1264,7 @@ module compose_spec {
               not(st.undoing),
               st.pending_insert == exp_pending,
               not(st.pending_undo),
+              st.gen_cands == 0,
               last_eff == {
                 insert: exp_ins,
                 keep: exp_read,
@@ -1165,6 +1300,7 @@ module compose_spec {
             not(st.undoing),
             st.pending_insert == prev.pending_insert,
             st.pending_undo == prev.pending_undo,
+            st.gen_cands == 0,
             last_eff == {
               insert: 0,
               keep: nr,
@@ -1198,6 +1334,7 @@ module compose_spec {
             not(st.held),
             not(st.has_result),
             not(st.escaped),
+            st.gen_cands == 0,
             last_eff == {
               ...EMPTY_EFF,
               insert: prev.reading,
@@ -1295,6 +1432,7 @@ module compose_spec {
             st.escaped,
             st.pending_insert == prev.pending_insert,
             st.pending_undo == prev.pending_undo,
+            st.gen_cands == 0,
             last_eff == { ...EMPTY_EFF, keep: prev.reading, cancel: true },
           }
         } else if (prev.live and not(prev.escaped)) {
@@ -1307,6 +1445,7 @@ module compose_spec {
             not(st.has_result),
             st.pending_insert == prev.pending_insert,
             st.pending_undo == prev.pending_undo,
+            st.gen_cands == 0,
             last_eff == { ...EMPTY_EFF, keep: prev.reading, cancel: true },
           }
         } else {
@@ -1345,6 +1484,7 @@ module compose_spec {
             not(st.held),
             not(st.has_result),
             not(st.escaped),
+            st.gen_cands == 0,
             last_eff == {
               ...EMPTY_EFF,
               insert: prev.reading,
@@ -1384,6 +1524,7 @@ module compose_spec {
             not(st.undoing),
             st.pending_insert == b,
             not(st.pending_undo),
+            st.gen_cands == 0,
             last_eff == {
               insert: b,
               keep: nr,
@@ -1428,7 +1569,7 @@ module compose_spec {
         } else if (prev.mode == m::Mode_Empty or prev.mode == m::Mode_Choose or p.gen == 0 or p.gen != prev.gen or prev.refined == prev.gen) {
           st == prev and last_eff == { ...EMPTY_EFF, keep: prev.reading }
         } else if (not(prev.held) and p.ok and p.again) {
-          st.held and st.has_result and st.refined == prev.refined and
+          st.held and st.has_result and st.refined == prev.refined and st.gen_cands == prev.gen_cands and
             last_eff == { ...EMPTY_EFF, keep: prev.reading, second: true, accepted: true }
         } else {
           val have_res = p.ok or prev.held
@@ -1437,8 +1578,18 @@ module compose_spec {
             st.refined == prev.gen,
             not(st.held),
             st.has_result == have_res,
+            st.gen_cands == prev.gen_cands,
             last_eff == { ...EMPTY_EFF, keep: prev.reading, apply: show_now, accepted: true },
           }
+        }
+    | AddGenerated(p) =>
+        if (prev.secure) {
+          st == prev and last_eff == { ...EMPTY_EFF, pass: true }
+        } else if (prev.mode == m::Mode_Empty or prev.mode == m::Mode_Choose or p.gen == 0 or p.gen != prev.gen or prev.refined == prev.gen or p.count == 0 or p.count > m::MAX_GEN_CANDS or prev.gen_cands > 0) {
+          st == prev and last_eff == { ...EMPTY_EFF, keep: prev.reading }
+        } else {
+          st == { ...prev, gen_cands: p.count } and
+            last_eff == { ...EMPTY_EFF, keep: prev.reading, accepted: true }
         }
     | PendingEdit =>
         if (prev.secure) {
@@ -1459,6 +1610,7 @@ module compose_spec {
             st.undoing == prev.undoing,
             st.pending_insert == prev.pending_insert,
             st.pending_undo == prev.pending_undo,
+            st.gen_cands == 0,
             last_eff == { ...EMPTY_EFF, keep: prev.reading, cancel: true },
           }
         }
@@ -1508,6 +1660,7 @@ module compose_spec {
             st.mode == m::Mode_Empty,
             st.reading == 0,
             st.settled == 0,
+            not(st.escaped),
             st.undo == 0,
             not(st.undoing),
             st.pending_insert == 0,
@@ -1613,6 +1766,7 @@ module compose_spec {
             not(st.undoing),
             st.pending_insert == prev.pending_insert,
             not(st.pending_undo),
+            st.gen_cands == 0,
             last_eff == {
               insert: 0,
               keep: prev.reading,
@@ -1652,6 +1806,7 @@ module compose_spec {
     request_current,
     undo_once,
     bounded,
+    generated_list_safe,
   }
 
   val safe = and {
@@ -1676,6 +1831,8 @@ module compose_spec {
   val classic_show_raw_witness = not(saw_classic_show_raw)
   val cancel_undo_witness = not(saw_cancel_undo)
   val abort_mark_witness = not(saw_abort_mark)
+  val generated_joined_witness = not(saw_generated_joined)
+  val generated_frozen_in_choose_witness = not(saw_generated_frozen_in_choose)
   val replace_last_witness = not(saw_replace_last)
 
   // Deterministic provenance traces (LE10): normal start -> TypeKana(request) -> Space / Round1 -> Scores.
@@ -1715,6 +1872,8 @@ module compose_spec {
       saw_classic_show_raw' = false,
       saw_cancel_undo' = false,
       saw_abort_mark' = false,
+      saw_generated_joined' = false,
+      saw_generated_frozen_in_choose' = false,
       saw_replace_last' = false,
     }
   }
@@ -1732,6 +1891,14 @@ module compose_spec {
       .then(apply_scores(1, true, true))
       .then(apply_scores(1, false, false))
       .expect(safe and saw_round2_fail_applied)
+
+  run generated_join_and_freeze_traceTest =
+    init_normal(0)
+      .then(apply_type_kana(2))
+      .then(apply_add_generated(1, 2))
+      .then(do_space)
+      .then(apply_add_generated(1, 1))
+      .expect(safe and saw_generated_joined and saw_generated_frozen_in_choose)
 
   run replace_last_traceTest =
     init_normal(0)

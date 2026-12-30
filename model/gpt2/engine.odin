@@ -8,7 +8,7 @@ import "core:time"
 import "konbu:model"
 
 RANK_DEADLINE_MS :: u16(200)
-MAX_LM_PROMPT :: 64
+MAX_LM_PROMPT :: MAX_ACTIVE_PROMPT
 
 Prompt_Cache :: struct {
 	cap:               int,
@@ -59,6 +59,10 @@ Engine :: struct {
 	trie_nodes:     [dynamic]Trie_Node,
 	anc_offsets:    [dynamic]int,
 	ancestors:      [dynamic]int,
+
+	// Optional test hook invoked after each transformer layer completes (nil in production).
+	on_layer_done:      proc(layer: int, userdata: rawptr),
+	on_layer_done_data: rawptr,
 }
 
 adapter :: proc() -> model.Adapter {
@@ -322,7 +326,7 @@ info_handle :: proc(h: model.Handle) -> model.Info {
 	eng := (^Engine)(h)
 	return model.Info{
 		name                   = string(eng.w.model_name_buf[:eng.w.model_name_len]),
-		max_tokens             = int(eng.w.config.max_seq),
+		max_tokens             = effective_total_tokens(int(eng.w.config.max_seq)),
 		weights_bytes          = eng.w.mapped_bytes,
 		backend                = "accelerate" if eng.backend == .Accelerate else "plain",
 		rank_deadline_ms       = RANK_DEADLINE_MS,
@@ -477,14 +481,45 @@ run_layers_unified :: proc(
 	trie_scale_stride := eng.trie_cap * nh
 
 	// 1. Token + positional embedding -> hidden [B_total, C].
+	wte_m := eng.w.wte_mat
 	for b in 0 ..< B_total {
 		tid := int(eng.batch_tokens[b])
 		pos := int(eng.batch_pos[b])
-		wte_row := eng.w.wte[tid * C : (tid + 1) * C]
 		wpe_row := eng.w.wpe[pos * C : (pos + 1) * C]
 		dst := eng.hidden[b * C : (b + 1) * C]
-		for c in 0 ..< C {
-			dst[c] = f32(wte_row[c]) + f32(wpe_row[c])
+		switch wte_m.dtype {
+		case .F16:
+			wte_row := wte_m.f16_data[tid * C : (tid + 1) * C]
+			for c in 0 ..< C {
+				dst[c] = f32(wte_row[c]) + f32(wpe_row[c])
+			}
+		case .Q8_G64:
+			n_groups := C / Q8_GROUP_SIZE
+			q_row := wte_m.q8_data[tid * C : (tid + 1) * C]
+			s_row := wte_m.q8_scales[tid * n_groups : (tid + 1) * n_groups]
+			b_row := wte_m.q8_biases[tid * n_groups : (tid + 1) * n_groups]
+			for g in 0 ..< n_groups {
+				sc := f32(s_row[g])
+				bi := f32(b_row[g])
+				k0 := g * Q8_GROUP_SIZE
+				for j in 0 ..< Q8_GROUP_SIZE {
+					dst[k0 + j] = (f32(q_row[k0 + j]) * sc + bi) + f32(wpe_row[k0 + j])
+				}
+			}
+		case .Q6_G64:
+			n_groups := C / Q6_GROUP_SIZE
+			s_row := wte_m.q8_scales[tid * n_groups : (tid + 1) * n_groups]
+			b_row := wte_m.q8_biases[tid * n_groups : (tid + 1) * n_groups]
+			for g in 0 ..< n_groups {
+				sc := f32(s_row[g])
+				bi := f32(b_row[g])
+				grp_off := (tid * n_groups + g) * Q6_GROUP_BYTES
+				grp := wte_m.q6_data[grp_off : grp_off + Q6_GROUP_BYTES]
+				k0 := g * Q6_GROUP_SIZE
+				for j in 0 ..< Q6_GROUP_SIZE {
+					dst[k0 + j] = (f32(unpack_q6_val(grp, j)) * sc + bi) + f32(wpe_row[k0 + j])
+				}
+			}
 		}
 	}
 
@@ -623,8 +658,14 @@ run_layers_unified :: proc(
 		for i in 0 ..< B_total * C {
 			eng.hidden[i] += eng.proj_out[i]
 		}
+		if eng.on_layer_done != nil {
+			eng.on_layer_done(l, eng.on_layer_done_data)
+		}
 	}
 
+	if st := check_stop(cancel, deadline); st != .Done {
+		return st
+	}
 	return .Done
 }
 
@@ -679,7 +720,7 @@ forward_raw_tokens :: proc(eng: ^Engine, tokens: []u32, reuse_cache: bool, out_l
 
 	last_h := eng.hidden[(B_prompt - 1) * C : B_prompt * C]
 	layer_norm_f16(eng.head_norm[:C], last_h, eng.w.ln_f_w, eng.w.ln_f_b, 1, C, cfg.norm_eps)
-	linear_f16(eng.backend, eng.head_norm[:C], eng.w.wte, cache.last_logits[:V], eng.w_scratch, 1, V, C)
+	linear_matrix(eng.backend, eng.head_norm[:C], eng.w.wte_mat, cache.last_logits[:V], eng.w_scratch, 1, V, C, eng.x64_scratch)
 	copy(cache.tokens[:len(tokens)], tokens)
 	cache.len = len(tokens)
 	cache.last_logits_valid = true

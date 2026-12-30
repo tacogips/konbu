@@ -31,13 +31,14 @@ File_Entry :: struct {
 }
 
 Model_Entry :: struct {
-	name:       string,
-	adapter:    string,
-	repository: string,
-	revision:   string,
-	base_model: string,
-	licence:    string,
-	files:      []File_Entry,
+	name:           string,
+	adapter:        string,
+	repository:     string,
+	revision:       string,
+	base_model:     string,
+	licence:        string,
+	compiled_bytes: u64,
+	files:          []File_Entry,
 }
 
 Stage :: enum u8 {
@@ -66,7 +67,6 @@ Progress_Proc :: #type proc(p: Progress, user: rawptr)
 
 Convert_Stats :: struct {
 	rounded_values:   u64,
-	rounded_engram:   u64,
 	rounded_matrices: u64,
 	total_tensors:    int,
 	file_bytes:       u64,
@@ -222,14 +222,19 @@ parse_model_object :: proc(obj: json.Object, allocator := context.allocator) -> 
 	if bm_val, ok_bm := obj["base_model"].(json.String); ok_bm {
 		e_base, err_bm = strings.clone(string(bm_val), allocator)
 	}
+	c_bytes := u64(0)
+	if cb_val, ok_cb := obj["compiled_bytes"].(json.Integer); ok_cb && cb_val > 0 {
+		c_bytes = u64(cb_val)
+	}
 	entry := Model_Entry{
-		name       = e_name,
-		adapter    = e_ad,
-		repository = e_repo,
-		revision   = e_rev,
-		base_model = e_base,
-		licence    = e_lic,
-		files      = files,
+		name           = e_name,
+		adapter        = e_ad,
+		repository     = e_repo,
+		revision       = e_rev,
+		base_model     = e_base,
+		licence        = e_lic,
+		compiled_bytes = c_bytes,
+		files          = files,
 	}
 	if err_n != nil || err_a != nil || err_r != nil || err_v != nil || err_l != nil || err_bm != nil {
 		destroy_model_entry(&entry, allocator)
@@ -397,7 +402,7 @@ mkdir_p :: proc(dir: string) -> bool {
 }
 
 // detect_weights_adapter reads the common 48-byte prefix of konbu.weights to identify
-// which adapter owns the file ("zenz-hc4", "rwkv7", or "gpt2").
+// which adapter owns the file (e.g. "gpt2").
 detect_weights_adapter :: proc(model_dir: string, allocator := context.allocator) -> (string, bool) {
 	path, perr := filepath.join({model_dir, "konbu.weights"}, allocator)
 	if perr != nil {

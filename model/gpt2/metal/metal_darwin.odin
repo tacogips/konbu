@@ -23,16 +23,19 @@ KEEP_AWAKE_SHIPPED :: false
 // Fixed head-logit chunk size: keeps level_logits_buf at 64 * V * 4 bytes (1.54 MB for V=6000)
 // regardless of candidate trie size, while matching BM=64 GEMM tiling and staying L2-resident.
 HEAD_CHUNK_ROWS :: 64
+#assert(gpt2.SPEC_MAX_BATCH_ROWS <= HEAD_CHUNK_ROWS)
 
 // Initial and post-long-text steady-state scratch capacities.
 INITIAL_BATCH_CAP     :: 64
 INITIAL_TRIE_CAP      :: 64
 INITIAL_ANC_CAP       :: 1024
 INITIAL_GATHER_CAP    :: 512
-SHRINK_BATCH_CAP      :: 256
-SHRINK_BATCH_TRIGGER  :: 384
-SHRINK_TRIE_CAP       :: 256
-SHRINK_TRIE_TRIGGER   :: 384
+SHRINK_BATCH_CAP      :: 128
+SHRINK_BATCH_TRIGGER  :: 192
+SHRINK_TRIE_CAP       :: 64
+SHRINK_TRIE_TRIGGER   :: 64
+SHRINK_TRIE_META_CAP  :: 256
+SHRINK_TRIE_META_TRIG :: 512
 SHRINK_ANC_CAP        :: 8192
 SHRINK_ANC_TRIGGER    :: 16384
 SHRINK_GATHER_CAP     :: 2048
@@ -87,8 +90,10 @@ Metal_Engine :: struct {
 	queue:                     ^MTL.CommandQueue,
 	library:                   ^MTL.Library,
 
-	// Prebuilt compute pipelines.
+	// Prebuilt compute pipelines (dtype-gated at open).
 	pso_embed_pos:             ^MTL.ComputePipelineState,
+	pso_embed_pos_q8:          ^MTL.ComputePipelineState,
+	pso_embed_pos_q6:          ^MTL.ComputePipelineState,
 	pso_layer_norm:            ^MTL.ComputePipelineState,
 	pso_linear_narrow:         ^MTL.ComputePipelineState,
 	pso_linear_m16:            ^MTL.ComputePipelineState,
@@ -98,11 +103,16 @@ Metal_Engine :: struct {
 	pso_linear_m16_q8:         ^MTL.ComputePipelineState,
 	pso_linear_simd_q8:        ^MTL.ComputePipelineState,
 	pso_linear_simd_m64_q8:    ^MTL.ComputePipelineState,
+	pso_linear_narrow_q6:      ^MTL.ComputePipelineState,
+	pso_linear_m16_q6:         ^MTL.ComputePipelineState,
+	pso_linear_simd_q6:        ^MTL.ComputePipelineState,
+	pso_linear_simd_m64_q6:    ^MTL.ComputePipelineState,
 	pso_store_qkv:             ^MTL.ComputePipelineState,
 	pso_attention:             ^MTL.ComputePipelineState,
 	pso_logits_summary:        ^MTL.ComputePipelineState,
+	pso_beam_topk:             ^MTL.ComputePipelineState,
 
-	// Zero-copy mapped f16/q8 weights buffer.
+	// Zero-copy mapped f16/q8/q6 weights buffer.
 	matrices_buf:              ^MTL.Buffer,
 
 	// Separate KKC and Self-LM prompt KV caches.
@@ -110,7 +120,10 @@ Metal_Engine :: struct {
 	lm_cache:                  Metal_Prompt_Cache,
 
 	// Candidate trie KV buffers (per-head Q16) and metadata.
-	trie_cap:                  int,
+	// `trie_kv_cap` is per-layer capacity for multi-layer beam decode; single-layer scoring
+	// reuses all `num_layers * trie_kv_cap` slots sequentially across layers.
+	trie_kv_cap:               int,
+	trie_meta_cap:             int,
 	trie_k_buf:                ^MTL.Buffer,
 	trie_v_buf:                ^MTL.Buffer,
 	trie_kv_scales_buf:        ^MTL.Buffer,
@@ -118,7 +131,7 @@ Metal_Engine :: struct {
 	trie_anc_offs_buf:         ^MTL.Buffer,
 	trie_summaries_buf:        ^MTL.Buffer,
 	level_logits_buf:          ^MTL.Buffer, // fixed [HEAD_CHUNK_ROWS * V] f32
-	beam_logits_buf:           ^MTL.Buffer,
+	beam_topk_buf:             ^MTL.Buffer, // fixed [SPEC_MAX_BATCH_ROWS] gpt2.Beam_TopK_Row (~3 KB)
 
 	trie_anc_cap:              int,
 	trie_ancestors_buf:        ^MTL.Buffer,
@@ -128,13 +141,12 @@ Metal_Engine :: struct {
 	gather_out_buf:            ^MTL.Buffer,
 
 	// Reusable per-batch activation buffers (sized for batch_cap rows).
-	// normed_buf is reused as final head_norm_buf; scratch_buf aliases
-	// qkv (3C) during attention with ffn_inner (I) during MLP, while attn_out_buf (C)
-	// stays separate so attention_mha never binds the same MTLBuffer for both read and write.
+	// normed_buf is reused for pre-attention LayerNorm, attention_mha output (disjoint from ln1/c_attn
+	// and ln2), pre-MLP LayerNorm, and final head_norm_buf; scratch_buf aliases qkv (3C) during
+	// attention with ffn_inner (I) during MLP.
 	batch_cap:                 int,
 	hidden_buf:                ^MTL.Buffer,
 	normed_buf:                ^MTL.Buffer,
-	attn_out_buf:              ^MTL.Buffer,
 	scratch_buf:               ^MTL.Buffer,
 	batch_tokens_buf:          ^MTL.Buffer,
 	batch_pos_buf:             ^MTL.Buffer,
@@ -150,9 +162,11 @@ Metal_Engine :: struct {
 	ka_active_until_ns:        i64,
 	ka_thread:                 ^thread.Thread,
 
-	// Fault injection hooks for tests (zero cost when false).
+	// Fault injection and completion hooks for tests (zero cost when nil/false).
 	inject_gpu_error_once:     bool,
 	inject_alloc_fail_once:    bool,
+	on_gpu_complete:           proc(userdata: rawptr),
+	on_gpu_complete_data:      rawptr,
 
 	// Telemetry.
 	command_buffers_submitted: u64,
@@ -270,7 +284,7 @@ free_prompt_cache :: proc(c: ^Metal_Prompt_Cache, allocator: runtime.Allocator) 
 	c.last_logits_valid = false
 }
 
-@(private = "file")
+@(private)
 alloc_batch_buffers_exact :: proc(eng: ^Metal_Engine, B: int) -> bool {
 	cfg := eng.w.config
 	C := int(cfg.hidden_size)
@@ -280,7 +294,6 @@ alloc_batch_buffers_exact :: proc(eng: ^Metal_Engine, B: int) -> bool {
 	// Release old scratch buffers before allocating new ones so peak memory never doubles.
 	release_buf(&eng.hidden_buf)
 	release_buf(&eng.normed_buf)
-	release_buf(&eng.attn_out_buf)
 	release_buf(&eng.scratch_buf)
 	release_buf(&eng.batch_tokens_buf)
 	release_buf(&eng.batch_pos_buf)
@@ -292,15 +305,13 @@ alloc_batch_buffers_exact :: proc(eng: ^Metal_Engine, B: int) -> bool {
 
 	b_hid := dev->newBufferWithLength(NS.UInteger(B * C * size_of(f32)), {})
 	b_nrm := dev->newBufferWithLength(NS.UInteger(B * C * size_of(f32)), {})
-	b_att := dev->newBufferWithLength(NS.UInteger(B * C * size_of(f32)), {})
 	b_scr := dev->newBufferWithLength(NS.UInteger(scratch_bytes), {})
 	b_tok := dev->newBufferWithLength(NS.UInteger(B * size_of(u32)), {})
 	b_pos := dev->newBufferWithLength(NS.UInteger(B * size_of(u32)), {})
 
-	if b_hid == nil || b_nrm == nil || b_att == nil || b_scr == nil || b_tok == nil || b_pos == nil {
+	if b_hid == nil || b_nrm == nil || b_scr == nil || b_tok == nil || b_pos == nil {
 		if b_hid != nil { b_hid->release() }
 		if b_nrm != nil { b_nrm->release() }
-		if b_att != nil { b_att->release() }
 		if b_scr != nil { b_scr->release() }
 		if b_tok != nil { b_tok->release() }
 		if b_pos != nil { b_pos->release() }
@@ -309,7 +320,6 @@ alloc_batch_buffers_exact :: proc(eng: ^Metal_Engine, B: int) -> bool {
 
 	eng.hidden_buf = b_hid
 	eng.normed_buf = b_nrm
-	eng.attn_out_buf = b_att
 	eng.scratch_buf = b_scr
 	eng.batch_tokens_buf = b_tok
 	eng.batch_pos_buf = b_pos
@@ -323,7 +333,8 @@ ensure_batch_buffers :: proc(eng: ^Metal_Engine, needed: int) -> bool {
 		eng.inject_alloc_fail_once = false
 		return false
 	}
-	if needed <= eng.batch_cap && eng.batch_tokens_buf != nil && eng.batch_pos_buf != nil {
+	if needed <= eng.batch_cap && eng.batch_tokens_buf != nil && eng.batch_pos_buf != nil &&
+	   eng.hidden_buf != nil && eng.normed_buf != nil && eng.scratch_buf != nil {
 		return true
 	}
 	B := ((max(needed, INITIAL_BATCH_CAP) + 63) / 64) * 64
@@ -331,20 +342,58 @@ ensure_batch_buffers :: proc(eng: ^Metal_Engine, needed: int) -> bool {
 }
 
 @(private = "file")
-alloc_trie_buffers_exact :: proc(eng: ^Metal_Engine, new_cap: int, preserve_nodes: int) -> bool {
+alloc_trie_meta_buffers_exact :: proc(eng: ^Metal_Engine, new_cap: int, preserve_nodes: int) -> bool {
+	dev := eng.device
+	old_cap := eng.trie_meta_cap
+	old_d := eng.trie_depths_buf
+	old_o := eng.trie_anc_offs_buf
+	old_s := eng.trie_summaries_buf
+
+	keep := min(preserve_nodes, old_cap)
+	if keep <= 0 {
+		release_buf(&eng.trie_depths_buf)
+		release_buf(&eng.trie_anc_offs_buf)
+		release_buf(&eng.trie_summaries_buf)
+		eng.trie_meta_cap = 0
+		old_d = nil; old_o = nil; old_s = nil
+	}
+
+	nd := dev->newBufferWithLength(NS.UInteger(new_cap * size_of(u32)), {})
+	no := dev->newBufferWithLength(NS.UInteger(new_cap * size_of(u32)), {})
+	ns := dev->newBufferWithLength(NS.UInteger(new_cap * size_of(Logit_Summary)), {})
+	if nd == nil || no == nil || ns == nil {
+		if nd != nil { nd->release() }
+		if no != nil { no->release() }
+		if ns != nil { ns->release() }
+		return false
+	}
+	if keep > 0 && old_d != nil && old_o != nil {
+		copy(mem.slice_ptr((^u32)(nd->contents()), new_cap)[:keep], mem.slice_ptr((^u32)(old_d->contents()), old_cap)[:keep])
+		copy(mem.slice_ptr((^u32)(no->contents()), new_cap)[:keep], mem.slice_ptr((^u32)(old_o->contents()), old_cap)[:keep])
+	}
+	if old_d != nil { old_d->release() }
+	if old_o != nil { old_o->release() }
+	if old_s != nil { old_s->release() }
+
+	eng.trie_depths_buf = nd
+	eng.trie_anc_offs_buf = no
+	eng.trie_summaries_buf = ns
+	eng.trie_meta_cap = new_cap
+	return true
+}
+
+@(private = "file")
+alloc_trie_kv_buffers_exact :: proc(eng: ^Metal_Engine, new_cap: int, preserve_nodes: int) -> bool {
 	cfg := eng.w.config
 	nl := int(cfg.num_layers)
 	nh := int(cfg.num_heads)
 	C := int(cfg.hidden_size)
 	dev := eng.device
 
-	old_cap := eng.trie_cap
+	old_cap := eng.trie_kv_cap
 	old_k := eng.trie_k_buf
 	old_v := eng.trie_v_buf
 	old_sc := eng.trie_kv_scales_buf
-	old_d := eng.trie_depths_buf
-	old_o := eng.trie_anc_offs_buf
-	old_s := eng.trie_summaries_buf
 
 	keep := min(preserve_nodes, old_cap)
 	if keep <= 0 {
@@ -352,31 +401,22 @@ alloc_trie_buffers_exact :: proc(eng: ^Metal_Engine, new_cap: int, preserve_node
 		release_buf(&eng.trie_k_buf)
 		release_buf(&eng.trie_v_buf)
 		release_buf(&eng.trie_kv_scales_buf)
-		release_buf(&eng.trie_depths_buf)
-		release_buf(&eng.trie_anc_offs_buf)
-		release_buf(&eng.trie_summaries_buf)
-		eng.trie_cap = 0
-		old_k = nil; old_v = nil; old_sc = nil; old_d = nil; old_o = nil; old_s = nil
+		eng.trie_kv_cap = 0
+		old_k = nil; old_v = nil; old_sc = nil
 	}
 
 	nk := dev->newBufferWithLength(NS.UInteger(nl * new_cap * C * size_of(u16)), {})
 	nv := dev->newBufferWithLength(NS.UInteger(nl * new_cap * C * size_of(u16)), {})
 	nsc := dev->newBufferWithLength(NS.UInteger(nl * new_cap * nh * size_of([4]f32)), {})
-	nd := dev->newBufferWithLength(NS.UInteger(new_cap * size_of(u32)), {})
-	no := dev->newBufferWithLength(NS.UInteger(new_cap * size_of(u32)), {})
-	ns := dev->newBufferWithLength(NS.UInteger(new_cap * size_of(Logit_Summary)), {})
 
-	if nk == nil || nv == nil || nsc == nil || nd == nil || no == nil || ns == nil {
+	if nk == nil || nv == nil || nsc == nil {
 		if nk != nil { nk->release() }
 		if nv != nil { nv->release() }
 		if nsc != nil { nsc->release() }
-		if nd != nil { nd->release() }
-		if no != nil { no->release() }
-		if ns != nil { ns->release() }
 		return false
 	}
 
-	if keep > 0 && old_k != nil && old_v != nil && old_sc != nil && old_d != nil && old_o != nil {
+	if keep > 0 && old_k != nil && old_v != nil && old_sc != nil {
 		src_k := mem.slice_ptr((^u16)(old_k->contents()), nl * old_cap * C)
 		dst_k := mem.slice_ptr((^u16)(nk->contents()), nl * new_cap * C)
 		src_v := mem.slice_ptr((^u16)(old_v->contents()), nl * old_cap * C)
@@ -393,38 +433,40 @@ alloc_trie_buffers_exact :: proc(eng: ^Metal_Engine, new_cap: int, preserve_node
 				copy(dst_sc[dst_off : dst_off + keep], src_sc[src_off : src_off + keep])
 			}
 		}
-		copy(mem.slice_ptr((^u32)(nd->contents()), new_cap)[:keep], mem.slice_ptr((^u32)(old_d->contents()), old_cap)[:keep])
-		copy(mem.slice_ptr((^u32)(no->contents()), new_cap)[:keep], mem.slice_ptr((^u32)(old_o->contents()), old_cap)[:keep])
 	}
 
 	if old_k != nil { old_k->release() }
 	if old_v != nil { old_v->release() }
 	if old_sc != nil { old_sc->release() }
-	if old_d != nil { old_d->release() }
-	if old_o != nil { old_o->release() }
-	if old_s != nil { old_s->release() }
 
 	eng.trie_k_buf = nk
 	eng.trie_v_buf = nv
 	eng.trie_kv_scales_buf = nsc
-	eng.trie_depths_buf = nd
-	eng.trie_anc_offs_buf = no
-	eng.trie_summaries_buf = ns
-	eng.trie_cap = new_cap
+	eng.trie_kv_cap = new_cap
 	return true
 }
 
 @(private)
-ensure_trie_buffers :: proc(eng: ^Metal_Engine, needed: int) -> bool {
+ensure_trie_buffers_single_layer :: proc(eng: ^Metal_Engine, needed_nodes: int) -> bool {
 	if eng.inject_alloc_fail_once {
 		eng.inject_alloc_fail_once = false
 		return false
 	}
-	if needed <= eng.trie_cap && eng.trie_k_buf != nil && eng.trie_v_buf != nil && eng.trie_depths_buf != nil && eng.trie_anc_offs_buf != nil {
-		return true
+	if needed_nodes > eng.trie_meta_cap || eng.trie_depths_buf == nil || eng.trie_anc_offs_buf == nil || eng.trie_summaries_buf == nil {
+		new_meta := ((max(needed_nodes, INITIAL_TRIE_CAP) + 63) / 64) * 64
+		if !alloc_trie_meta_buffers_exact(eng, new_meta, 0) {
+			return false
+		}
 	}
-	new_cap := ((max(needed, INITIAL_TRIE_CAP) + 63) / 64) * 64
-	return alloc_trie_buffers_exact(eng, new_cap, 0)
+	nl := max(1, int(eng.w.config.num_layers))
+	need_kv := max(1, (needed_nodes + nl - 1) / nl)
+	if need_kv > eng.trie_kv_cap || eng.trie_k_buf == nil || eng.trie_v_buf == nil || eng.trie_kv_scales_buf == nil {
+		new_kv := ((max(need_kv, INITIAL_TRIE_CAP) + 63) / 64) * 64
+		if !alloc_trie_kv_buffers_exact(eng, new_kv, 0) {
+			return false
+		}
+	}
+	return true
 }
 
 @(private)
@@ -433,11 +475,19 @@ ensure_trie_buffers_preserving :: proc(eng: ^Metal_Engine, needed: int, preserve
 		eng.inject_alloc_fail_once = false
 		return false
 	}
-	if needed <= eng.trie_cap && eng.trie_k_buf != nil && eng.trie_v_buf != nil && eng.trie_depths_buf != nil && eng.trie_anc_offs_buf != nil {
-		return true
+	if needed > eng.trie_meta_cap || eng.trie_depths_buf == nil || eng.trie_anc_offs_buf == nil || eng.trie_summaries_buf == nil {
+		new_meta := ((max(needed, INITIAL_TRIE_CAP) + 63) / 64) * 64
+		if !alloc_trie_meta_buffers_exact(eng, new_meta, preserve_nodes) {
+			return false
+		}
 	}
-	new_cap := ((max(needed, INITIAL_TRIE_CAP) + 63) / 64) * 64
-	return alloc_trie_buffers_exact(eng, new_cap, preserve_nodes)
+	if needed > eng.trie_kv_cap || eng.trie_k_buf == nil || eng.trie_v_buf == nil || eng.trie_kv_scales_buf == nil {
+		new_kv := ((max(needed, INITIAL_TRIE_CAP) + 63) / 64) * 64
+		if !alloc_trie_kv_buffers_exact(eng, new_kv, preserve_nodes) {
+			return false
+		}
+	}
+	return true
 }
 
 @(private)
@@ -494,8 +544,11 @@ maybe_shrink_scratch :: proc(eng: ^Metal_Engine) {
 	if eng.batch_cap > SHRINK_BATCH_TRIGGER {
 		_ = alloc_batch_buffers_exact(eng, SHRINK_BATCH_CAP)
 	}
-	if eng.trie_cap > SHRINK_TRIE_TRIGGER {
-		_ = alloc_trie_buffers_exact(eng, SHRINK_TRIE_CAP, 0)
+	if eng.trie_kv_cap > SHRINK_TRIE_TRIGGER {
+		_ = alloc_trie_kv_buffers_exact(eng, SHRINK_TRIE_CAP, 0)
+	}
+	if eng.trie_meta_cap > SHRINK_TRIE_META_TRIG {
+		_ = alloc_trie_meta_buffers_exact(eng, SHRINK_TRIE_META_CAP, 0)
 	}
 	if eng.trie_anc_cap > SHRINK_ANC_TRIGGER {
 		release_buf(&eng.trie_ancestors_buf)
@@ -644,25 +697,70 @@ open_with_options :: proc(dir: string, opts: Open_Options, allocator := context.
 		return open_cpu_fallback(dir, lm_w, lm_rw, allocator)
 	}
 
-	eng.pso_embed_pos = make_pso(dev, eng.library, "embed_tokens_pos")
+	mark_dtype :: proc(dt: gpt2.Storage_Dtype, nf16, nq8, nq6: ^bool) {
+		switch dt {
+		case .F16:    nf16^ = true
+		case .Q8_G64: nq8^ = true
+		case .Q6_G64: nq6^ = true
+		}
+	}
+	need_f16, need_q8, need_q6: bool
+	mark_dtype(eng.w.wte_mat.dtype, &need_f16, &need_q8, &need_q6)
+	for l in 0 ..< int(eng.w.config.num_layers) {
+		lw := &eng.w.layers[l]
+		mark_dtype(lw.c_attn_w.dtype, &need_f16, &need_q8, &need_q6)
+		mark_dtype(lw.c_proj_w.dtype, &need_f16, &need_q8, &need_q6)
+		mark_dtype(lw.mlp_fc_w.dtype, &need_f16, &need_q8, &need_q6)
+		mark_dtype(lw.mlp_proj_w.dtype, &need_f16, &need_q8, &need_q6)
+	}
+
+	pso_ok := true
+	switch eng.w.wte_mat.dtype {
+	case .F16:
+		eng.pso_embed_pos = make_pso(dev, eng.library, "embed_tokens_pos")
+		pso_ok = pso_ok && eng.pso_embed_pos != nil
+	case .Q8_G64:
+		eng.pso_embed_pos_q8 = make_pso(dev, eng.library, "embed_tokens_pos_q8")
+		pso_ok = pso_ok && eng.pso_embed_pos_q8 != nil
+	case .Q6_G64:
+		eng.pso_embed_pos_q6 = make_pso(dev, eng.library, "embed_tokens_pos_q6")
+		pso_ok = pso_ok && eng.pso_embed_pos_q6 != nil
+	}
+
 	eng.pso_layer_norm = make_pso(dev, eng.library, "layer_norm_f16")
-	eng.pso_linear_narrow = make_pso(dev, eng.library, "linear_simdgroup_m8_f16")
-	eng.pso_linear_m16 = make_pso(dev, eng.library, "linear_simdgroup_m16_f16")
-	eng.pso_linear_simd = make_pso(dev, eng.library, "linear_simdgroup_f16")
-	eng.pso_linear_simd_m64 = make_pso(dev, eng.library, "linear_simdgroup_m64_f16")
-	eng.pso_linear_narrow_q8 = make_pso(dev, eng.library, "linear_simdgroup_m8_q8")
-	eng.pso_linear_m16_q8 = make_pso(dev, eng.library, "linear_simdgroup_m16_q8")
-	eng.pso_linear_simd_q8 = make_pso(dev, eng.library, "linear_simdgroup_q8")
-	eng.pso_linear_simd_m64_q8 = make_pso(dev, eng.library, "linear_simdgroup_m64_q8")
 	eng.pso_store_qkv = make_pso(dev, eng.library, "store_qkv_bias")
 	eng.pso_attention = make_pso(dev, eng.library, "attention_mha")
 	eng.pso_logits_summary = make_pso(dev, eng.library, "logits_summary_and_gather")
+	eng.pso_beam_topk = make_pso(dev, eng.library, "beam_topk_and_lse")
+	pso_ok = pso_ok && eng.pso_layer_norm != nil && eng.pso_store_qkv != nil &&
+		eng.pso_attention != nil && eng.pso_logits_summary != nil && eng.pso_beam_topk != nil
 
-	if eng.pso_embed_pos == nil || eng.pso_layer_norm == nil || eng.pso_linear_narrow == nil ||
-	   eng.pso_linear_m16 == nil || eng.pso_linear_simd == nil || eng.pso_linear_simd_m64 == nil ||
-	   eng.pso_linear_narrow_q8 == nil || eng.pso_linear_m16_q8 == nil ||
-	   eng.pso_linear_simd_q8 == nil || eng.pso_linear_simd_m64_q8 == nil ||
-	   eng.pso_store_qkv == nil || eng.pso_attention == nil || eng.pso_logits_summary == nil {
+	if need_f16 {
+		eng.pso_linear_narrow = make_pso(dev, eng.library, "linear_simdgroup_m8_f16")
+		eng.pso_linear_m16 = make_pso(dev, eng.library, "linear_simdgroup_m16_f16")
+		eng.pso_linear_simd = make_pso(dev, eng.library, "linear_simdgroup_f16")
+		eng.pso_linear_simd_m64 = make_pso(dev, eng.library, "linear_simdgroup_m64_f16")
+		pso_ok = pso_ok && eng.pso_linear_narrow != nil && eng.pso_linear_m16 != nil &&
+			eng.pso_linear_simd != nil && eng.pso_linear_simd_m64 != nil
+	}
+	if need_q8 {
+		eng.pso_linear_narrow_q8 = make_pso(dev, eng.library, "linear_simdgroup_m8_q8")
+		eng.pso_linear_m16_q8 = make_pso(dev, eng.library, "linear_simdgroup_m16_q8")
+		eng.pso_linear_simd_q8 = make_pso(dev, eng.library, "linear_simdgroup_q8")
+		eng.pso_linear_simd_m64_q8 = make_pso(dev, eng.library, "linear_simdgroup_m64_q8")
+		pso_ok = pso_ok && eng.pso_linear_narrow_q8 != nil && eng.pso_linear_m16_q8 != nil &&
+			eng.pso_linear_simd_q8 != nil && eng.pso_linear_simd_m64_q8 != nil
+	}
+	if need_q6 {
+		eng.pso_linear_narrow_q6 = make_pso(dev, eng.library, "linear_simdgroup_m8_q6")
+		eng.pso_linear_m16_q6 = make_pso(dev, eng.library, "linear_simdgroup_m16_q6")
+		eng.pso_linear_simd_q6 = make_pso(dev, eng.library, "linear_simdgroup_q6")
+		eng.pso_linear_simd_m64_q6 = make_pso(dev, eng.library, "linear_simdgroup_m64_q6")
+		pso_ok = pso_ok && eng.pso_linear_narrow_q6 != nil && eng.pso_linear_m16_q6 != nil &&
+			eng.pso_linear_simd_q6 != nil && eng.pso_linear_simd_m64_q6 != nil
+	}
+
+	if !pso_ok {
 		published = true
 		destroy_engine(eng)
 		return open_cpu_fallback(dir, lm_w, lm_rw, allocator)
@@ -680,15 +778,19 @@ open_with_options :: proc(dir: string, opts: Open_Options, allocator := context.
 	if !alloc_prompt_cache(dev, &eng.lm_cache, cfg, gpt2.MAX_LM_PROMPT, allocator) {
 		return nil, .Memory
 	}
-	if !ensure_batch_buffers(eng, INITIAL_BATCH_CAP) || !ensure_trie_buffers(eng, INITIAL_TRIE_CAP) || !ensure_anc_buffers(eng, INITIAL_ANC_CAP) || !ensure_gather_buffers(eng, INITIAL_GATHER_CAP) {
+	if !ensure_batch_buffers(eng, INITIAL_BATCH_CAP) ||
+	   !alloc_trie_meta_buffers_exact(eng, INITIAL_TRIE_CAP, 0) ||
+	   !alloc_trie_kv_buffers_exact(eng, INITIAL_TRIE_CAP, 0) ||
+	   !ensure_anc_buffers(eng, INITIAL_ANC_CAP) ||
+	   !ensure_gather_buffers(eng, INITIAL_GATHER_CAP) {
 		return nil, .Memory
 	}
 	eng.level_logits_buf = dev->newBufferWithLength(NS.UInteger(HEAD_CHUNK_ROWS * int(cfg.vocab_size) * size_of(f32)), {})
 	if eng.level_logits_buf == nil {
 		return nil, .Memory
 	}
-	eng.beam_logits_buf = dev->newBufferWithLength(NS.UInteger(model.MAX_BEAMS * int(cfg.vocab_size) * size_of(f32)), {})
-	if eng.beam_logits_buf == nil {
+	eng.beam_topk_buf = dev->newBufferWithLength(NS.UInteger(gpt2.SPEC_MAX_BATCH_ROWS * size_of(gpt2.Beam_TopK_Row)), {})
+	if eng.beam_topk_buf == nil {
 		return nil, .Memory
 	}
 
@@ -760,7 +862,7 @@ destroy_engine :: proc(eng: ^Metal_Engine) {
 	release_buf(&eng.gather_out_buf)
 	release_buf(&eng.gather_queries_buf)
 	release_buf(&eng.trie_ancestors_buf)
-	release_buf(&eng.beam_logits_buf)
+	release_buf(&eng.beam_topk_buf)
 	release_buf(&eng.level_logits_buf)
 	release_buf(&eng.trie_summaries_buf)
 	release_buf(&eng.trie_anc_offs_buf)
@@ -771,7 +873,6 @@ destroy_engine :: proc(eng: ^Metal_Engine) {
 	release_buf(&eng.batch_pos_buf)
 	release_buf(&eng.batch_tokens_buf)
 	release_buf(&eng.scratch_buf)
-	release_buf(&eng.attn_out_buf)
 	release_buf(&eng.normed_buf)
 	release_buf(&eng.hidden_buf)
 
@@ -779,9 +880,14 @@ destroy_engine :: proc(eng: ^Metal_Engine) {
 	free_prompt_cache(&eng.lm_cache, a)
 	release_buf(&eng.matrices_buf)
 
+	release_pso(&eng.pso_beam_topk)
 	release_pso(&eng.pso_logits_summary)
 	release_pso(&eng.pso_attention)
 	release_pso(&eng.pso_store_qkv)
+	release_pso(&eng.pso_linear_simd_m64_q6)
+	release_pso(&eng.pso_linear_simd_q6)
+	release_pso(&eng.pso_linear_m16_q6)
+	release_pso(&eng.pso_linear_narrow_q6)
 	release_pso(&eng.pso_linear_simd_m64_q8)
 	release_pso(&eng.pso_linear_simd_q8)
 	release_pso(&eng.pso_linear_m16_q8)
@@ -791,6 +897,8 @@ destroy_engine :: proc(eng: ^Metal_Engine) {
 	release_pso(&eng.pso_linear_m16)
 	release_pso(&eng.pso_linear_narrow)
 	release_pso(&eng.pso_layer_norm)
+	release_pso(&eng.pso_embed_pos_q6)
+	release_pso(&eng.pso_embed_pos_q8)
 	release_pso(&eng.pso_embed_pos)
 
 	if eng.library != nil { eng.library->release(); eng.library = nil }
@@ -818,7 +926,7 @@ info_handle :: proc(h: model.Handle) -> model.Info {
 	}
 	return model.Info{
 		name                   = string(eng.w.model_name_buf[:eng.w.model_name_len]),
-		max_tokens             = int(eng.w.config.max_seq),
+		max_tokens             = gpt2.effective_total_tokens(int(eng.w.config.max_seq)),
 		weights_bytes          = eng.w.mapped_bytes,
 		backend                = "metal",
 		rank_deadline_ms       = gpt2.RANK_DEADLINE_MS,

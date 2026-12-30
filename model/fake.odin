@@ -141,20 +141,25 @@ fake_score :: proc(h: Handle, r: Request, cancel: ^u32, out: []Score) -> Status 
 
 	st := (^Fake_State)(h)
 
-	// Truncate left/right context symmetrically to match the 256-unit budget.
-	left := r.left
-	right := r.right
-	if len(left) > 80 {
-		left = left[len(left) - 80:]
-	}
-	if len(right) > 80 {
-		right = right[:80]
-	}
+	// Truncate left/right context using the request's context_range.
+	ctx_limit := context_range_limit(r.context_range)
+	l_buf: [LINE_MAX_CONTEXT_RUNES]rune
+	r_buf: [LINE_MAX_CONTEXT_RUNES]rune
+	nl := sanitize_left(r.left, l_buf[:ctx_limit], r.context_range)
+	nr := sanitize_right(r.right, r_buf[:ctx_limit], r.context_range)
 
 	prompt_hash := u64(14695981039346656037)
-	prompt_hash = fnv1a_bytes(prompt_hash, transmute([]u8)left)
+	for i in 0 ..< nl {
+		v := u32(l_buf[i])
+		b := [4]u8{u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24)}
+		prompt_hash = fnv1a_bytes(prompt_hash, b[:])
+	}
 	prompt_hash = fnv1a_bytes(prompt_hash, {0x01})
-	prompt_hash = fnv1a_bytes(prompt_hash, transmute([]u8)right)
+	for i in 0 ..< nr {
+		v := u32(r_buf[i])
+		b := [4]u8{u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24)}
+		prompt_hash = fnv1a_bytes(prompt_hash, b[:])
+	}
 	prompt_hash = fnv1a_bytes(prompt_hash, {0x02})
 	prompt_hash = fnv1a_bytes(prompt_hash, transmute([]u8)r.reading)
 

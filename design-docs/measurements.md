@@ -566,3 +566,325 @@ Additionally verified in `mise run model:conformance all`:
 - **Default backend for `genmai-90M` and `genmai-310M`: `metal`** (`DEFAULT_ADAPTER_BACKEND :: "metal"` in `model/gpt2/matmul_darwin.odin`, `SELECTED_DEFAULT_BACKEND :: "metal"` in `model/gpt2/metal/metal_darwin.odin`). On `typing_replay` 120 ms p95, Metal achieves **24.1× lower p95** than Accelerate on `genmai-90M` (`28.53 ms` vs `686.44 ms`, 259× lower CPU energy) and **41.1× lower p95** on `genmai-310M` (`71.79 ms` vs `2,949.28 ms`, 488× lower CPU energy), with `weights_zero_copy = true`, `open_cbs = 0`, and `2` CBs per request.
 - **Keep-awake: NOT shipped** (`KEEP_AWAKE_DEFAULT :: false`, `KEEP_AWAKE_SHIPPED :: false`). Keep-awake improved `typing_replay` 120 ms p95 by only `1.4%` on `genmai-90M` (`28.12 ms` vs `28.53 ms`) and `9.8%` on `genmai-310M` (`64.73 ms` vs `71.79 ms`), was worse on both `legacy_27` runs (`47.44` vs `45.74 ms`; `93.79` vs `93.28 ms`), and failed the `>= 20%` p95 improvement rule while adding ~415 empty CBs and +34–42% CPU energy.
 - **CPU fallback**: `model/gpt2` (Accelerate + plain Odin) stays linked in all builds (`verify:packages` enforces `model/gpt2/metal` requires `model/gpt2`), and `model/gpt2/metal` automatically falls back to CPU Accelerate if no Metal device is present or if shader/pipeline creation fails.
+
+## Verified Conversion, Long-Text Equivalence & Stamped `konbu-model` Build (`G2-verified-conversion`)
+
+- **Date**: 2026-12-29
+- **Machine**: Apple M6 (arm64, 32 GB unified memory, 12-core GPU), macOS 27.0 (26A425)
+- **Build**: `-o:speed` with bounds checks enabled (`scripts/odin_flags.py release`), real `.raven/konbu.dict` (22.15 MB v3)
+- **No external benchmark data**: No row, word, or constant was taken from or chosen by AJIMEE-Bench or AFH-400; neither was opened.
+
+### Tune-Half Sweep (`genmai-90M`, Tune Halves Only, `lm_weight = 10`, `beam_dict_penalty = 1500`)
+
+Command: `.raven/konbu-eval context --dict .raven/konbu.dict --model-dir .raven/models/genmai-90M --adapter gpt2 --eval-dir eval --tune-sweep`
+
+| `lm_w` | `dict_w` | `ctx_w` | `beam_p` | `mozc` tune (152) | `context` tune (116) | `context` tune right (36) | `mozc` broken | `context` broken |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 4 | 0 | 1500 | 89.47% | 97.41% | 100.00% | 6/108 | 0/49 |
+| 10 | 4 | 2 | 1500 | 89.47% | 94.83% | 100.00% | 6/108 | 0/49 |
+| 10 | 4 | 4 | 1500 | 89.47% | 92.24% | 97.22% | 6/108 | 0/49 |
+| 10 | 6 | 0 | 1500 | 90.79% | 97.41% | 100.00% | 4/108 | 0/49 |
+| 10 | 6 | 2 | 1500 | 90.79% | 94.83% | 100.00% | 4/108 | 0/49 |
+| 10 | 6 | 4 | 1500 | 90.79% | 92.24% | 97.22% | 4/108 | 0/49 |
+| 10 | 6 | 6 | 1500 | 90.79% | 90.52% | 94.44% | 4/108 | 0/49 |
+| **10** | **7** (default) | **0** (default) | **1500** | **90.79%** | **97.41%** | **100.00%** | **4/108** | **0/49** |
+| 10 | 8 | 0 | 1500 | 90.13% | 97.41% | 100.00% | 4/108 | 0/49 |
+| 10 | 8 | 2 | 1500 | 90.13% | 94.83% | 100.00% | 4/108 | 0/49 |
+| 10 | 8 | 4 | 1500 | 90.13% | 92.24% | 97.22% | 4/108 | 0/49 |
+| 10 | 8 | 6 | 1500 | 90.13% | 90.52% | 94.44% | 4/108 | 0/49 |
+
+**Selected constants** (`core/rank`): `DEFAULT_LM_WEIGHT = 10`, `DEFAULT_DICT_WEIGHT = 7`, `DEFAULT_CONTEXT_DICT_WEIGHT = 0` (`use_context_weight = true`), `DEFAULT_NAME_MARGIN = 15,000`, `DEFAULT_BEAM_DICT_PENALTY = 1,500`, `DEFAULT_BEAM_MASS_THRESHOLD_PPM = 800,000` (0.80). Setting `context_dict_weight = 0` when non-empty sanitized surrounding context is present gains +6.89 pts on `context` tune (`90.52% → 97.41%`, `100.00%` on right-context tune, `0/49` broken) while keeping `mozc` tune at `90.79%` and keeping default `zenz-v3.5-xsmall` passing every unchanged `eval:context` gate (`mozc` 83.71%, `context` test 81.58% / +36.84 pts, live vs classic 230/230, stability 0.79%, p50 3.84 ms, footprint 35.47 MB).
+
+### `genmai-90M` Development Accuracy on Repository Sets (`--all-sets`, `dict_w = 7`, `ctx_w = 0`, `use_ctx = true`)
+
+| Set | Full all | Full tune | Full test | Live all | Live tune | Live test |
+|---|---:|---:|---:|---:|---:|---:|
+| `mozc` (307) | 275/307 (89.58%) | 138/152 (90.79%) | 137/155 (88.39%) | 277/307 (90.23%) | 139/152 (91.45%) | 138/155 (89.03%) |
+| `context` (230) | 217/230 (94.35%) | 113/116 (97.41%) | 104/114 (91.23%) | 217/230 (94.35%) | 113/116 (97.41%) | 104/114 (91.23%) |
+| `names` (30) | 29/30 (96.67%) | 8/8 (100.00%) | 21/22 (95.45%) | 29/30 (96.67%) | 8/8 (100.00%) | 21/22 (95.45%) |
+| `mixed` (24) | 24/24 (100.00%) | 15/15 (100.00%) | 9/9 (100.00%) | 24/24 (100.00%) | 15/15 (100.00%) | 9/9 (100.00%) |
+| `short` (30) | 29/30 (96.67%) | 13/14 (92.86%) | 16/16 (100.00%) | 29/30 (96.67%) | 13/14 (92.86%) | 16/16 (100.00%) |
+| **TOTAL (621)** | **574/621 (92.43%)** | **287/305 (94.10%)** | **287/316 (90.82%)** | **576/621 (92.75%)** | **288/305 (94.43%)** | **288/316 (91.14%)** |
+
+Both tune figures (`94.10%` full, `94.43%` live) are within `0.50` percentage points of the accuracy work's development figures (`94.60%` full, `94.89%` live).
+
+### Long-Text Conversion & Key-by-Key vs At-Once Equivalence (`konbu-eval long`)
+
+- **Synthetic stress cases** (65, 129, 300, and 2,000 characters, both punctuated and unpunctuated): **8/8 PASS** for both dict-only and `genmai-90M` (`deadline_ms = 120`), with `0` refusals, `0` reading mismatches, `0` protected-span changes, and `0` `path_ok` failures.
+  - Dict-only timings: `65_punct` 1.66 ms, `65_unpunct` 1.86 ms, `129_punct` 2.34 ms, `129_unpunct` 7.62 ms, `300_punct` 4.84 ms, `300_unpunct` 15.92 ms, `2000_punct` 10.38 ms, `2000_unpunct` 242.90 ms.
+  - `genmai-90M` (single shared `120 ms` budget across all chunks): `65_punct` 51.18 ms, `65_unpunct` 35.80 ms, `129_punct` 78.46 ms, `129_unpunct` 135.66 ms, `300_punct` 142.76 ms, `300_unpunct` 126.95 ms, `2000_punct` 135.78 ms, `2000_unpunct` 185.30 ms (shared budget prevents per-chunk multiplication on 2,000-character inputs).
+- **`eval/long.tsv` (40 new rows written before measurement: 20 tune / 20 test, 73–96 runes, 26 punctuated / 14 unpunctuated; typos `まえご` → `ぜんご` in `l035` and `すうどうだい` → `すいどうだい` in `l037` corrected after review)**:
+  - **Dict-only**: `key_by_key == at_once (live)` = **40/40**, `key_by_key == at_once (full)` = **40/40** (`0` diffs, `0` invariant errors; exact vs expected: 15/40).
+  - **`genmai-90M` (`deadline_ms = 120`)**: `key_by_key == at_once (live)` = **40/40** (`0` diffs), `key_by_key (live) == at_once (full)` = **36/40** (identical to `at_once (live) == at_once (full)` = 36/40; exact vs expected: full 26/40 [tune 50.00%, test 80.00%], live 25/40 [tune 50.00%, test 75.00%], `0` invariant errors).
+  - **Reported 4 `live` vs `full` differences** (all caused by full mode running round-2 / 5-beam generation where live mode defers generation):
+    - `l014` (`tune`): `ほっと` (live/key-by-key) vs `ホッと` (full at-once)
+    - `l019` (`test`): `豆をひいて` (live/key-by-key) vs `豆を挽いて` (full at-once)
+    - `l031` (`test`): `目が離せない` (live/key-by-key) vs `目が話せない` (full at-once)
+    - `l037` (`test`): `一目でわかり` (live/key-by-key) vs `ひと目でわかり` (full at-once)
+
+### Stamped `konbu-model` Release Build (`scripts/stamped_build.py`, Before vs After)
+
+Shared stamp helper `scripts/stamped_build.py` (used by `scripts/build_eval.py`, `[tasks."build:model"]`, `scripts/parity.py`, and `scripts/bundle.py`; verified by `tests/test_build_eval.py` for unchanged skip, unrelated-file skip, `.odin`/`#load` edit rebuild, flag change rebuild, and compiler-version rebuild).
+
+| Task | Before (unconditional build) | Before load (1m start → end) | After (warm stamped `.raven/konbu-model`) | After load (1m start → end) | Savings |
+|---|---:|---|---:|---|---:|
+| `mise run model:fetch` | `72.15 s` | `70.13 → 83.35` | **`0.87 s`** | `27.86 → 27.86` | **−71.28 s (82.9×)** |
+| `mise run model:conformance` | `38.54 s` | `83.35 → 73.16` | **`1.60 s`** | `27.86 → 27.79` | **−36.94 s (24.1×)** |
+| `mise run model:parity` | `76.00 s` | `73.16 → 61.01` | **`4.68 s`** | `27.79 → 27.79` | **−71.32 s (16.2×)** |
+| `mise run model:bench` | `342.43 s` | `61.01 → 47.13` | **`283.60 s`** | `27.79 → 23.67` | **−58.83 s** |
+| `mise run bundle` | `162.47 s` | `47.13 → 48.13` | **`53.05 s`** | `23.67 → 24.15` | **−109.42 s (3.1×)** |
+| `mise run model:fetch all` | — | — | **`2.37 s`** | `24.15 → 24.15` | 4 models verified |
+
+## G3-genmai-default: `genmai-90M` Default & `genmai-310M` Opt-In in Product (2026-12-30)
+
+- **Machine / build**: Apple Silicon macOS (`arm64`), Metal backend, 8-bit `Q8_G64` weights (`.raven/models/genmai-90M/konbu.weights` 101.6 MB, `.raven/models/genmai-310M/konbu.weights` 336.2 MB), `.raven/konbu.dict` 22.15 MB.
+- **`mise run eval:context`** (`genmai-90M`, Metal, `load 28.20 / 29.62 / 31.27`): **PASS (`all_passed = true`)**
+  - `mozc` (307): **89.58%** (275/307; tune 90.79%, test 88.39%; gate >= 79% PASS, target >= 82% met); broken dict-correct 11/218 (**5.05%**, target <= 3% missed).
+  - `context` (230): all **94.35%** (217/230), test **91.23%** (104/114, **+46.49 pts** over dict 44.74%; left 91.25%, right 91.18%; gate >= 60% / +15 pts PASS, target >= 70% / +25 pts met).
+  - `live_vs_classic`: **230/230 matched**, 0 mismatches, 0 failures.
+  - `typing_stability` (20 sentences, 797 keys): **0 dict flickers, 0 bounces, 0 settled changes**, 0.76% non-final changed, 0 reading mismatches, 0 `path_ok` failures.
+  - Timing: req **p50 9.24 ms** (gate <= 20 ms PASS, target <= 8 ms missed), **p95 21.57 ms** (target <= 25 ms met), **p99 36.62 ms**; ranking_op **p50 9.90 ms**, **p95 31.80 ms**.
+  - Memory: `ri_phys_footprint` **61.34 MB** (gate <= 160 MB PASS, target <= 110 MB met), RSS **39.08 MB**.
+- **`mise run eval:check`** (`genmai-90M`, Metal, unchanged thresholds and gates, `load 25.56 / 28.91 / 30.95`): **PASS (`all_passed = true`)**
+  - `correct.tsv` (120 rows, 4,268 chars): **0 false alarms** (**0.000/1k**; tune 0, test 0; gate <= 2/1k PASS, target <= 1/1k met), **0 auto-corrections** of correct text.
+  - `planted.tsv` (100 rows, 134 errors): **88.06%** suggested (118/134; tune 90.62%, test **85.71%**; gate >= 40% PASS, target >= 60% met), **71.64%** auto-corrected (96/134), multi-error rows 18/18 any hit, 12/18 all hit.
+  - `doc_2000`: 2,000 chars, 58/58 parts, 62/62 batches, **2,447.51 ms** (target <= 5,000 ms met), 0 findings.
+  - Scenarios: `no_model`, `over_token_limit`, `emoji_non_bmp` (1 finding) all passed; `ri_phys_footprint` **50.56 MB**, RSS **38.55 MB**.
+- **`mise run eval:keys` & `Konbu.app` whole-request + memory benchmark** (`-o:speed` release bundle built by `scripts/bundle.py`, Metal):
+  - **`genmai-90M`** (`load 27.27 / 25.17 / 25.62`, **PASS**):
+    - Key latency without model: p50 `0.0092 ms`, p99 `0.1329 ms` (gate <= 16 ms PASS, target <= 8 ms met).
+    - Key latency with blocked adapter: p50 `0.0103 ms` (`<= 0.5092 ms`), p99 `0.1398 ms`, **300/300 keys finished while blocked**, final text matches dictionary.
+    - Memory: without model `ri_phys_footprint = 8.57 MB` (RSS `48.04 MB`); with `genmai-90M` steady `44.57 MB`, **peak `72.30 MB`** (RSS `51.90 MB`, peak `56.64 MB`; gate <= 160 MB PASS, target <= 110 MB met).
+    - Whole-request times (16 texts, 10–80 kana): typed keys (`live=true`, 138 reqs) **p50 12.27 ms** (target <= 20 ms: met), **p95 31.65 ms** (target <= 60 ms: met), **p99 43.20 ms**; pause (`live=false`, 16 reqs) **p50 21.27 ms** (target <= 50 ms: met), **p95 123.68 ms** (target <= 150 ms: met).
+  - **`genmai-310M`** (`load 27.17 / 25.18 / 25.62`, **PASS**):
+    - Key latency without model: p50 `0.0095 ms`, p99 `0.1426 ms`; blocked adapter: p50 `0.0099 ms`, p99 `0.1561 ms`, **300/300** finished while blocked.
+    - Memory: without model `ri_phys_footprint = 8.21 MB` (RSS `47.68 MB`); with `genmai-310M` steady `70.91 MB`, **peak `130.24 MB`** (RSS `51.77 MB`, peak `56.38 MB`).
+    - Whole-request times (16 texts, 10–80 kana): typed keys (`live=true`, 138 reqs) **p50 36.75 ms** (missed), **p95 97.59 ms** (missed), **p99 136.30 ms**; pause (`live=false`, 16 reqs) **p50 64.09 ms** (missed), **p95 311.27 ms** (missed).
+- **`Konbu.app --self-test` real-model settling & in-process reload** (`bundle:check`, `genmai-90M` + `genmai-310M`):
+  - `real_model=OK`: missing-model menu names missing model (`Model: genmai-90M not installed (dictionary only)`), reload after earlier failure succeeds without blocking keys, in-process reload `genmai-90M → genmai-310M → none` releases old model footprint, 10-sentence real-model live settling applies real model revisions (awaiting Round 2 while `comp.held` is true) with **0 flickers, 0 bounces, 0 settled changes**, and pause text changed on **`3/10`** sentences (`pause_changes=3/10`).
+
+## G5-remove-old-models: Removal of `zenz-v3.5-xsmall` & `nagamochi-v1-stage2` and Shipped-Backends-Only `model:bench` (2026-12-30)
+
+Historical measurements for `zenz-v3.5-xsmall` and `nagamochi-v1-stage2` earlier in this document and in `design-docs/model-baseline.md` are retained unchanged as history.
+
+### Codebase, Bundle Size, and Test Suite Time (Before vs After)
+
+| Metric | Before G5 | After G5 | Delta |
+|---|---:|---:|---:|
+| Total source lines (`.odin`, `.metal`, `.py`, `.m`, `.h`, `.c`, `.lean`, `.qnt`; excl. `vendor/`, `.raven/`, `bin/`) | `173,936` | `158,565` | **−15,371 (−8.84%)** |
+| `.odin` / `.metal` / `.py` lines | `118,704` / `3,169` / `11,191` | `105,443` / `1,372` / `10,878` | **−13,261 / −1,797 (−56.7%) / −313** |
+| `model/` lines | `29,408` | `15,495` | **−13,913 (−47.3%)** |
+| `bin/Konbu.app` total file bytes (`du -sk`) | `26,568,116 B` (`25,988 KB`) | `26,172,967 B` (`25,600 KB`) | **−395,149 B (−1.49%, −388 KB)** |
+| `Contents/MacOS/konbu-model` | `1,193,136 B` (1.19 MB) | `885,984 B` (0.89 MB) | **−307,152 B (−25.7%)** |
+| `Contents/MacOS/konbu-ui` | `1,527,760 B` (1.53 MB) | `1,443,072 B` (1.44 MB) | **−84,688 B (−5.5%)** |
+| `Contents/MacOS/konbu` / `konbu.dict` | `1,647,760 B` / `22,151,168 B` | `1,647,760 B` / `22,151,168 B` | `0 B` / `0 B` |
+| `test:product` wall time (excl. pre-existing `tests/test_verification.py`; `model` group tests) | `~74 s` (load `35.4 → 35.2`; 65 model tests in `5.13 s`) | **`48.70 s`** (load `9.0 → 9.6`; 45 model tests in `2.53 s`) | **−25.3 s** (lower 1m load also contributed) |
+
+### Shipped-Backends-Only `model:bench` (`metal`, `metal+keep_awake`, `accelerate`; `--include-plain` opt-in)
+
+Default `mise run model:bench` now measures only shipped backends (`metal`, `metal+keep_awake`, `accelerate`); the slow plain CPU reference backend (`.Plain`) runs only when `--include-plain` is passed.
+
+| Model | Workload | G1 Metal 120ms p50 / p95 (ms) | G5 Metal 120ms p50 / p95 (ms) | G5 Accelerate 120ms p50 / p95 (ms) | G5 Winner / Keep-Awake | G1 Bench Wall Time | G5 Bench Wall Time (load start → end) |
+|---|---|---:|---:|---:|---|---:|---:|
+| `genmai-90M` | `legacy_27` | `28.82 / 45.74` | **`25.11 / 34.96`** | `209.18 / 332.63` | `metal` / `false` | `600.18 s` | **`276.17 s`** (`28.91 → 24.21`; `253.03 s` at load `8.85 → 15.96`, **−54% / 2.17× faster**) |
+| `genmai-90M` | `typing_replay` | `19.76 / 28.53` | **`20.14 / 36.66`** (`19.90 / 28.53` at lower load) | `189.36 / 507.33` | `metal` / `false` | — | — |
+| `genmai-310M` | `legacy_27` | `62.42 / 93.28` | **`60.58 / 87.27`** | `558.15 / 955.94` | `metal` / `false` | `800.88 s` | **`393.19 s`** (`24.21 → 7.70`, **−51% / 2.04× faster**) |
+| `genmai-310M` | `typing_replay` | `40.65 / 71.79` | **`35.44 / 58.87`** | `401.25 / 726.92` | `metal` / `false` | — | — |
+
+- Both models keep `weights_zero_copy = true`, `open_cbs = 0`, `2` CBs/request (`metal`: 108/112 CBs in 120ms runs), CPU energy `955.9–1,225.7 mJ/1k` (`genmai-90M`) and `3,234.7–3,324.4 mJ/1k` (`genmai-310M`), footprint `84.3–111.1 MB` (`genmai-90M`) and `162.1–187.6 MB` (`genmai-310M`), and Metal beats Accelerate by `851%–1,284%` on 120ms p95 while keep-awake fails the `>= 20%` p95 improvement threshold.
+- `mise run model:parity all` passed in `203.67 s` for both `genmai-90M` and `genmai-310M` against `scripts/gpt2_ref.py` with `0` token, argmax, or non-finite mismatches and unchanged `tests/model/tolerances.json` limits.
+
+## G4-speed-and-memory: Phase 2 Speed & Memory Optimizations in Product (2026-12-30)
+
+- **Machine / build**: Apple Silicon macOS (`arm64`), `-o:speed` release bundle `bin/Konbu.app` (`scripts/bundle.py`), Metal backend, `.raven/konbu.dict` v3 (`22,151,168 B` / `21.12 MiB`), `.raven/models/genmai-90M/konbu.weights` (`76,054,528 B` / `72.53 MiB`, `Q6_G64` layers + `Q8_G64` `wte`), `.raven/models/genmai-310M/konbu.weights` (`336,232,448 B` / `320.66 MiB`, `Q8_G64`).
+- **Alternating ABBA `Konbu.app` benchmark (`--self-test --bench`, `genmai-90M`, load `6.15–6.54 / 9.75–9.94 / 10.63–10.71`)**:
+  - `A1` (pre-G4 Q8): `live = 13.03 / 30.33 ms` (no live 1-beam), `pause = 20.02 / 107.98 ms`, `footprint = 44.91 MB` steady / `72.57 MB` peak (`rss = 50.17 MB`), total upper bound `168.64 MB` steady / `196.30 MB` peak.
+  - `B1` (G4 Q6+wteQ8): `live = 13.00 / 37.11 ms` (with live 1-beam), `pause = 20.83 / 98.08 ms`, `footprint = 43.57 MB` steady / `53.08 MB` peak (`rss = 52.12 MB`), total upper bound `141.77 MB` steady / `151.28 MB` peak.
+  - `B2` (G4 Q6+wteQ8): `live = 12.96 / 37.19 ms` (with live 1-beam), `pause = 20.40 / 97.37 ms`, `footprint = 46.04 MB` steady / `53.00 MB` peak (`rss = 52.08 MB`), total upper bound `144.24 MB` steady / `151.20 MB` peak.
+  - `A2` (pre-G4 Q8): `live = 11.78 / 30.12 ms` (no live 1-beam), `pause = 20.08 / 108.47 ms`, `footprint = 44.73 MB` steady / `72.52 MB` peak (`rss = 49.97 MB`), total upper bound `168.46 MB` steady / `196.25 MB` peak.
+  - **Mean delta (`A` → `B`)**: pause p95 `108.23 → 97.73 ms` (**−9.7%**), peak `ri_phys_footprint` `72.55 → 53.04 MB` (**−19.51 MB / −26.9%**), weights file `101.58 → 76.05 MB` (**−25.53 MB / −25.1%**), total upper bound `168.55 / 196.28 → 143.01 / 151.24 MB` (**−25.54 MB steady / −45.04 MB peak**). `SHRINK_TRIE_TRIGGER = 64` showed zero pause p95 churn under load `6.4–6.5 / 9.9 / 10.7` (`97.37–98.08 ms`).
+  - **`Konbu.app` private memory breakdown**: `footprint_no_model = 8.36–8.45 MB` (IMK/AppKit/Metal/panel/worker host vs `~3 MB` bare CLI `konbu-acc`); adding `genmai-90M` adds `+35.1–37.6 MB` steady (`+44.6 MB` peak) for Metal prompt KV caches (`U16`), scratch buffers, and compiled dtype-gated PSOs (`43.4–46.0 MB` steady / `52.9–53.1 MB` peak).
+  - **`genmai-310M` in `Konbu.app`** (`keys-310M.json`, load `6.15 / 9.75 / 10.63`): `live = 37.34 / 111.49 ms`, `pause = 63.13 / 270.37 ms` (down from G3 `311.27 ms`), `footprint = 63.60 MB` steady / `81.69 MB` peak (down from G3 `130.24 MB`, **−37.3% peak**).
+- **`mise run eval:keys`** (`genmai-90M`, `load 6.98 / 10.20 / 10.81`): **PASS (`all_passed = true`)** — `no_model` `p50 = 0.0077 ms` / `p99 = 0.1168 ms`, `blocked` `p50 = 0.0079 ms` / `p99 = 0.1255 ms` (`300/300` finished, `text_match = true`, `path_ok_fail = 0`), `footprint_with_model = 43.42 MB` (`peak = 52.94 MB`, `rss = 51.97 MB`), `live = 12.96 / 37.26 ms`, `pause = 20.34 / 97.49 ms`.
+- **`mise run eval:context`** (`genmai-90M`, `load 8.60 / 10.89 / 11.07`): **PASS (`all_passed = true`)**
+  - `mozc` (307): `88.93%` (273/307; tune `90.13%`, test `87.74%`; gate >= 79% PASS, target >= 82% met); `context` (230): `93.91%` (tune `96.55%`, test **`91.23%`**, `+46.49 pts` over dict; left `91.25%`, right `91.18%`).
+  - `live_vs_classic`: `230/230` matched; `typing_stability` (20 sentences, 797 keys): **0 dict flickers, 0 bounces, 0 settled changes**, `0.76%` non-final changed.
+  - Timing: req `p50 = 8.61 ms`, `p95 = 19.46 ms`, `p99 = 21.18 ms`; ranking_op `p50 = 8.83 ms`, `p95 = 21.51 ms` (down from G3 `31.80 ms`); `phys_footprint = 43.89 MB` (down from G3 `61.34 MB`).
+- **`mise run eval:check`** (`genmai-90M`, `load 7.95 / 10.64 / 10.98`): **PASS (`all_passed = true`)** — `correct.tsv` `0/4268` (`0.000/1k`, 0 auto), `planted.tsv` `118/134` (`88.06%`, test `85.71%`, 96 auto), `doc_2000` `2,211.41 ms`, `phys_footprint = 43.07 MB`.
+- **`konbu-eval long` (`eval/long.tsv`, 40 rows, `deadline_ms = 0`)**:
+  - **`genmai-90M`**: `full = 28/40` (`tune 60.0%`, `test 80.0%`), **`live = 28/40`** (`tune 60.0%`, `test 80.0%`), `key_by_key == at_once(live): 40/40`, `key_by_key == at_once(full): 39/40`, `at_once(live) == at_once(full): 39/40` (up from `36/40` before live 1-beam recovery), 0 invariant errors; stress `2000_punct = 721.90 ms`, `2000_unpunct = 1,011.59 ms`.
+  - **`genmai-310M`**: `full = 27/40` (`test 75.0%`), `live = 26/40` (`test 75.0%`), `key_by_key == at_once(live): 40/40`, `at_once(live) == at_once(full): 38/40`, 0 invariant errors.
+- **`mise run model:parity all`** (200 prompts + 5,416 vocab/OOV chars, both `genmai-90M` and `genmai-310M`): **PASS** (`0` token, argmax, or non-finite mismatches).
+  - `genmai-90M` (`Q6_G64` layers + `Q8_G64` `wte` vs FP32 reference): `ref_vs_{acc,plain,metal} = 0.73747 / 0.73740 / 0.73745` (deterministic 6-bit quantization delta, `0/200` argmax mismatches; `tolerances.json` `ref_vs_* = 1.475`, `cap = 1.5`), while cross-backend and reuse diffs remain well below existing tight caps (`acc_vs_plain = 3.97e-4 <= 6.8e-4`, `acc_vs_metal = 2.62e-4 <= 7.8e-4`, `acc_fresh_vs_reuse = 5.34e-5 <= 1.31e-4`, `metal_fresh_vs_reuse = 2.31e-4 <= 4.5e-4`).
+  - `genmai-310M` (`Q8_G64`, unchanged `cap = 0.05`): **PASS** across all backends and cache reuse.
+
+## Configurable Context Range (`S08c-context-range`, 2026-12-30)
+
+- **Machine / build**: Apple Silicon macOS (`arm64`), Metal backend (`genmai-90M`, `Q8_G64`, `.raven/models/genmai-90M/konbu.weights`, `.raven/konbu.dict` 22.15 MB), release flags `-o:speed` with bounds checks enabled (`scripts/odin_flags.py release`).
+- **Unchanged-corpus parity at default `40`** (run before adding beyond-40-character rows; `load 14.74 / 12.16 / 11.51` and `12.93 / 11.86 / 11.41`):
+  - `eval:context` (307 `mozc`, 230 `context`): `mozc` **275/307 (89.58%)** (tune 90.79%, test 88.39%, broken 11/218), `context` **217/230 (94.35%)** (tune 97.41%, test **104/114 91.23%**, +46.49 pts, left 91.25%, right 91.18%), `live_vs_classic` **230/230**, `typing_stability` **0.76%** (12 revisions, 0 flickers/bounces/settled changes) — **bit-identical** to `G3-genmai-default`. Per-request latency: p50 `8.79 ms`, p95 `19.31 ms`, p99 `21.03 ms`.
+  - `eval:check` (120 `correct`, 100 `planted`): `correct` **0/4,268 (0.000/1k)** (0 auto), `planted` **118/134 (88.06%)** (tune 58/64 90.62%, test 60/70 85.71%, auto 96/134, multi 12/18 all / 18/18 any), `doc_2000` 0 findings (`2,347.97 ms`), per-request p50 `20.44 ms`, p95 `36.23 ms` — **bit-identical** to `G3-genmai-default`.
+- **New beyond-40-character rows** (authored as natural Japanese before any model run, never modified after observing model output):
+  - `eval/context.tsv`: `+40` rows (`+20` pairs `p116`–`p135`: 10 left pairs with 47–87 chars of neutral filler before the clue, 5 same-sentence long right pairs with 44–46 chars of neutral filler before the clue, and 5 cross-sentence same-line right pairs where the clue follows `。` on the same line; 10 tune pairs / 10 test pairs) → **270 cases (135 pairs; 68 tune pairs / 67 test pairs)**.
+  - `eval/correct.tsv`: `+16` multi-sentence single-line rows beyond 40 characters (`c121`–`c136`; 9 tune / 7 test) → **136 rows (5,553 chars; tune 68 rows / 2,843 chars, test 68 rows / 2,710 chars)**.
+  - `eval/planted.tsv`: `+16` multi-sentence single-line rows disambiguated > 40 characters away on the same line (`e101`–`e116`; 8 left > 45 chars back, 8 cross-sentence same-line right; 9 tune / 7 test) → **116 rows (150 errors; tune 58 rows / 73 errors, test 58 rows / 77 errors)**.
+
+### Tune-Half Context-Range Comparison (`20`, `40`, `80`, `"line"`, Tune Halves Only)
+
+Commands: `.raven/konbu-eval context --dict .raven/konbu.dict --model-dir .raven/models/genmai-90M --adapter gpt2 --eval-dir eval --context-range <V> --tune-only` and `.raven/konbu-eval check ... --context-range <V> --tune-only` (test halves untouched).
+
+#### `eval:context` (Tune Half: 152 `mozc` + 136 `context` [46 right], 293 model requests)
+
+| `context_range` | `mozc` tune | `context` tune | `context` tune right | `context` broken | Req p50 | Req p95 | Req p99 | Req mean | Load (1m/5m/15m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `20` | 138/152 (90.79%) | 122/136 (89.71%) | 41/46 (89.13%) | 4 | 15.33 ms | 30.51 ms | 33.79 ms | 16.57 ms | 5.88 / 9.34 / 10.45 |
+| **`40` (default)** | **138/152 (90.79%)** | **122/136 (89.71%)** | **41/46 (89.13%)** | **4** | **14.31 ms** | **29.53 ms** | **42.04 ms** | **16.35 ms** | **5.65 / 9.23 / 10.40** |
+| `80` | 138/152 (90.79%) | 125/136 (91.91%) | 41/46 (89.13%) | 1 | 15.68 ms | 34.11 ms | 80.29 ms | 18.19 ms | 5.68 / 9.18 / 10.38 |
+| `"line"` | 138/152 (90.79%) | **127/136 (93.38%)** | **43/46 (93.48%)** | **1** | 15.43 ms | 34.69 ms | 90.63 ms | 18.34 ms | 5.27 / 8.97 / 10.29 |
+
+#### `eval:check` (Tune Half: 68 `correct` [2,843 chars] + 58 `planted` [73 errors], 180 model requests)
+
+| `context_range` | `correct` tune FA / 1k | `correct` auto FA | `planted` tune suggested | `planted` tune auto | Req p50 | Req p95 | Req p99 | Req mean | Load (1m/5m/15m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `20` | 0.352 (1/2,843) | 0 | 63/73 (86.30%) | 51/73 | 32.16 ms | 58.33 ms | 67.15 ms | 33.35 ms | 7.33 / 9.34 / 10.41 |
+| **`40` (default)** | **0.352 (1/2,843)** | **0** | **63/73 (86.30%)** | **51/73** | **30.73 ms** | **57.00 ms** | **68.83 ms** | **32.45 ms** | **6.99 / 9.23 / 10.37** |
+| `80` | 0.352 (1/2,843) | 0 | 64/73 (87.67%) | 52/73 | 31.56 ms | 64.15 ms | 104.29 ms | 34.37 ms | 6.75 / 9.15 / 10.33 |
+| `"line"` | 0.352 (1/2,843) | 0 | **65/73 (89.04%)** | **52/73** | 33.25 ms | 74.44 ms | 105.53 ms | 37.55 ms | 6.90 / 9.09 / 10.30 |
+
+- **Owner report & default decision**: Default stays **`40`**. On the tune halves, **`"line"`** achieves the highest quality on both benchmarks (`+3.67 pts` on `context` tune [`93.38%` vs `89.71%`], `+4.35 pts` on `context` right tune, and `+2.74 pts` on `planted` tune [`89.04%` vs `86.30%`] with zero additional false alarms), and `80` captures `+2.20 pts` on `context` tune and `+1.37 pts` on `planted` tune. However, wider context increases tail latency on long single-line prompts (`"line"` increases `eval:context` p95 by `+17.4%` and p99 by `+115.6%`, and `eval:check` p95 by `+30.6%` and p99 by `+53.3%`). The latency cost of `"line"` is documented next to the setting in [docs/settings.md](../docs/settings.md).
+
+### Full Canonical Evaluation at Default `40` (Updated Corpora: 270 `context`, 136 `correct`, 116 `planted`)
+
+- **`mise run eval:context`** (`genmai-90M`, Metal, `context_range = 40`, `load 4.26 / 8.21 / 9.83`): **PASS (`all_passed = true`)**
+  - `mozc` (307): **89.58%** (`275/307`; tune 90.79%, test 88.39%; gate ≥ 79% PASS, target ≥ 82% met); broken 11/218 (5.05%).
+  - `context` (270): all **86.30%** (`233/270`), tune `89.71%`, test **82.84%** (`+38.81 pts` over dict `44.03%`; left `85.56%`, right `77.27%`; gate ≥ 60% / +15 pts PASS, target ≥ 70% / +25 pts met).
+  - `live_vs_classic`: **270/270 matched**, 0 failures; `typing_stability`: **0.76%**, 0 flickers/bounces/settled changes; invariants 0/0/0/0/0.
+  - Timing: req **p50 17.00 ms** (gate ≤ 20 ms **PASS**), p95 `40.52 ms`, p99 `57.27 ms`; ranking_op **p50 18.57 ms** (gate ≤ 20 ms **PASS**); `ri_phys_footprint` **60.97 MB** (gate ≤ 160 MB **PASS**, target ≤ 110 MB met), RSS `38.88 MB`.
+- **`mise run eval:check`** (`genmai-90M`, Metal, `context_range = 40`, standalone run `load 4.02 / 6.98 / 9.14`): **PASS (`all_passed = true`)**
+  - `correct.tsv` (136 rows, 5,553 chars): **3/5,553 (`0.540/1k`)** (tune `1/2,843 0.352/1k`, test `2/2,710 0.738/1k`; gate ≤ 2/1k **PASS**, target ≤ 1/1k **met**), **0** auto-corrections (`gate == 0` **PASS**).
+  - `planted.tsv` (116 rows, 150 errors): **129/150 (`86.00%`)** (tune `63/73 86.30%`, test `66/77 85.71%`; gate ≥ 40% **PASS**, target ≥ 60% **met**), `102/150` auto-corrected, multi-error rows 18/18 any / 12/18 all.
+  - `doc_2000`: 2,000 chars, 58/58 parts, 62/62 batches, **3,966.95 ms** (target ≤ 5,000 ms **met**), 0 findings; per-request timing (351 reqs): p50 `35.66 ms`, p95 `65.07 ms`, p99 `93.75 ms`, mean `38.74 ms`; `ri_phys_footprint` **59.26 MB**, RSS `37.68 MB`.
+
+### Bounded `"line"` Read Latency on a 100,000-Character Single-Line Document (`imk`)
+
+- **Test**: `imk.test_s08c_bounded_context_range_line_long_doc_and_rules` (`python3 -B tests/test_imk_client.py`, 200 iterations on an O(1) 100,000-UTF-16-unit single-line document, cursor at unit 50,000, `LINE_MAX_CONTEXT_RUNES = 256` per side, zero `length` calls, `2` `stringFromRange` calls per read with `max_req_u16 = 256`):
+  - **Release (`-o:speed`)**: **p50 `2.62 µs`**, **p95 `2.75 µs`** (`0.00275 ms`).
+  - **ASan (`-sanitize:address`)**: p50 `47.50 µs`, p95 `47.88 µs`.
+  - **Debug (`-o:none`)**: p50 `70.79 µs`, p95 `74.46 µs`.
+- **Composition KV-cache prefix reuse on a long line**: verified in `model/gpt2.test_s08c_256_token_budget_farthest_trim_and_long_line_cache_reuse` and `model/gpt2/metal.test_s08c_metal_long_line_prompt_cache_reuse_and_parity` (200-char left + 200-char right, 8–10 growing keystrokes): key 1 computes `>= 60` prompt tokens, while keys `2..N` compute `<= 4` prompt tokens for KKC (only the newly typed reading tail) and **`0` prompt tokens** for Self-LM (100% left-context KV-cache hit).
+
+---
+
+## S13 Full Evaluation, Soak Test, External Benchmarks, and Uncached Coverage (`2026-12-30`)
+
+Release build (`-o:speed` with bounds checks enabled) built via `mise run bundle`, verified via `mise run bundle:check`, and measured on macOS Apple Silicon (`konbu.dict` v3 `22,151,168` B / `22.15 MB`, `genmai-90M` `76,054,528` B, `genmai-310M` `336,232,448` B).
+
+### 1. Full Design 16 Evaluation (`mise run eval` → `.raven/eval/report.json`)
+
+- **Date**: `2026-12-30 13:33:52 JST` (`2026-12-30T04:33:52Z`)
+- **Load average**: `11.52 / 7.69 / 8.36` (shared machine; targets judged under load `< 2` per `design.md` §16)
+- **Overall gates**: **PASS (`22/22` Design 16 gates passed)**; **Targets**: **23/26 met, 3 missed** (`mozc_dict_top1` `71.01%` vs `>= 73%`, `default_model_broken_dict` `5.50%` vs `<= 3%`, `default_model_req_p50` `8.220 ms` vs `<= 8 ms` under load `11.52`)
+
+| Measure (Design 16) | Gate | Target | Measured | Target Status |
+|---|---:|---:|---|---|
+| Reading mismatches / protected changed / `path_ok` / `feasible` / `optimal_cert` failures | 0 | 0 | **0** across all sets & models | **met** |
+| Mozc rows (307), dictionary only | >= 70% | >= 73% | `71.01%` (`218/307`; top-16 `97.72%`; `names` `96.67%`, `mixed` `100.00%`, `short` `96.67%`) | missed |
+| Mozc rows (307), default model (`genmai-90M`, Metal) | >= 79% | >= 82% | **`88.93%`** (`273/307`; tune `90.13%`, test `87.74%`; `names` `96.67%`, `mixed` `100.00%`, `short` `96.67%`) | **met** |
+| Correct dictionary results broken by default model | reported | <= 3% | `5.50%` (`12/218`; fixed `67`) | missed |
+| Context pairs (`test`, 134), default model (`genmai-90M`) | >= 60% & >= +15 pts | >= 70% & >= +25 pts | **`82.84%`** (`+38.81 pts` over dict `44.03%`; all `85.93%`, tune `88.97%`, test left `85.56%`, test right `77.27%`) | **met** |
+| Mozc rows (307), second model (`genmai-310M`, Metal) | >= 85% | >= 87% | **`90.23%`** (`277/307`; tune `91.45%`, test `89.03%`; context test `83.58%` / `+39.55 pts`; `names` `96.67%`, `mixed` `100.00%`, `short` `93.33%`) | **met** |
+| Live: displayed characters changed later (outside last segment) | <= 10% | <= 5% | **`0.43%`** (`typing.tsv` 50/50 exact, `323/323` romaji rules, 100k fuzz PASS; model stability `0.76%`, 0 flickers, 0 bounces, 0 settled changes for both models) | **met** |
+| Check: false alarms per 1,000 correct chars (`correct.tsv`, 136 rows / 5,553 chars) | <= 2 | <= 1 | **`0.540/1k`** all (`3/5,553`), **`0.738/1k`** test (`2/2,710`), `0.352/1k` tune (`1/2,843`) | **met** |
+| Automatic corrections of correct text | 0 | 0 | **`0`** | **met** |
+| Planted errors suggested (`planted.tsv`, 116 rows / 150 errors) | >= 40% | >= 60% | **`86.00%`** all (`129/150`, `102` auto), **`85.71%`** test (`66/77`), `86.30%` tune (`63/73`) | **met** |
+| Engine per key, p50 / p99 (`1,206` keys) | <= 0.5 ms / reported | <= 0.1 ms / <= 1 ms | **`0.0160 ms`** / **`0.0727 ms`** | **met** / **met** |
+| Key event in fake client (no model, `1,200` keys), p99 | <= 16 ms | <= 8 ms | **`0.1335 ms`** | **met** |
+| Default model (`genmai-90M`) request, p50 / p95 (`675` reqs) | <= 20 ms / reported | <= 8 ms / <= 25 ms | `8.220 ms` (op `8.781 ms`) / **`19.976 ms`** (`genmai-310M`: p50 `23.465 ms`, p95 `61.437 ms`, footprint `90.69 MB`, RSS `39.32 MB`) | missed / **met** |
+| Key event while model never returns (300 keys × 4 alternating runs) | p99 <= 16 ms; p50 <= max(1.25×, +0.5 ms) | p99 <= 8 ms | **`p99 = 0.1445 ms`**, `p50 = 0.0100 ms <= 0.5092 ms` | **met** |
+| Keys finished while adapter is blocked | 300/300 | 300/300 | **`300/300`** (text matches dictionary identically) | **met** |
+| Requests finished before deadline (`200 ms`) at `120 ms` key spacing | reported | >= 95% | `genmai-90M`: **`100.00%`** (`30/30`, p50 `18.55 ms`, p95 `21.32 ms`); `genmai-310M`: **`100.00%`** (`30/30`, p50 `32.27 ms`, p95 `46.38 ms`) | **met** / **met** |
+| Live and classic equivalence on `eval/context.tsv` | all rows | all rows | `genmai-90M`: **`270/270`**, `genmai-310M`: **`270/270`** | **met** |
+| Check of 2,000 characters, default model | reported | <= 5,000 ms | **`2,328.15 ms`** (`58/58` parts, `62/62` batches, 0 findings) | **met** |
+| Long readings (`eval/long.tsv`, 40 rows > 64 runes), `genmai-90M` | 0 err & key-by-key == at-once live | same | **`40/40`** key-by-key == at-once live (`39/40` vs full; `28/40` exact: `12/20` tune, `16/20` test) | **met** |
+| Dictionary file size; `dictfile.open` | <= 80 MB; reported | <= 80 MB; <= 5 ms | **`22.15 MB`** (`22,151,168` B); **`0.741 ms`** | **met** / **met** |
+| Footprint (`ri_phys_footprint`) & RSS without model (`konbu --self-test --bench`) | <= 60 MB | <= 40 MB | **`ri_phys_footprint = 8.55 MB`** (`8,553,192` B) \| **RSS = `48.25 MB`** (`48,250,880` B) | **met** |
+| Footprint (`ri_phys_footprint`) & RSS with `genmai-90M` (`konbu --self-test --bench`) | <= 160 MB | <= 110 MB | **`ri_phys_footprint = 53.76 MB`** steady (`60.80 MB` peak) \| **RSS = `52.43 MB`** (`52,428,800` B); whole-request live `13.73 / 37.94 ms`, pause `21.15 / 103.62 ms` | **met** |
+
+### 2. 200,000-Key Controller Soak Test (`mise run soak` → `.raven/eval/soak.json`)
+
+- **Run**: `200,016` keys typed across `5,147` sentences in **`13.66 s`** (load `11.66 / 8.07 / 8.46`) with real `genmai-90M` Metal worker active
+- **Operations exercised**: `259` `Control+Backspace` undos + re-commits, `17` real range checks (`17/17` with findings, applied + reverted + verified), `690` focus changes (`deactivateServer:`/`activateServer:` both mid-composition and between controllers), `10` full controller teardown/recreate cycles
+- **Correctness**: `lost_text_events = 0`, `path_ok_failures = 0`
+- **Footprint stability after 20,000 keys**: baseline at `20,020` keys = `107.97 MB` (RSS `81.00 MB`), final at `200,016` keys = **`89.13 MB`** (`-18.84 MB` delta, **`0.00 MB` peak growth above 20k**, final RSS `83.20 MB`)
+
+| Keys | `ri_phys_footprint` (MB) | RSS (MB) |
+|---:|---:|---:|
+| 20,020 | 107.97 | 81.00 |
+| 40,003 | 95.80 | 81.48 |
+| 60,004 | 101.19 | 81.49 |
+| 80,010 | 97.93 | 81.51 |
+| 100,031 | 89.41 | 81.40 |
+| 120,017 | 91.51 | 81.40 |
+| 140,023 | 91.54 | 81.43 |
+| 160,033 | 83.15 | 81.43 |
+| 180,021 | 91.18 | 83.15 |
+| 200,016 | **89.13** | **83.20** |
+
+### 3. External Benchmarks (`mise run eval:external` → `.raven/eval/external/report.json`)
+
+**Reporting only**: fetched under `.raven/downloads/external/` via `data/external_benchmarks.json` with pinned URL, revision, size, SHA-256, and licence verified. No constant or threshold in konbu is chosen from these benchmarks. Refused rows count as wrong.
+
+- **Date (UTC)**: `2026-12-30T04:35:27Z`, **Load**: `9.90 / 8.18 / 8.47`
+- **Provenance**:
+  - **AJIMEE-Bench (200 rows)**: `https://github.com/azooKey/AJIMEE-Bench`, rev `401666cd56d1a570c2021798b64b6da4396bfd45`, `JWTD_v2/v1/evaluation_items.json` (`132,231` B, SHA-256 `e9eb668fd6aa14b1e26436f429b5550108af0a1dfd443b8cea0bcb3ab3028fca`), licence **CC-BY-SA 3.0** (data derived from JWTD v2) / CC0 1.0 (helper code).
+  - **KanaKanji-HardBench AFH-400 v3.3 (400 rows)**: `https://github.com/fangquinlan/KanaKanji-HardBench`, rev `efc8e5e6497c5e28f151a8373b0fe5944432ee91`, `data/questions.jsonl` (`54,690` B, SHA-256 `d1a16c3584ba5d5ddebd95f6f86070b59dcc51457983fe47445de92ef579ed48`), `data/answer_key.jsonl` (`34,320` B, SHA-256 `ef313e41f3911b2f250b5c1051400739a6ca8c7e4d759169f63ad6cb8d6a1abc`), `methodology/release_manifest.json` (`15,981` B, SHA-256 `000095ea9839cff5d37542ae9419d3e94c65c16e15e35f54dcc62249c839567c`), licence: no explicit `LICENSE` file in upstream repo at pinned revision (fetched under `.raven` for local reporting only, not redistributed).
+
+| Benchmark | Engine | Exact Top-1 | 16-Best | Refused | p50 (ms) | p95 (ms) | Mean (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **AJIMEE-Bench (200)** | Dictionary (`none`) | `107/200` (`53.50%`) | `170/200` (`85.00%`) | `0` | `0.35` | `1.34` | `0.50` |
+| **AJIMEE-Bench (200)** | **`genmai-90M` (Metal)** | **`187/200` (`93.50%`)** | `193/200` (`96.50%`) | `0` | `22.38` | `126.72` | `38.14` |
+| **AJIMEE-Bench (200)** | `genmai-310M` (Metal) | `186/200` (`93.00%`) | `191/200` (`95.50%`) | `0` | `58.56` | `203.97` | `85.87` |
+| **AFH-400 v3.3 (400)** | Dictionary (`none`) | `100/400` (`25.00%`) | `366/400` (`91.50%`) | `0` | `0.06` | `0.11` | `0.06` |
+| **AFH-400 v3.3 (400)** | **`genmai-90M` (Metal)** | **`251/400` (`62.75%`)** | `378/400` (`94.50%`) | `0` | `8.21` | `26.78` | `11.44` |
+| **AFH-400 v3.3 (400)** | `genmai-310M` (Metal) | **`268/400` (`67.00%`)** | `377/400` (`94.25%`) | `0` | `23.94` | `68.95` | `30.26` |
+
+(Historical 2026-12-28 pre-chunking comparison via `rank_two_round`, dictionary / `zenz` / `nagamochi`: AJIMEE `96 / 139 / 155` of 200 with 20 refused as `Reading_Too_Long`; AFH-400 `100 / 111 / 203` of 400 with 366 in 16-best.)
+
+### 4. Uncached Full Coverage (`mise run coverage:full` / `--no-cache` → `.raven/coverage/report.json`)
+
+- **Date**: `2026-12-30` (finished `14:37 JST`, load `6.32 / 6.98 / 6.88`, `HEAVY_WORKERS = 2`)
+- **Verification record**: `scripts/verification.py --alone --limit 3000`, result **`passed`**, hash `4faa3e442f2e3e8fd580d604dff4840eb68ee4eb93b62bafa36ff6b5132b6ae2`, log `/Volumes/NVME 4TB/builds/raven/konbu-d09100724e04ec70/workflow/evidence/4faa3e442f2e3e8fd580d604dff4840eb68ee4eb93b62bafa36ff6b5132b6ae2-1798606582632469000.log`
+- **Elapsed time (cold, `--no-cache`)**: **`2,459.20 s`** (`40m 59.2s` across all 10 core packages & 370 uncached mutants; phase breakdown: stats `0.16s`, step 1 enumerate `0.03s`, step 2 freshness `0.36s`, step 3 Lean compile `251.61s`, step 4 Lean check & obligations `2.99s`, step 5a Quint typecheck `7.14s`, step 5b Apalache `374.04s`, step 5cd witnesses & fault probes `116.86s`, step 6 native replay `22.60s`, step 7 370 mutants `1,683.38s`)
+- **Summary metrics**:
+  - `passed = true` (`no_cache = true`), `core_procedures = 126/126` (`100.0%` mapped, `0` exemptions)
+  - `mapped_items_passed = 160/160` (`100.0%`)
+  - `obligations_covered = 126/126` (`100.0%`, `0` uncovered)
+  - `lean_audit`: `ok = true` (**14 modules, 7,327 declarations, 0 problems**)
+  - `model_actions_reached = 40/40` (`100.0%`), `quint_branches_reached = 324/324` (`100.0%`)
+  - `procs_with_killed_mutant = 126/126` (`100.0%`), `mutants_killed = 369/370` (**`99.73%`**, `0.0%` equivalent, `1` survived in `core/fix`)
+- **Share of core lines**: **`4,489 / 58,323` (`7.7%`)**
+
+| Package | Kind | Procedures | Theorems / Depth & Witnesses | Actions / Branches | Obligations | Mutants Killed |
+|---|---|---:|---|---|---:|---:|
+| `core/dict` | Lean 4 | 20 | `33/33` theorems | – | `20/20` | `58/58` |
+| `core/kana` | Lean 4 | 8 | `16/16` theorems | – | `8/8` | `24/24` |
+| `core/lattice` | Lean 4 | 9 | `11/11` theorems | – | `9/9` | `26/26` |
+| `core/rank` | Lean 4 | 9 | `10/10` theorems | – | `9/9` | `22/22` |
+| `core/segs` | Lean 4 | 12 | `13/13` theorems | – | `12/12` | `36/36` |
+| `core/text` | Lean 4 | 7 | `9/9` theorems | – | `7/7` | `21/21` |
+| `core/verify` | Lean 4 | 17 | `19/19` theorems | – | `17/17` | `51/51` |
+| `core/compose` | Quint | 20 | depth 4, `16/16` witnesses | `20/20` / `144/144` | `20/20` | `60/60` |
+| `core/fix` | Quint | 15 | depth 4, `9/9` witnesses | `11/11` / `120/120` | `15/15` | `44/45` (`1` survived) |
+| `core/request` | Quint | 9 | depth 7, `7/7` witnesses | `9/9` / `60/60` | `9/9` | `27/27` |
+
+- **10 largest procedures outside `core/`** (from `coverage:full`):
+  1. `767` lines — `model/gpt2.convert_safetensors` (`model/gpt2/convert.odin:220`)
+  2. `754` lines — `cmd/konbu-eval.run_context_eval` (`cmd/konbu-eval/context.odin:1325`)
+  3. `698` lines — `cmd/konbu-dict.build_dictionary` (`cmd/konbu-dict/builder.odin:1078`)
+  4. `530` lines — `correct.analyse_sentence` (`correct/recovery.odin:213`)
+  5. `473` lines — `engine.convert_and_rank_chunked` (`engine/long_convert.odin:474`)
+  6. `470` lines — `app/konbu.check_fake_client_scenarios` (`app/konbu/selftest.odin:264`)
+  7. `420` lines — `app/konbu.run_soak_test` (`app/konbu/soak.odin:45`)
+  8. `415` lines — `cmd/konbu-dict.check_against_source` (`cmd/konbu-dict/verify.odin:407`)
+  9. `404` lines — `app/konbu.check_range_correction` (`app/konbu/selftest.odin:1317`)
+  10. `366` lines — `model/gpt2/metal.score_trie_pass` (`model/gpt2/metal/encode_darwin.odin:527`)

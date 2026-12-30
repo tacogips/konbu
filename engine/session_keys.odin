@@ -5,6 +5,7 @@ import "konbu:core/compose"
 import "konbu:core/kana"
 import "konbu:core/rank"
 import "konbu:core/segs"
+import "konbu:model"
 
 @(private = "file")
 apply_pending_model_to_display :: proc(s: ^Session) -> (applied: bool, err: Error) {
@@ -1715,6 +1716,71 @@ record_scored_candidates :: proc(
 	return .None
 }
 
+// Deliver reading-verified generated candidates for generation `gen` through
+// `core/compose.add_generated` and `core/rank`, merging them into `s.scored_cands`
+// without mutating an open candidate list (`Choose`) or applying to display directly.
+session_add_generated :: proc(
+	s: ^Session,
+	gen: u32,
+	gen_cands: []Candidate_Output,
+	lp500s: []i32,
+	params := Rank_Params{
+		lm_weight           = rank.DEFAULT_LM_WEIGHT,
+		dict_weight         = rank.DEFAULT_DICT_WEIGHT,
+		context_dict_weight = rank.DEFAULT_CONTEXT_DICT_WEIGHT,
+		use_context_weight  = true,
+		name_margin         = rank.DEFAULT_NAME_MARGIN,
+		beam_dict_penalty   = rank.DEFAULT_BEAM_DICT_PENALTY,
+	},
+	left := "",
+	right := "",
+	context_range: model.Context_Range = {},
+) -> (Step_Output, Error) {
+	begin_step(s)
+	n := min(len(gen_cands), len(lp500s))
+	n = min(n, int(compose.MAX_GEN_CANDS))
+	if s.comp.secure {
+		eff := compose.add_generated(&s.comp, gen, u8(n))
+		return build_step_output(s, eff, true)
+	}
+	if s.scores_invalid_gen != 0 && s.scores_invalid_gen == s.comp.gen && gen == s.comp.gen {
+		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
+	}
+	next_comp := s.comp
+	eff := compose.add_generated(&next_comp, gen, u8(n))
+	if eff.pass || !eff.accepted {
+		return build_step_output(s, eff, eff.pass)
+	}
+
+	eff_params := effective_rank_params(params, left, right, context_range)
+	base: ^Candidate_Output = &s.last_cands[0] if len(s.last_cands) > 0 else nil
+	ch := rerank_extra_candidates(
+		gen_cands[:n],
+		lp500s[:n],
+		active_reading(s),
+		base,
+		s.constraints[:],
+		eff_params.lm_weight,
+		eff_params.dict_weight,
+		eff_params.name_margin,
+	)
+	if rerr := record_scored_candidates(s, gen_cands[:n], lp500s[:n], base, true, eff_params, true); rerr != .None {
+		return Step_Output{}, rerr
+	}
+	if ch.found && int(ch.idx) < n {
+		if !s.has_pending_model || ch.score > s.pending_model_score {
+			cloned, cerr := clone_candidate_output(gen_cands[ch.idx], s.allocator)
+			if cerr != .None do return Step_Output{}, .Out_Of_Memory
+			clear_pending_model(s)
+			s.pending_model_cand = cloned
+			s.pending_model_score = ch.score
+			s.has_pending_model = true
+		}
+	}
+	s.comp = next_comp
+	return build_step_output(s, eff, false)
+}
+
 // Deliver model scores for generation `gen` through `core/compose.scores` and `core/rank` (design 5.3, 6, 7.1, 7.2).
 // If `ok` is true and `lp500s` is provided, round 1 reranks `s.last_cands` and round 2 reranks `extra_cands`,
 // keeping the best admissible score across both rounds and retaining ordered admissible alternatives (LT11).
@@ -1726,10 +1792,16 @@ session_scores :: proc(
 	lp500s: []i32 = nil,
 	extra_cands: []Candidate_Output = nil,
 	params := Rank_Params{
-		lm_weight   = rank.DEFAULT_LM_WEIGHT,
-		dict_weight = rank.DEFAULT_DICT_WEIGHT,
-		name_margin = rank.DEFAULT_NAME_MARGIN,
+		lm_weight           = rank.DEFAULT_LM_WEIGHT,
+		dict_weight         = rank.DEFAULT_DICT_WEIGHT,
+		context_dict_weight = rank.DEFAULT_CONTEXT_DICT_WEIGHT,
+		use_context_weight  = true,
+		name_margin         = rank.DEFAULT_NAME_MARGIN,
+		beam_dict_penalty   = rank.DEFAULT_BEAM_DICT_PENALTY,
 	},
+	left := "",
+	right := "",
+	context_range: model.Context_Range = {},
 ) -> (Step_Output, Error) {
 	begin_step(s)
 	if s.comp.secure {
@@ -1740,11 +1812,13 @@ session_scores :: proc(
 		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 	}
 	was_held := s.comp.held
+	had_gen := s.comp.gen_cands > 0
 	eff := compose.scores(&s.comp, gen, ok, again)
 	if eff.pass || !eff.accepted {
 		return build_step_output(s, eff, eff.pass)
 	}
 
+	eff_params := effective_rank_params(params, left, right, context_range)
 	if ok && len(lp500s) > 0 {
 		if len(extra_cands) > 0 {
 			base: ^Candidate_Output = &s.last_cands[0] if len(s.last_cands) > 0 else nil
@@ -1754,11 +1828,11 @@ session_scores :: proc(
 				active_reading(s),
 				base,
 				s.constraints[:],
-				params.lm_weight,
-				params.dict_weight,
-				params.name_margin,
+				eff_params.lm_weight,
+				eff_params.dict_weight,
+				eff_params.name_margin,
 			)
-			if rerr := record_scored_candidates(s, extra_cands, lp500s, base, true, params, was_held); rerr != .None {
+			if rerr := record_scored_candidates(s, extra_cands, lp500s, base, true, eff_params, was_held || had_gen); rerr != .None {
 				return Step_Output{}, rerr
 			}
 			if ch.found && int(ch.idx) < len(extra_cands) {
@@ -1778,15 +1852,15 @@ session_scores :: proc(
 				lp500s,
 				active_reading(s),
 				s.constraints[:],
-				params.lm_weight,
-				params.dict_weight,
-				params.name_margin,
+				eff_params.lm_weight,
+				eff_params.dict_weight,
+				eff_params.name_margin,
 			)
-			if rerr := record_scored_candidates(s, s.last_cands, lp500s, base, false, params, was_held); rerr != .None {
+			if rerr := record_scored_candidates(s, s.last_cands, lp500s, base, false, eff_params, was_held || had_gen); rerr != .None {
 				return Step_Output{}, rerr
 			}
 			if ch.found && int(ch.idx) < len(s.last_cands) {
-				if !was_held || !s.has_pending_model || ch.score > s.pending_model_score {
+				if (!was_held && !had_gen) || !s.has_pending_model || ch.score > s.pending_model_score {
 					cloned, cerr := clone_candidate_output(s.last_cands[ch.idx], s.allocator)
 					if cerr != .None do return Step_Output{}, .Out_Of_Memory
 					clear_pending_model(s)

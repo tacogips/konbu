@@ -27,9 +27,16 @@ import "core:sys/posix"
 import "core:time"
 
 Model_Choice :: enum u8 {
-	Zenz_V3_5_XSmall,    // "zenz-v3.5-xsmall" (default)
+	Genmai_90M,  // "genmai-90M" (default)
+	Genmai_310M, // "genmai-310M" (more accurate, more memory)
+	None,        // "none"
+}
+
+// Retired model names accepted during load for automatic migration to genmai-90M.
+Legacy_Model :: enum u8 {
+	None,
+	Zenz_V3_5_XSmall,    // "zenz-v3.5-xsmall"
 	Nagamochi_V1_Stage2, // "nagamochi-v1-stage2"
-	None,                // "none"
 }
 
 Punctuation :: enum u8 {
@@ -39,23 +46,39 @@ Punctuation :: enum u8 {
 	Comma_Touten, // "comma_touten" -> "，。"
 }
 
+DEFAULT_CONTEXT_RANGE :: u16(40)
+MIN_CONTEXT_RANGE     :: u16(1)
+MAX_CONTEXT_RANGE     :: u16(200)
+
+Context_Range_Kind :: enum u8 {
+	Chars, // whole number of characters per side in [1, 200]
+	Line,  // "line": whole line on both sides to line break
+}
+
+Context_Range :: struct {
+	kind:  Context_Range_Kind,
+	chars: u16,
+}
+
 Settings :: struct {
-	live:        bool,
-	model:       Model_Choice,
-	use_context: bool, // serialized as JSON key "context"
-	punctuation: Punctuation,
+	live:          bool,
+	model:         Model_Choice,
+	use_context:   bool, // serialized as JSON key "context"
+	context_range: Context_Range, // serialized as JSON key "context_range" (1..200 or "line")
+	punctuation:   Punctuation,
 }
 
 Field :: enum u8 {
 	Live,
 	Model,
 	Context,
+	Context_Range,
 	Punctuation,
 }
 
 Fields :: bit_set[Field; u8]
 
-ALL_FIELDS :: Fields{.Live, .Model, .Context, .Punctuation}
+ALL_FIELDS :: Fields{.Live, .Model, .Context, .Context_Range, .Punctuation}
 
 Paths :: struct {
 	data_dir:      string,
@@ -70,10 +93,12 @@ Load_Status :: enum u8 {
 }
 
 Load_Result :: struct {
-	settings:  Settings,
-	status:    Load_Status,
-	mod_time:  time.Time,
-	has_mtime: bool,
+	settings:              Settings,
+	status:                Load_Status,
+	legacy_model:          Legacy_Model,
+	invalid_context_range: bool,
+	mod_time:              time.Time,
+	has_mtime:             bool,
 }
 
 Error :: enum u8 {
@@ -84,37 +109,85 @@ Error :: enum u8 {
 	Allocation,
 }
 
+default_context_range :: proc "contextless" () -> Context_Range {
+	return Context_Range{kind = .Chars, chars = DEFAULT_CONTEXT_RANGE}
+}
+
+context_range_chars :: proc "contextless" (n: int) -> (Context_Range, bool) {
+	if n < int(MIN_CONTEXT_RANGE) || n > int(MAX_CONTEXT_RANGE) {
+		return default_context_range(), false
+	}
+	return Context_Range{kind = .Chars, chars = u16(n)}, true
+}
+
+context_range_line :: proc "contextless" () -> Context_Range {
+	return Context_Range{kind = .Line}
+}
+
+context_range_valid :: proc "contextless" (cr: Context_Range) -> bool {
+	switch cr.kind {
+	case .Chars:
+		return cr.chars >= MIN_CONTEXT_RANGE && cr.chars <= MAX_CONTEXT_RANGE
+	case .Line:
+		return true
+	}
+	return false
+}
+
 defaults :: proc "contextless" () -> Settings {
 	return Settings{
-		live        = true,
-		model       = .Zenz_V3_5_XSmall,
-		use_context = true,
-		punctuation = .Kuten_Touten,
+		live          = true,
+		model         = .Genmai_90M,
+		use_context   = true,
+		context_range = default_context_range(),
+		punctuation   = .Kuten_Touten,
 	}
 }
 
 model_name :: proc "contextless" (m: Model_Choice) -> string {
 	switch m {
+	case .Genmai_90M:
+		return "genmai-90M"
+	case .Genmai_310M:
+		return "genmai-310M"
+	case .None:
+		return "none"
+	}
+	return "genmai-90M"
+}
+
+parse_model :: proc "contextless" (s: string) -> (Model_Choice, bool) {
+	switch s {
+	case "genmai-90M":
+		return .Genmai_90M, true
+	case "genmai-310M":
+		return .Genmai_310M, true
+	case "none":
+		return .None, true
+	}
+	return .Genmai_90M, false
+}
+
+legacy_model_name :: proc "contextless" (m: Legacy_Model) -> string {
+	switch m {
+	case .None:
+		return ""
 	case .Zenz_V3_5_XSmall:
 		return "zenz-v3.5-xsmall"
 	case .Nagamochi_V1_Stage2:
 		return "nagamochi-v1-stage2"
-	case .None:
-		return "none"
 	}
-	return "zenz-v3.5-xsmall"
+	return ""
 }
 
-parse_model :: proc "contextless" (s: string) -> (Model_Choice, bool) {
+parse_legacy_model :: proc "contextless" (s: string) -> (Legacy_Model, bool) {
 	switch s {
 	case "zenz-v3.5-xsmall":
 		return .Zenz_V3_5_XSmall, true
 	case "nagamochi-v1-stage2":
 		return .Nagamochi_V1_Stage2, true
-	case "none":
-		return .None, true
 	}
-	return .Zenz_V3_5_XSmall, false
+	return .None, false
 }
 
 punctuation_name :: proc "contextless" (p: Punctuation) -> string {
@@ -252,53 +325,100 @@ file_mtime :: proc(path: string) -> (time.Time, bool) {
 }
 
 @(private = "file")
-parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: runtime.Allocator) -> (Settings, bool) {
+parse_context_range_raw :: proc(raw: string, allocator: runtime.Allocator) -> (Context_Range, bool) {
+	if len(raw) == 0 {
+		return default_context_range(), false
+	}
+	if raw[0] == '"' {
+		s, sok := parse_string_raw(raw, allocator)
+		if !sok {
+			return default_context_range(), false
+		}
+		defer delete(s, allocator)
+		if s == "line" {
+			return context_range_line(), true
+		}
+		return default_context_range(), false
+	}
+	// Must be a whole decimal integer in 1..=200 (no sign, decimal point, exponent, or leading zero).
+	if len(raw) > 3 || raw[0] < '1' || raw[0] > '9' {
+		return default_context_range(), false
+	}
+	val := 0
+	for i := 0; i < len(raw); i += 1 {
+		b := raw[i]
+		if b < '0' || b > '9' {
+			return default_context_range(), false
+		}
+		val = val * 10 + int(b - '0')
+	}
+	return context_range_chars(val)
+}
+
+@(private = "file")
+parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: runtime.Allocator) -> (Settings, Legacy_Model, bool, bool) {
 	cfg := defaults()
+	legacy := Legacy_Model.None
+	invalid_ctx_range := false
 	for m in members {
 		switch m.key {
 		case "live":
 			b, ok := parse_bool_raw(m.raw_value)
 			if !ok {
-				if strict { return defaults(), false }
+				if strict { return defaults(), .None, false, false }
 				continue
 			}
 			cfg.live = b
 		case "model":
 			s, sok := parse_string_raw(m.raw_value, allocator)
 			if !sok {
-				if strict { return defaults(), false }
+				if strict { return defaults(), .None, false, false }
 				continue
 			}
 			defer delete(s, allocator)
-			mv, mok := parse_model(s)
-			if !mok {
-				if strict { return defaults(), false }
+			if mv, mok := parse_model(s); mok {
+				cfg.model = mv
+				legacy = .None
+			} else if lm, lok := parse_legacy_model(s); lok {
+				cfg.model = .Genmai_90M
+				legacy = lm
+			} else {
+				if strict { return defaults(), .None, false, false }
 				continue
 			}
-			cfg.model = mv
 		case "context":
 			b, ok := parse_bool_raw(m.raw_value)
 			if !ok {
-				if strict { return defaults(), false }
+				if strict { return defaults(), .None, false, false }
 				continue
 			}
 			cfg.use_context = b
+		case "context_range":
+			cr, ok := parse_context_range_raw(m.raw_value, allocator)
+			if !ok {
+				// Wrong context_range falls back to 40 with a note and is not overwritten until save.
+				cfg.context_range = default_context_range()
+				invalid_ctx_range = true
+				continue
+			}
+			cfg.context_range = cr
+			invalid_ctx_range = false
 		case "punctuation":
 			s, sok := parse_string_raw(m.raw_value, allocator)
 			if !sok {
-				if strict { return defaults(), false }
+				if strict { return defaults(), .None, false, false }
 				continue
 			}
 			defer delete(s, allocator)
 			pv, pok := parse_punctuation(s)
 			if !pok {
-				if strict { return defaults(), false }
+				if strict { return defaults(), .None, false, false }
 				continue
 			}
 			cfg.punctuation = pv
 		}
 	}
-	return cfg, true
+	return cfg, legacy, invalid_ctx_range, true
 }
 
 @(private = "file")
@@ -417,12 +537,14 @@ load :: proc(path: string, allocator := context.allocator) -> Load_Result {
 	}
 	defer destroy_raw_members(&members, allocator)
 
-	cfg, ok := parse_settings_members(members[:], true, allocator)
+	cfg, legacy, invalid_ctx_range, ok := parse_settings_members(members[:], true, allocator)
 	if !ok {
 		res.status = .Broken
 		return res
 	}
 	res.settings = cfg
+	res.legacy_model = legacy
+	res.invalid_context_range = invalid_ctx_range
 	res.status = .Ok
 	return res
 }
@@ -430,8 +552,11 @@ load :: proc(path: string, allocator := context.allocator) -> Load_Result {
 @(private = "file")
 settings_valid :: proc "contextless" (s: Settings) -> bool {
 	switch s.model {
-	case .Zenz_V3_5_XSmall, .Nagamochi_V1_Stage2, .None:
+	case .Genmai_90M, .Genmai_310M, .None:
 	case:
+		return false
+	}
+	if !context_range_valid(s.context_range) {
 		return false
 	}
 	switch s.punctuation {
@@ -553,26 +678,27 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 		if pok {
 			members = parsed
 			has_members = true
-			base, _ = parse_settings_members(members[:], false, allocator)
+			base, _, _, _ = parse_settings_members(members[:], false, allocator)
 		}
 	}
 
 	merged = base
-	if .Live in fields        { merged.live = s.live }
-	if .Model in fields       { merged.model = s.model }
-	if .Context in fields     { merged.use_context = s.use_context }
-	if .Punctuation in fields { merged.punctuation = s.punctuation }
+	if .Live in fields          { merged.live = s.live }
+	if .Model in fields         { merged.model = s.model }
+	if .Context in fields       { merged.use_context = s.use_context }
+	if .Context_Range in fields { merged.context_range = s.context_range }
+	if .Punctuation in fields   { merged.punctuation = s.punctuation }
 
 	Out_Entry :: struct {
 		key:       string,
 		raw_value: string,
 	}
-	out_entries := make([dynamic]Out_Entry, 0, len(members) + 4, allocator)
+	out_entries := make([dynamic]Out_Entry, 0, len(members) + 5, allocator)
 	defer delete(out_entries)
 
 	if has_members {
 		for m in members {
-			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "punctuation" {
+			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "context_range" || m.key == "punctuation" {
 				continue
 			}
 			if _, aerr := append(&out_entries, Out_Entry{key = m.key, raw_value = m.raw_value}); aerr != nil {
@@ -585,12 +711,20 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	defer delete(model_json, allocator)
 	punct_json := fmt.aprintf("\"%s\"", punctuation_name(merged.punctuation), allocator = allocator)
 	defer delete(punct_json, allocator)
+	ctx_range_json: string
+	if merged.context_range.kind == .Line {
+		ctx_range_json = fmt.aprintf("\"line\"", allocator = allocator)
+	} else {
+		ctx_range_json = fmt.aprintf("%d", merged.context_range.chars, allocator = allocator)
+	}
+	defer delete(ctx_range_json, allocator)
 
-	known := [4]Out_Entry{
-		{key = "live",        raw_value = "true" if merged.live else "false"},
-		{key = "model",       raw_value = model_json},
-		{key = "context",     raw_value = "true" if merged.use_context else "false"},
-		{key = "punctuation", raw_value = punct_json},
+	known := [5]Out_Entry{
+		{key = "live",          raw_value = "true" if merged.live else "false"},
+		{key = "model",         raw_value = model_json},
+		{key = "context",       raw_value = "true" if merged.use_context else "false"},
+		{key = "context_range", raw_value = ctx_range_json},
+		{key = "punctuation",   raw_value = punct_json},
 	}
 	for k in known {
 		if _, aerr := append(&out_entries, k); aerr != nil {

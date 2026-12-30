@@ -14,6 +14,7 @@ import ui "gekko:ui"
 
 import "konbu:correct"
 import model_fetch "konbu:model/fetch"
+import "konbu:settings"
 
 // Color palette (light macOS-inspired neutral surfaces, straight RGBA).
 @(private) COLOR_BG        :: ui.Color{0.96, 0.96, 0.97, 1.0}
@@ -256,6 +257,27 @@ draw_content_button :: proc(
 }
 
 @(private)
+next_context_range_for_control :: proc "contextless" (cur: settings.Context_Range, id: ui.ID) -> settings.Context_Range {
+	base := int(cur.chars) if cur.kind == .Chars else int(settings.DEFAULT_CONTEXT_RANGE)
+	make_chars :: proc "contextless" (n: int) -> settings.Context_Range {
+		cr, _ := settings.context_range_chars(clamp(n, int(settings.MIN_CONTEXT_RANGE), int(settings.MAX_CONTEXT_RANGE)))
+		return cr
+	}
+	switch id {
+	case ID_CTX_RANGE_20:    return make_chars(20)
+	case ID_CTX_RANGE_40:    return make_chars(40)
+	case ID_CTX_RANGE_80:    return make_chars(80)
+	case ID_CTX_RANGE_200:   return make_chars(200)
+	case ID_CTX_RANGE_LINE:  return settings.context_range_line()
+	case ID_CTX_RANGE_DEC10: return make_chars(base - 10)
+	case ID_CTX_RANGE_DEC1:  return make_chars(base - 1)
+	case ID_CTX_RANGE_INC1:  return make_chars(base + 1)
+	case ID_CTX_RANGE_INC10: return make_chars(base + 10)
+	}
+	return cur
+}
+
+@(private)
 build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	y := f32(TOP_BAR_HEIGHT) + 16
 	pad := f32(20)
@@ -266,6 +288,26 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 
 	if app.load_status == .Broken {
 		banner_text := "Settings file is broken: showing defaults (file not overwritten until changed)."
+		text_h := push_wrapped_content_text(app, banner_text, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
+		bh := max(text_h + 14, 34)
+		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
+		y += bh + 10
+	}
+	if app.load_status != .Broken && app.legacy_model != .None {
+		old_name := settings.legacy_model_name(app.legacy_model)
+		banner_text := fmt.aprintf(
+			"Previous model %s is retired: loaded as genmai-90M (file not overwritten until saved).",
+			old_name,
+			allocator = app.allocator,
+		)
+		text_h := push_wrapped_content_text(app, banner_text, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
+		delete(banner_text, app.allocator)
+		bh := max(text_h + 14, 34)
+		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
+		y += bh + 10
+	}
+	if app.load_status != .Broken && app.invalid_context_range {
+		banner_text := "Invalid context_range in settings.json: using default 40 (file not overwritten until saved)."
 		text_h := push_wrapped_content_text(app, banner_text, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
 		bh := max(text_h + 14, 34)
 		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
@@ -285,20 +327,26 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 
 	// Row 2: Model
 	stacked_models := card_w < 460
-	r2_h := f32(154 if stacked_models else 86)
+	r2_sub_h := push_wrapped_content_text(
+		app,
+		"genmai-90M (default); genmai-310M (more accurate, more memory); none",
+		11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, f64(card_w) - 32, 18.0, scroll_f, h_f,
+	)
+	btn_y := y + 36 + r2_sub_h + 6
+	r2_h := (btn_y - y) + f32(114 if stacked_models else 42)
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r2_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r2_h}, COLOR_CARD, scroll, h)
 	push_content_label(app, "Model", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
 	if stacked_models {
 		bw := card_w - 32
-		draw_content_button(app, ID_MODEL_ZENZ, ui.Rect{pad + 16, y + 40, bw, 30}, "zenz-v3.5-xsmall", app.cfg.model == .Zenz_V3_5_XSmall, scroll, h)
-		draw_content_button(app, ID_MODEL_NAGAMOCHI, ui.Rect{pad + 16, y + 76, bw, 30}, "nagamochi-v1-stage2", app.cfg.model == .Nagamochi_V1_Stage2, scroll, h)
-		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 16, y + 112, bw, 30}, "none", app.cfg.model == .None, scroll, h)
+		draw_content_button(app, ID_MODEL_GENMAI_90M, ui.Rect{pad + 16, btn_y, bw, 30}, "genmai-90M", app.cfg.model == .Genmai_90M, scroll, h)
+		draw_content_button(app, ID_MODEL_GENMAI_310M, ui.Rect{pad + 16, btn_y + 36, bw, 30}, "genmai-310M", app.cfg.model == .Genmai_310M, scroll, h)
+		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 16, btn_y + 72, bw, 30}, "none", app.cfg.model == .None, scroll, h)
 	} else {
 		bw := (card_w - 48) / 3
-		draw_content_button(app, ID_MODEL_ZENZ, ui.Rect{pad + 16, y + 42, bw, 30}, "zenz-v3.5-xsmall", app.cfg.model == .Zenz_V3_5_XSmall, scroll, h)
-		draw_content_button(app, ID_MODEL_NAGAMOCHI, ui.Rect{pad + 24 + bw, y + 42, bw, 30}, "nagamochi-v1-stage2", app.cfg.model == .Nagamochi_V1_Stage2, scroll, h)
-		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 32 + bw * 2, y + 42, bw, 30}, "none", app.cfg.model == .None, scroll, h)
+		draw_content_button(app, ID_MODEL_GENMAI_90M, ui.Rect{pad + 16, btn_y, bw, 30}, "genmai-90M", app.cfg.model == .Genmai_90M, scroll, h)
+		draw_content_button(app, ID_MODEL_GENMAI_310M, ui.Rect{pad + 24 + bw, btn_y, bw, 30}, "genmai-310M", app.cfg.model == .Genmai_310M, scroll, h)
+		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 32 + bw * 2, btn_y, bw, 30}, "none", app.cfg.model == .None, scroll, h)
 	}
 	y += r2_h + 12
 
@@ -312,6 +360,50 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	ctx_btn := ui.Rect{pad + card_w - 92, y + 20, 76, 32}
 	draw_content_button(app, ID_TOGGLE_CONTEXT, ctx_btn, "On" if app.cfg.use_context else "Off", app.cfg.use_context, scroll, h)
 	y += r3_h + 12
+
+	// Row 3b: Context range (1..=200 chars per side or Whole line)
+	cr := app.cfg.context_range
+	is_line := cr.kind == .Line
+	cr_val_buf: [48]u8
+	cr_val_str := "Whole line" if is_line else fmt.bprintf(cr_val_buf[:], "%d chars/side", cr.chars)
+	r3b_sub_h := push_wrapped_content_text(
+		app,
+		"Characters per side (1-200, default 40) or Whole line. A number reads before the cursor in the paragraph and after to sentence end. Whole line reads to the line break on both sides, not where the window wraps.",
+		11.0, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, f64(card_w) - 32, 17.0, scroll_f, h_f,
+	)
+	narrow_cr := card_w < 460
+	preset_y := y + 36 + r3b_sub_h + 6
+	step_y := preset_y + (f32(72) if narrow_cr else f32(38))
+	r3b_h := (step_y - y) + 42
+	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r3b_h + 2}, COLOR_BORDER, scroll, h)
+	add_content_decoration(app, ui.Rect{pad, y, card_w, r3b_h}, COLOR_CARD, scroll, h)
+	push_content_label(app, "Context range", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, max(f64(card_w) - 160, 48), 22, scroll_f, h_f)
+	push_content_label(app, cr_val_str, 12.0, COLOR_ACCENT if app.cfg.use_context else COLOR_MUTED, f64(pad + card_w) - 132, f64(y) + 14, 116, 20, scroll_f, h_f)
+	if narrow_cr {
+		nw := (card_w - 56) / 4
+		draw_content_button(app, ID_CTX_RANGE_20, ui.Rect{pad + 16, preset_y, nw, 30}, "20", !is_line && cr.chars == 20, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_40, ui.Rect{pad + 24 + nw, preset_y, nw, 30}, "40", !is_line && cr.chars == 40, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_80, ui.Rect{pad + 32 + nw * 2, preset_y, nw, 30}, "80", !is_line && cr.chars == 80, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_200, ui.Rect{pad + 40 + nw * 3, preset_y, nw, 30}, "200", !is_line && cr.chars == 200, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_LINE, ui.Rect{pad + 16, preset_y + 36, card_w - 32, 30}, "Whole line", is_line, scroll, h)
+	} else {
+		line_w := f32(116)
+		nw := (card_w - 64 - line_w) / 4
+		draw_content_button(app, ID_CTX_RANGE_20, ui.Rect{pad + 16, preset_y, nw, 30}, "20", !is_line && cr.chars == 20, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_40, ui.Rect{pad + 24 + nw, preset_y, nw, 30}, "40", !is_line && cr.chars == 40, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_80, ui.Rect{pad + 32 + nw * 2, preset_y, nw, 30}, "80", !is_line && cr.chars == 80, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_200, ui.Rect{pad + 40 + nw * 3, preset_y, nw, 30}, "200", !is_line && cr.chars == 200, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_LINE, ui.Rect{pad + 48 + nw * 4, preset_y, line_w, 30}, "Whole line", is_line, scroll, h)
+	}
+	step_bw := min(f32(54), max((card_w - 136) / 4, 34))
+	draw_content_button(app, ID_CTX_RANGE_DEC10, ui.Rect{pad + 16, step_y, step_bw, 28}, "-10", false, scroll, h)
+	draw_content_button(app, ID_CTX_RANGE_DEC1, ui.Rect{pad + 22 + step_bw, step_y, step_bw, 28}, "-1", false, scroll, h)
+	mid_x := pad + 28 + step_bw * 2
+	mid_w := max(card_w - 56 - step_bw * 4, 60)
+	push_content_label(app, cr_val_str, 12.0, COLOR_TEXT, f64(mid_x) + 6, f64(step_y) + 6, f64(mid_w) - 12, 20, scroll_f, h_f)
+	draw_content_button(app, ID_CTX_RANGE_INC1, ui.Rect{mid_x + mid_w + 6, step_y, step_bw, 28}, "+1", false, scroll, h)
+	draw_content_button(app, ID_CTX_RANGE_INC10, ui.Rect{mid_x + mid_w + 12 + step_bw, step_y, step_bw, 28}, "+10", false, scroll, h)
+	y += r3b_h + 12
 
 	// Row 4: Punctuation
 	r4_h := f32(86)
@@ -403,13 +495,26 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 			cy += 32
 		}
 
-		// Pre-download disclosure: Size, Licence, Source, Repository placed BEFORE the action button.
+		// Pre-download disclosure: Size (download + installed), Base model, Licence, Source, Repository placed BEFORE the action button.
 		text_w := f64(card_w) - 32
 		sz_fmt := format_bytes(mv.size, app.allocator)
-		size_line := fmt.aprintf("Size: %s (%d bytes, %d files)", sz_fmt, mv.size, len(mv.entry.files), allocator = app.allocator)
+		size_line: string
+		if mv.entry.compiled_bytes > 0 {
+			comp_fmt := format_bytes(mv.entry.compiled_bytes, app.allocator)
+			size_line = fmt.aprintf("Size: %s download (%d files), %s installed", sz_fmt, len(mv.entry.files), comp_fmt, allocator = app.allocator)
+			delete(comp_fmt, app.allocator)
+		} else {
+			size_line = fmt.aprintf("Size: %s (%d bytes, %d files)", sz_fmt, mv.size, len(mv.entry.files), allocator = app.allocator)
+		}
 		delete(sz_fmt, app.allocator)
 		cy += push_wrapped_content_text(app, size_line, 11.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 20.0, scroll_f, h_f) + 2
 		delete(size_line, app.allocator)
+
+		if len(mv.entry.base_model) > 0 {
+			bm_line := fmt.aprintf("Base model: %s", mv.entry.base_model, allocator = app.allocator)
+			cy += push_wrapped_content_text(app, bm_line, 11.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 20.0, scroll_f, h_f) + 2
+			delete(bm_line, app.allocator)
+		}
 
 		lic_line := fmt.aprintf("Licence: %s", mv.entry.licence, allocator = app.allocator)
 		cy += push_wrapped_content_text(app, lic_line, 11.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 20.0, scroll_f, h_f) + 2

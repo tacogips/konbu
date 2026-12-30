@@ -5,6 +5,7 @@ import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
 import "konbu:engine"
+import "konbu:model"
 import "konbu:panel"
 import "konbu:settings"
 import "konbu:worker"
@@ -86,6 +87,7 @@ Session_Entry :: struct {
 	// Surrounding text read once at the start of a composition, cleared on focus change or after 60 s.
 	ctx_left:           string,
 	ctx_right:          string,
+	ctx_range:          model.Context_Range,
 	has_context:        bool,
 	context_read_ns:    i64,
 	ctx_privacy_gen:    u64,
@@ -158,12 +160,14 @@ Session_Table :: struct {
 	on_disarm_privacy:       proc(st: ^Session_Table),
 
 	// Menu state and optional command hook.
-	model_state:             Model_Menu_State,
-	model_name:              string,
-	use_context:             bool,
-	punctuation_default:     engine.Punctuation,
-	settings_broken:         bool,
-	settings_loaded:         bool,
+	model_state:                    Model_Menu_State,
+	model_name:                     string,
+	use_context:                    bool,
+	context_range:                  model.Context_Range,
+	punctuation_default:            engine.Punctuation,
+	settings_broken:                bool,
+	settings_invalid_context_range: bool,
+	settings_loaded:                bool,
 	settings_cur:            settings.Settings,
 	settings_mtime:          time.Time,
 	settings_has_mtime:      bool,
@@ -250,6 +254,7 @@ session_table_init :: proc(
 		panel_unattended  = panel_unattended,
 		privacy_expire_ns = PRIVACY_EXPIRE_NS,
 		use_context       = true,
+		context_range     = model.default_context_range(),
 		rank_params       = engine.default_rank_params(),
 	}
 	return true
@@ -331,9 +336,23 @@ format_model_status_label :: proc(st: ^Session_Table, buf: []u8) -> string {
 	case .Off:
 		return "Model: Off (dictionary only)"
 	case .Missing:
-		return "Model: Not installed (dictionary only)"
+		if len(st.model_name) == 0 {
+			return "Model: Not installed (dictionary only)"
+		}
+		pos := 0
+		append_bytes(buf, &pos, "Model: ")
+		append_bytes(buf, &pos, st.model_name)
+		append_bytes(buf, &pos, " not installed (dictionary only)")
+		return string(buf[:pos])
 	case .Error:
-		return "Model: Unavailable (dictionary only)"
+		if len(st.model_name) == 0 {
+			return "Model: Unavailable (dictionary only)"
+		}
+		pos := 0
+		append_bytes(buf, &pos, "Model: ")
+		append_bytes(buf, &pos, st.model_name)
+		append_bytes(buf, &pos, " unavailable (dictionary only)")
+		return string(buf[:pos])
 	case .Loading:
 		if len(st.model_name) == 0 {
 			return "Model: Loading..."
@@ -626,6 +645,7 @@ set_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry, ctx: Contex
 	clear_entry_context(st, entry)
 	entry.ctx_left = ctx.left
 	entry.ctx_right = ctx.right
+	entry.ctx_range = model.resolve_context_range(st.context_range)
 	entry.has_context = ctx.supported
 	if ctx.supported {
 		entry.context_read_ns = now
@@ -643,18 +663,29 @@ advance_entry_left_context :: proc(st: ^Session_Table, entry: ^Session_Entry, in
 	if cerr != .None {
 		return
 	}
-	// Keep at most CONTEXT_MAX_CHARS (40) trailing Unicode characters (LP10 & LP11).
-	n_runes := utf8.rune_count_in_string(combined)
+	// Keep at most `limit` trailing Unicode characters (LP10 & LP11), stopping at any newline.
+	max_chars := model.context_range_limit(entry.ctx_range)
+	start_off := 0
+	for i := len(combined) - 1; i >= 0; i -= 1 {
+		if combined[i] == '\n' || combined[i] == '\r' {
+			start_off = i + 1
+			break
+		}
+	}
+	active := combined[start_off:]
+	n_runes := utf8.rune_count_in_string(active)
 	next_left := combined
-	if n_runes > CONTEXT_MAX_CHARS {
-		skip := n_runes - CONTEXT_MAX_CHARS
-		off := 0
-		for _ in 0 ..< skip {
-			_, w := utf8.decode_rune_in_string(combined[off:])
-			if w <= 0 {
-				break
+	if start_off > 0 || n_runes > max_chars {
+		off := start_off
+		if n_runes > max_chars {
+			skip := n_runes - max_chars
+			for _ in 0 ..< skip {
+				_, w := utf8.decode_rune_in_string(combined[off:])
+				if w <= 0 {
+					break
+				}
+				off += w
 			}
-			off += w
 		}
 		trimmed, terr := strings.clone(combined[off:], st.allocator)
 		delete(combined, st.allocator)
@@ -1948,7 +1979,7 @@ apply_step_to_client :: proc(
 		// surrounding context on rollover or advance cached left context on cap prefix trim (LP10).
 		if insert_ok && out.started_new_composition && len(out.marked) > 0 {
 			if st.use_context {
-				ctx := read_context(client, st.allocator)
+				ctx := read_context(client, st.allocator, st.context_range)
 				if entry.closed {
 					destroy_context_result(&ctx, st.allocator)
 					return
@@ -2068,7 +2099,7 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 
 	undo_ctx: Context_Result
 	undo_ctx_ptr: ^Context_Result = &undo_ctx if st.use_context else nil
-	ur := undo_commit(client, surf_copy, read_copy, st.allocator, undo_ctx_ptr, expected_range)
+	ur := undo_commit(client, surf_copy, read_copy, st.allocator, undo_ctx_ptr, expected_range, st.context_range)
 	if entry.closed {
 		destroy_context_result(&undo_ctx, st.allocator)
 		return false
@@ -2134,7 +2165,16 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 
 // Translate one key event through the session state machine and apply its effect to `client`.
 // Returns true iff konbu handled the event (false passes it through to the client application).
-session_handle_key :: proc(st: ^Session_Table, id: Session_ID, client: ^Client, key: engine.Key) -> bool {
+// When `fix_fallthrough_key != nil` and an open range-correction flow ends without consuming
+// the event (e.g. external selection change in Kana mode for physical `a`/`z`), normal typing
+// uses `fix_fallthrough_key^` instead of the findings-panel shortcut translation.
+session_handle_key :: proc(
+	st: ^Session_Table,
+	id: Session_ID,
+	client: ^Client,
+	key: engine.Key,
+	fix_fallthrough_key: ^engine.Key = nil,
+) -> bool {
 	entry, ok := session_table_lookup(st, id)
 	if !ok || !entry.active || !entry.has_sess {
 		return false
@@ -2157,6 +2197,8 @@ session_handle_key :: proc(st: ^Session_Table, id: Session_ID, client: ^Client, 
 		return false
 	}
 
+	key := key
+
 	// Range-correction flow keys (Up/Down/Left/Right/Return/a/z/Escape); other keys end flow and fall through.
 	if fix_is_open(entry) {
 		fix_handled, fix_consumed := fix_handle_key(st, entry, gc, key)
@@ -2165,6 +2207,9 @@ session_handle_key :: proc(st: ^Session_Table, id: Session_ID, client: ^Client, 
 		}
 		if fix_handled {
 			return fix_consumed
+		}
+		if fix_fallthrough_key != nil {
+			key = fix_fallthrough_key^
 		}
 	}
 
@@ -2300,7 +2345,7 @@ session_handle_key :: proc(st: ^Session_Table, id: Session_ID, client: ^Client, 
 	starts_composition := is_empty && entry.sess.comp.pending_insert == 0 && key.kind == .Char && !(.Command in key.mods) && !(.Control in key.mods)
 	if starts_composition && gc != nil {
 		if st.use_context {
-			ctx := read_context(gc, st.allocator)
+			ctx := read_context(gc, st.allocator, st.context_range)
 			if entry.closed {
 				destroy_context_result(&ctx, st.allocator)
 				return false

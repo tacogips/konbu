@@ -91,11 +91,12 @@ Decision_Result :: struct {
 }
 
 Workload_Report :: struct {
-	name:       string,
-	shape:      Workload_Shape,
-	run_order:  [dynamic]string,
-	backends:   [4]Backend_Report,
-	decision:   Decision_Result,
+	name:          string,
+	shape:         Workload_Shape,
+	run_order:     [dynamic]string,
+	backends:      [4]Backend_Report,
+	backend_count: int,
+	decision:      Decision_Result,
 }
 
 Bench_Workload_Mode :: enum {
@@ -113,6 +114,7 @@ Bench_Config :: struct {
 	alternating_reps:     int,
 	sleep_scale:          f64, // 1.0 in real benchmarks; 0.0 in fast unit tests
 	enforce_typing_shape: bool,
+	include_plain:        bool, // false by default: only shipped backends (metal, metal+keep_awake, accelerate)
 	open_opts:            Open_Backend_Options,
 }
 
@@ -902,8 +904,8 @@ bench_workload_alternating :: proc(
 		delete(rerr)
 	}
 
-	// Plain CPU reference pass (1 pass per workload; not a Design 8.6 decision candidate).
-	{
+	// Plain CPU reference pass is opt-in (--include-plain); not a Design 8.6 decision candidate.
+	if cfg.include_plain {
 		idx := int(Backend_Kind.Plain)
 		append(&rep.run_order, backend_kind_label(.Plain))
 		fmt.printf("  [%s] reference rep 1/1: plain...\n", w.name)
@@ -916,7 +918,8 @@ bench_workload_alternating :: proc(
 	}
 
 	all_kinds := [4]Backend_Kind{.Metal, .Metal_Keep_Awake, .Accelerate, .Plain}
-	for kind, idx in all_kinds {
+	rep.backend_count = 4 if cfg.include_plain else 3
+	for kind, idx in all_kinds[:rep.backend_count] {
 		a := &accums[idx]
 		bm := base_metrics[idx]
 		scale_1k := 1000.0 / f64(max(1, a.keys_120ms))
@@ -1013,7 +1016,7 @@ write_workload_report_json :: proc(b: ^strings.Builder, wr: ^Workload_Report) {
 		fmt.sbprintf(b, `"%s"`, nm)
 	}
 	fmt.sbprintf(b, `],"winner":"%s","keep_awake_ship":%v,"backends":`, wr.decision.winner, wr.decision.keep_awake_ship)
-	write_backends_json(b, wr.backends[:])
+	write_backends_json(b, wr.backends[:wr.backend_count])
 	strings.write_byte(b, '}')
 }
 
@@ -1067,10 +1070,12 @@ run_bench_with_bindings :: proc(
 	fmt.println("Note: GPU energy per process is not available without administrator rights; GPU time (TASK_POWER_INFO_V2.task_gpu_utilisation and Metal command-buffer GPU time) stands for it.")
 
 	// Measure per-backend startup (cold) and idle wake-up (2 s, 10 s) once using the primary workload.
+	// Only shipped backends (metal, metal+keep_awake, accelerate) run by default; plain CPU requires --include-plain.
 	base_wl := workloads[len(workloads) - 1].keys
 	all_kinds := [4]Backend_Kind{.Metal, .Metal_Keep_Awake, .Accelerate, .Plain}
+	base_count := 4 if cfg.include_plain else 3
 	base_metrics: [4]Backend_Base_Metrics
-	for kind, idx in all_kinds {
+	for kind, idx in all_kinds[:base_count] {
 		fmt.printf("Measuring cold/idle baseline for %s...\n", backend_kind_label(kind))
 		bm, berr, bok := measure_backend_base(binding, kind, model_dir, base_wl, cfg)
 		if !bok {
@@ -1119,7 +1124,7 @@ run_bench_with_bindings :: proc(
 		}
 		fmt.printf("  alternating order: %s\n", strings.to_string(ob))
 		strings.builder_destroy(&ob)
-		for r in wr.backends {
+		for r in wr.backends[:wr.backend_count] {
 			print_report_row(r)
 		}
 		fmt.printf(
@@ -1164,8 +1169,8 @@ run_bench_with_bindings :: proc(
 		`"load_start":[%.2f,%.2f,%.2f],"load_end":[%.2f,%.2f,%.2f],`,
 		la_start[0], la_start[1], la_start[2], la_end[0], la_end[1], la_end[2],
 	)
-	fmt.sbprintf(&jb, `"winner":"%s","keep_awake_ship":%v,"backends":`, primary.decision.winner, primary.decision.keep_awake_ship)
-	write_backends_json(&jb, primary.backends[:])
+	fmt.sbprintf(&jb, `"winner":"%s","keep_awake_ship":%v,"include_plain":%v,"backends":`, primary.decision.winner, primary.decision.keep_awake_ship, cfg.include_plain)
+	write_backends_json(&jb, primary.backends[:primary.backend_count])
 	strings.write_string(&jb, `,"workloads":[`)
 	for &wr, idx in w_reports {
 		if idx > 0 { strings.write_byte(&jb, ',') }
@@ -1183,7 +1188,7 @@ run_bench_with_bindings :: proc(
 
 cmd_bench :: proc(args: []string) -> int {
 	if len(args) < 1 {
-		fmt.eprintln("usage: konbu-model bench NAME|all [--dir DIR] [--manifest PATH] [--out JSON_PATH] [--workload all|legacy|typing] [--typing-workload PATH] [--reps N]")
+		fmt.eprintln("usage: konbu-model bench NAME|all [--dir DIR] [--manifest PATH] [--out JSON_PATH] [--workload all|legacy|typing] [--typing-workload PATH] [--reps N] [--include-plain]")
 		return 2
 	}
 	target := args[0]
@@ -1195,6 +1200,7 @@ cmd_bench :: proc(args: []string) -> int {
 		alternating_reps     = 2,
 		sleep_scale          = 1.0,
 		enforce_typing_shape = true,
+		include_plain        = false,
 	}
 	for i := 1; i < len(args); i += 1 {
 		switch args[i] {
@@ -1231,6 +1237,8 @@ cmd_bench :: proc(args: []string) -> int {
 			v, ok := strconv.parse_int(args[i])
 			if !ok || v <= 0 { return 2 }
 			cfg.alternating_reps = v
+		case "--include-plain":
+			cfg.include_plain = true
 		case:
 			fmt.eprintf("unknown flag: %s\n", args[i])
 			return 2

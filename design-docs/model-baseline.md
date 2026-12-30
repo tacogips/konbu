@@ -114,3 +114,30 @@ At round 20: sealed 96.8, sealed in live mode 96.3, text on the right 96.5, AJIM
 At round 21 (6 bits): sealed 96.9, sealed in live mode 96.4, text on the right 96.5, AJIMEE 93.5, AFH 62.8.
 
 At round 22, the end of this work: sealed 96.9, sealed in live mode 96.4, text on the right 96.5, AJIMEE 93.5, AFH 62.8. Its times are the best of eight alternating runs per row at a load of 28 to 40; round 21 gave 32.6 / 128.0 and 11.7 / 29.4 in the same runs, so they must not be compared with the rows above, which are the best of two or three runs at higher loads.
+
+### Product `Konbu.app` measurements after `G3-genmai-default` (2026-12-30, before `G4-speed-and-memory`)
+
+Measured directly in bundled `bin/Konbu.app/Contents/MacOS/konbu --self-test --bench` (`-o:speed` release bundle built by `scripts/bundle.py`, Metal, 8-bit `Q8_G64` weights, 16 readings spanning 10–80 kana for whole-request live `live=true` / pause `live=false` timing with `engine.reset` before each pause call and each reading's prefix sweep, plus 1,200 typed keys in the IMK controller; load average `27.27 / 25.17 / 25.62` for `genmai-90M` and `27.17 / 25.18 / 25.62` for `genmai-310M`):
+
+| Model | Live p50 / p95 (target 20 / 60 ms) | Pause p50 / p95 (target 50 / 150 ms) | Peak `ri_phys_footprint` / steady / RSS | Upper bound (`peak + weights + dict`) |
+|---|---:|---:|---:|---:|
+| **`genmai-90M` (default)** | `12.27 / 31.65 ms` (**met** / **met**) | `21.27 / 123.68 ms` (**met** / **met**) | `72.30 / 44.57 / 51.90 MB` (gate `<= 160`, target `<= 110`: **met**) | `196.1 MB` (`72.3 + 101.6 + 22.2`; target `150 MB`: **missed**, cap `300 MB`: **met**) |
+| `genmai-310M` (more accuracy) | `36.75 / 97.59 ms` (**missed** / **missed**) | `64.09 / 311.27 ms` (**missed** / **missed**) | `130.24 / 70.91 / 51.77 MB` (steady `<= 110`, peak `> 110`) | `488.6 MB` (`130.2 + 336.2 + 22.2`) |
+
+Note: `Konbu.app` key handling never waits for the model (`eval:keys` blocked-adapter `p50 = 0.0103 ms`, `p99 = 0.1398 ms`, `300/300` keys finished while blocked).
+
+### Product `Konbu.app` measurements after `G4-speed-and-memory` (2026-12-30, alternating ABBA)
+
+Measured directly in bundled `bin/Konbu.app/Contents/MacOS/konbu --self-test --bench` (`-o:speed` release bundle built by `scripts/bundle.py`, Metal, 16 readings spanning 10–80 kana with `engine.reset` before each pause call and each reading's prefix sweep, plus 300 blocked-model keys; load average `6.15–6.54 / 9.75–9.94 / 10.63–10.71`), alternating pre-G4 (`A1`, `A2`: G3 `konbu` + Q8 `genmai-90M` 101.6 MB) against G4 (`B1`, `B2`: G4 `konbu` + Q6 `genmai-90M` 76.05 MB + speculative beam + live 1-beam recovery + `known_kkc_log_probs` reuse + single-layer trie KV + dtype-gated PSOs + `normed_buf` aliasing):
+
+| Build / Model | Run(s) | Live p50 / p95 (target 20 / 60 ms) | Pause p50 / p95 (target 50 / 150 ms) | Peak / steady `ri_phys_footprint` (RSS) | Total upper bound: steady / peak (`footprint + weights + dict`) |
+|---|---|---:|---:|---:|---:|
+| Pre-G4 `genmai-90M` (Q8 101.6 MB, no live 1-beam) | `A1`, `A2` mean (`A1`: 13.03/30.33, 20.02/107.98; `A2`: 11.78/30.12, 20.08/108.47) | `12.41 / 30.23 ms` | `20.05 / 108.23 ms` | `72.55 / 44.82 MB` (`50.07 MB`) | `168.6 / 196.3 MB` (decimal; `160.7 / 187.2 MiB`) |
+| **G4 `genmai-90M` (default; Q6+wteQ8 76.05 MB, live 1-beam)** | **`B1`, `B2` mean (`B1`: 13.00/37.11, 20.83/98.08; `B2`: 12.96/37.19, 20.40/97.37)** | **`12.98 / 37.15 ms` (met / met)** | **`20.62 / 97.73 ms` (met / met; −9.7% p95)** | **`53.04 / 44.81 MB` (−26.9% peak; `52.10 MB` RSS)** | **`143.0 / 151.2 MB` decimal (`136.4 / 144.2 MiB` binary; `eval:keys`: `141.6 / 151.1 MB`)** |
+| G4 `genmai-310M` (more accuracy; Q8 336.2 MB) | single run (`keys-310M.json`) | `37.34 / 111.49 ms` | `63.13 / 270.37 ms` (−13.1% vs G3 p95) | `81.69 / 63.60 MB` (−37.3% peak vs G3; `52.18 MB` RSS) | `422.0 / 440.1 MB` (`63.6/81.7 + 336.2 + 22.2`) |
+
+- **Targets & Round 22 comparison (`genmai-90M` default)**:
+  - **Pause (`live=false`)**: `20.62 / 97.73 ms` — beats both the `50 / 150 ms` target and Round 22 (`32.3 / 127.3 ms`).
+  - **Live (`live=true`, with speculative 1-beam recovery)**: `12.98 / 37.15 ms` — beats the `20 / 60 ms` target (and closed 3 of 4 live-vs-full gaps on `eval/long.tsv`, raising live exact match from `25/40` to `28/40`, matching full `28/40` and agreeing on `39/40` rows).
+  - **Memory**: steady total `143.0 MB` (`eval:keys`: `141.6 MB`) matches Round 22's `143 MB` and meets the `150 MB` target; peak total in `Konbu.app` is `151.2 MB` decimal (`144.2 MiB` binary, `+1.2 MB` / `+0.8%` above 150 MB decimal) because the `Konbu.app` IMK/AppKit/Metal host runtime takes `8.4 MB` private `ri_phys_footprint` before loading any model (`footprint_no_model = 8.36–8.45 MB` vs `3 MB` for bare CLI `konbu-acc`, i.e., `+5.4 MB` IMK/AppKit/panel/worker overhead: `4.0 MB` difference in peak private footprint `53.0 MB` vs Round 22's `49 MB`).
+  - **Product accuracy (`eval:context` & `eval:check`, `genmai-90M` Q6+wteQ8)**: `mozc` `88.93%` (273/307, test `87.74%`), `context` `93.91%` (test `91.23%`, `+46.49 pts` over dict, identical test accuracy to G3 Q8), `live vs classic` `230/230`, `typing stability` `0` dict flickers / `0` bounces / `0` settled changes, `correct.tsv` `0/4268` false alarms (`0.000/1k`), `planted.tsv` `118/134` (`88.06%`, test `85.71%`, identical to G3 Q8).
