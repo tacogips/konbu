@@ -1,0 +1,14 @@
+{
+  "id": "decide",
+  "nodeType": "command",
+  "variables": {},
+  "command": {
+    "executable": "/usr/bin/env",
+    "arguments": [
+      "python3",
+      "-B",
+      ".riela/workflows/konbu-accuracy/gate.py",
+      "decide"
+    ]
+  }
+}

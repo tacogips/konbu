@@ -1,0 +1,29 @@
+{
+  "packages": {
+    "tiny": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Tiny.lean",
+      "namespace": "Tiny",
+      "proof": "proofs/TinyProofs.lean"
+    }
+  },
+  "procedures": {
+    "tiny.inc": {
+      "lean": ["Tiny.inc_spec"],
+      "no_fault": {
+        "theorem": "Tiny.inc_ok",
+        "witness": "Tiny.inc_ok_witness"
+      },
+      "proof": "proofs/TinyProofs.lean"
+    },
+    "tiny.double_val": {
+      "lean": ["Tiny.double_val_spec"],
+      "no_fault": {
+        "theorem": "Tiny.double_val_ok",
+        "witness": "Tiny.double_val_ok_witness"
+      },
+      "proof": "proofs/TinyProofs.lean"
+    }
+  },
+  "equivalent_mutants": []
+}

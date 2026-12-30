@@ -1,0 +1,14 @@
+{
+  "nodeType": "command",
+  "variables": {},
+  "command": {
+    "executable": "/usr/bin/env",
+    "arguments": [
+      "python3",
+      ".riela/workflows/konbu-ime/gate.py",
+      "publish",
+      "a"
+    ]
+  },
+  "id": "publish-a"
+}

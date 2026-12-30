@@ -1,0 +1,7 @@
+{
+  "spec": "specs/request_spec.qnt",
+  "module": "request_spec",
+  "package": "main",
+  "prefix": "request",
+  "action": { "var": "last" }
+}

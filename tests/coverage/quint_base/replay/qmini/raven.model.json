@@ -1,0 +1,7 @@
+{
+  "spec": "specs/qmini_spec.qnt",
+  "module": "qmini_spec",
+  "package": "main",
+  "prefix": "qmini",
+  "action": { "var": "last" }
+}

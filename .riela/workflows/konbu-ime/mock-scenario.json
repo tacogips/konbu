@@ -1,0 +1,102 @@
+{
+  "research": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "design": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "design-review": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "final-review": [
+    {
+      "when": {
+        "approved": false
+      },
+      "payload": {
+        "ok": false
+      }
+    },
+    {
+      "when": {
+        "approved": true,
+        "always": true
+      },
+      "payload": {
+        "ok": true
+      }
+    }
+  ],
+  "implement-a": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "impl-review-a": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "implement-b": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "impl-review-b": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "implement-c": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  },
+  "impl-review-c": {
+    "when": {
+      "approved": true,
+      "always": true
+    },
+    "payload": {
+      "ok": true
+    }
+  }
+}

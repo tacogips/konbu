@@ -1,0 +1,34 @@
+{
+  "packages": {
+    "qmini": {
+      "kind": "quint",
+      "extracted": "specs/extracted/qmini.qnt",
+      "spec": "specs/qmini_spec.qnt",
+      "module": "qmini_spec",
+      "depth": 4,
+      "witnesses": ["reached_max_witness"],
+      "action_tags": {
+        "do_bump": "Bump",
+        "do_reset": "Reset"
+      },
+      "replay": {
+        "dir": "replay/qmini",
+        "manifest": "replay/qmini/raven.model.json",
+        "traces": 20,
+        "steps": 30,
+        "seed": 42
+      }
+    }
+  },
+  "procedures": {
+    "qmini.bump": {
+      "quint": ["do_bump"],
+      "spec": "specs/qmini_spec.qnt"
+    },
+    "qmini.reset": {
+      "quint": ["do_reset"],
+      "spec": "specs/qmini_spec.qnt"
+    }
+  },
+  "equivalent_mutants": []
+}

@@ -1,0 +1,142 @@
+{
+  "models": [
+    {
+      "name": "zenz-v3.5-xsmall",
+      "adapter": "zenz-hc4",
+      "repository": "Miwa-Keita/zenz-v3.5-xsmall",
+      "revision": "d67a9356f6c6fa87c3968598f361ef5b57c585a5",
+      "licence": "CC BY-SA 4.0 (metadata tag only; no LICENSE file in repository)",
+      "files": [
+        {
+          "name": "model.safetensors",
+          "size": 62409640,
+          "sha256": "63e6a354f3b51808221ab8165417f9d8800810c6c75c1cef922ba3aea80a43e9"
+        },
+        {
+          "name": "vocab.json",
+          "size": 104544,
+          "sha256": "67fd752abb091e649a9bb08bcb2b52b27cd6e3893ff5ee6e391e5555c0a90e0f"
+        },
+        {
+          "name": "merges.txt",
+          "size": 44804,
+          "sha256": "dde8cf4cc72f4d6eb7461a1c7dde6847916f0ad405395238aaf67501e2803ca7"
+        },
+        {
+          "name": "config.json",
+          "size": 802,
+          "sha256": "af158f991f814b915562deb0d6a635a472f40943d7c59dda0def2793ee2d5e04"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "size": 1030,
+          "sha256": "6991de1d31cfc9dc8b3c98012a6a5d672f5df8e04bbd4ffef26df6f979d80fce"
+        }
+      ]
+    },
+    {
+      "name": "nagamochi-v1-stage2",
+      "adapter": "rwkv7",
+      "repository": "Miwa-Keita/nagamochi-v1-stage2",
+      "revision": "bb607baf138d1994462077910f8c1e029ec6a74d",
+      "licence": "Weights & RWKV-7 code: Apache-2.0; Tokenizer: CC BY-SA 4.0 (see LICENSE)",
+      "files": [
+        {
+          "name": "model.safetensors",
+          "size": 199313576,
+          "sha256": "4cd95ae7932577999265351f0ba53abb6bd653e034cc3f828aab6b4a999be3c8"
+        },
+        {
+          "name": "tokenizer.json",
+          "size": 394106,
+          "sha256": "5f47a842d17ec6211bf243fc2f32b6ee12c9cbc00e68f9bbfdfd550b584c1838"
+        },
+        {
+          "name": "config.json",
+          "size": 784,
+          "sha256": "a41fc5d74c771e9b6f3b84bfed577749fed7b8b513a4082a097a49fbb6ea292d"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "size": 358,
+          "sha256": "161f3eb5c85613857a5ab9c52d7ae4cc5eeb72c9d461fd9f8adfd5d8fb2df83c"
+        },
+        {
+          "name": "modeling_rwkv7.py",
+          "size": 58848,
+          "sha256": "157d4e9b7328a87b32f8c50aa4cc0d1c24eb65e987209f3260fa657738c22aaf"
+        },
+        {
+          "name": "configuration_rwkv7.py",
+          "size": 7279,
+          "sha256": "76f832fa713fd7e117273a67a86225fe2faebc6d80a6757113484def3a5671b4"
+        },
+        {
+          "name": "LICENSE",
+          "size": 32188,
+          "sha256": "c72f0661053e2584bc6a29ff3c911be558dc630706986756eeead012a74da40c"
+        }
+      ]
+    },
+    {
+      "name": "genmai-90M",
+      "adapter": "gpt2",
+      "repository": "subdiox/genmai-90M",
+      "revision": "a82a1eccd66094a394c1922de76df33de2130b8a",
+      "base_model": "Miwa-Keita/zenz-v3.2-small-gguf (Apache-2.0)",
+      "licence": "CC BY-SA 4.0 (base model: Miwa-Keita/zenz-v3.2-small-gguf, Apache-2.0; tokenizer: CC BY-SA 4.0; converted locally to 8-bit Q8_G64)",
+      "files": [
+        {
+          "name": "model.safetensors",
+          "size": 361816704,
+          "sha256": "1295ecddd39fd89561dff5619db1151d0140102df29c6476c184a8a04a352bc6"
+        },
+        {
+          "name": "tokenizer.json",
+          "size": 394106,
+          "sha256": "5f47a842d17ec6211bf243fc2f32b6ee12c9cbc00e68f9bbfdfd550b584c1838"
+        },
+        {
+          "name": "config.json",
+          "size": 1108,
+          "sha256": "1019e8f57112f5e1cfe8ca9d6cadf4038f1f58c1864aba74395b12ca39e15129"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "size": 371,
+          "sha256": "212ea248df8653cb6783a573d3f3ec3350d4076eafc72349daaac0ac3c868f56"
+        }
+      ]
+    },
+    {
+      "name": "genmai-310M",
+      "adapter": "gpt2",
+      "repository": "subdiox/genmai-310M",
+      "revision": "4faabbb5329b66eeb527a4f475e82847fddbf584",
+      "base_model": "Miwa-Keita/zenz-v2.5-medium (CC BY-SA 4.0)",
+      "licence": "CC BY-SA 4.0 (base model: Miwa-Keita/zenz-v2.5-medium, CC BY-SA 4.0; tokenizer: CC BY-SA 4.0)",
+      "files": [
+        {
+          "name": "model-8bit.safetensors",
+          "size": 335939120,
+          "sha256": "19c25202451477f7b2d8a4489fb9f3c5869e15276552085dd6964cd787cee843"
+        },
+        {
+          "name": "tokenizer.json",
+          "size": 394106,
+          "sha256": "5f47a842d17ec6211bf243fc2f32b6ee12c9cbc00e68f9bbfdfd550b584c1838"
+        },
+        {
+          "name": "config.json",
+          "size": 918,
+          "sha256": "542911d6856c3e6fb7ee884158d8d32b3ad41cc48fe2dff2dbfc68185b0d3e10"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "size": 318,
+          "sha256": "b0c7081eebd7d34b1e9cff3c2d107bffff1273b39cfc21785786f309a86a173f"
+        }
+      ]
+    }
+  ]
+}

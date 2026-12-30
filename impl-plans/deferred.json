@@ -1,0 +1,525 @@
+{
+  "reason": "Set aside on 2026-12-29: the owner chose genmai-90M as the default model. I6, I8 and S12 improve zenz and nagamochi, Q1 to Q4 are replaced by G1 to G4.",
+  "slices": [
+    {
+      "id": "I6-model-engines",
+      "title": "Shared prompt code and faster RWKV reference",
+      "goal": "Adopt M2, M7 and, only with a measured gain, M6 of design-docs/reviews/astra-6.3/model.md.",
+      "requirements": [
+        "R2",
+        "R7"
+      ],
+      "needs": [
+        "I5-model-tools",
+        "L5-correction-bugs",
+        "I8-native-weights"
+      ],
+      "files": [
+        "model/",
+        "cmd/konbu-model/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "Nagamochi's tokenizer matches its declared special tokens in the text as the published tokenizer does (LM5 of design-docs/reviews/astra-6.3-logic/model.md), checked against the reference with embedded, adjacent and incomplete spellings. The zenz tokenizer keeps its behaviour.",
+        "The rules for cleaning, encoding and byte offsets of the Japanese prompt exist once, in model/bpe; attention, state and scheduling stay in their engines. The packages of the two engines still do not import each other.",
+        "Every growth of the candidate trie is checked. A failed allocation gives Failed and never an index past the end; tests inject the failure in both engines.",
+        "The plain RWKV multiplication works on four rows at once. A whole request takes at most half the time in alternating runs and gives bit-identical scores; the scalar version stays as the reference of a test.",
+        "Skipping the unread recurrent state is measured by itself on the new workload. It is adopted only with a repeatable gain in request time or energy; otherwise the measurement is recorded and the code stays as it is.",
+        "All parity tolerances are unchanged and hold.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "I8-native-weights",
+      "title": "Use the published BF16 weights without converting them",
+      "goal": "Both models are published as model.safetensors with BF16 values only, every tensor starting on a multiple of 8 bytes. The shaders compute in float and read the weights as half. A trial by the coordinator on 2026-12-28 replaced half* by bfloat* in the zenz shaders and ran BF16 weights: 128 scores differed by at most 0.000018, the same candidate won in 32 of 32 requests, and the time was the same within the noise of a loaded machine (Apple M6). So Metal can map the published file as it is, and most of the converter can go.",
+      "requirements": [
+        "R2",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "I5-model-tools",
+        "L5-correction-bugs",
+        "L6-late-results",
+        "L7-settings-bugs"
+      ],
+      "files": [
+        "model/",
+        "cmd/konbu-model/",
+        "app/konbu-ui/",
+        "scripts/",
+        "tests/",
+        "models/models.json",
+        "mise.toml",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "First step, before the converter is touched: the whole model.safetensors is mapped once from its start and given to Metal without a copy for both models, with tensors addressed by their offsets, and the BF16 shaders run. Alternating runs of model:bench compare it with the f16 file. It is adopted only if the p95 of a whole request is at most 5 % higher; otherwise the measurement is recorded and the code stays as it is.",
+        "If adopted, an installed model is the published file, checked by size and SHA-256 when it is downloaded, and one small file with the compiled tokenizer. The second copy of the matrices, the f16 sections and the code that wrote them are removed. Old konbu.weights files are recognised, the message says what to do, and nothing breaks.",
+        "Opening checks the header, type, shape and bounds of every tensor against the expected list before anything is mapped to the GPU. Cut, foreign, reordered and damaged headers are refused by tests, and the page Installed uses the same check.",
+        "Where Metal or bfloat is not available, the model runs on the CPU: Accelerate gets f32 values widened once at opening, exactly. The memory and time this costs are measured and reported. The lowest macOS version and GPU family for the Metal path are taken from Apple's current documentation, checked at run time and written in the design; what was not tried on older hardware is said so.",
+        "All parity tolerances, conformance tests and quality gates hold unchanged. File size, mapped and private memory and opening time before and after are in design-docs/measurements.md.",
+        "Lines of code of the weights loaders before and after are reported; the two engines share the reading of safetensors headers.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S12-second-model",
+      "title": "RWKV-7 adapter with a Metal engine",
+      "goal": "Support nagamochi-v1-stage2 with its own specialised engine and prove that models can be replaced behind the interface.",
+      "requirements": [
+        "R2",
+        "R7",
+        "R10"
+      ],
+      "files": [
+        "model/rwkv/",
+        "model/rwkv/metal/",
+        "model/bpe/",
+        "models/models.json",
+        "app/konbu/",
+        "app/konbu-ui/",
+        "cmd/konbu-model/",
+        "scripts/parity.py",
+        "design-docs/measurements.md",
+        "mise.toml",
+        "scripts/rwkv_ref.py"
+      ],
+      "acceptance": [
+        "The adapter runs the real weights in Metal compute shaders with one command buffer per request in the usual case and state snapshots for reuse, plus a CPU path in Odin as reference and fallback.",
+        "konbu-model converts tokenizer.json into the same compiled table as for zenz. Conformance passes on tiny and real weights for both paths, and parity passes for both against the published modeling_rwkv7.py of the pinned revision with its own tokenizer, in an environment under .raven/tools with pinned package hashes.",
+        "engine, worker, imk and correct did not change for this model, apart from defects that the progress file names. verify:packages shows that the two adapters do not import each other.",
+        "Choosing the model in the settings switches it through reload without reinstalling and without blocking a key, clears an earlier failure state, and switching back works. A test does this in one process and checks that memory is returned.",
+        "`mise run eval:second` passes the gate of 85 % on the Mozc rows and reports the context pairs and latency next to the default model.",
+        "`mise run model:bench` covers the second model, and the backend choice follows the same rule. The adapter's own rank deadline is used, and the share of requests finished in time at 120 ms key spacing is reported for both models.",
+        "The two low findings of design-docs/reviews/S12a-second-engine.md are fixed as its 'Required change' lines say: rwkv.validate_config bounds head_dim, checks overflow and norm_eps, with tests; the reference output is written atomically and reused only when its inputs are unchanged.",
+        "Owner's decision of 2026-12-28: nagamochi-v1-stage2 is the default model and zenz-v3.5-xsmall is the light choice. This replaces every statement in the design, settings, docs and other slices that zenz is the default. Existing settings files keep the model they name. The deadline and latency gates of the default are those of nagamochi in design 16 and are not loosened."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:second"
+        ]
+      ],
+      "needs": [
+        "S11-settings-and-check-window",
+        "S12a-second-engine",
+        "I6-model-engines",
+        "L6-late-results"
+      ]
+    },
+    {
+      "id": "Q1-ranking-weights",
+      "title": "Weights per model and per context",
+      "goal": "The shared dictionary weight 7 loses right answers the model has found. Measured with nagamochi: weight 0 to 1 with context gives AFH-400 59 to 60 % instead of 51 % (the model alone: 58 %), while rows without context need 7 (Mozc rows 90 % against 80 % with 0).",
+      "requirements": [
+        "R2",
+        "R3"
+      ],
+      "needs": [
+        "S12-second-model",
+        "S08-context"
+      ],
+      "files": [
+        "core/rank/",
+        "engine/",
+        "model/",
+        "eval/",
+        "cmd/konbu-eval/",
+        "tests/",
+        "proofs/",
+        "specs/",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "The weights belong to the model and depend on whether text around the cursor is given. The rule may also use the length of the reading if the tune halves support it. With no context the results do not get worse.",
+        "At least 120 new rows are written before any run: short homophones after a left context, whole sentences with context, and rows whose context is unhelpful or misleading, half tune and half test. Constants are chosen on tune halves only; all tried values and the test halves once at the end are recorded.",
+        "The name margin is tested the same way per model. The gates of design 16 hold for both models.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened; bounds in Quint and Lean follow the code, and the coverage figures do not fall. No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; both are only reported before and after."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "Q2-long-readings",
+      "title": "Long input is converted whole",
+      "goal": "The owner wants long text handled. A reading above 64 characters is refused (20 of 200 AJIMEE rows), and typing commits a part at 40 to 48 characters. In a trial with 128, together with the weights of Q1, nagamochi rose from 77.5 to 85.0 % on AJIMEE.",
+      "requirements": [
+        "R2",
+        "R4",
+        "R6"
+      ],
+      "needs": [
+        "Q1-ranking-weights",
+        "S10-range-correction",
+        "L1-composition-bugs"
+      ],
+      "files": [
+        "core/",
+        "engine/",
+        "model/",
+        "correct/",
+        "imk/",
+        "cmd/",
+        "eval/",
+        "tests/",
+        "proofs/",
+        "specs/",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "The reading limit is 128 characters, defined once for core/compose, core/segs and core/lattice, with node, segment, path cost and byte bounds that follow from it. A test with the longest readings shows that no column runs out of nodes and turns the end of the text into kana.",
+        "Above 128 the text is split at a segment or punctuation boundary, each part gets the converted text before it as context, and nothing is refused or lost. Tests cover 129, 300 and 2,000 characters, no punctuation, and boundaries inside a word.",
+        "Automatic commit of the first part starts later than today; the new limits are chosen by measurement and written in the design. Text after the part to be committed is used to choose it. At least 40 new long rows (half tune, half test) compare typing key by key with converting the whole text.",
+        "The latency gates per key hold at the new longest composition; memory is recorded. If the model prompt of 256 tokens is too small, the farthest context is dropped first, never the reading.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened; bounds in Quint and Lean follow the code, and the coverage figures do not fall. No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; both are only reported before and after."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "Q3-missing-candidates",
+      "title": "Right answers that never reach the list",
+      "goal": "For 11 of 180 AJIMEE rows the answer is not among the candidates: numbers and dates (konbu gives 二千五年九月に十六日 for 2005年9月26日), prefixes and suffixes, compound words, names.",
+      "requirements": [
+        "R2",
+        "R3"
+      ],
+      "needs": [
+        "I2-engine-candidates",
+        "L4-candidate-bugs",
+        "S08-context"
+      ],
+      "files": [
+        "engine/",
+        "core/lattice/",
+        "dictfile/",
+        "cmd/konbu-dict/",
+        "eval/",
+        "tests/",
+        "proofs/",
+        "specs/",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "Number readings give arabic half and full width, kanji and mixed forms, with counters and dates, as candidates whose value equals the reading; a property test checks the value both ways. Typed digits stay unchanged.",
+        "At least 80 new rows (numbers, dates, counters, suffixes such as 軍 群 感 艦 下 化, compounds), half tune and half test, are written before the change. Share of rows with the answer among the candidates and top-1 are reported before and after; other sets do not get worse.",
+        "Candidates that differ only in spelling do not push different words out of the 16. More than 16 candidates or a search over several prefixes is adopted only if the tune halves gain and the latency gates hold.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened; bounds in Quint and Lean follow the code, and the coverage figures do not fall. No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; both are only reported before and after."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "Q4-model-proposals",
+      "title": "Words the model proposes, checked against the reading",
+      "goal": "After Q1 to Q3 the remaining errors are words the lattice does not have or model mistakes. Decide by experiment what to add next.",
+      "requirements": [
+        "R2",
+        "R3",
+        "R7"
+      ],
+      "needs": [
+        "Q1-ranking-weights",
+        "Q2-long-readings",
+        "Q3-missing-candidates",
+        "S13-evaluation-and-release-build"
+      ],
+      "files": [
+        "engine/",
+        "model/",
+        "cmd/",
+        "eval/",
+        "tests/",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "Experiment 1: the model's own greedy output joins the candidates only if a dictionary path or per-character readings prove that it reads as the input. Adopted only with a gain on the tune and test halves of at least 1 point, no new wrong readings, and within the latency gates; otherwise it is recorded and not shipped.",
+        "Experiment 2: genmai-90M and mitsume-v1 score konbu's candidates outside the product with their published code. Report quality on konbu's sets, size, latency, licence and the work an adapter needs. No adapter is written in this slice; the owner decides.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened; bounds in Quint and Lean follow the code, and the coverage figures do not fall. No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; both are only reported before and after."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    }
+  ]
+}

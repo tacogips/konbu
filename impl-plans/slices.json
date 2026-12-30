@@ -1,0 +1,2888 @@
+{
+  "slices": [
+    {
+      "id": "S01-coverage-foundation",
+      "title": "Coverage command, first core packages, template removed",
+      "goal": "Create `mise run coverage` as design 15 defines it, with core/text and core/request as its first real content, and replace the template samples. Leave a clean product skeleton in which every later slice adds mapped core code.",
+      "requirements": [
+        "R9"
+      ],
+      "files": [
+        "mise.toml",
+        "README.md",
+        "scripts/coverage.py",
+        "scripts/odin_flags.py",
+        "tools/odin_scan/",
+        "coverage/map.json",
+        "coverage/thresholds.json",
+        "core/text/",
+        "core/request/",
+        "proofs/TextProofs.lean",
+        "proofs/extracted/",
+        "specs/request_spec.qnt",
+        "specs/extracted/",
+        "replay/request/",
+        "tests/coverage_negative.py",
+        "tests/coverage/",
+        "src/",
+        "counter/",
+        "examples/",
+        "lean-odin/lean.odin",
+        "specs/",
+        "proofs/",
+        "tests/"
+      ],
+      "acceptance": [
+        "`mise run coverage` performs steps 1 to 7 of design 15.1 with the tool settings given there, prints a table, writes .raven/coverage/report.json with Lean and Quint figures per package, and fails below coverage/thresholds.json, whose values equal design 15.2.",
+        "Obligations: every Lean-mapped procedure whose extraction defines P_no_fault needs a no_fault theorem of the checked shape and a matching witness for its preconditions, and raven-ir obligations is used as a cross-check. Every Quint-mapped procedure passes the fault probe. The report lists the preconditions.",
+        "Scope is found by listing core/ and parsing with core:odin/parser. Adding a procedure to any core package without a map entry makes the command fail, also when the procedure is private.",
+        "tests/coverage_negative.py runs in `mise run test` and shows failure for all sixteen cases of design 15.2: unmapped procedure, stale entry, missing theorem, theorem about another procedure, `f x = f x`, sorry, edited extraction, unreached action, exemption without a test, violated invariant, missing no_fault entry, no_fault theorem that assumes `f x = .ok y`, the same assumption hidden in a definition, contradictory hypotheses, constant arguments, and a safe invariant without no_fault. Each case checks the reason of the failure, not only the exit status.",
+        "core/text and core/request are extracted by raven-ir, have the theorems, no-fault theorems and invariants of design 5.4 and 9.1, and no exemption. core/request includes reload and opened, with their invariants and witnesses, among them none_forgotten. The replay driver runs the compiled packages and compares every field.",
+        "Branch counters come from an instrumented copy under .raven; the sources in the tree are not changed by the command.",
+        "The samples counter, gate_controller, fixed_arrays, kv_lease, counter_declarative, the sample proofs and specs, lean-odin/lean.odin, src/main.odin and their tests are gone. The directory lean-odin/ with its links Audit.lean, audit_axioms.py, bindings.py and runtime.c, and the links ir and quint-odin stay, and scripts/raven-setup.py still succeeds. `mise run test` no longer calls `raven verify` and still covers harness timeouts, build paths, packages and safety. The tasks build, run, verify, prove, replay and model, which use the samples, are removed or changed.",
+        "A second `mise run coverage` without changes takes at most 3 minutes, and one without cache at most 20 minutes."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ],
+      "needs": []
+    },
+    {
+      "id": "S02-dictionary",
+      "title": "Dictionary compiler, file format and lookup",
+      "goal": "Fetch the pinned Mozc data, compile konbu.dict in Odin and look entries up through extracted core code.",
+      "requirements": [
+        "R1",
+        "R6",
+        "R9"
+      ],
+      "files": [
+        "data/sources.json",
+        "scripts/fetch.py",
+        "core/dict/",
+        "dictfile/",
+        "cmd/konbu-dict/",
+        "proofs/DictProofs.lean",
+        "licenses/",
+        "tests/data/",
+        "mise.toml",
+        "coverage/map.json"
+      ],
+      "acceptance": [
+        "`mise run data:fetch` downloads only missing files, checks size and SHA-256 for every file in data/sources.json, and fails on a mismatch. URL, revision and licence of each file are recorded. Nothing downloaded is tracked by Git.",
+        "`mise run dict:build` produces .raven/konbu.dict of at most 80 MB, twice with identical bytes, and `konbu-dict verify` accepts it.",
+        "Every one of the 1,281,963 source entries is found again through find_key and token_span with the same ids, cost and surface. Lookups of absent keys return nothing.",
+        "The connection matrix, segmenter table and penalties equal the source data; the segmenter is compared on all id pairs with a direct evaluation of segmenter.def.",
+        "Symbol and single-kanji lists and the romaji rules are compiled in.",
+        "Truncated, wrong-version and wrong-magic files give an error and no crash. The theorems Dict.* and their no-fault theorems of design 5.4 are proved on the extraction, and konbu-dict verify checks each precondition named there.",
+        "`mise run test` uses a small synthetic dictionary and needs no download. The licence texts of Mozc, IPAdic, ICOT and Okinawa are in licenses/. data/sources.json records that single_kanji/README.md was read and holds no further licence terms."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "data:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ]
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ]
+    },
+    {
+      "id": "S07-default-model",
+      "title": "Adapter interface and the zenz engine",
+      "goal": "Fetch zenz-v3.5-xsmall and run it with konbu's own inference in Odin behind the adapter interface, checked against reference logits.",
+      "requirements": [
+        "R2",
+        "R7"
+      ],
+      "files": [
+        "model/",
+        "model/bpe/",
+        "model/zenz/",
+        "models/models.json",
+        "cmd/konbu-model/",
+        "scripts/parity.py",
+        "tests/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "`mise run model:fetch` runs konbu-model with --dir .raven/models, checks the hashes of design 8.1 and converts the weights and the tokenizer (vocab.json with merges.txt) into the sections of design 4.3: n-gram tables as f16, matrices as f32 and as f16. The number of rounded values is printed. A wrong hash, a cut file and an interrupted run leave no half-made model.",
+        "`mise run model:parity` compares with the full-precision reference on 200 prompts: equal token ids, argmax and logits within a tolerance fixed as design 8.8 says. Reused state equals fresh state. The log contains the largest difference.",
+        "The conformance suite passes for the fake adapter and for zenz with tiny synthetic weights in `mise run test`, and for zenz with the real weights in `mise run model:conformance`.",
+        "The plain Odin path and the Accelerate path use the mapped f32 matrices without a copy and agree within a recorded tolerance. Neither links llama.cpp, ggml or another runtime; the check inspects the linked libraries.",
+        "Token ids equal the reference for every character of the vocabulary and for characters outside it.",
+        "Scoring 16 candidates has a wall time p50 of at most 20 ms from the Accelerate path, reported with the load average. Cancel returns within one trie level.",
+        "`mise run test` still needs no download."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance"
+        ]
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ]
+    },
+    {
+      "id": "S04a-typing-core",
+      "title": "Romaji automaton and composition state machine",
+      "goal": "Build the parts of S04 that need no dictionary: core/kana and core/compose with proofs, model and replay. The engine, konbu-cli and evaluation parts stay in S04.",
+      "requirements": [
+        "R1",
+        "R4",
+        "R6",
+        "R9"
+      ],
+      "files": [
+        "core/kana/",
+        "core/compose/",
+        "specs/compose_spec.qnt",
+        "specs/extracted/",
+        "replay/compose/",
+        "proofs/KanaProofs.lean",
+        "proofs/extracted/",
+        "tests/",
+        "coverage/map.json",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "All invariants of design 7.1 hold on the extracted transitions, among them revised_once, held_resolved, choice_frozen and classic_quiet. All witnesses are reachable, including a failed second round with the first applied and a classic conversion revised after Space. The replay reaches every action and at least 95 % of branch outcomes.",
+        "The theorems and no-fault theorems of design 5.4 for Kana are proved on the extraction.",
+        "Pending bytes, n, doubled consonants and backspace within a syllable are tested on a small rule table written for the tests. The full Mozc table is tested in S04."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ]
+    },
+    {
+      "id": "S06a-gekko-parts",
+      "title": "gekko overlay, native menu and popup paging",
+      "goal": "Build the general gekko parts of S06 with their tests. The konbu panel, menu content and controller parts stay in S06.",
+      "requirements": [
+        "R4",
+        "R8"
+      ],
+      "files": [
+        "vendor/gekko/overlay/",
+        "vendor/gekko/native_menu/",
+        "vendor/gekko/popup/",
+        "design-docs/gekko-changes.md",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "gekko has the packages overlay and native_menu and the page moves in popup.List as in design 11.1, with tests, design notes and no konbu names in them. design-docs/gekko-changes.md lists every changed file and what was not run.",
+        "The overlay is borderless and non-activating, cannot become key or main, and takes level, frame and pixels. Tests check these properties on a hidden panel and check release of all objects.",
+        "`mise run verify:gekko` runs the tests of the new and changed packages and the existing popup tests."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:gekko"
+        ]
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ]
+    },
+    {
+      "id": "S03-conversion",
+      "title": "Conversion engine and dictionary evaluation",
+      "goal": "Convert a reading to whole-sentence candidates and segments with the real dictionary, with certificates, and measure it.",
+      "requirements": [
+        "R1",
+        "R6",
+        "R9",
+        "R10"
+      ],
+      "files": [
+        "core/lattice/",
+        "core/segs/",
+        "core/rank/",
+        "engine/",
+        "cmd/konbu-cli/",
+        "cmd/konbu-eval/",
+        "eval/mozc.tsv",
+        "eval/names.tsv",
+        "eval/mixed.tsv",
+        "eval/short.tsv",
+        "proofs/LatticeProofs.lean",
+        "proofs/SegsProofs.lean",
+        "proofs/RankProofs.lean",
+        "coverage/map.json",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "konbu-cli converts a reading and prints the 16 best surfaces with costs and segments, using the real dictionary.",
+        "`mise run eval:dict` reaches at least 70 % top-1 on the 307 Mozc rows, and reports 73 % as met or missed. Results with another reading, changed protected spans and path_ok failures are 0 on all sets.",
+        "All theorems and no-fault theorems of design 5.4 for Lattice, Segs and Rank are proved on the extraction, among them path_ok_sound and feasible_optimal. feasible accepts every lattice of the evaluation.",
+        "On generated lattices of up to 12 nodes the 16 best equal a full enumeration. Appending at the end gives the same result as a rebuild for every prefix of every row.",
+        "Engine time per key is at most 0.5 ms at p50, with p99, load average and footprint in the report. A lattice at full capacity still returns a path.",
+        "Segment candidates include homophones, transliterations, symbols and single kanji. Resizing and fixed values act as constraints."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ]
+      ],
+      "needs": [
+        "S02-dictionary"
+      ]
+    },
+    {
+      "id": "S04-typing",
+      "title": "Romaji input and live conversion without a window",
+      "goal": "Type romaji into a headless session with live conversion as the default, classic conversion, commit, edit and undo rules, driven by the extracted state machine.",
+      "requirements": [
+        "R1",
+        "R4",
+        "R6",
+        "R9"
+      ],
+      "files": [
+        "core/kana/",
+        "core/compose/",
+        "engine/",
+        "cmd/konbu-cli/",
+        "specs/compose_spec.qnt",
+        "replay/compose/",
+        "proofs/KanaProofs.lean",
+        "eval/typing.tsv",
+        "tests/",
+        "coverage/map.json",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "konbu-cli type reads key names and prints marked text, inserted text and the final document after each key. With default settings no conversion key is needed.",
+        "All invariants of design 7.1 hold on the extracted transitions, among them revised_once, held_resolved, choice_frozen and classic_quiet. All witnesses are reachable, including a failed second round with the first applied and a classic conversion revised after Space. The replay reaches every action and at least 95 % of branch outcomes.",
+        "A randomised test of at least 100,000 keys shows that the readings of the inserted text and the composition equal what was typed minus what was erased. The seed is printed.",
+        "Every rule of the Mozc romaji table produces its output. Pending bytes, n, doubled consonants and backspace within a syllable are tested.",
+        "The rules of design 7.2 and 7.3 have tests by name: one-kana input, settling, kept surfaces, sentence end, the cap at 40 and 48 kana, Escape, Space, resize. With live off: kana while typing, first Space converts in place, second Space opens the list, typing after Convert inserts the conversion.",
+        "`mise run eval:typing` reports how much displayed text changes later and passes the gate of 10 %."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ]
+      ],
+      "needs": [
+        "S03-conversion",
+        "S04a-typing-core"
+      ]
+    },
+    {
+      "id": "S05a-client-layer",
+      "title": "Client calls, fake client and text access rules",
+      "goal": "Build the part of S05 that needs no engine: the Client procedure table, imk/client_call.m, the fake client and the context, exact replacement and undo rules of design 10.4 and 12. No controller, server or bundle yet. Everything else stays in S05, whose acceptance is unchanged.",
+      "requirements": [
+        "R1",
+        "R4",
+        "R6"
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ],
+      "files": [
+        "imk/",
+        "imk/client_call.m",
+        "tests/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "The functions of imk/client_call.m catch a raised NSException in debug and release builds.",
+        "Context reads follow the context rule, and replacement and undo the exact rule of design 10.4, with offsets converted only through core/text.",
+        "Fake-client scenarios cover: no document access, ignored replacement range, shorter returned range, a range past the end that is clamped and one that raises an exception, unwritten actualRange, a surrogate pair at both context limits, text changed between calls. No scenario loses or duplicates text.",
+        "Under the bundle identifiers of Word, Excel and PowerPoint selectedRange is never called.",
+        "Nothing logs text."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S08a-worker",
+      "title": "Model worker with the fake adapter",
+      "goal": "Build the worker package of design 9 over core/request and the adapter interface: thread, slot, cancellation, deadlines, reload, hand-off and shutdown. The connection to engine, controller and settings is not part of it. Everything else stays in S08, whose acceptance is unchanged.",
+      "requirements": [
+        "R2",
+        "R3",
+        "R4",
+        "R6",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "S07-default-model"
+      ],
+      "files": [
+        "worker/",
+        "tests/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "The worker opens the model on its own thread and submits no GPU work for it. A model change calls reload and returns at once, also while a request runs or a model opens; the old adapter is closed before the new one opens. Tests use a fake adapter with a slow open.",
+        "With an adapter that never returns until released, publish, invalidate and reload on the calling thread still return at once.",
+        "Stale, cancelled, late and failed results are reported with the right status, each job is freed exactly once, and three failures switch the model off until a reload.",
+        "Results are handed over with session id and generation only, never with a controller pointer.",
+        "Worker tests pass under the thread and address sanitizers, with start failure, stop while running and stop while waiting."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S06b-panel-drawing",
+      "title": "Candidate panel drawing and placement",
+      "goal": "Build the panel package of design 11.1 on the gekko overlay: rows to pixels, focus, page mark and placement. Controller and menu are not part of it. Everything else stays in S06, whose acceptance is unchanged.",
+      "requirements": [
+        "R4",
+        "R8"
+      ],
+      "needs": [
+        "S06a-gekko-parts"
+      ],
+      "files": [
+        "panel/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "Pixel tests check the focused row, row text and page mark at scale 1 and 2.",
+        "Placement near all four screen edges stays inside the visible frame, also on a second screen above, below and left of the primary one.",
+        "A drawing failure is returned to the caller and leaves the cursor and paging usable.",
+        "Tests keep the panel hidden. First and repeated drawing times are recorded in design-docs/measurements.md."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:gekko"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S10a-fix-core",
+      "title": "Correction flow state machine",
+      "goal": "Build core/fix of design 10.3 with its Quint model and replay. The correct package, panel and controller parts are not part of it. Everything else stays in S10, whose acceptance is unchanged.",
+      "requirements": [
+        "R5",
+        "R8",
+        "R9",
+        "R10"
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ],
+      "files": [
+        "core/fix/",
+        "specs/fix_spec.qnt",
+        "specs/extracted/",
+        "replay/fix/",
+        "coverage/map.json",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "All invariants of design 10.3 hold on the extracted transitions and are replayed, among them batches_in_order and check_ends.",
+        "The replay reaches every action and at least 95 % of branch outcomes, and every procedure is mapped with a killed mutant.",
+        "The whole Apalache check of specs/fix_spec.qnt to the depth declared in coverage/map.json (at least 4) ends within 10 minutes on this machine under load, because scripts/coverage.py stops it after 900 s. The time is written in the progress file. A first version needed 27 minutes for one of 11 transitions at depth 4. It is made faster by a smaller encoding of the specification (for example fewer copied ghost sets and masks, separate modules or initial states for the check phase and the apply phase, each checked to the full depth), not by dropping an invariant, a transition, a branch or a witness, nor by raising the 900 s limit."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S08b-context-eval",
+      "title": "Context evaluation of the model ranking, without the input method",
+      "goal": "Write the context pairs and measure the real default model on them and on the Mozc rows through engine and adapter, called one after the other in konbu-eval. This shows early whether the quality gates can be met. Worker, controller and settings are not part of it. Everything else stays in S08, whose acceptance is unchanged.",
+      "requirements": [
+        "R2",
+        "R3",
+        "R10"
+      ],
+      "needs": [
+        "S04-typing",
+        "S07-default-model",
+        "S09-metal"
+      ],
+      "files": [
+        "eval/context.tsv",
+        "eval/README.md",
+        "engine/",
+        "core/rank/",
+        "cmd/konbu-eval/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "eval/context.tsv has at least 200 cases in pairs with the same reading and different answers; at least 40 need the right context. A check enforces the pairing and the tune/test split. The sentences are written for konbu, are natural Japanese, and were not chosen or changed after seeing the model's answer.",
+        "`mise run eval:context` with the real default model passes the gates of design 16: Mozc rows at least 79 %, context test half at least 60 % and at least 15 points above the dictionary alone. It uses the ranking rules of design 6 and the two rounds of design 5.3. If a gate cannot be reached, it stays as it is and the measurement is reported.",
+        "Constants were tuned on the tune half only, and the values tried are recorded in design-docs/measurements.md, with results of both halves and the share of correct dictionary results the model broke.",
+        "When the model result is awaited, live and classic mode of the engine session give the same first result on every row of eval/context.tsv.",
+        "A test types whole sentences through the engine session with the real model and shows that a surface the model chose does not switch back and forth while typing continues.",
+        "The low finding of design-docs/reviews/S03-conversion.md is fixed with a test: convert_with_prefix keeps the active constraints of settled segments."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S11a-settings-window",
+      "title": "Settings file and the settings and model pages of konbu-ui",
+      "goal": "Build the settings package and the konbu-ui program with its settings page and model page on gekko. The check page, starting it from the input method and its place in the bundle are not part of it. Everything else stays in S11, whose acceptance is unchanged.",
+      "requirements": [
+        "R7",
+        "R8"
+      ],
+      "needs": [
+        "S07-default-model",
+        "S06a-gekko-parts"
+      ],
+      "files": [
+        "settings/",
+        "app/konbu-ui/",
+        "cmd/konbu-model/",
+        "tests/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "The settings file is replaced atomically, keeps unknown fields, and a broken file gives defaults without being overwritten. It holds live conversion, model, context and punctuation.",
+        "The settings page changes these four values. konbu-ui is drawn by gekko only and is tested in gekko's unattended mode without showing a window, by `mise run verify:ui`.",
+        "The model page shows licence, size and source before a download and runs the same code as konbu-model fetch, with progress and errors. The window keeps answering during a download. Tests use a local file URL and a temporary KONBU_HOME.",
+        "No test writes to ~/Library."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "I3-fast-checks",
+      "title": "Faster tests, coverage and evaluation",
+      "goal": "Adopt the findings P2, P3, P5 and P6 of design-docs/reviews/astra-6.3/platform.md and T2 of design-docs/reviews/astra-6.3/typing.md. Every later slice runs these checks several times.",
+      "requirements": [
+        "R10"
+      ],
+      "needs": [
+        "S01-coverage-foundation"
+      ],
+      "files": [
+        "scripts/",
+        "mise.toml",
+        "tests/",
+        "coverage/",
+        ".agents/skills/odin-package-design/",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "Witness runs and fault probes run in a bounded pool with the same seeds, depths and sample counts, and their results are reported in a fixed order. In alternating runs this part takes at least 25 % less time.",
+        "A witness or fault probe counts only with positive evidence that the named invariant was violated. A tool that crashes, times out or cannot start fails the coverage run; a test in tests/coverage_negative.py shows it.",
+        "Forced-uncached cases of tests/coverage_negative.py use their own cache file. A second unchanged run starts no fresh baseline mutant job, and all cases pass both times.",
+        "The tests of engine, dictfile, core, model and the command line tools are built in groups. The list of test names that ran equals the list before the change, and a check fails if a package with tests belongs to no group. Memory checks stay fatal.",
+        "The evaluator is built once for eval:dict, eval:typing and eval:context together, and the binary is replaced atomically.",
+        "verify:packages takes its rules from one package list. The bans between core packages follow from the directories, an unlisted package fails, every assertion of today's matrix is still made, and a fixture with a forbidden import is rejected.",
+        "The time of mise run test and mise run coverage before and after, with load average, is in design-docs/measurements.md.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ]
+      ]
+    },
+    {
+      "id": "S10b-correct-core",
+      "title": "Finding misconversions in a text, without the input method",
+      "goal": "Build the correct package of design 10.1 and 10.2: reading recovery, alternatives, batches and findings, with konbu-cli check and its evaluation. Panel, controller and document access are not part of it. Everything else stays in S10, whose acceptance is unchanged.",
+      "requirements": [
+        "R5",
+        "R9",
+        "R10"
+      ],
+      "needs": [
+        "S08b-context-eval"
+      ],
+      "files": [
+        "correct/",
+        "cmd/konbu-cli/",
+        "cmd/konbu-eval/",
+        "eval/correct.tsv",
+        "eval/planted.tsv",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "From a text with several planted errors, konbu-cli check lists each place with original, proposal, gain and alternatives, using the real dictionary and model.",
+        "`mise run eval:check` passes the gates of design 16: at most 2 false alarms per 1,000 characters, no automatic correction of correct text, at least 40 % of planted errors suggested. Thresholds were tuned on the tune half only, and the values tried are recorded. If a gate cannot be reached, it stays as it is and the measurement is reported.",
+        "The sentences of eval/correct.tsv and eval/planted.tsv are written for konbu or have a licence that allows them, with the source named.",
+        "Batches are built one sentence at a time and can be driven one at a time by a caller. Tests cover a failed batch, a sentence over the token limit, more than 32 batches, emoji and characters outside the basic plane, and a text of 2,000 characters, whose check time is recorded.",
+        "Without a model the check says that no check is possible and offers nothing."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S05-input-method",
+      "title": "The real input method bundle",
+      "goal": "Build Konbu.app with a run-time IMKInputController in Odin that performs live conversion with the real dictionary. This is the first version the owner can install and use.",
+      "requirements": [
+        "R1",
+        "R4",
+        "R6"
+      ],
+      "files": [
+        "imk/",
+        "imk/client_call.m",
+        "app/konbu/",
+        "app/bundle/",
+        "scripts/bundle.py",
+        "docs/install.md",
+        "docs/manual-check.md",
+        "tests/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "`mise run bundle` creates bin/Konbu.app with binary, dictionary, Info.plist, icon and notices, signed ad hoc. No task copies it elsewhere or registers it.",
+        "`mise run bundle:check` verifies plist keys, signature, notices, that only system libraries are linked, and that the controller class answers every selector of design 12, including initWithServer:delegate:client: and dealloc, with the right type encoding.",
+        "`konbu --self-test` creates real controller objects through initWithServer:delegate:client: with server and client nil and sends them key events against the fake client table in process. The final document is correct for all rows of eval/typing.tsv. It creates no IMKServer.",
+        "Each controller gets its session id once. Repeated activateServer: keeps it, and closing or releasing a controller removes it from the session table. A main-queue callback for a removed session finds no client.",
+        "Fake-client scenarios cover: no document access, ignored replacement range, shorter returned range, a range past the end that is clamped and one that raises an exception, unwritten actualRange, a surrogate pair at both context limits, text changed between calls, secure input, focus loss while composing, two sessions. No scenario loses or duplicates text.",
+        "The functions of imk/client_call.m catch a raised NSException in debug and release builds. Context reads follow the context rule and replacement and undo the exact rule of design 10.4. Under the bundle identifiers of Word, Excel and PowerPoint selectedRange is never called, also not at the start of a composition.",
+        "Undo works only with document access and an unchanged text, and removes its marked text if the client ignored the range.",
+        "Under secure input no context is read and keys pass through. Nothing logs text.",
+        "docs/install.md has install, update and removal commands. docs/manual-check.md lists what only the owner can verify, marked as unverified.",
+        "The low finding of design-docs/reviews/S05a-client-layer.md is fixed as its 'Required change' line says: undo_commit neither clears nor overwrites text when the committed text and the restored marked text are prefixes of each other, tested in both directions."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ],
+      "needs": [
+        "S04-typing",
+        "S05a-client-layer"
+      ]
+    },
+    {
+      "id": "S06-panel",
+      "title": "gekko overlay, candidate panel and menu",
+      "goal": "Add the general gekko parts and use them for classic conversion and the input method menu.",
+      "requirements": [
+        "R4",
+        "R8"
+      ],
+      "files": [
+        "vendor/gekko/overlay/",
+        "vendor/gekko/native_menu/",
+        "vendor/gekko/popup/",
+        "design-docs/gekko-changes.md",
+        "panel/",
+        "imk/",
+        "tests/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "gekko has the packages overlay and native_menu and the page moves in popup.List as in design 11.1, with tests, design notes and no konbu names in them. design-docs/gekko-changes.md lists every changed file and what was not run.",
+        "The overlay is borderless and non-activating, cannot become key or main, and takes level, frame and pixels. Tests check these properties on a hidden panel and check release of all objects.",
+        "`mise run verify:gekko` runs the tests of the new and changed packages and the existing popup tests.",
+        "Space opens the list. Arrows, Shift with arrows, digits, Page Up and Down, Return, Escape and a click work through the controller self-test, and the inserted text is right.",
+        "Pixel tests check the focused row, row text and page mark at scale 1 and 2. Placement near all four screen edges stays inside the visible frame. The conversion between Cocoa and top-left coordinates is tested with a second screen above, below and left of the primary one.",
+        "The menu shows mode, model state and commands, and a chosen item reaches the controller. If drawing fails, keyboard selection still works.",
+        "First and repeated drawing times are recorded in design-docs/measurements.md.",
+        "The three low findings of design-docs/reviews/S06a-gekko-parts.md are fixed as its 'Required change' lines say (screen_for_point rect_valid in the first loop, the present fault-injection test, darwin_imports in verify:gekko)."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:gekko"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ],
+      "needs": [
+        "S05-input-method",
+        "S06a-gekko-parts",
+        "S06b-panel-drawing"
+      ]
+    },
+    {
+      "id": "I7-check-reuse",
+      "title": "Coverage does not repeat a check whose input is unchanged",
+      "goal": "mise run coverage checks every Quint model with Apalache and compiles every Lean proof again on each run, although most slices change none of them. On a loaded machine the model checks alone took 917 s of a run of 3,200 s. Reuse a finished successful check when nothing it depends on has changed, so that coverage fits its time limit of 20 minutes.",
+      "requirements": [
+        "R10"
+      ],
+      "needs": [
+        "I3-fast-checks",
+        "S10a-fix-core"
+      ],
+      "files": [
+        "scripts/",
+        "tests/",
+        "coverage/",
+        "mise.toml",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "A model check is reused only if it ended successfully and completely, and only for the same content: specification with everything it imports, extracted file, module, initial state, invariant, depth, options and the versions of quint, Apalache, Java and raven-quint. The same holds for compiled Lean proofs with their imports, tool versions and options. The checks for axioms, sorry and mapped theorems run every time.",
+        "A failure, timeout, crash or partial run is never stored. The store is written atomically after each check, so a run that is stopped continues from there.",
+        "Tests in tests/coverage_negative.py show that a change of the specification, an imported file, the depth, the invariant or a tool version runs the check again, that a broken invariant is found with a filled store, and that a damaged store entry is ignored.",
+        "The report says for each check whether it ran or was reused and when it ran. --no-cache runs everything.",
+        "The time of each phase is in the report. Times of a run with nothing changed, with one changed Quint model and with one changed proof are in design-docs/measurements.md with the load average. With nothing changed a run takes at most 5 minutes at a load average below 24.",
+        "No theorem, invariant, witness, fault probe, depth, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ]
+      ]
+    },
+    {
+      "id": "I1-commit-safety",
+      "title": "No lost text when an application refuses an insertion",
+      "goal": "Adopt P1 of design-docs/reviews/astra-6.3/platform.md and T4 of design-docs/reviews/astra-6.3/typing.md: a failed insertion must not lose the composition, and the shell follows the decisions of core/compose instead of repeating them.",
+      "requirements": [
+        "R1",
+        "R4",
+        "R6"
+      ],
+      "needs": [
+        "S05-input-method",
+        "S08b-context-eval"
+      ],
+      "files": [
+        "imk/",
+        "engine/",
+        "core/compose/",
+        "specs/compose_spec.qnt",
+        "replay/compose/",
+        "coverage/map.json",
+        "app/konbu/",
+        "design-docs/design.md",
+        "tests/"
+      ],
+      "acceptance": [
+        "With an insertion that fails once, typing あ, Return, い gives あい exactly once in the fake client. The same holds for Return, commitComposition:, mode change, focus loss and the prefix commit at the length limit.",
+        "Undo is offered only after the insertion was confirmed. An insertion whose result is unknown is never repeated blindly, and nothing is written into another client or under secure input. Failures before and after the change of the document are both tested, with no lost and no doubled character.",
+        "Rules about pending or confirmed commits are in core/compose, extracted again and covered by invariants, witnesses, fault probes and replay. no_text_lost still holds.",
+        "The shell takes the number of committed readings and the acceptance of scores from the result of the transition. Tests cover the four modes, the length limit, stale and repeated scores and a held first round.",
+        "The test with 100,000 random keys and all self-test scenarios still pass.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L3-client-input-bugs",
+      "title": "Roman mode, replacements, keys and context are right",
+      "goal": "Fix LP3, LP5, LP7, LP9, LP10 and LP11 of design-docs/reviews/astra-6.3-logic/platform.md at their cause. Also LL4 and LL5 of design-docs/reviews/astra-6.3-logic/lifetime.md.",
+      "requirements": [
+        "R1",
+        "R2",
+        "R4",
+        "R5"
+      ],
+      "needs": [
+        "S06-panel"
+      ],
+      "files": [
+        "imk/",
+        "engine/",
+        "app/konbu/",
+        "app/bundle/",
+        "tests/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "The input mode property has the value of the macOS SDK, bound to or compared with the SDK constant at build time, and the test sends the SDK value itself. Switching to Roman commits once and then passes keys; switching back works.",
+        "A replacement reports Ok only when the new text and the unchanged text around it are confirmed. An application that ignores the range gives an error in all cases of LP5, and no further replacement follows.",
+        "The same keys in the same empty field give the same result whatever was typed in another field before.",
+        "A key event with several characters is taken completely or passed through completely, including decomposed kana and strings longer than the buffer.",
+        "Context follows a commit that starts a new composition, a prefix commit and an undo, without reading the document while text is marked. Text not adjacent to the cursor is refused, and up to 40 characters are given on each side also with emoji.",
+        "Secure input is checked before every key, also Tab and function keys, before the menu, a mode change and activation. The open composition is committed once; after that konbu makes no mark, reads no context and keeps no typed text in its buffers.",
+        "Text kept for undo is cleared after 60 seconds without a further key, and a timer of an older commit clears nothing newer. For the context of an open composition the same limit holds, or design 13 states the exception with its reason.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L8-true-coverage",
+      "title": "Proofs, coverage and parity count only what was shown",
+      "goal": "Fix LE2, LE4, LE7, LE8, LE9 and LE10 of design-docs/reviews/astra-6.3-logic/evidence.md and LT15 of design-docs/reviews/astra-6.3-logic/typing.md at their cause.",
+      "requirements": [
+        "R10"
+      ],
+      "needs": [
+        "I3-fast-checks",
+        "I7-check-reuse"
+      ],
+      "files": [
+        "scripts/",
+        "coverage/",
+        "tests/",
+        "tools/",
+        "specs/",
+        "proofs/",
+        "replay/",
+        "cmd/konbu-dict/",
+        "dictfile/",
+        "engine/",
+        "mise.toml",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "A mutant counts as killed only with an identified violation or a real failure of the unchanged proof. Signals, timeouts and missing tools fail the run and are never cached. The old cache is not used: all mutants run again, and the new figures are compared with 169 of 170 in design-docs/measurements.md.",
+        "A mapped theorem that holds for every implementation, such as f x = f x, is rejected also when a separate safety proof kills mutants. All mapped theorems of today are checked by this rule.",
+        "Every production file below core/ is in the inventory; nested, loose or empty layouts fail.",
+        "Parity refuses short, long or missing records, on either side or on both.",
+        "The witness for a model result after Space needs an issued request, Space and the matching result in this order from a normal start; the witness of the failed second round is checked in the same way.",
+        "Building and verifying a dictionary refuse penalties above 32767 and romaji rules whose output does not fit; no accepted dictionary can swallow a key. The pinned dictionary still builds to the same bytes.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L1-composition-bugs",
+      "title": "No lost, cut or changed text in the composition",
+      "goal": "Fix LT1, LT2, LT3, LT4, LT5 and LT12 of design-docs/reviews/astra-6.3-logic/typing.md and LP12 of design-docs/reviews/astra-6.3-logic/platform.md at their cause.",
+      "requirements": [
+        "R1",
+        "R3",
+        "R4",
+        "R6"
+      ],
+      "needs": [
+        "I1-commit-safety"
+      ],
+      "files": [
+        "engine/",
+        "core/compose/",
+        "specs/compose_spec.qnt",
+        "replay/compose/",
+        "coverage/map.json",
+        "cmd/konbu-cli/",
+        "imk/",
+        "tests/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "After every step the displayed segments cover the whole reading from its start without a gap, also after live conversion was switched off or on with settled text and a model result arrives in either order. A random test checks this.",
+        "A commit prepares all its output before it changes the composition. With a failure injected at each growth of the output and undo buffers the composition stays complete and nothing partial is inserted; 127, 128 and 129 bytes are tested.",
+        "Return, focus loss and unused modifier keys insert the text that was displayed; only pending romaji is completed. This holds after Escape and Backspace with pending k, ky and n.",
+        "A model result for text from before a pending key, a pending Backspace or a reset never changes the display. A second round that fails without any change in between still applies the first round.",
+        "Undo that is refused changes neither document, composition nor pending input, in the engine and the command line tool.",
+        "Return or Space that commits at the length limit is consumed and reports its insertion.",
+        "Switching live conversion off while typing shows kana, as classic Edit in design 7.1 requires; the behaviour with an open list is defined in the design and tested.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L2-client-state-bugs",
+      "title": "Marks, undo and callbacks stay in step with the application",
+      "goal": "Fix LP1, LP2, LP4, LP6 and LP8 of design-docs/reviews/astra-6.3-logic/platform.md at their cause. Also LL2 and LL3 of design-docs/reviews/astra-6.3-logic/lifetime.md.",
+      "requirements": [
+        "R1",
+        "R4",
+        "R8"
+      ],
+      "needs": [
+        "I1-commit-safety",
+        "S06-panel"
+      ],
+      "files": [
+        "imk/",
+        "engine/",
+        "core/compose/",
+        "specs/compose_spec.qnt",
+        "replay/compose/",
+        "coverage/map.json",
+        "app/konbu/",
+        "tests/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "After an undo whose result is unknown, typing further, Return and focus loss leave the committed text once and complete.",
+        "konbu knows whether the application took the mark. A refused first mark followed by Backspace, Escape or focus loss leaves selected text of the document untouched, and no old mark stays visible.",
+        "Undo works only while the cursor is at the end of the very text that was committed, checked by its range and not only by its content, and ends with the first new input including pending romaji.",
+        "Effects of one controller do not interleave. Nested commit, deactivation and close during a mark or an insertion give exactly one committed text and no old mark.",
+        "A session that is not active passes keys through, reads no context and changes nothing.",
+        "Closing or releasing a controller during a context read, a mark, an insertion or an undo touches no freed memory and calls the client no more; the four cases run under the address sanitizer in mise run test.",
+        "After the last release on another thread the session leaves the table on the main thread, and a lookup never returns a freed controller.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "I2-engine-candidates",
+      "title": "One owner and one collection loop for candidates",
+      "goal": "Adopt T1 and T5 of design-docs/reviews/astra-6.3/typing.md.",
+      "requirements": [
+        "R1",
+        "R10"
+      ],
+      "needs": [
+        "S08b-context-eval"
+      ],
+      "files": [
+        "engine/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "With an allocator that checks sizes, all rows of eval/typing.tsv, segment_candidates and the transliterations free every block with the size it was allocated with and leave nothing behind. This test is part of mise run test. A failed allocation at each step leaks nothing.",
+        "Both conversion rounds use one private collection procedure, and their different rules for a failure stay as they are and are tested.",
+        "Results of eval:dict and eval:typing are identical to those before the change. Time per key is not higher in alternating runs, and allocations per key before and after are in design-docs/measurements.md.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L5-correction-bugs",
+      "title": "The correction check reports what it really checked",
+      "goal": "Fix LT13, LT14 and LT16 of design-docs/reviews/astra-6.3-logic/typing.md, LM1 of design-docs/reviews/astra-6.3-logic/model.md and LE1 and LE14 of design-docs/reviews/astra-6.3-logic/evidence.md at their cause.",
+      "requirements": [
+        "R5",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "S10b-correct-core"
+      ],
+      "files": [
+        "correct/",
+        "model/",
+        "worker/",
+        "cmd/konbu-cli/",
+        "cmd/konbu-eval/",
+        "tests/",
+        "mise.toml",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "Text with a failed, cancelled or late batch is not reported as checked. The status says that the check is incomplete; findings of the other batches stay.",
+        "Whether a sentence fits is decided with the tokenizer of the open model, exactly at 255, 256 and 257 tokens. Sentences that do not fit are counted as unchecked and never count as a failure of the model: three of them leave it Ready. Forty emoji fit.",
+        "eval:check fails when an expected batch did not finish, a set is incomplete or the emoji case gives no finding. With an adapter that fails every batch it exits with an error; this is a test.",
+        "The sweep prepares and scores each row once per group of equal settings with the same results as before. Finding offsets grows linearly with the length of the selection, shown by a count of work.",
+        "eval:check passes its unchanged gates again, with the new figures in design-docs/measurements.md.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "I4-worker-and-metrics",
+      "title": "Certain result delivery and one way to measure",
+      "goal": "Adopt M5 of design-docs/reviews/astra-6.3/model.md and P4 and P7 of design-docs/reviews/astra-6.3/platform.md.",
+      "requirements": [
+        "R2",
+        "R6",
+        "R10"
+      ],
+      "needs": [
+        "S08a-worker",
+        "S08b-context-eval"
+      ],
+      "files": [
+        "worker/",
+        "cmd/konbu-eval/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "Once a job is accepted, its result needs no further allocation; publish refuses the job if the memory cannot be reserved. Tests with a failing allocator cover normal completion, reload, failed open and the third failure: no accepted job without its final notice, none with two, no leak, clean under both sanitizers.",
+        "The footprint is compared in bytes with the decimal limits of design 16 by one helper. The exact limit passes, one byte more fails, and a missing measurement is reported and does not pass.",
+        "Dictionary and model evaluation count display changes with one shared tracker, with its own tests for split and merged segments, prefix commits, pending input and the last Return. The tracker compares the displayed characters, not the segments (LE13 of design-docs/reviews/astra-6.3-logic/evidence.md): merging or splitting unchanged text counts zero, one changed character counts one. Old and new counts on the same input are reported, and every difference is explained by a recorded display.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L4-candidate-bugs",
+      "title": "Candidate choice does what it shows",
+      "goal": "Fix LT6, LT7, LT8, LT9, LT10 and LT11 of design-docs/reviews/astra-6.3-logic/typing.md and LP15 of design-docs/reviews/astra-6.3-logic/platform.md at their cause.",
+      "requirements": [
+        "R1",
+        "R2",
+        "R3",
+        "R4"
+      ],
+      "needs": [
+        "I2-engine-candidates",
+        "L1-composition-bugs",
+        "S06-panel"
+      ],
+      "files": [
+        "engine/",
+        "core/",
+        "specs/",
+        "proofs/",
+        "replay/",
+        "coverage/map.json",
+        "panel/",
+        "imk/",
+        "tests/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "Resizing a segment keeps chosen surfaces of segments it does not touch.",
+        "Escape in the list restores the surface from before the list, and a key that moves nothing changes neither order nor numbers of an open list.",
+        "Space opens the focused segment, also after a new segmentation.",
+        "A chosen or kept surface carries its own part-of-speech IDs into the next conversion.",
+        "Text after a chosen replacement of digits or Latin letters is still ranked by the model, and forged changes of protected or chosen text are still refused.",
+        "If the model result is there, the list is in the order of its scores, followed by the unscored candidates in a fixed order (design 7.3).",
+        "The digit shown next to a candidate, a click on it and the digit key select the same candidate after every move, page change and scroll; the page number fits the visible rows.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:gekko"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L6-late-results",
+      "title": "Late and outdated model results are never used",
+      "goal": "Fix LM2, LM3 and LM4 of design-docs/reviews/astra-6.3-logic/model.md at their cause.",
+      "requirements": [
+        "R2",
+        "R6",
+        "R7"
+      ],
+      "needs": [
+        "I4-worker-and-metrics"
+      ],
+      "files": [
+        "worker/",
+        "model/",
+        "engine/",
+        "core/request/",
+        "specs/request_spec.qnt",
+        "replay/request/",
+        "coverage/map.json",
+        "tests/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "A result is checked again on the main thread just before delivery. Replaced, invalidated, old-model and late results give no scores and exactly one final notice; tests hold the result in the queue in each case, and at shutdown.",
+        "Each adapter checks cancellation and deadline after the last work and before Done. Expiry during the last CPU level and during GPU work gives Deadline, the handle stays usable, and a late second round leaves the first in place.",
+        "From the moment a model change is accepted, requests get the deadline of the new model, in both directions, at start and after two quick changes.",
+        "The latency gates of eval:context hold unchanged.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L9-true-evaluation",
+      "title": "Evaluation gates fail when the work did not happen",
+      "goal": "Fix LE3, LE5, LE6, LE11 and LE12 of design-docs/reviews/astra-6.3-logic/evidence.md at their cause.",
+      "requirements": [
+        "R10"
+      ],
+      "needs": [
+        "I2-engine-candidates",
+        "I4-worker-and-metrics"
+      ],
+      "files": [
+        "cmd/konbu-eval/",
+        "engine/",
+        "tests/",
+        "eval/",
+        "mise.toml",
+        "design-docs/measurements.md",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "The comparison of live and classic mode counts a row only if the model scored it on both sides. With an adapter that always fails the gate fails.",
+        "The cost of the first returned candidate is computed from its own path and equals the certified bound. A swapped order, a forged cost and a surface of another path are each detected.",
+        "A failed path check in the second round is counted once, and the first round is kept.",
+        "Every model request is recorded with round, duration and result. The request limits of design 16 are applied to requests, the time of the whole ranking is reported next to it with its existing gate, and late second rounds appear in the report.",
+        "A malformed row, an empty set or a wrong number of rows stops the evaluation with file and line.",
+        "All evaluations are run again and the figures replaced in design-docs/measurements.md, with the difference to the earlier ones.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "L7-settings-bugs",
+      "title": "Settings and model pages keep and show the truth",
+      "goal": "Fix LP13, LP14 and LP17 of design-docs/reviews/astra-6.3-logic/platform.md and LM6 of design-docs/reviews/astra-6.3-logic/model.md (the same as LP16) at their cause. Also LL1, LL6, LL7 and LL8 of design-docs/reviews/astra-6.3-logic/lifetime.md.",
+      "requirements": [
+        "R2",
+        "R8",
+        "R9"
+      ],
+      "needs": [
+        "S11a-settings-window"
+      ],
+      "files": [
+        "settings/",
+        "app/konbu-ui/",
+        "model/",
+        "tests/",
+        "mise.toml",
+        "design-docs/design.md",
+        "cmd/konbu-model/"
+      ],
+      "acceptance": [
+        "Each finding is first reproduced by a test that fails on the old code. The progress file names test and result for every finding.",
+        "A press on Cancel never starts a download, whatever happens between press and release.",
+        "Saving changes only the fields the user changed and keeps what another writer stored. A file that cannot be read is not overwritten, and unknown values, also large numbers, are kept exactly.",
+        "Installed is shown only for a file that the adapter would open, tested for both models with missing, 47 and 48 byte, cut, foreign and intact files. The check does not load the weights and does not block the window.",
+        "At every size the window allows, all controls, messages and the licence, size and source of each model can be reached.",
+        "Interrupting a download, by a signal, by quitting or by a crash, leaves no transfer running, and the next download removes what is left without touching one that still runs.",
+        "A download that stalls ends with a clear message, one that is longer than the manifest says is stopped near the expected size, and files that passed their check are not downloaded again after a later file failed.",
+        "A weights file with a token number outside the vocabulary is refused at opening by every backend, and a file that fetch installs opens with the default backend.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall. If a stricter check lowers a figure or fails a gate, the cause is repaired or the true figure is reported; the threshold stays."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "I5-model-tools",
+      "title": "Model tools that are honest and open to a third adapter",
+      "goal": "Adopt M1, M3 and M4 of design-docs/reviews/astra-6.3/model.md.",
+      "requirements": [
+        "R2",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "S12a-second-engine",
+        "S11a-settings-window"
+      ],
+      "files": [
+        "cmd/konbu-model/",
+        "models/",
+        "scripts/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "Benchmark and parity stop with a message if the adapter opened another backend than the one asked for. Tests simulate a missing device and a failed pipeline for both engines. The product keeps its fallback.",
+        "Adapters are bound in one table inside cmd/konbu-model, with one file per family. Shared code for fetch, conformance, parity and benchmark has no branch on a family, an unknown adapter is refused, and a third binding in a test needs no change of shared code. The names behind all come from models/models.json.",
+        "The settings window still uses the same fetch code.",
+        "model:bench keeps its 27 requests and adds a fixed workload from eval/typing.tsv with real first-round candidates, with tries at least 24 deep and with at least 91 nodes, run in alternating order. The rule of design 8.6 is applied to the new numbers, and the decision is recorded for both models even if it changes.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ]
+      ]
+    },
+    {
+      "id": "G1-genmai-engine",
+      "title": "genmai as a product model: Odin and Metal engine, download, parity, licence",
+      "goal": "The owner chose genmai-90M as the default model and genmai-310M as the choice for more accuracy (2026-12-29, design-docs/model-baseline.md). Bring the GPT-2 engine into the model layer behind the existing adapter interface. The starting point is the reviewed code of the accuracy work: .raven/genmai-source/new holds its files, .raven/genmai-source/base the same files before that work, notes.md, sources.md and plan.md explain them. The repository has moved on since, so merge by meaning and do not copy whole files over newer ones.",
+      "requirements": [
+        "R2",
+        "R6",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "I5-model-tools",
+        "L6-late-results",
+        "L7-settings-bugs"
+      ],
+      "files": [
+        "model/",
+        "models/models.json",
+        "cmd/konbu-model/",
+        "scripts/",
+        "licenses/",
+        "tests/",
+        "mise.toml",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "model/gpt2 and model/gpt2/metal run genmai-90M and genmai-310M with 8-bit weights: scoring of candidates, scoring with text on the right, and generation. The CPU path stays as reference and fallback. One engine serves both sizes; combining two models is not part of the product and model/ensemble.odin is not taken over.",
+        "models/models.json pins both models with repository, revision, sizes, SHA-256, licence CC BY-SA 4.0 and the base models. model:fetch downloads, checks and converts them atomically, with progress and cancellation. Nothing but the published files is downloaded.",
+        "model:conformance, model:parity and model:bench run for both through the adapter table of I5, without a branch on a family in shared code. Parity against the published weights, run by a reference in an isolated environment under .raven, covers at least 200 prompts and the whole vocabulary; scores and generated texts of Metal and CPU agree within a recorded tolerance.",
+        "Cancellation, a deadline, a GPU error, a failed allocation and a damaged weights file leave no stale state: tests inject each of them. Opening submits no GPU work.",
+        "The licence text, attribution and the note on the local conversion to 8 bit are in licenses/ and in the bundle, checked by bundle:check.",
+        "The rules for cleaning the text around the cursor exist once and are used by every adapter; the answers of zenz and nagamochi do not change.",
+        "zenz and nagamochi keep working. The default in the settings does not change yet.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "genmai-90M"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "genmai-310M"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "zenz-v3.5-xsmall"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "nagamochi-v1-stage2"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench",
+          "genmai-90M"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "G2a-verified-core",
+      "title": "Proved core for generated text, long text and the choice of work",
+      "goal": "Write the pure core procedures that the conversion with genmai needs, with their Lean proofs and coverage, before the engine uses them. The engine, the model layer and the dictionary are not changed here; slice G2 connects the procedures. The starting point is the reviewed code of the accuracy work: .raven/genmai-source/new holds its files, .raven/genmai-source/base the same files before that work, notes.md, sources.md and plan.md explain them. The repository has moved on since, so merge by meaning and do not copy whole files over newer ones.",
+      "requirements": [
+        "R2",
+        "R3",
+        "R9",
+        "R10"
+      ],
+      "needs": [
+        "L8-true-coverage",
+        "S10-range-correction",
+        "S08-context"
+      ],
+      "files": [
+        "core/",
+        "proofs/",
+        "coverage/map.json",
+        "scripts/packages.json",
+        "tests/",
+        "mise.toml",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "The check that a generated text reads as the input is pure core code. Lean proves that an accepted text splits into parts whose readings together are the input, that digits and Latin text are kept, and that no fault can happen. Numbers, dates, counters and fractions are covered, with the open remark on fractions in the notes repaired. The dictionary readings the check needs are passed in as plain data, so that core does not open a dictionary.",
+        "The choice of where long text is split is pure core code with proofs: every step makes progress and stays within the limit, and a run of digits or Latin letters is not split when another place exists.",
+        "The decision when generation is run, in live and in full answers, and which weight the dictionary gets is pure core code with proofs. The constants are those of the source, with their reason next to them.",
+        "On the rows of eval/ and on at least 200 generated pairs, right and wrong, the new check gives the same verdict as the code in .raven/genmai-source, or the difference is explained and is a repair.",
+        "No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; they are not opened.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "G4a-packed-dictionary",
+      "title": "Packed dictionary file",
+      "goal": "Bring the lossless packing of konbu.dict (72 to about 21 MB, rounds 19 and 22 of the speed work) into the product. The reviewed code is in .raven/genmai-source/new, the same files before it in .raven/genmai-source/base, and notes.md explains it. Take only dictfile/, cmd/konbu-dict/ and what engine/ needs to read the packed connection table; the model layer and the conversion with genmai belong to other slices. The repository has moved on since, so merge by meaning.",
+      "requirements": [
+        "R1",
+        "R2",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "S10-range-correction",
+        "S11-settings-and-check-window"
+      ],
+      "files": [
+        "dictfile/",
+        "cmd/konbu-dict/",
+        "engine/",
+        "core/dict/",
+        "tests/",
+        "mise.toml",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "The new file holds every entry and every connection cost of the source: konbu-dict verify compares all of them, and candidates, costs and order for all rows of eval/ are identical before and after.",
+        "Damaged, cut and foreign files and every length and offset in the new parts are refused at opening, with tests; the decoded length of a word is checked when the file is built and when it is read. The property that core/dict proves still speaks about the code that runs.",
+        "Dictionary time per key is measured in alternating runs before and after; eval:keys and eval:typing pass unchanged. File size and memory are in design-docs/measurements.md.",
+        "A dictionary file of the old format gives a clear message or is rebuilt; it is never read wrongly.",
+        "The engine's local table of connections grows correctly past its first size, with a test.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "K1-kana-input",
+      "title": "Direct kana typing (JIS) next to romaji, proved in core",
+      "goal": "The owner asked that romaji and direct kana typing both work and that both are covered by formal proof. A first version of kana typing is already in main (imk/kana_key_darwin.odin, engine/session_voicing.odin, the Kana input mode in app/bundle/Info.plist, imk/session_host.odin and the input menu, and test_jis_kana_and_romaji_input_modes). It has tests and no proof. Review it as unreviewed code, repair what is wrong, move its pure decisions into core/kana with Lean proofs and coverage, and keep its behaviour otherwise.",
+      "requirements": [
+        "R1",
+        "R3",
+        "R9",
+        "R10"
+      ],
+      "needs": [
+        "L8-true-coverage",
+        "G2a-verified-core",
+        "G4a-packed-dictionary"
+      ],
+      "files": [
+        "core/kana/",
+        "core/compose/",
+        "proofs/",
+        "specs/",
+        "replay/",
+        "coverage/map.json",
+        "engine/",
+        "imk/",
+        "app/bundle/Info.plist",
+        "scripts/packages.json",
+        "scripts/bundle.py",
+        "tests/",
+        "docs/",
+        "README.md",
+        "mise.toml",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "The JIS key table (key code and Shift to kana) is pure core code. Every printable key of a JIS keyboard gives the kana or mark printed on it, with and without Shift, compared in a test with a table written from a cited public source. Lean proves that the lookup is total, never reads outside the table, and that the kana needed for ordinary Japanese (all of the gojuon, the small kana, the long mark, the voicing marks, 、。「」・) can each be typed.",
+        "Applying ゛ and ゜ is pure core code. Lean proves for every input rune: the result is the voiced or half-voiced form of exactly the kana that have one, everything else is left alone, the encoded length stays the same, and no fault can happen. The engine part that replaces the last kana goes through transitions of the composition that the Quint model covers, with a replay test; the model gains the action if it lacks it.",
+        "The romaji side: a proof or an exhaustive check over the shipped rule table states what the present theorems only assume about it (the table is well formed, every rule can be reached, and every kana of the gojuon with its voiced, half-voiced, small and contracted forms can be typed). It runs in mise run test or mise run coverage and fails if a rule is broken on purpose.",
+        "Kana typing works like romaji typing in every state: live conversion on and off, during candidate selection (digit keys that choose a candidate keep doing so or the design says why not), during a pending or late model answer, after a settled part, in secure input, with Command, Control, Option and Caps Lock, on a keyboard without JIS keys, at the reading limit, when memory runs out, and on a switch between Romaji, Kana and Roman in mid-composition. A voicing mark after a base that takes none, or at the start, behaves as macOS's own kana input does or the design states the difference.",
+        "Undo, the range check and learning-free commit data hold the final reading, for example が and not か゛.",
+        "design-docs/design.md describes the mode and says plainly what is proved, what is model checked, what is tested only (key events from macOS, the menu, the Info.plist) and what is assumed. docs/manual-check.md gains the steps for trying kana typing.",
+        "bundle:check passes with the three input modes. No agent installs or registers the input method or changes input sources.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ]
+    },
+    {
+      "id": "G2-verified-conversion",
+      "title": "Conversion with genmai: proved reading check, long text, generation",
+      "goal": "Bring the conversion of the accuracy work into the product engine: ranking by the model alone where there is text around the cursor, generated candidates that are accepted only if they read as the input, long text in parts. This replaces the former slices Q1 to Q4. The starting point is the reviewed code of the accuracy work: .raven/genmai-source/new holds its files, .raven/genmai-source/base the same files before that work, notes.md, sources.md and plan.md explain them. The repository has moved on since, so merge by meaning and do not copy whole files over newer ones. The newest state, round 22, is in .raven/genmai-source/round22 (new, base, notes.md, plan.md) and replaces the older copy next to it.",
+      "requirements": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R6",
+        "R9",
+        "R10"
+      ],
+      "needs": [
+        "G1-genmai-engine",
+        "G2a-verified-core",
+        "S08-context",
+        "G4a-packed-dictionary"
+      ],
+      "files": [
+        "core/",
+        "proofs/",
+        "specs/",
+        "replay/",
+        "coverage/map.json",
+        "engine/",
+        "worker/",
+        "cmd/konbu-cli/",
+        "cmd/konbu-eval/",
+        "eval/",
+        "scripts/packages.json",
+        "tests/",
+        "mise.toml",
+        "design-docs/design.md",
+        "design-docs/measurements.md",
+        "scripts/"
+      ],
+      "acceptance": [
+        "The engine uses the proved procedures of G2a for the reading check, the split of long text and the choice of work; no second version of them remains in engine/. Tune values are recorded with the values tried in design-docs/measurements.md.",
+        "Readings of 65, 129, 300 and 2,000 characters, with and without punctuation, convert with nothing refused, lost or misread. One time budget covers all parts. Typing key by key and converting at once give the same text for at least 40 new long rows, half tune and half test, written before the measurement; what differs is reported.",
+        "Quint covers a request that scores and then generates, its cancellation and late results, and generated candidates joining the list. All present invariants hold at their depths and replay reaches every action.",
+        "eval:dict, eval:typing and eval:context pass their gates unchanged. With genmai-90M the development figures of the accuracy work are reached within 1 point on the sets of this repository.",
+        "No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; they are not opened.",
+        "model:fetch, model:conformance, model:parity, model:bench and bundle build the release konbu-model only when its sources, flags or the compiler have changed, with the stamp that scripts/build_eval.py already uses, moved to one shared helper. A test shows that a changed source, flag or compiler rebuilds and that nothing else does. Time of the five tasks before and after is reported. On 2026-12-29 each of them built the same source again, 67 s at a load of about 60.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:dict"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "G3-genmai-default",
+      "title": "genmai-90M is the model of the input method",
+      "goal": "Switch the input method, the check of selected text, the settings and the settings window to genmai-90M, with genmai-310M as the choice for more accuracy, following the owner's decision of 2026-12-29.",
+      "requirements": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8",
+        "R10"
+      ],
+      "needs": [
+        "G2-verified-conversion",
+        "S10-range-correction",
+        "S11-settings-and-check-window",
+        "K1-kana-input"
+      ],
+      "files": [
+        "settings/",
+        "worker/",
+        "imk/",
+        "app/",
+        "correct/",
+        "engine/",
+        "model/fetch/",
+        "models/models.json",
+        "cmd/",
+        "scripts/",
+        "tests/",
+        "mise.toml",
+        "docs/",
+        "README.md",
+        "design-docs/design.md",
+        "design-docs/measurements.md",
+        "scripts/bundle.py"
+      ],
+      "acceptance": [
+        "The settings offer genmai-90M (default), genmai-310M (more accurate, more memory), and none. A settings file that names zenz-v3.5-xsmall or nagamochi-v1-stage2 loads as genmai-90M with a note in the window, is not overwritten until the user saves, and keeps its other and unknown fields. Until genmai is downloaded, the input method converts with the dictionary and says which model is missing. Every statement in design, settings and docs that names another default is corrected.",
+        "Changing the model takes effect through reload without reinstalling and without blocking a key, and gives the memory of the old model back; a test does this in one process, also with an earlier failure.",
+        "Typing never waits for the model: eval:keys passes unchanged with a blocked adapter. Whole request times for typed keys and for a pause, and the peak footprint of Konbu.app, are measured with both models and recorded next to design-docs/model-baseline.md. A target that is missed is reported as missed.",
+        "In the self-test, whole sentences typed with the real model settle: a word that was chosen does not switch back and forth, and how often the text changes at a pause is reported.",
+        "The check of selected text uses the same model and passes eval:check with its gates unchanged.",
+        "The model page shows licence, base model, size and source of both models before a download.",
+        "cmd/konbu-acc is not part of the product.",
+        "The input menu and System Settings show readable names for the two modes (Konbu, Konbu Roman; Japanese names in a Japanese system) through InfoPlist.strings in the bundle; on 2026-12-29 the installed app showed their identifiers. bundle:check verifies the names and keeps its --server-check step.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall.",
+        "The readable input-mode names cover all three modes: romaji typing, kana typing and Roman."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "G5-remove-old-models",
+      "title": "Remove zenz and nagamochi from the product",
+      "goal": "Owner's decision of 2026-12-29: zenz-v3.5-xsmall and nagamochi-v1-stage2 leave the product. Remove their engines, shaders, converters, references, manifest entries, notices and tests, so that only genmai is built, downloaded and maintained. The adapter interface stays, because other models must remain possible.",
+      "requirements": [
+        "R2",
+        "R7",
+        "R10"
+      ],
+      "needs": [
+        "G3-genmai-default"
+      ],
+      "files": [
+        "model/",
+        "models/models.json",
+        "cmd/",
+        "app/",
+        "settings/",
+        "worker/",
+        "correct/",
+        "engine/",
+        "imk/",
+        "scripts/",
+        "tests/",
+        "licenses/",
+        "mise.toml",
+        "docs/",
+        "README.md",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "model/zenz, model/rwkv, their Metal parts, their converters, reference scripts, manifest entries and tasks are gone, and no code, test, task, notice or document refers to them as something konbu can run. Measurements of the past stay in design-docs/measurements.md and design-docs/model-baseline.md as history.",
+        "Shared code that only these models used is removed as well; shared code that genmai uses stays in one place. Lines of code, size of the bundle and time of mise run test before and after are reported.",
+        "The adapter interface stays small and documented: a test binds a fake adapter of another kind through the same table without a change of shared code, and docs/ says in one page what a new adapter has to provide.",
+        "Checks and gates that ran with the old models run with genmai-90M with their thresholds unchanged. A test of shared behaviour (cancellation, deadlines, reload, failure, damaged files) that existed only for an old model is moved to genmai or to the fake adapter, not dropped; the progress file lists every removed test with its replacement or the reason why it has none.",
+        "Old settings files and old model files on disk do no harm: settings load as described in G3, and files of the old models are left alone until the user asks for the cleaning of S14.",
+        "model:bench measures the backends that ship; the plain CPU reference is measured only with a flag of its own. Figures of the shipped backends stay comparable with those recorded before. On 2026-12-29 the CPU parts took most of 8 minutes for genmai-90M and more than 15 for genmai-310M.",
+        "No theorem, invariant, witness, fault probe, threshold or gate is weakened, and the coverage figures do not fall. A theorem goes only if the core procedure it speaks about has gone."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "G4-speed-and-memory",
+      "title": "Results of the speed and memory work",
+      "goal": "Bring the rounds accepted after G1 and G2 were built into the product: kernels, caches, weights and rules that skip work. That work has ended. The list is section 1 of round22/plan.md: 1.1 B and C, and of 1.2 what is still missing. What G1, G2, G3 and G4a have already brought is compared and skipped; section 1.3 stays out. The starting point is the reviewed code of the accuracy work: .raven/genmai-source/new holds its files, .raven/genmai-source/base the same files before that work, notes.md, sources.md and plan.md explain them. The repository has moved on since, so merge by meaning and do not copy whole files over newer ones. The newest state, round 22, is in .raven/genmai-source/round22 (new, base, notes.md, plan.md) and replaces the older copy next to it.",
+      "requirements": [
+        "R2",
+        "R6",
+        "R7",
+        "R9",
+        "R10"
+      ],
+      "needs": [
+        "G3-genmai-default",
+        "speed-work-finished",
+        "G5-remove-old-models"
+      ],
+      "files": [
+        "model/",
+        "engine/",
+        "core/",
+        "proofs/",
+        "specs/",
+        "worker/",
+        "cmd/",
+        "tests/",
+        "mise.toml",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "The progress file has a table with one row per file of plan.md section 1.1: brought, already there, or left out with the reason. The gaps and nits marked \"in G4\" there are closed.",
+        "Accuracy, times and memory of the product are within 10 % of the last accepted round, measured in alternating runs, and recorded in design-docs/model-baseline.md under the results.",
+        "In cmd/konbu-acc the last round had 32/127 ms before commit and 12/29 ms while typing (median and slowest 5 %), 143 MB in all. The product reaches 50/150 ms, 20/60 ms and 150 MB, measured in the app process; if the input method itself needs more, the parts are listed.",
+        "New core code has proofs and coverage as in G2.",
+        "No row, word or constant is taken from or chosen by AJIMEE-Bench or AFH-400; they are not opened.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S08-context",
+      "title": "Model ranking in live conversion",
+      "goal": "Connect the model through the worker so that text before and after the cursor decides homophones while typing never waits.",
+      "requirements": [
+        "R2",
+        "R3",
+        "R4",
+        "R6",
+        "R7",
+        "R10"
+      ],
+      "files": [
+        "worker/",
+        "engine/",
+        "imk/",
+        "app/konbu/",
+        "core/request/",
+        "eval/context.tsv",
+        "cmd/konbu-eval/",
+        "settings/",
+        "tests/",
+        "mise.toml",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "eval/context.tsv has at least 200 cases in pairs with the same reading and different answers; at least 40 need the right context. A check enforces the pairing and the tune/test split.",
+        "`mise run eval:context` with the real model passes the gates of design 16: Mozc rows at least 79 %, context test half at least 60 % and at least 15 points above the dictionary alone. Constants were tuned on the tune half only, and the values tried are recorded.",
+        "With an adapter that never returns, 300 key events in the fake client all finish while the adapter is still blocked. Their p99 is at most 16 ms, and their p50 is at most the larger of 1.25 times and 0.5 ms more than without a model, in alternating runs. The final text is the dictionary's. `mise run eval:keys` runs this through `konbu --self-test --bench` and writes its part of .raven/eval/report.json.",
+        "Stale, cancelled, late and failed results change nothing on screen, except that a failed or late second round applies the first one. The display is revised at most once per key. A result for a closed session is freed. Three failures switch the model off, and the menu shows it.",
+        "With live off, requests run while kana is shown, and Space uses the result. On eval/context.tsv live and classic mode give the same first result when the model result is awaited.",
+        "The worker starts at the first activateServer:, opens the model on its own thread and submits no GPU work for it. Keys typed while the model loads are answered from the dictionary. A model change calls reload and returns at once, also while a request runs or a model opens; the old adapter is closed before the new one opens. Tests use a fake adapter with a slow open.",
+        "Worker tests pass under the thread and address sanitizers, with start failure, stop while running and stop while waiting.",
+        "A test types whole sentences with the real model and shows that a surface the model chose does not switch back and forth while typing continues.",
+        "Left and right context come from the client at the start of a composition only, also when fewer than 40 characters follow the cursor. Turning context off in the settings sends none.",
+        "The low finding of design-docs/reviews/S03-conversion.md is fixed with a test: convert_with_prefix keeps the active constraints of settled segments.",
+        "The two low findings of design-docs/reviews/S08a-worker.md are fixed as its 'Required change' lines say: the in-flight deadline subtest proves that adapter.score ran, result_scores and the reload out-of-memory path are tested, and the snapshot string accessors clamp the length.",
+        "The two low findings of design-docs/reviews/S08b-context-eval.md are fixed as their 'Required change' lines say."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ],
+      "needs": [
+        "S06-panel",
+        "S07-default-model",
+        "S08a-worker",
+        "S08b-context-eval",
+        "S11a-settings-window",
+        "I1-commit-safety",
+        "I2-engine-candidates",
+        "I4-worker-and-metrics",
+        "L1-composition-bugs",
+        "L2-client-state-bugs",
+        "L3-client-input-bugs",
+        "L4-candidate-bugs",
+        "L6-late-results",
+        "L9-true-evaluation"
+      ]
+    },
+    {
+      "id": "S09-metal",
+      "title": "Metal path and whole-request measurement for the default model",
+      "goal": "Write the Metal path of the zenz engine, measure whole requests while typing, and choose the backend by the rule of design 8.6.",
+      "requirements": [
+        "R6",
+        "R7"
+      ],
+      "files": [
+        "model/zenz/metal/",
+        "model/zenz/",
+        "cmd/konbu-model/",
+        "design-docs/measurements.md",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "The Metal path scores a request in few command buffers with fixed shapes and half floats, wraps the mapped f16 sections without a copy or states the measured reason why not, reuses state between keys, and passes conformance and parity with its own recorded tolerance.",
+        "`mise run model:bench` reports whole-request latency for Metal, Accelerate and plain Odin: cold, warm, after 2 s and 10 s idle, at three key spacings, with and without keep-awake, and CPU energy and GPU time per 1,000 keys.",
+        "design-docs/measurements.md holds the numbers, machine, load and date, and the choice follows the rule of design 8.6. The CPU path is linked in every case. If Metal loses, only the package model/zenz/metal is not linked into the product and konbu-model leaves out the f16 matrices without --all-sections; verify:packages checks the result.",
+        "Pipelines, buffers and weights are ready before the first scored request. Opening a model submits no GPU work, and there is none after the end of a typing burst; a test counts command buffers.",
+        "A missing device or a failed pipeline falls back to the CPU path.",
+        "The four low findings of design-docs/reviews/S07-default-model.md (NaN logits in scripts/parity.py, batch size below 16, offset overflow in open_weights, halfwidth full stop in the tokenizer) are fixed with tests."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench"
+        ]
+      ],
+      "needs": [
+        "S07-default-model"
+      ]
+    },
+    {
+      "id": "S11-settings-and-check-window",
+      "title": "konbu-ui: settings, model download and check window",
+      "goal": "Give the owner a gekko window for settings and models, and a check page for applications without text access.",
+      "requirements": [
+        "R5",
+        "R7",
+        "R8"
+      ],
+      "files": [
+        "app/konbu-ui/",
+        "settings/",
+        "imk/",
+        "scripts/bundle.py",
+        "docs/",
+        "tests/",
+        "mise.toml",
+        "model/fetch/"
+      ],
+      "acceptance": [
+        "konbu-ui is in the bundle and is drawn by gekko only. Its settings page changes live conversion, model, context and punctuation, and the input method uses the new values at the next activation.",
+        "The model page shows licence, size and source before a download and runs the same code as konbu-model fetch, with progress and errors. Tests use a local file URL and a temporary KONBU_HOME.",
+        "The check page finds errors in pasted text, applies them one by one, lets the user choose another candidate for each place, applies all eligible ones together, and copies the result. A test covers each of these four actions.",
+        "The settings file is replaced atomically, keeps unknown fields, and a broken file gives defaults without being overwritten.",
+        "The input method starts konbu-ui, passes no text on its command line and reaps it through a process event source and WNOHANG. A test shows that key events are answered while the child runs and that no zombie remains. konbu-ui is tested in gekko's unattended mode without showing a window.",
+        "No test writes to ~/Library.",
+        "The three low findings of design-docs/reviews/S11a-settings-window.md are fixed as their 'Required change' lines say."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ],
+      "needs": [
+        "S08-context",
+        "S11a-settings-window",
+        "S10b-correct-core",
+        "S10a-fix-core",
+        "L7-settings-bugs",
+        "L5-correction-bugs"
+      ]
+    },
+    {
+      "id": "S10-range-correction",
+      "title": "Misconversion check of selected text",
+      "goal": "Find several wrong conversions in a selection and offer suggestions, automatic correction and candidates for each place.",
+      "requirements": [
+        "R5",
+        "R8",
+        "R9",
+        "R10"
+      ],
+      "files": [
+        "correct/",
+        "core/fix/",
+        "specs/fix_spec.qnt",
+        "replay/fix/",
+        "panel/",
+        "imk/",
+        "cmd/konbu-cli/",
+        "cmd/konbu-eval/",
+        "eval/correct.tsv",
+        "eval/planted.tsv",
+        "coverage/map.json",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "From a selection with several planted errors, konbu-cli check lists each place with original, proposal, gain and alternatives, using the real dictionary and model.",
+        "In the controller self-test the menu command and the shortcut open the findings panel. Applying one suggestion, choosing another candidate, applying all eligible ones and reverting all give the exact expected document.",
+        "All invariants of design 10.3 hold on the extracted transitions and are replayed, among them batches_in_order and check_ends. Text.shift_range_disjoint is proved.",
+        "A selection of 2,000 characters is checked in many batches, one at a time. Tests cover a failed batch, a late batch, the end of the time budget, a model change, and a key typed during the check. The panel shows progress and, after an early stop, how many parts were checked. No main-thread step of the check takes longer than 16 ms at p99.",
+        "With a client that ignores the range, has no document access, returns other text or changes text between calls, no text is lost, duplicated or replaced outside a finding. Emoji and characters outside the basic plane are tested.",
+        "`mise run eval:check` passes the gates of design 16: at most 2 false alarms per 1,000 characters, no automatic correction of correct text, at least 40 % of planted errors suggested.",
+        "Typing, focus change or a new selection ends the flow. Without a model the panel says that no check is possible."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:gekko"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ],
+      "needs": [
+        "S08-context",
+        "S10a-fix-core",
+        "S10b-correct-core",
+        "L5-correction-bugs"
+      ]
+    },
+    {
+      "id": "S12a-second-engine",
+      "title": "RWKV-7 engine behind the adapter interface",
+      "goal": "Build the engine, converter, conformance, parity and bench of S12. Selection in the settings, switching in the product and eval:second stay in S12.",
+      "requirements": [
+        "R2",
+        "R7",
+        "R10"
+      ],
+      "files": [
+        "model/rwkv/",
+        "model/rwkv/metal/",
+        "model/bpe/",
+        "models/models.json",
+        "cmd/konbu-model/",
+        "scripts/parity.py",
+        "design-docs/measurements.md",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "The adapter runs the real weights in Metal compute shaders with one command buffer per request in the usual case and state snapshots for reuse, plus a CPU path in Odin as reference and fallback.",
+        "konbu-model converts tokenizer.json into the same compiled table as for zenz. Conformance passes on tiny and real weights for both paths, and parity passes for both against the published modeling_rwkv7.py of the pinned revision with its own tokenizer, in an environment under .raven/tools with pinned package hashes.",
+        "verify:packages shows that the two adapters do not import each other.",
+        "`mise run model:bench` covers the second model, and the backend choice follows the rule of design 8.6. The share of requests finished in time is measured in S12."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:parity",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:bench",
+          "all"
+        ]
+      ],
+      "needs": [
+        "S09-metal"
+      ]
+    },
+    {
+      "id": "S08c-context-range",
+      "title": "How much text around the cursor the model sees is a setting",
+      "goal": "The owner wants 40 characters before and after by default, a setting for this number, and the choice of the whole line. The number 40 is written in several places in the input method, the model layer and the correction check.",
+      "requirements": [
+        "R2",
+        "R4",
+        "R5",
+        "R6",
+        "R8"
+      ],
+      "needs": [
+        "S08-context",
+        "S11-settings-and-check-window",
+        "S10-range-correction",
+        "G3-genmai-default",
+        "G5-remove-old-models"
+      ],
+      "files": [
+        "settings/",
+        "app/konbu-ui/",
+        "imk/",
+        "engine/",
+        "worker/",
+        "model/",
+        "correct/",
+        "cmd/konbu-eval/",
+        "cmd/konbu-cli/",
+        "tests/",
+        "docs/",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "acceptance": [
+        "settings.json has `context_range`: a whole number of characters from 1 to 200, used for each side, or \"line\". Without the field it is 40. A wrong value gives 40 and a note, and is not overwritten until the user saves. `context: false` still sends no text at all. The settings page offers a number and the choice whole line, and the input method uses the new value at the next activation.",
+        "With a number, the rules stay as they are: before the cursor inside the paragraph, after it to the end of the sentence. With \"line\" both sides reach to the line break, not to where the window wraps the text. The design and the settings page say so.",
+        "The number is defined once and passed as a value through input method, worker, the prompt and the correction check. With 40 all prompts, scores and evaluation results are identical to those before the change.",
+        "Reading a line from the application is bounded: a fixed upper limit per side, one read at the start of a composition, no call of length, the time measured, and a document that is one very long line does not delay a key. The rules of design 10.4 for secure input, excluded applications and unsupported clients hold for every value.",
+        "The model takes 256 tokens in all. If the text does not fit, what is farthest from the cursor is left out first, on both sides, and the reading and the candidates are never cut. The part that is kept is chosen once per composition with room for a growing reading, so that the cached prompt is not computed again at each key. A test counts the prompt tokens computed per key with a long line.",
+        "eval:context and eval:check run with 20, 40, 80 and whole line on the tune halves, with quality, p50 and p95 per request, in design-docs/measurements.md. New rows with useful text beyond 40 characters are written before the runs. The default stays 40 whatever the result; a clearly better value is reported to the owner. The latency gates of design 16 hold for the default, and the cost of the whole line is stated next to the setting in docs/.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall.",
+        "Both low findings of design-docs/reviews/K1-kana-input.md are resolved: when the selection was moved outside while the findings panel shows in kana mode, the keys a and z type ち and つ; a failed allocation at any point of voicing rolls back all of the state, and the test tries every allocation site"
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    },
+    {
+      "id": "S13-evaluation-and-release-build",
+      "title": "Full evaluation, hardening and owner documentation",
+      "goal": "Run everything together on the release build, close the gaps and give the owner what is needed to install, judge and remove konbu.",
+      "requirements": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8",
+        "R9",
+        "R10"
+      ],
+      "files": [
+        "cmd/konbu-eval/",
+        "eval/",
+        "design-docs/measurements.md",
+        "docs/",
+        "README.md",
+        "scripts/",
+        "coverage/",
+        "mise.toml"
+      ],
+      "acceptance": [
+        "`mise run eval` runs all sets for dictionary, default model and second model with konbu-eval, and the controller measurements with `konbu --self-test --bench`, merges both into .raven/eval/report.json, passes every gate of design 16, and lists every target as met or missed with load average and date. Footprint is ri_phys_footprint, and the resident size is printed next to it.",
+        "`mise run coverage:full` runs without cache and passes; the report with the share of core lines is copied to design-docs/measurements.md.",
+        "The soak test types at least 200,000 keys with model, undo, checks and focus changes in the self-test. Footprint does not grow after the first 20,000 keys, and no text is lost.",
+        "Sanitizer runs cover worker, engine, imk and panel. The release build is made with -o:speed and bounds checks on and passes bundle:check.",
+        "README describes konbu and no longer the starter. docs/install.md, docs/manual-check.md, the notices and design-docs/gekko-changes.md match the code.",
+        "Every requirement R1 to R10 has a line in docs/requirements-status.md with the command that proves it and what remains for the owner to confirm.",
+        "One complete run of mise run coverage without any stored result (--no-cache) passes on the final state, and its time and figures are in design-docs/measurements.md.",
+        "A task fetches AJIMEE-Bench (azooKey/AJIMEE-Bench, 200 rows) and KanaKanji-HardBench AFH-400 v3.3 (400 rows) under .raven with URL, revision, SHA-256 and licence, and reports exact top-1, 16-best and latency for the dictionary, genmai-90M and genmai-310M. Rows konbu refuses count as wrong. These figures are only reported: no constant is chosen by them. Measured on 2026-12-28 through rank_two_round, dictionary / zenz / nagamochi: AJIMEE 96 / 139 / 155 of 200 with 20 refused as Reading_Too_Long; AFH-400 100 / 111 / 203 of 400 with the answer in the 16-best for 366."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "dict:build"
+        ],
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "eval"
+        ],
+        [
+          "mise",
+          "run",
+          "coverage:full"
+        ],
+        [
+          "mise",
+          "run",
+          "soak"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:gekko"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ],
+      "needs": [
+        "S09-metal",
+        "S10-range-correction",
+        "I3-fast-checks",
+        "L8-true-coverage",
+        "L9-true-evaluation",
+        "I7-check-reuse",
+        "S08c-context-range",
+        "G4-speed-and-memory",
+        "G5-remove-old-models"
+      ]
+    },
+    {
+      "id": "S14-model-cleanup",
+      "title": "Remove model files that are certainly not used (low priority)",
+      "goal": "An option for the user to delete files of models that konbu no longer needs. Disk space is not a problem, so this comes last and stays small.",
+      "requirements": [
+        "R7",
+        "R8"
+      ],
+      "needs": [
+        "S13-evaluation-and-release-build",
+        "L7-settings-bugs",
+        "I5-model-tools",
+        "G3-genmai-default",
+        "G5-remove-old-models"
+      ],
+      "files": [
+        "cmd/konbu-model/",
+        "model/fetch/",
+        "app/konbu-ui/",
+        "tests/",
+        "docs/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "`konbu-model clean` lists what could go, with path, size and reason, and deletes nothing. `konbu-model clean --delete` deletes exactly that list. The model page has one action that shows the same list and asks before it deletes.",
+        "The list holds only files that are certainly unused: downloaded source files of a model whose weights file was fully checked, and leftovers of downloads that no longer run. The weights of the chosen model, the part its CPU fallback needs, licence and notice texts, settings and files konbu did not create are never listed.",
+        "Files of zenz-v3.5-xsmall and nagamochi-v1-stage2, which konbu no longer runs, are on the list.",
+        "Another installed model that is not chosen is deleted only if the user names it, never by the general action.",
+        "Nothing outside konbu's model directory is touched, links are not followed, and a running download or an open model is left alone. A failure in the middle leaves every installed model usable and is reported.",
+        "Tests with a temporary directory cover each rule, also a damaged weights file, whose sources stay. After cleaning, the genmai models still open and give the same scores, and a new download works. Nothing is deleted automatically.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "model:conformance",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ]
+      ]
+    }
+  ]
+}

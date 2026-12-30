@@ -1,0 +1,7 @@
+{
+  "spec": "specs/compose_spec.qnt",
+  "module": "compose_spec",
+  "package": "main",
+  "prefix": "compose",
+  "action": { "var": "last" }
+}

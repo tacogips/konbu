@@ -1,0 +1,699 @@
+{
+  "core_base_forbid": [
+    "vendor/raven/cli",
+    "quint-odin",
+    "vendor/gekko"
+  ],
+  "default_collections": {
+    "konbu": ".",
+    "raven": "vendor/raven/tests/parity_native"
+  },
+  "default_attributes": [
+    "raven_checked",
+    "raven_wrap"
+  ],
+  "test_groups": {
+    "cli": {
+      "entry": "cmd/konbu-cli",
+      "all_packages": true,
+      "mode": "pool"
+    },
+    "model": {
+      "entry": "cmd/konbu-model",
+      "all_packages": true,
+      "mode": "pool"
+    },
+    "dict": {
+      "entry": "cmd/konbu-dict",
+      "all_packages": false,
+      "mode": "pool"
+    },
+    "eval": {
+      "entry": "cmd/konbu-eval",
+      "all_packages": false,
+      "mode": "pool"
+    },
+    "request": {
+      "entry": "core/request",
+      "all_packages": false,
+      "mode": "pool"
+    },
+    "fix": {
+      "entry": "core/fix",
+      "all_packages": false,
+      "mode": "pool"
+    },
+    "verify": {
+      "entry": "core/verify",
+      "all_packages": false,
+      "mode": "pool"
+    },
+    "odin-scan": {
+      "entry": "tools/odin_scan",
+      "all_packages": false,
+      "mode": "pool"
+    },
+    "settings": {
+      "entry": "settings",
+      "all_packages": false,
+      "threads": 1,
+      "mode": "pool"
+    },
+    "imk": {
+      "entry": "imk",
+      "runner": "tests/test_imk_client.py",
+      "mode": "serial"
+    },
+    "worker": {
+      "entry": "worker",
+      "inline": true,
+      "sanitizers": ["address", "thread"],
+      "mode": "serial"
+    },
+    "panel": {
+      "entry": "panel",
+      "inline": true,
+      "mode": "serial"
+    },
+    "konbu-ui": {
+      "entry": "app/konbu-ui",
+      "inline": true,
+      "mode": "serial"
+    }
+  },
+  "packages": [
+    {
+      "path": "core/text",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/dict",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/rank",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/segs",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/lattice",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/kana",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/request",
+      "kind": "core",
+      "portable": true,
+      "test_group": "request"
+    },
+    {
+      "path": "core/compose",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
+      "path": "core/fix",
+      "kind": "core",
+      "portable": true,
+      "test_group": "fix"
+    },
+    {
+      "path": "core/verify",
+      "kind": "core",
+      "portable": true,
+      "test_group": "verify"
+    },
+    {
+      "path": "dictfile",
+      "kind": "library",
+      "portable": true,
+      "require": ["core/dict"],
+      "allow_core": ["core/dict"],
+      "forbid_other_core": true,
+      "forbid": ["vendor/raven/cli", "quint-odin", "vendor/gekko"],
+      "forbid_tests_under": ["core", "dictfile"],
+      "test_group": "cli"
+    },
+    {
+      "path": "engine",
+      "kind": "library",
+      "portable": true,
+      "require": [
+        "core/text",
+        "core/kana",
+        "core/compose",
+        "core/dict",
+        "core/lattice",
+        "core/segs",
+        "core/rank",
+        "dictfile",
+        "model"
+      ],
+      "forbid": [
+        "core/request",
+        "core/fix",
+        "model/bpe",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["core", "dictfile", "engine", "model"],
+      "test_group": "cli"
+    },
+    {
+      "path": "correct",
+      "kind": "library",
+      "portable": true,
+      "require": [
+        "core/dict",
+        "core/rank",
+        "core/text",
+        "dictfile",
+        "model"
+      ],
+      "forbid": [
+        "core/request",
+        "core/compose",
+        "core/kana",
+        "imk",
+        "worker",
+        "panel",
+        "model/bpe",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["core", "dictfile", "correct", "model"],
+      "test_group": "cli"
+    },
+    {
+      "path": "cmd/konbu-dict",
+      "kind": "cmd",
+      "portable": true,
+      "require": ["core/dict", "dictfile"],
+      "allow_core": ["core/dict"],
+      "forbid_other_core": true,
+      "forbid": ["vendor/raven/cli", "quint-odin", "vendor/gekko"],
+      "forbid_tests_under": ["core", "dictfile", "cmd/konbu-dict"],
+      "test_group": "dict"
+    },
+    {
+      "path": "cmd/konbu-cli",
+      "kind": "cmd",
+      "portable": true,
+      "require": [
+        "dictfile",
+        "engine",
+        "correct",
+        "model",
+        "model/zenz",
+        "model/zenz/metal"
+      ],
+      "forbid": [
+        "core/request",
+        "core/fix",
+        "imk",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": [
+        "core",
+        "dictfile",
+        "engine",
+        "correct",
+        "model",
+        "cmd/konbu-cli"
+      ],
+      "test_group": "cli"
+    },
+    {
+      "path": "cmd/konbu-eval",
+      "kind": "cmd",
+      "require": [
+        "core/dict",
+        "core/lattice",
+        "dictfile",
+        "engine",
+        "correct",
+        "model",
+        "model/zenz",
+        "model/zenz/metal"
+      ],
+      "forbid": [
+        "core/request",
+        "core/fix",
+        "imk",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": [
+        "core",
+        "dictfile",
+        "engine",
+        "correct",
+        "model",
+        "cmd/konbu-eval"
+      ],
+      "test_group": "eval"
+    },
+    {
+      "path": "replay/request",
+      "kind": "replay",
+      "require": ["core/request", "quint-odin"],
+      "allow_core": ["core/request"],
+      "forbid_other_core": true,
+      "forbid": ["vendor/raven/cli", "vendor/gekko"],
+      "forbid_tests_under": ["core"]
+    },
+    {
+      "path": "replay/compose",
+      "kind": "replay",
+      "require": ["core/compose", "quint-odin"],
+      "allow_core": ["core/compose"],
+      "forbid_other_core": true,
+      "forbid": ["vendor/raven/cli", "vendor/gekko"],
+      "forbid_tests_under": ["core"]
+    },
+    {
+      "path": "replay/fix",
+      "kind": "replay",
+      "require": ["core/fix", "quint-odin"],
+      "allow_core": ["core/fix"],
+      "forbid_other_core": true,
+      "forbid": ["vendor/raven/cli", "vendor/gekko"],
+      "forbid_tests_under": ["core"]
+    },
+    {
+      "path": "ir/kernel",
+      "kind": "raven",
+      "collections": {},
+      "attributes": [],
+      "forbid": ["vendor/raven/cli", "quint-odin"]
+    },
+    {
+      "path": "ir",
+      "kind": "raven",
+      "collections": {},
+      "attributes": ["raven_checked", "raven_wrap"],
+      "require": ["ir/kernel"]
+    },
+    {
+      "path": "quint-odin",
+      "kind": "raven",
+      "collections": {},
+      "attributes": [],
+      "forbid": ["ir", "vendor/raven/cli"]
+    },
+    {
+      "path": "model",
+      "kind": "library",
+      "forbid": [
+        "core",
+        "model/bpe",
+        "model/zenz",
+        "model/rwkv",
+        "model/gpt2",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "cli"
+    },
+    {
+      "path": "model/bpe",
+      "kind": "library",
+      "forbid": [
+        "core",
+        "model/zenz",
+        "model/rwkv",
+        "model/gpt2",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/zenz",
+      "kind": "library",
+      "require": ["model", "model/bpe"],
+      "forbid": [
+        "core",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/zenz/metal",
+      "kind": "backend",
+      "require": ["model", "model/bpe", "model/zenz"],
+      "forbid": [
+        "core",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/rwkv",
+      "kind": "library",
+      "require": ["model", "model/bpe"],
+      "forbid": [
+        "core",
+        "model/rwkv/metal",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/rwkv/metal",
+      "kind": "backend",
+      "require": ["model", "model/bpe", "model/rwkv"],
+      "forbid": [
+        "core",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/gpt2",
+      "kind": "library",
+      "require": ["model", "model/bpe"],
+      "forbid": [
+        "core",
+        "model/gpt2/metal",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/gpt2/metal",
+      "kind": "backend",
+      "require": ["model", "model/bpe", "model/gpt2"],
+      "forbid": [
+        "core",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "model/fetch",
+      "kind": "library",
+      "portable": true,
+      "require": ["model", "model/bpe", "model/zenz", "model/rwkv", "model/gpt2"],
+      "forbid": [
+        "core",
+        "dictfile",
+        "engine",
+        "worker",
+        "imk",
+        "panel",
+        "model/zenz/metal",
+        "model/rwkv/metal",
+        "model/gpt2/metal",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["model"],
+      "test_group": "model"
+    },
+    {
+      "path": "cmd/konbu-model",
+      "kind": "cmd",
+      "require": [
+        "model",
+        "model/bpe",
+        "model/fetch",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal"
+      ],
+      "forbid": ["core", "vendor/raven", "vendor/gekko"],
+      "forbid_tests_under": ["cmd", "model"],
+      "test_group": "model"
+    },
+    {
+      "path": "settings",
+      "kind": "library",
+      "portable": true,
+      "forbid": [
+        "core",
+        "dictfile",
+        "engine",
+        "model",
+        "worker",
+        "imk",
+        "panel",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["settings"],
+      "test_group": "settings"
+    },
+    {
+      "path": "imk",
+      "kind": "darwin",
+      "extra_collections": {
+        "gekko": "vendor/gekko"
+      },
+      "require": [
+        "core/text",
+        "core/kana",
+        "core/fix",
+        "engine",
+        "correct",
+        "model",
+        "panel",
+        "settings",
+        "worker",
+        "vendor/gekko/native_menu"
+      ],
+      "forbid": [
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin"
+      ],
+      "forbid_tests_under": ["core", "engine", "correct", "model", "panel", "settings", "worker", "imk"],
+      "test_group": "imk"
+    },
+    {
+      "path": "app/konbu",
+      "kind": "app",
+      "extra_collections": {
+        "gekko": "vendor/gekko"
+      },
+      "require": [
+        "dictfile",
+        "engine",
+        "correct",
+        "panel",
+        "imk",
+        "worker",
+        "settings",
+        "model",
+        "model/zenz",
+        "model/zenz/metal"
+      ],
+      "forbid": [
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin"
+      ],
+      "forbid_tests_under": ["core", "dictfile", "engine", "correct", "model", "panel", "settings", "worker", "imk", "app/konbu"]
+    },
+    {
+      "path": "worker",
+      "kind": "library",
+      "require": ["core/request", "model"],
+      "allow_core": ["core/request"],
+      "forbid_other_core": true,
+      "forbid": [
+        "dictfile",
+        "engine",
+        "model/bpe",
+        "model/zenz",
+        "model/zenz/metal",
+        "model/rwkv",
+        "model/rwkv/metal",
+        "model/gpt2",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["worker", "core", "model"],
+      "test_group": "worker"
+    },
+    {
+      "path": "panel",
+      "kind": "darwin",
+      "extra_collections": {
+        "gekko": "vendor/gekko"
+      },
+      "require": [
+        "vendor/gekko/overlay",
+        "vendor/gekko/popup",
+        "vendor/gekko/scene_paint",
+        "vendor/gekko/ui"
+      ],
+      "forbid": [
+        "core",
+        "dictfile",
+        "engine",
+        "model",
+        "worker",
+        "vendor/raven",
+        "vendor/gekko/native_menu"
+      ],
+      "forbid_tests_under": ["panel"],
+      "test_group": "panel"
+    },
+    {
+      "path": "app/konbu-ui",
+      "kind": "app",
+      "portable": true,
+      "extra_collections": {
+        "gekko": "vendor/gekko"
+      },
+      "require": [
+        "core/fix",
+        "core/text",
+        "dictfile",
+        "correct",
+        "worker",
+        "settings",
+        "model/fetch",
+        "vendor/gekko/ui",
+        "vendor/gekko/window",
+        "vendor/gekko/scene_paint",
+        "vendor/gekko/text_field"
+      ],
+      "forbid": [
+        "imk",
+        "model/zenz/metal",
+        "model/rwkv/metal",
+        "model/gpt2/metal",
+        "vendor/raven/cli",
+        "quint-odin"
+      ],
+      "forbid_tests_under": ["app/konbu-ui", "settings", "model", "core", "dictfile", "correct", "worker"],
+      "test_group": "konbu-ui"
+    },
+    {
+      "path": "tools/odin_scan",
+      "kind": "tool",
+      "forbid": [
+        "core",
+        "dictfile",
+        "engine",
+        "model",
+        "worker",
+        "imk",
+        "panel",
+        "vendor/raven/cli",
+        "quint-odin",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["tools/odin_scan"],
+      "test_group": "odin-scan"
+    },
+    {
+      "path": "tests/panel_bench",
+      "kind": "bench",
+      "extra_collections": {
+        "gekko": "vendor/gekko"
+      },
+      "require": ["panel"],
+      "forbid": ["core", "dictfile", "engine", "model", "worker", "imk"],
+      "forbid_tests_under": ["panel"]
+    }
+  ]
+}

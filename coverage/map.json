@@ -1,0 +1,997 @@
+{
+  "packages": {
+    "text": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Text.lean",
+      "namespace": "Text",
+      "proof": "proofs/TextProofs.lean"
+    },
+    "dict": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Dict.lean",
+      "namespace": "Dict",
+      "proof": "proofs/DictProofs.lean"
+    },
+    "rank": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Rank.lean",
+      "namespace": "Rank",
+      "proof": "proofs/RankProofs.lean"
+    },
+    "segs": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Segs.lean",
+      "namespace": "Segs",
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "lattice": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Lattice.lean",
+      "namespace": "Lattice",
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "kana": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Kana.lean",
+      "namespace": "Kana",
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "verify": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Verify.lean",
+      "namespace": "Verify",
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "request": {
+      "kind": "quint",
+      "extracted": "specs/extracted/request.qnt",
+      "spec": "specs/request_spec.qnt",
+      "module": "request_spec",
+      "depth": 7,
+      "witnesses": [
+        "reload_lands_witness",
+        "off_after_three_witness",
+        "scores_delivered_witness",
+        "deliver_downgraded_witness"
+      ],
+      "action_tags": {
+        "do_publish": "Publish",
+        "do_take": "Take",
+        "do_finish": "Finish",
+        "do_reload": "Reload",
+        "do_opened": "Opened",
+        "do_invalidate": "Invalidate",
+        "do_deliver": "Deliver",
+        "do_stop": "Stop"
+      },
+      "replay": {
+        "dir": "replay/request",
+        "manifest": "replay/request/raven.model.json",
+        "traces": 250,
+        "steps": 45,
+        "seed": 42
+      }
+    },
+    "compose": {
+      "kind": "quint",
+      "extracted": "specs/extracted/compose.qnt",
+      "spec": "specs/compose_spec.qnt",
+      "module": "compose_spec",
+      "verify_modules": [
+        {"module": "compose_spec", "invariant": "safe_text"},
+        {"module": "compose_spec", "invariant": "safe_state"},
+        {"module": "compose_spec", "invariant": "safe_scores"},
+        {"module": "compose_spec", "invariant": "safe_contract"}
+      ],
+      "depth": 4,
+      "witnesses": [
+        "restored_commit_witness",
+        "stale_ignored_witness",
+        "trim_commit_witness",
+        "choice_witness",
+        "round2_fail_applies_round1_witness",
+        "classic_before_space_witness",
+        "classic_after_space_witness",
+        "commit_failed_then_confirmed_witness",
+        "commit_unknown_witness",
+        "pending_invalidated_held_witness",
+        "classic_show_raw_witness",
+        "cancel_undo_witness",
+        "abort_mark_witness",
+        "replace_last_witness"
+      ],
+      "action_tags": {
+        "do_type_kana": "TypeKana",
+        "do_erase": "Erase",
+        "do_enter": "Enter",
+        "do_space": "Space",
+        "do_choose": "Choose",
+        "do_escape": "Escape",
+        "do_finish": "Finish",
+        "do_settle": "Settle",
+        "do_trim": "Trim",
+        "do_commit_done": "CommitDone",
+        "do_scores": "Scores",
+        "do_pending_edit": "PendingEdit",
+        "do_undo_begin": "UndoBegin",
+        "do_undo_done": "UndoDone",
+        "do_set_secure": "SetSecure",
+        "do_set_live": "SetLive",
+        "do_cancel_undo": "CancelUndo",
+        "do_abort_mark": "AbortMark",
+        "do_replace_last": "ReplaceLast"
+      },
+      "replay": {
+        "dir": "replay/compose",
+        "manifest": "replay/compose/raven.model.json",
+        "traces": 300,
+        "steps": 50,
+        "seed": 42
+      }
+    },
+    "fix": {
+      "kind": "quint",
+      "extracted": "specs/extracted/fix.qnt",
+      "spec": "specs/fix_spec.qnt",
+      "module": "fix_spec",
+      "verify_modules": [
+        {"module": "fix_check_spec"},
+        {"module": "fix_reject_spec"},
+        {"module": "fix_apply_spec", "init": "init_low"},
+        {"module": "fix_apply_spec", "init": "init_high"},
+        {"module": "fix_apply_spec", "init": "init_single"}
+      ],
+      "depth": 4,
+      "witnesses": [
+        "check_finishes_witness",
+        "part_cap_witness",
+        "cut_check_witness",
+        "stale_batch_ignored_witness",
+        "apply_one_done_witness",
+        "apply_all_eligible_multi_witness",
+        "apply_failed_skips_witness",
+        "revert_done_witness",
+        "end_cancels_witness"
+      ],
+      "action_tags": {
+        "do_begin": "Begin",
+        "do_batch_done": "BatchDone",
+        "do_cut": "Cut",
+        "do_found": "Found",
+        "do_move": "Move",
+        "do_apply_one": "ApplyOne",
+        "do_apply_all_eligible": "ApplyAllEligible",
+        "do_verified": "Verified",
+        "do_replaced": "Replaced",
+        "do_revert": "Revert",
+        "do_end": "End"
+      },
+      "replay": {
+        "dir": "replay/fix",
+        "manifest": "replay/fix/raven.model.json",
+        "traces": 300,
+        "steps": 50,
+        "seed": 42
+      }
+    }
+  },
+  "procedures": {
+    "text.lead_units": {
+      "lean": ["Text.lead_units_spec"],
+      "no_fault": {
+        "theorem": "Text.lead_units_ok"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "text.unit_count": {
+      "lean": ["Text.unit_count_spec"],
+      "no_fault": {
+        "theorem": "Text.unit_count_ok",
+        "witness": "Text.unit_count_ok_witness"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "text.utf16_of_byte": {
+      "lean": ["Text.utf16_of_byte_spec", "Text.utf16_roundtrip"],
+      "no_fault": {
+        "theorem": "Text.utf16_of_byte_ok",
+        "witness": "Text.utf16_of_byte_ok_witness"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "text.byte_of_utf16": {
+      "lean": ["Text.byte_of_utf16_spec", "Text.utf16_roundtrip"],
+      "no_fault": {
+        "theorem": "Text.byte_of_utf16_ok",
+        "witness": "Text.byte_of_utf16_ok_witness"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "text.range_ok": {
+      "lean": ["Text.range_ok_bounds"],
+      "no_fault": {
+        "theorem": "Text.range_ok_ok",
+        "witness": "Text.range_ok_ok_witness"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "text.shift_range": {
+      "lean": ["Text.shift_range_disjoint"],
+      "no_fault": {
+        "theorem": "Text.shift_range_ok",
+        "witness": "Text.shift_range_ok_witness"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "text.sentence_end": {
+      "lean": ["Text.sentence_end_spec"],
+      "no_fault": {
+        "theorem": "Text.sentence_end_ok",
+        "witness": "Text.sentence_end_ok_witness"
+      },
+      "proof": "proofs/TextProofs.lean"
+    },
+    "dict.key_hash": {
+      "lean": ["Dict.key_hash_spec"],
+      "no_fault": {
+        "theorem": "Dict.key_hash_ok",
+        "witness": "Dict.key_hash_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.key_equal": {
+      "lean": ["Dict.key_equal_spec"],
+      "no_fault": {
+        "theorem": "Dict.key_equal_ok",
+        "witness": "Dict.key_equal_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.find_key": {
+      "lean": ["Dict.find_key_sound", "Dict.find_key_complete"],
+      "no_fault": {
+        "theorem": "Dict.find_key_ok",
+        "witness": "Dict.find_key_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.find_value": {
+      "lean": ["Dict.find_value_sound", "Dict.find_value_complete"],
+      "no_fault": {
+        "theorem": "Dict.find_value_ok",
+        "witness": "Dict.find_value_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.token_span": {
+      "lean": ["Dict.token_span_spec", "Dict.token_span_bounds"],
+      "no_fault": {
+        "theorem": "Dict.token_span_ok",
+        "witness": "Dict.token_span_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.pack_token": {
+      "lean": ["Dict.unpack_pack", "Dict.pack_unpack"],
+      "no_fault": {
+        "theorem": "Dict.pack_token_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.unpack_token": {
+      "lean": ["Dict.unpack_pack", "Dict.pack_unpack"],
+      "no_fault": {
+        "theorem": "Dict.unpack_token_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.edge_cost": {
+      "lean": ["Dict.edge_cost_spec"],
+      "no_fault": {
+        "theorem": "Dict.edge_cost_ok",
+        "witness": "Dict.edge_cost_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.pack_pos_pair": {
+      "lean": ["Dict.unpack_pack_pos_pair", "Dict.pack_unpack_pos_pair"],
+      "no_fault": {
+        "theorem": "Dict.pack_pos_pair_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.unpack_pos_pair": {
+      "lean": ["Dict.unpack_pack_pos_pair", "Dict.pack_unpack_pos_pair"],
+      "no_fault": {
+        "theorem": "Dict.unpack_pos_pair_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.pack_compact_token": {
+      "lean": ["Dict.unpack_pack_compact_token"],
+      "no_fault": {
+        "theorem": "Dict.pack_compact_token_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.unpack_compact_token": {
+      "lean": ["Dict.unpack_pack_compact_token", "Dict.unpack_compact_token_oob"],
+      "no_fault": {
+        "theorem": "Dict.unpack_compact_token_ok",
+        "witness": "Dict.unpack_compact_token_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.pack_u24_rev": {
+      "lean": ["Dict.unpack_pack_u24_rev", "Dict.pack_unpack_u24_rev"],
+      "no_fault": {
+        "theorem": "Dict.pack_u24_rev_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.unpack_u24_rev": {
+      "lean": ["Dict.unpack_pack_u24_rev", "Dict.pack_unpack_u24_rev"],
+      "no_fault": {
+        "theorem": "Dict.unpack_u24_rev_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.bytes_cmp": {
+      "lean": ["Dict.bytes_cmp_spec"],
+      "no_fault": {
+        "theorem": "Dict.bytes_cmp_ok",
+        "witness": "Dict.bytes_cmp_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.read_leader_span": {
+      "lean": ["Dict.read_leader_span_spec", "Dict.read_leader_span_bounds"],
+      "no_fault": {
+        "theorem": "Dict.read_leader_span_ok",
+        "witness": "Dict.read_leader_span_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.find_compact_block": {
+      "lean": [
+        "Dict.find_compact_block_sound",
+        "Dict.find_compact_block_complete",
+        "Dict.find_compact_block_bad_leader"
+      ],
+      "no_fault": {
+        "theorem": "Dict.find_compact_block_ok",
+        "witness": "Dict.find_compact_block_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.find_token_block": {
+      "lean": ["Dict.find_token_block_spec"],
+      "no_fault": {
+        "theorem": "Dict.find_token_block_ok",
+        "witness": "Dict.find_token_block_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.popcount64": {
+      "lean": ["Dict.popcount64_spec"],
+      "no_fault": {
+        "theorem": "Dict.popcount64_ok"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "dict.edge_cost_compact": {
+      "lean": ["Dict.edge_cost_compact_spec"],
+      "no_fault": {
+        "theorem": "Dict.edge_cost_compact_ok",
+        "witness": "Dict.edge_cost_compact_ok_witness"
+      },
+      "proof": "proofs/DictProofs.lean"
+    },
+    "rank.mix": {
+      "lean": ["Rank.mix_exact"],
+      "no_fault": {
+        "theorem": "Rank.mix_ok",
+        "witness": "Rank.mix_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.admissible": {
+      "lean": ["Rank.admissible_protected"],
+      "no_fault": {
+        "theorem": "Rank.admissible_ok",
+        "witness": "Rank.admissible_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.choose": {
+      "lean": ["Rank.choose_mem", "Rank.choose_max"],
+      "no_fault": {
+        "theorem": "Rank.choose_ok",
+        "witness": "Rank.choose_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.gain": {
+      "lean": ["Rank.gain_spec"],
+      "no_fault": {
+        "theorem": "Rank.gain_ok",
+        "witness": "Rank.gain_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.effective_dict_weight": {
+      "lean": ["Rank.effective_dict_weight_spec"],
+      "no_fault": {
+        "theorem": "Rank.effective_dict_weight_ok"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.beam_candidate_cost": {
+      "lean": ["Rank.beam_candidate_cost_spec"],
+      "no_fault": {
+        "theorem": "Rank.beam_candidate_cost_ok"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.any_exact_argmax": {
+      "lean": ["Rank.any_exact_argmax_spec"],
+      "no_fault": {
+        "theorem": "Rank.any_exact_argmax_ok",
+        "witness": "Rank.any_exact_argmax_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "rank.should_run_generation": {
+      "lean": ["Rank.should_run_generation_spec"],
+      "no_fault": {
+        "theorem": "Rank.should_run_generation_ok",
+        "witness": "Rank.should_run_generation_ok_witness"
+      },
+      "proof": "proofs/RankProofs.lean"
+    },
+    "segs.split_path": {
+      "lean": ["Segs.split_partition"],
+      "no_fault": {
+        "theorem": "Segs.split_path_ok",
+        "witness": "Segs.split_path_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.keep_surface": {
+      "lean": ["Segs.keep_surface_reading"],
+      "no_fault": {
+        "theorem": "Segs.keep_surface_ok",
+        "witness": "Segs.keep_surface_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.settle": {
+      "lean": ["Segs.settle_monotone"],
+      "no_fault": {
+        "theorem": "Segs.settle_ok",
+        "witness": "Segs.settle_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.commit_boundary": {
+      "lean": ["Segs.commit_boundary_settled"],
+      "no_fault": {
+        "theorem": "Segs.commit_boundary_ok",
+        "witness": "Segs.commit_boundary_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.resize": {
+      "lean": ["Segs.resize_bounds"],
+      "no_fault": {
+        "theorem": "Segs.resize_ok",
+        "witness": "Segs.resize_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.is_protected_codepoint": {
+      "lean": ["Segs.is_protected_codepoint_spec"],
+      "no_fault": {
+        "theorem": "Segs.is_protected_codepoint_ok"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.is_sentence_end_codepoint": {
+      "lean": ["Segs.is_sentence_end_codepoint_spec"],
+      "no_fault": {
+        "theorem": "Segs.is_sentence_end_codepoint_ok"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.is_closing_quote_codepoint": {
+      "lean": ["Segs.is_closing_quote_codepoint_spec"],
+      "no_fault": {
+        "theorem": "Segs.is_closing_quote_codepoint_ok"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.is_clause_punct_codepoint": {
+      "lean": ["Segs.is_clause_punct_codepoint_spec"],
+      "no_fault": {
+        "theorem": "Segs.is_clause_punct_codepoint_ok"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.is_safe_chunk_cut": {
+      "lean": ["Segs.is_safe_chunk_cut_spec"],
+      "no_fault": {
+        "theorem": "Segs.is_safe_chunk_cut_ok",
+        "witness": "Segs.is_safe_chunk_cut_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.find_punctuation_cut": {
+      "lean": ["Segs.find_punctuation_cut_spec"],
+      "no_fault": {
+        "theorem": "Segs.find_punctuation_cut_ok",
+        "witness": "Segs.find_punctuation_cut_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.choose_segment_cut": {
+      "lean": ["Segs.choose_segment_cut_spec", "Segs.choose_segment_cut_progress_safe"],
+      "no_fault": {
+        "theorem": "Segs.choose_segment_cut_ok",
+        "witness": "Segs.choose_segment_cut_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "verify.is_valid_surface_codepoint": {
+      "lean": ["Verify.is_valid_surface_codepoint_spec"],
+      "no_fault": {
+        "theorem": "Verify.is_valid_surface_codepoint_ok"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.runes_kana_equivalent": {
+      "lean": ["Verify.runes_kana_equivalent_spec"],
+      "no_fault": {
+        "theorem": "Verify.runes_kana_equivalent_ok"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.hira_enc_codepoint": {
+      "lean": ["Verify.hira_enc_codepoint_spec"],
+      "no_fault": {
+        "theorem": "Verify.hira_enc_codepoint_ok"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.is_voiceless_obstruent": {
+      "lean": ["Verify.is_voiceless_obstruent_spec"],
+      "no_fault": {
+        "theorem": "Verify.is_voiceless_obstruent_ok"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.rendaku_unvoice": {
+      "lean": ["Verify.rendaku_unvoice_spec"],
+      "no_fault": {
+        "theorem": "Verify.rendaku_unvoice_ok"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.digit_value": {
+      "lean": ["Verify.digit_value_spec"],
+      "no_fault": {
+        "theorem": "Verify.digit_value_ok"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.advance_lit": {
+      "lean": ["Verify.advance_lit_spec"],
+      "no_fault": {
+        "theorem": "Verify.advance_lit_ok",
+        "witness": "Verify.advance_lit_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.match_single_digit": {
+      "lean": ["Verify.match_single_digit_spec"],
+      "no_fault": {
+        "theorem": "Verify.match_single_digit_ok",
+        "witness": "Verify.match_single_digit_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.match_place_digit": {
+      "lean": ["Verify.match_place_digit_spec"],
+      "no_fault": {
+        "theorem": "Verify.match_place_digit_ok",
+        "witness": "Verify.match_place_digit_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.match_group_9999": {
+      "lean": ["Verify.match_group_9999_spec"],
+      "no_fault": {
+        "theorem": "Verify.match_group_9999_ok",
+        "witness": "Verify.match_group_9999_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.match_special_counter": {
+      "lean": ["Verify.match_special_counter_spec"],
+      "no_fault": {
+        "theorem": "Verify.match_special_counter_ok",
+        "witness": "Verify.match_special_counter_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.match_japanese_integer": {
+      "lean": ["Verify.match_japanese_integer_spec", "Verify.match_japanese_integer_positional_only"],
+      "no_fault": {
+        "theorem": "Verify.match_japanese_integer_ok",
+        "witness": "Verify.match_japanese_integer_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.parse_arabic_int": {
+      "lean": ["Verify.parse_arabic_int_spec"],
+      "no_fault": {
+        "theorem": "Verify.parse_arabic_int_ok",
+        "witness": "Verify.parse_arabic_int_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.parse_kanji_numeral": {
+      "lean": ["Verify.parse_kanji_numeral_spec"],
+      "no_fault": {
+        "theorem": "Verify.parse_kanji_numeral_ok",
+        "witness": "Verify.parse_kanji_numeral_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.verify_protected_spans": {
+      "lean": ["Verify.verify_protected_spans_spec"],
+      "no_fault": {
+        "theorem": "Verify.verify_protected_spans_ok",
+        "witness": "Verify.verify_protected_spans_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.match_dict_entry": {
+      "lean": ["Verify.match_dict_entry_spec"],
+      "no_fault": {
+        "theorem": "Verify.match_dict_entry_ok",
+        "witness": "Verify.match_dict_entry_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "verify.verify_reading": {
+      "lean": ["Verify.verify_reading_spec", "Verify.verify_reading_sound"],
+      "no_fault": {
+        "theorem": "Verify.verify_reading_ok",
+        "witness": "Verify.verify_reading_ok_witness"
+      },
+      "proof": "proofs/VerifyProofs.lean"
+    },
+    "lattice.add_node": {
+      "lean": ["Lattice.add_node_spec"],
+      "no_fault": {
+        "theorem": "Lattice.add_node_ok",
+        "witness": "Lattice.add_node_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.relax": {
+      "lean": ["Lattice.relax_least"],
+      "no_fault": {
+        "theorem": "Lattice.relax_ok"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.forward": {
+      "lean": ["Lattice.forward_feasible"],
+      "no_fault": {
+        "theorem": "Lattice.forward_ok",
+        "witness": "Lattice.forward_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.feasible": {
+      "lean": ["Lattice.feasible_iff", "Lattice.feasible_optimal"],
+      "no_fault": {
+        "theorem": "Lattice.feasible_ok",
+        "witness": "Lattice.feasible_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.path_ok": {
+      "lean": ["Lattice.path_ok_sound", "Lattice.path_ok_complete"],
+      "no_fault": {
+        "theorem": "Lattice.path_ok_ok",
+        "witness": "Lattice.path_ok_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.path_cost": {
+      "lean": ["Lattice.path_cost_exact"],
+      "no_fault": {
+        "theorem": "Lattice.path_cost_ok",
+        "witness": "Lattice.path_cost_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.heap_push": {
+      "lean": ["Lattice.heap_push_perm"],
+      "no_fault": {
+        "theorem": "Lattice.heap_push_ok",
+        "witness": "Lattice.heap_push_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.heap_pop": {
+      "lean": ["Lattice.heap_pop_min"],
+      "no_fault": {
+        "theorem": "Lattice.heap_pop_ok",
+        "witness": "Lattice.heap_pop_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "lattice.next_best": {
+      "lean": ["Lattice.next_best_sound"],
+      "no_fault": {
+        "theorem": "Lattice.next_best_ok",
+        "witness": "Lattice.next_best_ok_witness"
+      },
+      "proof": "proofs/LatticeProofs.lean"
+    },
+    "kana.match": {
+      "lean": ["Kana.match_spec"],
+      "no_fault": {
+        "theorem": "Kana.match_ok",
+        "witness": "Kana.match_ok_witness"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.step_single": {
+      "lean": ["Kana.step_single_spec"],
+      "no_fault": {
+        "theorem": "Kana.step_single_ok",
+        "witness": "Kana.step_single_ok_witness"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.step": {
+      "lean": ["Kana.step_spec", "Kana.step_progress"],
+      "no_fault": {
+        "theorem": "Kana.step_ok",
+        "witness": "Kana.step_ok_witness"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.flush": {
+      "lean": ["Kana.flush_spec", "Kana.flush_empty"],
+      "no_fault": {
+        "theorem": "Kana.flush_ok",
+        "witness": "Kana.flush_ok_witness"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.erase": {
+      "lean": ["Kana.erase_spec"],
+      "no_fault": {
+        "theorem": "Kana.erase_ok",
+        "witness": "Kana.erase_ok_witness"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.jis_kana_lookup": {
+      "lean": [
+        "Kana.jis_kana_lookup_spec",
+        "Kana.jis_kana_ordinary_japanese_typeable",
+        "Kana.jis_kana_ansi_typeable",
+        "Kana.jis_kana_voiced_typeable"
+      ],
+      "no_fault": {
+        "theorem": "Kana.jis_kana_lookup_ok"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.jis_number_key": {
+      "lean": ["Kana.jis_number_key_spec"],
+      "no_fault": {
+        "theorem": "Kana.jis_number_key_ok"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "kana.apply_voicing": {
+      "lean": [
+        "Kana.apply_voicing_spec",
+        "Kana.apply_voicing_len_preserved",
+        "Kana.apply_voicing_exact_domain",
+        "Kana.jis_kana_voiced_typeable"
+      ],
+      "no_fault": {
+        "theorem": "Kana.apply_voicing_ok"
+      },
+      "proof": "proofs/KanaProofs.lean"
+    },
+    "request.publish": {
+      "quint": ["do_publish"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.take": {
+      "quint": ["do_take"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.finish": {
+      "quint": ["do_finish"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.reload": {
+      "quint": ["do_reload"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.opened": {
+      "quint": ["do_opened"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.invalidate": {
+      "quint": ["do_invalidate"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.deliver": {
+      "quint": ["do_deliver"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "request.stop": {
+      "quint": ["do_stop"],
+      "spec": "specs/request_spec.qnt"
+    },
+    "compose.type_kana": {
+      "quint": ["do_type_kana"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.erase": {
+      "quint": ["do_erase"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.enter": {
+      "quint": ["do_enter"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.space": {
+      "quint": ["do_space"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.choose": {
+      "quint": ["do_choose"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.escape": {
+      "quint": ["do_escape"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.finish": {
+      "quint": ["do_finish"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.settle": {
+      "quint": ["do_settle"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.trim": {
+      "quint": ["do_trim"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.commit_done": {
+      "quint": ["do_commit_done"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.scores": {
+      "quint": ["do_scores"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.pending_edit": {
+      "quint": ["do_pending_edit"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.undo_begin": {
+      "quint": ["do_undo_begin"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.undo_done": {
+      "quint": ["do_undo_done"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.set_secure": {
+      "quint": ["do_set_secure"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.set_live": {
+      "quint": ["do_set_live"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.cancel_undo": {
+      "quint": ["do_cancel_undo"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.abort_mark": {
+      "quint": ["do_abort_mark"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "compose.replace_last": {
+      "quint": ["do_replace_last"],
+      "spec": "specs/compose_spec.qnt"
+    },
+    "fix.bit_of": {
+      "quint": ["do_verified", "do_replaced"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.has_bit": {
+      "quint": ["do_apply_one", "do_replaced", "do_revert"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.mask_low": {
+      "quint": ["do_found"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.first_bit": {
+      "quint": ["do_apply_all_eligible", "do_replaced", "do_revert"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.begin": {
+      "quint": ["do_begin"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.batch_done": {
+      "quint": ["do_batch_done"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.cut": {
+      "quint": ["do_cut"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.found": {
+      "quint": ["do_found"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.move": {
+      "quint": ["do_move"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.apply_one": {
+      "quint": ["do_apply_one"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.apply_all_eligible": {
+      "quint": ["do_apply_all_eligible"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.verified": {
+      "quint": ["do_verified"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.replaced": {
+      "quint": ["do_replaced"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.revert": {
+      "quint": ["do_revert"],
+      "spec": "specs/fix_spec.qnt"
+    },
+    "fix.end": {
+      "quint": ["do_end"],
+      "spec": "specs/fix_spec.qnt"
+    }
+  },
+  "equivalent_mutants": [
+    {
+      "proc": "compose.settle",
+      "desc": "> -> >=",
+      "reason": "When boundary == s.settled, assigning s.settled = boundary is an identical no-op; no state field or Effect changes."
+    },
+    {
+      "proc": "compose.erase",
+      "desc": "> -> >=",
+      "reason": "When s.settled == s.reading, assigning s.settled = s.reading is an identical no-op; no state field or Effect changes."
+    }
+  ]
+}

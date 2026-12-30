@@ -1,0 +1,343 @@
+#+test
+package settings
+
+import "core:encoding/json"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+@(test)
+test_defaults_and_roundtrip_all_variants :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-test-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	paths, perr := paths_for_dir(tmp_dir, context.allocator)
+	testing.expect_value(t, perr, Error.None)
+	defer destroy_paths(&paths, context.allocator)
+
+	// Missing file returns defaults and does NOT create the file.
+	missing := load(paths.settings_file, context.allocator)
+	testing.expect_value(t, missing.status, Load_Status.Not_Found)
+	testing.expect_value(t, missing.settings, defaults())
+	testing.expect(t, !os.exists(paths.settings_file), "load on missing file must not create file")
+
+	// Round-trip every combination of live, model, use_context, punctuation.
+	models := [?]Model_Choice{.Zenz_V3_5_XSmall, .Nagamochi_V1_Stage2, .None}
+	puncts := [?]Punctuation{.Kuten_Touten, .Comma_Period, .Kuten_Period, .Comma_Touten}
+	for live in ([2]bool{true, false}) {
+		for ctx in ([2]bool{true, false}) {
+			for m in models {
+				for p in puncts {
+					want := Settings{
+						live        = live,
+						model       = m,
+						use_context = ctx,
+						punctuation = p,
+					}
+					serr := save(paths.settings_file, want, context.allocator)
+					testing.expect_value(t, serr, Error.None)
+
+					got := load(paths.settings_file, context.allocator)
+					testing.expect_value(t, got.status, Load_Status.Ok)
+					testing.expect_value(t, got.settings, want)
+					testing.expect(t, got.has_mtime, "mtime populated on load")
+				}
+			}
+		}
+	}
+
+	// Verify no temporary files were left behind after atomic writes.
+	entries, derr := os.read_all_directory_by_path(tmp_dir, context.allocator)
+	testing.expect(t, derr == nil, "read dir")
+	defer os.file_info_slice_delete(entries, context.allocator)
+	testing.expect_value(t, len(entries), 1)
+	if len(entries) == 1 {
+		testing.expect_value(t, entries[0].name, "settings.json")
+	}
+}
+
+@(test)
+test_unknown_fields_preserved_across_save :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-unknown-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	initial := `{
+  "live": true,
+  "model": "zenz-v3.5-xsmall",
+  "context": true,
+  "punctuation": "kuten_touten",
+  "future_flag": true,
+  "future_count": 42,
+  "future_label": "日本語",
+  "future_nested": {"a": [1, "two", null, false]}
+}
+`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)initial) == nil, "seed settings")
+
+	loaded := load(sf, context.allocator)
+	testing.expect_value(t, loaded.status, Load_Status.Ok)
+	testing.expect_value(t, loaded.settings, defaults())
+
+	updated := Settings{
+		live        = false,
+		model       = .Nagamochi_V1_Stage2,
+		use_context = false,
+		punctuation = .Comma_Period,
+	}
+	testing.expect_value(t, save(sf, updated, context.allocator), Error.None)
+
+	reloaded := load(sf, context.allocator)
+	testing.expect_value(t, reloaded.status, Load_Status.Ok)
+	testing.expect_value(t, reloaded.settings, updated)
+
+	raw, rerr := os.read_entire_file_from_path(sf, context.allocator)
+	testing.expect(t, rerr == nil, "read raw saved json")
+	defer delete(raw)
+
+	val, jerr := json.parse(raw, .JSON, true, context.allocator)
+	testing.expect_value(t, jerr, json.Error.None)
+	defer json.destroy_value(val, context.allocator)
+
+	obj, is_obj := val.(json.Object)
+	testing.expect(t, is_obj, "root is json object")
+	if is_obj {
+		testing.expect_value(t, obj["live"].(json.Boolean), json.Boolean(false))
+		testing.expect_value(t, obj["model"].(json.String), json.String("nagamochi-v1-stage2"))
+		testing.expect_value(t, obj["context"].(json.Boolean), json.Boolean(false))
+		testing.expect_value(t, obj["punctuation"].(json.String), json.String("comma_period"))
+
+		ff, has_ff := obj["future_flag"].(json.Boolean)
+		testing.expect(t, has_ff && bool(ff) == true, "future_flag preserved")
+		fc, has_fc := obj["future_count"].(json.Integer)
+		testing.expect(t, has_fc && fc == 42, "future_count preserved")
+		fl, has_fl := obj["future_label"].(json.String)
+		testing.expect(t, has_fl && string(fl) == "日本語", "future_label preserved")
+		fn, has_fn := obj["future_nested"].(json.Object)
+		testing.expect(t, has_fn, "future_nested object preserved")
+		if has_fn {
+			arr, has_arr := fn["a"].(json.Array)
+			testing.expect(t, has_arr && len(arr) == 4, "future_nested.a preserved")
+		}
+	}
+}
+
+@(test)
+test_broken_file_returns_defaults_and_is_not_overwritten :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-broken-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	cases := [?]string{
+		`{not valid json`,
+		``,
+		`[1, 2, 3]`,
+		`"just a string"`,
+		`{"live": "yes"}`,
+		`{"model": "unknown-model"}`,
+		`{"model": 123}`,
+		`{"context": 1}`,
+		`{"punctuation": "invalid"}`,
+	}
+
+	for raw_in, idx in cases {
+		testing.expect(t, os.write_entire_file(sf, transmute([]u8)raw_in) == nil, "write broken case")
+		res := load(sf, context.allocator)
+		testing.expect_value(t, res.status, Load_Status.Broken)
+		testing.expect_value(t, res.settings, defaults())
+
+		after, rerr := os.read_entire_file_from_path(sf, context.allocator)
+		testing.expect(t, rerr == nil, "read broken file after load")
+		testing.expect(t, string(after) == raw_in, "broken file must not be overwritten by load")
+		delete(after)
+		_ = idx
+	}
+
+	// Explicit save after user action replaces a broken file atomically with valid JSON.
+	want := Settings{live = false, model = .None, use_context = true, punctuation = .Kuten_Period}
+	testing.expect_value(t, save(sf, want, context.allocator), Error.None)
+	ok_res := load(sf, context.allocator)
+	testing.expect_value(t, ok_res.status, Load_Status.Ok)
+	testing.expect_value(t, ok_res.settings, want)
+}
+
+@(test)
+test_resolve_paths_respects_konbu_home :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-home-test-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	prev, had_prev := os.lookup_env("KONBU_HOME", context.allocator)
+	defer {
+		if had_prev {
+			_ = os.set_env("KONBU_HOME", prev)
+			delete(prev)
+		} else {
+			_ = os.unset_env("KONBU_HOME")
+		}
+	}
+
+	testing.expect(t, os.set_env("KONBU_HOME", tmp_dir) == nil, "set KONBU_HOME")
+	paths, err := resolve_paths(context.allocator)
+	testing.expect_value(t, err, Error.None)
+	defer destroy_paths(&paths, context.allocator)
+
+	testing.expect_value(t, paths.data_dir, strings.trim_right(tmp_dir, "/"))
+	testing.expect(t, strings.has_suffix(paths.settings_file, "/settings.json"), "settings.json suffix")
+	testing.expect(t, strings.has_suffix(paths.models_dir, "/models"), "models dir suffix")
+	testing.expect(t, !strings.contains(paths.settings_file, "Library/Application Support"), "KONBU_HOME overrides ~/Library")
+
+	// Partial JSON with missing fields fills remaining fields with defaults.
+	partial := `{"live":false}`
+	testing.expect(t, os.write_entire_file(paths.settings_file, transmute([]u8)partial) == nil, "write partial")
+	res := load(paths.settings_file, context.allocator)
+	testing.expect_value(t, res.status, Load_Status.Ok)
+	testing.expect_value(t, res.settings.live, false)
+	testing.expect_value(t, res.settings.model, Model_Choice.Zenz_V3_5_XSmall)
+	testing.expect_value(t, res.settings.use_context, true)
+	testing.expect_value(t, res.settings.punctuation, Punctuation.Kuten_Touten)
+
+	// When KONBU_HOME is unset, resolve_paths uses <HOME>/Library/Application Support/konbu.
+	prev_home, had_home := os.lookup_env("HOME", context.allocator)
+	defer {
+		if had_home {
+			_ = os.set_env("HOME", prev_home)
+			delete(prev_home)
+		} else {
+			_ = os.unset_env("HOME")
+		}
+	}
+	testing.expect(t, os.unset_env("KONBU_HOME"), "unset KONBU_HOME")
+	testing.expect(t, os.set_env("HOME", tmp_dir) == nil, "set temp HOME")
+	hp, herr := resolve_paths(context.allocator)
+	testing.expect_value(t, herr, Error.None)
+	defer destroy_paths(&hp, context.allocator)
+	testing.expect(t, strings.has_suffix(hp.data_dir, "/Library/Application Support/konbu"), "HOME fallback data_dir")
+	testing.expect(t, strings.has_prefix(hp.settings_file, strings.trim_right(tmp_dir, "/")), "HOME fallback rooted in temp HOME")
+	testing.expect(t, !os.exists(hp.data_dir), "resolve_paths does not create directories")
+
+	// Invalid arguments to save fail cleanly.
+	testing.expect_value(t, save("", defaults(), context.allocator), Error.Invalid_Argument)
+	testing.expect_value(t, save("bad\x00path", defaults(), context.allocator), Error.Invalid_Argument)
+}
+
+@(test)
+test_lp14_unreadable_file_and_large_unknown_numbers :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-lp14-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	// Case 1: Large unsigned 64-bit integer and high-precision decimal in unknown fields
+	// must round-trip losslessly (not truncated to -1 via i64).
+	sf_num, _ := filepath.join({tmp_dir, "num.json"}, context.allocator)
+	defer delete(sf_num)
+	initial_num := `{
+  "live": true,
+  "model": "zenz-v3.5-xsmall",
+  "context": true,
+  "punctuation": "kuten_touten",
+  "future_u64": 18446744073709551615,
+  "future_huge": 999999999999999999999999999999,
+  "future_sci": 1e-10
+}
+`
+	testing.expect(t, os.write_entire_file(sf_num, transmute([]u8)initial_num) == nil, "seed num.json")
+	lr := load(sf_num, context.allocator)
+	testing.expect_value(t, lr.status, Load_Status.Ok)
+	testing.expect_value(t, save(sf_num, lr.settings, context.allocator), Error.None)
+
+	after_num, rerr := os.read_entire_file_from_path(sf_num, context.allocator)
+	testing.expect(t, rerr == nil, "read num.json after save")
+	defer delete(after_num)
+	after_str := string(after_num)
+	testing.expect(t, strings.contains(after_str, "18446744073709551615"), "large u64 preserved exactly")
+	testing.expect(t, strings.contains(after_str, "999999999999999999999999999999"), "arbitrary-precision int preserved exactly")
+	testing.expect(t, strings.contains(after_str, "1e-10"), "scientific notation preserved")
+	testing.expect(t, !strings.contains(after_str, ": -1"), "must not wrap u64 max to -1")
+
+	// Case 2: Unreadable existing file must NOT be overwritten by save.
+	sf_unreadable, _ := filepath.join({tmp_dir, "unreadable.json"}, context.allocator)
+	defer delete(sf_unreadable)
+	secret_json := `{"live": true, "context": false, "future": "keep"}`
+	testing.expect(t, os.write_entire_file(sf_unreadable, transmute([]u8)secret_json) == nil, "seed unreadable.json")
+
+	cpath, _ := strings.clone_to_cstring(sf_unreadable, context.allocator)
+	defer delete(cpath)
+	testing.expect(t, posix.chmod(cpath, {}) == .OK, "chmod 0000")
+	defer _ = posix.chmod(cpath, {.IRUSR, .IWUSR})
+
+	serr := save(sf_unreadable, defaults(), context.allocator)
+	testing.expect(t, serr != .None, "save must refuse to overwrite unreadable file")
+
+	_ = posix.chmod(cpath, {.IRUSR, .IWUSR})
+	intact, ierr := os.read_entire_file_from_path(sf_unreadable, context.allocator)
+	testing.expect(t, ierr == nil, "read back unreadable.json")
+	defer delete(intact)
+	testing.expect_value(t, string(intact), secret_json)
+
+	// Case 3: Two independent snapshots using save_fields preserve each other's changes
+	// and preserve nested unknown large numbers, decimals, strings, arrays, and objects.
+	sf_merge, _ := filepath.join({tmp_dir, "merge.json"}, context.allocator)
+	defer delete(sf_merge)
+	seed_merge := `{
+  "live": true,
+  "model": "zenz-v3.5-xsmall",
+  "context": true,
+  "punctuation": "kuten_touten",
+  "nested": {"big": 18446744073709551615, "dec": 0.12345678901234567890, "arr": [1, "日本語", null, true]}
+}
+`
+	testing.expect(t, os.write_entire_file(sf_merge, transmute([]u8)seed_merge) == nil, "seed merge.json")
+
+	snap_a := load(sf_merge, context.allocator).settings
+	snap_b := load(sf_merge, context.allocator).settings
+
+	snap_a.use_context = false
+	merged_a, err_a := save_fields(sf_merge, snap_a, {.Context}, context.allocator)
+	testing.expect_value(t, err_a, Error.None)
+	testing.expect_value(t, merged_a.use_context, false)
+
+	snap_b.live = false
+	merged_b, err_b := save_fields(sf_merge, snap_b, {.Live}, context.allocator)
+	testing.expect_value(t, err_b, Error.None)
+	testing.expect_value(t, merged_b.live, false)
+	testing.expect_value(t, merged_b.use_context, false)
+
+	final_raw, ferr := os.read_entire_file_from_path(sf_merge, context.allocator)
+	testing.expect(t, ferr == nil, "read merge.json")
+	defer delete(final_raw)
+	fstr := string(final_raw)
+	testing.expect(t, strings.contains(fstr, "18446744073709551615"), "nested u64 preserved")
+	testing.expect(t, strings.contains(fstr, "0.12345678901234567890"), "nested high-precision decimal preserved")
+	testing.expect(t, strings.contains(fstr, "日本語"), "nested UTF-8 string preserved")
+
+	// Case 4: Concatenated JSON objects are rejected as Broken.
+	sf_concat, _ := filepath.join({tmp_dir, "concat.json"}, context.allocator)
+	defer delete(sf_concat)
+	testing.expect(t, os.write_entire_file(sf_concat, transmute([]u8)string(`{"live":true}{"live":false}`)) == nil, "seed concat")
+	testing.expect_value(t, load(sf_concat, context.allocator).status, Load_Status.Broken)
+}

@@ -1,0 +1,19 @@
+# Third-Party Data and Model Licences
+
+The compiled dictionary (`konbu.dict`) incorporates data derived from Google Mozc
+(revision `83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb`), whose open-source dictionary
+data combines:
+
+- [MOZC.txt](MOZC.txt): Google Mozc (BSD-3-Clause)
+- [IPADIC.txt](IPADIC.txt): IPAdic / NAIST licence
+- [ICOT.txt](ICOT.txt): ICOT Free Software conditions
+- [OKINAWA.txt](OKINAWA.txt): Okinawa dictionary (Public Domain)
+
+Downloadable language models are fetched directly by the user from Hugging Face
+and are never bundled inside `Konbu.app`. Their licences, attributions, base-model
+provenance, and local 8-bit conversion notices are documented in:
+
+- [MODELS.md](MODELS.md): Model attributions, pinned revisions, base models, and local 8-bit conversion notes (`genmai-90M`, `genmai-310M`, `zenz-v3.5-xsmall`, `nagamochi-v1-stage2`)
+- [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt): Creative Commons Attribution-ShareAlike 4.0 International Public License
+
+These notices are bundled in `Konbu.app/Contents/Resources/licenses/`.

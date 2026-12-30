@@ -1,0 +1,18 @@
+{
+  "id": "improve",
+  "description": "Neon tests one idea and builds it",
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "modelFreeze": true,
+  "effort": "high",
+  "agentSandbox": "danger-full-access",
+  "promptTemplateFile": "prompts/improve.md",
+  "variables": {},
+  "output": {
+    "description": "Return the JSON object named at the end of the prompt.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  },
+  "workingDirectory": "../konbu-lanes/acc/konbu"
+}

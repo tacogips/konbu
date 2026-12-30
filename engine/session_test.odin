@@ -1,0 +1,5514 @@
+#+test
+package engine
+
+import "base:runtime"
+import "core:fmt"
+import "core:slice"
+import "core:strings"
+import "core:testing"
+import "core:unicode/utf8"
+import "konbu:core/compose"
+import "konbu:core/dict"
+import "konbu:core/kana"
+import "konbu:dictfile"
+
+// ---------------------------------------------------------------------------
+// Synthetic dictionary + romaji builder for offline session tests (no downloads)
+// ---------------------------------------------------------------------------
+
+@(private = "file")
+Sess_Mock_Entry :: struct {
+	key:   string,
+	value: string,
+	lid:   u16,
+	rid:   u16,
+	cost:  u16,
+}
+
+@(private = "file")
+Sess_Mock_Romaji :: struct {
+	inp:   string,
+	out:   string,
+	carry: string,
+}
+
+@(private = "file")
+Sess_Mock_Dict :: struct {
+	view:              dictfile.View,
+	key_bytes:         [dynamic]u8,
+	key_offsets:       [dynamic]u32,
+	key_slots:         []u32,
+	key_tokens:        [dynamic]u32,
+	tokens:            [dynamic]u64,
+	value_bytes:       [dynamic]u8,
+	value_offsets:     [dynamic]u32,
+	value_slots:       []u32,
+	value_tok_offsets: []u32,
+	value_tok_indices: []u32,
+	connections:       []i16,
+	segmenter_bits:    []u8,
+	penalties:         []u16,
+	pos_classes:       []u64,
+	pos_rule_entries:  [dynamic]dictfile.Pos_Rule_Entry,
+	pos_rule_names:    [dynamic]u8,
+	rom_entries:       [dynamic]dictfile.Romaji_Entry,
+	rom_str_bytes:     [dynamic]u8,
+}
+
+@(private = "file")
+sess_mock_destroy :: proc(m: ^Sess_Mock_Dict) {
+	delete(m.key_bytes)
+	delete(m.key_offsets)
+	delete(m.key_slots)
+	delete(m.key_tokens)
+	delete(m.tokens)
+	delete(m.value_bytes)
+	delete(m.value_offsets)
+	delete(m.value_slots)
+	delete(m.value_tok_offsets)
+	delete(m.value_tok_indices)
+	delete(m.connections)
+	delete(m.segmenter_bits)
+	delete(m.penalties)
+	delete(m.pos_classes)
+	delete(m.pos_rule_entries)
+	delete(m.pos_rule_names)
+	delete(m.rom_entries)
+	delete(m.rom_str_bytes)
+}
+
+@(private = "file")
+STANDARD_TEST_ROMAJI :: [?]Sess_Mock_Romaji{
+	{"-", "ー", ""},
+	{"~", "〜", ""},
+	{".", "。", ""},
+	{",", "、", ""},
+	{"[", "「", ""},
+	{"]", "」", ""},
+	{"z/", "・", ""},
+	{"z.", "…", ""},
+	{"kk", "っ", "k"},
+	{"ss", "っ", "s"},
+	{"tt", "っ", "t"},
+	{"tch", "っ", "ch"},
+	{"pp", "っ", "p"},
+	{"ww", "っ", "w"},
+	{"www", "w", "ww"},
+	{"kya", "きゃ", ""},
+	{"kyu", "きゅ", ""},
+	{"kyo", "きょ", ""},
+	{"sha", "しゃ", ""},
+	{"shi", "し", ""},
+	{"shu", "しゅ", ""},
+	{"sho", "しょ", ""},
+	{"cha", "ちゃ", ""},
+	{"chi", "ち", ""},
+	{"chu", "ちゅ", ""},
+	{"cho", "ちょ", ""},
+	{"tsu", "つ", ""},
+	{"t'yu", "てゅ", ""},
+	{"ltsu", "っ", ""},
+	{"xtsu", "っ", ""},
+	{"nya", "にゃ", ""},
+	{"nyu", "にゅ", ""},
+	{"nyo", "にょ", ""},
+	{"n'", "ん", ""},
+	{"nn", "ん", ""},
+	{"n", "ん", ""},
+	{"a", "あ", ""},
+	{"i", "い", ""},
+	{"u", "う", ""},
+	{"e", "え", ""},
+	{"o", "お", ""},
+	{"ka", "か", ""},
+	{"ki", "き", ""},
+	{"ku", "く", ""},
+	{"ke", "け", ""},
+	{"ko", "こ", ""},
+	{"ga", "が", ""},
+	{"gi", "ぎ", ""},
+	{"gu", "ぐ", ""},
+	{"ge", "げ", ""},
+	{"go", "ご", ""},
+	{"sa", "さ", ""},
+	{"si", "し", ""},
+	{"su", "す", ""},
+	{"se", "せ", ""},
+	{"so", "そ", ""},
+	{"za", "ざ", ""},
+	{"zi", "じ", ""},
+	{"zu", "ず", ""},
+	{"ze", "ぜ", ""},
+	{"zo", "ぞ", ""},
+	{"ta", "た", ""},
+	{"ti", "ち", ""},
+	{"tu", "つ", ""},
+	{"te", "て", ""},
+	{"to", "と", ""},
+	{"da", "だ", ""},
+	{"di", "ぢ", ""},
+	{"du", "づ", ""},
+	{"de", "で", ""},
+	{"do", "ど", ""},
+	{"na", "な", ""},
+	{"ni", "に", ""},
+	{"nu", "ぬ", ""},
+	{"ne", "ね", ""},
+	{"no", "の", ""},
+	{"ha", "は", ""},
+	{"hi", "ひ", ""},
+	{"hu", "ふ", ""},
+	{"fu", "ふ", ""},
+	{"he", "へ", ""},
+	{"ho", "ほ", ""},
+	{"ba", "ば", ""},
+	{"bi", "び", ""},
+	{"bu", "ぶ", ""},
+	{"be", "べ", ""},
+	{"bo", "ぼ", ""},
+	{"pa", "ぱ", ""},
+	{"pi", "ぴ", ""},
+	{"pu", "ぷ", ""},
+	{"pe", "ぺ", ""},
+	{"po", "ぽ", ""},
+	{"ma", "ま", ""},
+	{"mi", "み", ""},
+	{"mu", "む", ""},
+	{"me", "め", ""},
+	{"mo", "も", ""},
+	{"ya", "や", ""},
+	{"yu", "ゆ", ""},
+	{"yo", "よ", ""},
+	{"ra", "ら", ""},
+	{"ri", "り", ""},
+	{"ru", "る", ""},
+	{"re", "れ", ""},
+	{"ro", "ろ", ""},
+	{"wa", "わ", ""},
+	{"wo", "を", ""},
+}
+
+@(private = "file")
+build_sess_mock_dict :: proc(entries: []Sess_Mock_Entry, romaji: []Sess_Mock_Romaji) -> Sess_Mock_Dict {
+	pos_count :: u32(8)
+	m := Sess_Mock_Dict{}
+	append(&m.key_offsets, 0)
+	append(&m.key_tokens, 0)
+	append(&m.value_offsets, 0)
+
+	key_map := make(map[string]u32)
+	defer delete(key_map)
+	val_map := make(map[string]u32)
+	defer delete(val_map)
+
+	Key_Bucket :: struct {
+		key:  string,
+		toks: [dynamic]dict.Token,
+	}
+	buckets := make([dynamic]Key_Bucket)
+	defer {
+		for &b in buckets {
+			delete(b.toks)
+		}
+		delete(buckets)
+	}
+
+	for ent in entries {
+		vidx, vok := val_map[ent.value]
+		if !vok {
+			vidx = u32(len(m.value_offsets) - 1)
+			append(&m.value_bytes, ..transmute([]u8)ent.value)
+			append(&m.value_offsets, u32(len(m.value_bytes)))
+			val_map[ent.value] = vidx
+		}
+		kidx, kok := key_map[ent.key]
+		if !kok {
+			kidx = u32(len(buckets))
+			key_map[ent.key] = kidx
+			append(&buckets, Key_Bucket{key = ent.key})
+		}
+		append(&buckets[kidx].toks, dict.Token{
+			lid       = ent.lid,
+			rid       = ent.rid,
+			cost      = ent.cost,
+			value_idx = vidx,
+		})
+	}
+
+	for &b in buckets {
+		enc, _ := dictfile.encode_key_alloc(b.key)
+		defer delete(enc)
+		append(&m.key_bytes, ..enc)
+		append(&m.key_offsets, u32(len(m.key_bytes)))
+		slice.sort_by(b.toks[:], proc(a, b: dict.Token) -> bool {
+			if a.cost != b.cost do return a.cost < b.cost
+			return a.value_idx < b.value_idx
+		})
+		for tok in b.toks {
+			append(&m.tokens, dict.pack_token(tok))
+		}
+		append(&m.key_tokens, u32(len(m.tokens)))
+	}
+
+	key_count := u32(len(buckets))
+	kcap := u32(16)
+	for u64(key_count) * 4 >= u64(kcap) * 3 do kcap <<= 1
+	m.key_slots = make([]u32, int(kcap))
+	for ki in u32(0) ..< key_count {
+		ks := m.key_offsets[ki]
+		ke := m.key_offsets[ki + 1]
+		h := dict.key_hash(m.key_bytes[ks:ke])
+		p := h & (kcap - 1)
+		for m.key_slots[p] != 0 do p = (p + 1) & (kcap - 1)
+		m.key_slots[p] = ki + 1
+	}
+
+	val_count := u32(len(m.value_offsets) - 1)
+	vcap := u32(16)
+	for u64(val_count) * 4 >= u64(vcap) * 3 do vcap <<= 1
+	m.value_slots = make([]u32, int(vcap))
+	for vi in u32(0) ..< val_count {
+		vs := m.value_offsets[vi]
+		ve := m.value_offsets[vi + 1]
+		h := dict.key_hash(m.value_bytes[vs:ve])
+		p := h & (vcap - 1)
+		for m.value_slots[p] != 0 do p = (p + 1) & (vcap - 1)
+		m.value_slots[p] = vi + 1
+	}
+
+	m.value_tok_offsets = make([]u32, int(val_count) + 1)
+	m.value_tok_indices = make([]u32, len(m.tokens))
+	m.connections = make([]i16, int(pos_count * pos_count))
+	m.segmenter_bits = make([]u8, (int(pos_count * pos_count) + 7) / 8)
+	// Place segment boundaries everywhere except Noun(3) -> Particle(5) or Suffix(7).
+	for rid in u32(0) ..< pos_count {
+		for lid in u32(0) ..< pos_count {
+			brk := true
+			if rid == 3 && lid == 5 {
+				brk = false
+			}
+			if brk {
+				bit := rid * pos_count + lid
+				m.segmenter_bits[bit >> 3] |= (u8(1) << (bit & 7))
+			}
+		}
+	}
+	m.penalties = make([]u16, int(pos_count) * 2)
+	m.pos_classes = make([]u64, int(pos_count))
+
+	rule_names := [?]struct { name: string, id: u16 }{
+		{"Unknown", 1},
+		{"Number", 2},
+		{"FirstName", 4},
+	}
+	for rn, idx in rule_names {
+		off := u32(len(m.pos_rule_names))
+		append(&m.pos_rule_names, ..transmute([]u8)rn.name)
+		append(&m.pos_rule_entries, dictfile.Pos_Rule_Entry{
+			name_off = u32le(off),
+			name_len = u16le(len(rn.name)),
+			first_id = u16le(rn.id),
+		})
+		m.pos_classes[rn.id] |= (u64(1) << u64(idx))
+	}
+
+	for r in romaji {
+		in_off := u32(len(m.rom_str_bytes))
+		append(&m.rom_str_bytes, ..transmute([]u8)r.inp)
+		out_off := u32(len(m.rom_str_bytes))
+		append(&m.rom_str_bytes, ..transmute([]u8)r.out)
+		car_off := u32(len(m.rom_str_bytes))
+		append(&m.rom_str_bytes, ..transmute([]u8)r.carry)
+		append(&m.rom_entries, dictfile.Romaji_Entry{
+			in_off    = u32le(in_off),
+			out_off   = u32le(out_off),
+			carry_off = u32le(car_off),
+			in_len    = u8(len(r.inp)),
+			out_len   = u8(len(r.out)),
+			carry_len = u8(len(r.carry)),
+		})
+	}
+
+	m.view = dictfile.View{
+		pos_count         = pos_count,
+		key_bytes         = m.key_bytes[:],
+		key_offsets       = m.key_offsets[:],
+		key_slots         = m.key_slots,
+		key_tokens        = m.key_tokens[:],
+		tokens            = m.tokens[:],
+		value_bytes       = m.value_bytes[:],
+		value_offsets     = m.value_offsets[:],
+		value_slots       = m.value_slots,
+		value_tok_offsets = m.value_tok_offsets,
+		value_tok_indices = m.value_tok_indices,
+		connections       = m.connections,
+		segmenter_bits    = m.segmenter_bits,
+		penalties         = m.penalties,
+		pos_classes       = m.pos_classes,
+		pos_rules         = dictfile.Pos_Rules_View{
+			entries    = m.pos_rule_entries[:],
+			name_bytes = m.pos_rule_names[:],
+		},
+		romaji = dictfile.Romaji_View{
+			entries   = m.rom_entries[:],
+			str_bytes = m.rom_str_bytes[:],
+		},
+	}
+	return m
+}
+
+@(private = "file")
+STANDARD_TEST_ENTRIES :: [?]Sess_Mock_Entry{
+	// Words with homophones and multi-segment sentences
+	{"きょう", "今日", 3, 3, 2000},
+	{"きょう", "京", 3, 3, 4500},
+	{"きょう", "教", 3, 3, 5500},
+	{"は", "は", 5, 5, 1000},
+	{"は", "歯", 3, 3, 3000},
+	{"は", "葉", 3, 3, 3500},
+	{"いい", "いい", 3, 3, 1800},
+	{"いい", "良い", 3, 3, 2500},
+	{"てんき", "天気", 3, 3, 1900},
+	{"てんき", "転機", 3, 3, 3600},
+	{"てん", "点", 3, 3, 2100},
+	{"てんし", "天使", 3, 3, 2200},
+	{"です", "です", 5, 5, 1500},
+	{"。", "。", 5, 5, 500},
+	{"！", "！", 5, 5, 500},
+	{"？", "？", 5, 5, 500},
+	{"はし", "橋", 3, 3, 2000},
+	{"はし", "箸", 3, 3, 2300},
+	{"はし", "端", 3, 3, 2800},
+	{"き", "木", 3, 3, 1800},
+	{"き", "気", 3, 3, 2100},
+	{"を", "を", 5, 5, 1000},
+	{"みる", "見る", 3, 3, 1900},
+	{"あした", "明日", 3, 3, 1800},
+	{"あめ", "雨", 3, 3, 2000},
+	{"あめ", "飴", 3, 3, 3200},
+	{"ほん", "本", 3, 3, 1800},
+	{"がっこう", "学校", 3, 3, 1900},
+	{"にほん", "日本", 3, 3, 1700},
+	{"かんじ", "漢字", 3, 3, 1900},
+	{"かんじ", "感じ", 3, 3, 2200},
+	{"かんたん", "簡単", 3, 3, 2000},
+	{"こんや", "今夜", 3, 3, 2000},
+	{"わたる", "渡る", 3, 3, 2000},
+	{"まっちゃ", "抹茶", 3, 3, 2000},
+	{"きって", "切手", 3, 3, 2000},
+	{"ねこ", "猫", 3, 3, 1800},
+	{"いぬ", "犬", 3, 3, 1800},
+	{"やま", "山", 3, 3, 1800},
+	{"かわ", "川", 3, 3, 1800},
+	{"うみ", "海", 3, 3, 1800},
+	{"そら", "空", 3, 3, 1800},
+	{"みず", "水", 3, 3, 1800},
+	{"かぜ", "風", 3, 3, 1800},
+	{"はな", "花", 3, 3, 1800},
+	{"ほし", "星", 3, 3, 1800},
+	{"つき", "月", 3, 3, 1800},
+	{"ひと", "人", 3, 3, 1800},
+	{"まち", "町", 3, 3, 1800},
+	{"いえ", "家", 3, 3, 1800},
+	{"みち", "道", 3, 3, 1800},
+	// Compound spanning internal boundary for resize growth testing
+	{"きょうはい", "教派い", 3, 3, 9000},
+	{"きょうはいい", "今日は良い", 3, 3, 9000},
+}
+
+@(private = "file")
+type_ascii_string :: proc(s: ^Session, text: string, doc: ^strings.Builder) -> (Step_Output, Error) {
+	last := Step_Output{}
+	for i in 0 ..< len(text) {
+		st, err := session_key(s, Key{kind = .Char, r = rune(text[i])})
+		if err != .None do return st, err
+		if st.inserted != "" {
+			strings.write_string(doc, st.inserted)
+		}
+		last = st
+	}
+	return last, .None
+}
+
+// ---------------------------------------------------------------------------
+// Design 7.2 & 7.3 named tests (S04 acceptance criterion 5)
+// ---------------------------------------------------------------------------
+
+@(test)
+test_one_kana_input :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	// Pending byte shown as typed before any kana is emitted.
+	st, err := session_key(&sess, Key{kind = .Char, r = 'k'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "k")
+	testing.expect_value(t, st.pending, "k")
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+
+	// Single kana `き` stays kana (does NOT convert to `木` on 1-kana input).
+	st, err = session_key(&sess, Key{kind = .Char, r = 'i'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "き")
+	testing.expect_value(t, st.reading, "き")
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect(t, !st.effect.convert, "1-kana input must not trigger live conversion")
+
+	// Pending romaji shown at end of 1-kana composition.
+	st, err = session_key(&sess, Key{kind = .Char, r = 'w'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "きw")
+
+	// Second kana `を` triggers live conversion -> `木を`.
+	st, err = session_key(&sess, Key{kind = .Char, r = 'o'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "木を")
+	testing.expect(t, st.effect.convert, "2-kana input must trigger live conversion")
+}
+
+@(test)
+test_kept_surfaces :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// model_off = false so nothing settles immediately, allowing us to verify keep_surface alone.
+	sess, _ := session_init(&eng, live = true, model_off = false)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Type `はし` -> dictionary chooses `橋` (cost 2000 vs `箸` cost 2300).
+	st, err := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "橋")
+	gen := st.gen
+
+	// Model strongly prefers candidate `箸` (find its index in session_candidates).
+	cands := session_candidates(&sess)
+	scores := make([]i32, len(cands))
+	defer delete(scores)
+	found_hashi := false
+	for c, i in cands {
+		if c.surface == "箸" {
+			scores[i] = -100
+			found_hashi = true
+		} else {
+			scores[i] = -10000
+		}
+	}
+	testing.expect(t, found_hashi, "expected 箸 in candidates")
+
+	st, err = session_scores(&sess, gen, true, false, scores)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "箸")
+
+	// Now type `みる` (separate segment boundary [0,2) | [2,4)): non-final segment `[0, 2)` (`はし`)
+	// keeps displayed surface `箸` via `core/segs.keep_surface` instead of flickering back to dictionary top-1 `橋`!
+	st, err = type_ascii_string(&sess, "miru", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, strings.has_prefix(st.marked, "箸"), "kept surface 箸 must not flicker back to 橋 on subsequent keys")
+}
+
+@(test)
+test_settling :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// With model_off = true, a segment settles once >= 4 kana follow it and it was unchanged in 2 consecutive displays.
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// `きょうは` (4 kana): `きょうは` is one segment (Noun+Particle), tail = 0 -> settled = 0.
+	_, _ = type_ascii_string(&sess, "kyouha", &doc)
+	testing.expect_value(t, sess.comp.settled, u16(0))
+
+	// Add `いいてんき` (+5 kana, total 9 kana): `[0, 4)` (`きょうは`) has tail = 5 >= 4 and unchanged >= 2 displays -> settles!
+	_, _ = type_ascii_string(&sess, "iitenki", &doc)
+	testing.expect(t, sess.comp.settled >= 4, "first segment must settle once >= 4 kana follow and unchanged in 2 displays")
+	settled_end := sess.comp.settled
+
+	// Verify settled segment is a fixed constraint: model scores trying to change it are rejected by rank.admissible.
+	settled_surface := ""
+	for sg in session_display_segs(&sess) {
+		if sg.end <= settled_end {
+			settled_surface = strings.concatenate({settled_surface, sg.surface})
+		}
+	}
+	defer delete(settled_surface)
+
+	cands := session_candidates(&sess)
+	if len(cands) > 0 {
+		scores := make([]i32, len(cands))
+		defer delete(scores)
+		for _, i in cands {
+			scores[i] = i32(-5000 + i * 1000)
+		}
+		st, err := session_scores(&sess, sess.comp.gen, true, false, scores)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, strings.has_prefix(st.marked, settled_surface), "model result must not alter settled prefix")
+	}
+}
+
+@(test)
+test_sentence_end :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Type `kyouhaiitenkidesu.` -> ends with `。`, still in composition until one more key!
+	st, err := type_ascii_string(&sess, "kyouhaiitenkidesu.", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, strings.to_string(doc), "")
+	testing.expect(t, strings.has_suffix(st.marked, "。"), "marked text should end with 。")
+	expected_sent := strings.clone(st.marked)
+	defer delete(expected_sent)
+
+	// One more key ('a') inserts everything through `。` and puts `あ` in the new composition!
+	st, err = session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, expected_sent)
+	testing.expect_value(t, st.marked, "あ")
+	testing.expect_value(t, st.reading, "あ")
+
+	// Also verify half-width `!` followed by one more key commits through `!`.
+	_, _ = session_key(&sess, Key{kind = .Enter})
+	st, err = type_ascii_string(&sess, "neko!", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, strings.has_suffix(st.marked, "!"), "marked text should end with !")
+	st, err = session_key(&sess, Key{kind = .Char, r = 'k'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, strings.has_suffix(st.inserted, "!"), "next key after ! must commit sentence through !")
+	testing.expect_value(t, st.marked, "k")
+}
+
+@(test)
+test_cap_40_and_48_kana :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// Part 1: Cap at > 40 kana with settled segments commits settled prefix beyond last 24 kana.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		// Type 21 two-kana words (`ねこ` + `いぬ` + `やま` + ...) = 42 kana.
+		words := [?]string{"neko", "inu", "yama", "kawa", "umi", "sora", "mizu", "kaze", "hana", "hosi", "tuki", "hito", "mati", "ie", "miti"}
+		inserted_at_41 := false
+		for i in 0 ..< 22 {
+			w := words[i % len(words)]
+			st, err := type_ascii_string(&sess, w, &doc)
+			testing.expect_value(t, err, Error.None)
+			if len(strings.to_string(doc)) > 0 && !inserted_at_41 {
+				inserted_at_41 = true
+				testing.expect(t, sess.comp.reading >= 24 && sess.comp.reading <= 40,
+					"cap > 40 should keep at least the last 24 kana in composition")
+			}
+			_ = st
+		}
+		testing.expect(t, inserted_at_41, "typing past 40 kana with settled segments must auto-commit prefix")
+	}
+
+	// Part 2: Cap at 48 kana with NO settled segments commits the first segment (live mode, model_off = false).
+	{
+		sess, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		// 41 digits form one protected segment [0, 41); adding 7 kana reaches 48 with tail = 7 < 8
+		// so settled stays 0 (with model_off = false and no model scores), triggering the 48-kana hard cap.
+		for _ in 0 ..< 41 {
+			_, err := session_key(&sess, Key{kind = .Char, r = '1'})
+			testing.expect_value(t, err, Error.None)
+		}
+		testing.expect_value(t, sess.comp.reading, u16(41))
+		testing.expect_value(t, sess.comp.settled, u16(0))
+		testing.expect_value(t, strings.to_string(doc), "")
+
+		// Add 6 kana (`neko` + `inu` + `yama` = 6 kana -> 47 kana total, still < 48 and unsettled).
+		_, err := type_ascii_string(&sess, "nekoinuyama", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, sess.comp.reading, u16(47))
+		testing.expect_value(t, sess.comp.settled, u16(0))
+		testing.expect_value(t, strings.to_string(doc), "")
+
+		// 48th kana (`a`): commits ONLY the first segment (41 '1's) and leaves the remaining 7 kana active!
+		st48, err48 := session_key(&sess, Key{kind = .Char, r = 'a'})
+		testing.expect_value(t, err48, Error.None)
+		strings.write_string(&doc, st48.inserted)
+		testing.expect_value(t, len(strings.to_string(doc)), 41)
+		testing.expect_value(t, sess.comp.reading, u16(7))
+	}
+}
+
+@(test)
+test_escape :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	st, _ := type_ascii_string(&sess, "tenki", &doc)
+	testing.expect_value(t, st.marked, "天気")
+
+	// First Escape in live Edit shows whole reading as kana.
+	st, _ = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, st.marked, "てんき")
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.erased_kana, u16(0))
+
+	// Second Escape clears the composition.
+	st, _ = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, st.marked, "")
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+	testing.expect_value(t, st.erased_kana, u16(3))
+
+	// Escape when Empty passes through.
+	st, _ = session_key(&sess, Key{kind = .Escape})
+	testing.expect(t, st.pass, "Escape on empty composition must pass through")
+}
+
+@(test)
+test_space_and_choose :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = false)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	st, _ := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, st.marked, "橋")
+	gen := st.gen
+
+	// Space opens candidate list (`Choose`).
+	st, _ = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, st.mode, compose.Mode.Choose)
+	cands, focused := session_seg_candidates(&sess)
+	testing.expect(t, len(cands) >= 3, "expected multiple candidates for はし")
+	testing.expect_value(t, focused, 0)
+	testing.expect_value(t, cands[0].surface, "橋")
+
+	// Model scores arriving while list is open must NOT change anything (`choice_frozen`).
+	all_cands := session_candidates(&sess)
+	fake_scores := make([]i32, len(all_cands))
+	defer delete(fake_scores)
+	for _, i in fake_scores do fake_scores[i] = i32(-1000 * (len(fake_scores) - i))
+	st, _ = session_scores(&sess, gen, true, false, fake_scores)
+	testing.expect_value(t, st.mode, compose.Mode.Choose)
+	testing.expect_value(t, st.marked, "橋")
+
+	// Digit '2' chooses second candidate (`箸`) as a fixed value and returns to Edit.
+	second_surf := strings.clone(cands[1].surface)
+	defer delete(second_surf)
+	st, _ = session_key(&sess, Key{kind = .Char, r = '2'})
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.marked, second_surf)
+	testing.expect(t, st.effect.close_list, "choosing a candidate must close the list")
+
+	// Subsequent typing keeps the fixed chosen segment.
+	st, _ = type_ascii_string(&sess, "womiru", &doc)
+	testing.expect(t, strings.has_prefix(st.marked, second_surf), "chosen surface must stay fixed")
+}
+
+@(test)
+test_resize :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// `きょうはいい` -> `[きょうは:今日は, いい:いい]` (seg 0 is [0, 4), seg 1 is [4, 6)).
+	_, _ = type_ascii_string(&sess, "kyouhaii", &doc)
+	segs0 := session_display_segs(&sess)
+	testing.expect(t, len(segs0) >= 2, "expected at least 2 segments for きょうはいい")
+	orig_end := segs0[0].end
+
+	// Shift+Left shrinks segment 0 by 1 kana.
+	_, err := session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	segs1 := session_display_segs(&sess)
+	testing.expect_value(t, segs1[0].end, orig_end - 1)
+
+	// Shift+Right grows segment 0 by 1 kana (back to orig_end) and again across boundary to orig_end + 1.
+	_, err = session_key(&sess, Key{kind = .Right, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, session_display_segs(&sess)[0].end, orig_end)
+
+	_, err = session_key(&sess, Key{kind = .Right, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, session_display_segs(&sess)[0].end, orig_end + 1)
+}
+
+@(test)
+test_classic_mode :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = false, model_off = false)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// With live off: kana is shown while typing (even when model scores arrive!).
+	st, _ := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, st.marked, "はし")
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	gen1 := st.gen
+
+	// Model result arrives BEFORE Space: kana must stay on screen (`classic_quiet`).
+	cands := session_candidates(&sess)
+	scores := make([]i32, len(cands))
+	defer delete(scores)
+	for c, i in cands {
+		scores[i] = -100 if c.surface == "箸" else -9000
+	}
+	st, _ = session_scores(&sess, gen1, true, false, scores)
+	testing.expect_value(t, st.marked, "はし")
+	testing.expect(t, !st.effect.apply, "classic Edit must not apply model result before Space")
+
+	// First Space converts in place (`Convert`) using the arrived model result (`箸`)!
+	st, _ = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, st.mode, compose.Mode.Convert)
+	testing.expect_value(t, st.marked, "箸")
+
+	// Second Space opens the candidate list (`Choose`).
+	st, _ = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, st.mode, compose.Mode.Choose)
+	sc, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(sc) >= 2 && sc[0].surface == "箸", "candidate list must open with model winner first")
+
+	// Escape closes list back to Convert.
+	st, _ = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, st.mode, compose.Mode.Convert)
+
+	// Typing after Convert inserts the conversion (`箸`) and starts a new composition (`k` pending -> `か`).
+	st, _ = session_key(&sess, Key{kind = .Char, r = 'k'})
+	testing.expect_value(t, st.inserted, "箸")
+	testing.expect_value(t, st.marked, "k")
+	st, _ = session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, st.marked, "か")
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+
+	// Also test classic conversion revised AFTER Space (late model result).
+	_, _ = session_key(&sess, Key{kind = .Escape}) // clears classic Edit `か`
+	testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+	st, _ = type_ascii_string(&sess, "hasi", &doc)
+	gen2 := st.gen
+	st, _ = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, st.mode, compose.Mode.Convert)
+	testing.expect_value(t, st.marked, "橋") // dictionary top-1 before model arrives
+
+	cands2 := session_candidates(&sess)
+	scores2 := make([]i32, len(cands2))
+	defer delete(scores2)
+	for c, i in cands2 {
+		scores2[i] = -100 if c.surface == "箸" else -9000
+	}
+	st, _ = session_scores(&sess, gen2, true, false, scores2)
+	testing.expect_value(t, st.marked, "箸")
+	testing.expect(t, st.effect.apply, "late model result in classic Convert must revise once")
+}
+
+@(test)
+test_backspace_within_syllable_and_raw_last_seg :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Backspace within a multi-byte pending syllable: `lts` -> BS -> `lt` -> `u`? (`lts` + BS -> `lt`, BS -> `l`, `t`, `s`, `u` -> `っ`).
+	_, _ = type_ascii_string(&sess, "ky", &doc)
+	testing.expect_value(t, sess.kana_state.pending_len, u8(2))
+	st, _ := session_key(&sess, Key{kind = .Backspace})
+	testing.expect_value(t, st.pending, "k")
+	testing.expect_value(t, st.erased_pending, u8(1))
+	st, _ = session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, st.marked, "か")
+	st, _ = session_key(&sess, Key{kind = .Backspace})
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+
+	// Deleting a kana from `天気` (`てんき`) must show raw reading `てん` (NOT new kanji `点`)!
+	st, _ = type_ascii_string(&sess, "tenki", &doc)
+	testing.expect_value(t, st.marked, "天気")
+	st, _ = session_key(&sess, Key{kind = .Backspace})
+	testing.expect_value(t, st.marked, "てん")
+	testing.expect_value(t, st.reading, "てん")
+
+	// Next key resumes conversion: typing `si` -> `てんし` -> `天使`.
+	st, _ = type_ascii_string(&sess, "si", &doc)
+	testing.expect_value(t, st.marked, "天使")
+}
+
+@(test)
+test_romaji_pending_n_and_doubled_consonants :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = false, model_off = true)
+	defer session_destroy(&sess)
+
+	cases := [?]struct {
+		inp:  string,
+		want: string,
+	}{
+		{"kantan", "かんたん"},
+		{"kantann", "かんたん"},
+		{"kon'ya", "こんや"},
+		{"konya", "こにゃ"},
+		{"gakkou", "がっこう"},
+		{"kitte", "きって"},
+		{"matcha", "まっちゃ"},
+		{"ltsu", "っ"},
+		{"t'yu", "てゅ"},
+		{"hon.", "ほん。"},
+		{"wwa", "っわ"},
+		{"wwwa", "wっわ"},
+		{"2026nen", "2026ねん"},
+	}
+
+	for tc in cases {
+		session_reset(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err := type_ascii_string(&sess, tc.inp, &doc)
+		testing.expect_value(t, err, Error.None)
+		st, err2 := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err2, Error.None)
+		strings.write_string(&doc, st.inserted)
+		testing.expect_value(t, strings.to_string(doc), tc.want)
+	}
+}
+
+@(test)
+test_two_round_scores_and_stale :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = false)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	st, _ := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, st.marked, "橋")
+	gen := st.gen
+
+	cands := session_candidates(&sess)
+	r1_scores := make([]i32, len(cands))
+	defer delete(r1_scores)
+	for c, i in cands {
+		r1_scores[i] = -100 if c.surface == "箸" else -9000
+	}
+
+	// Stale generation is ignored.
+	st, _ = session_scores(&sess, gen - 1, true, false, r1_scores)
+	testing.expect_value(t, st.marked, "橋")
+	testing.expect(t, !st.effect.apply, "stale gen must be ignored")
+
+	// Round 1 with again=true holds result and requests round 2 without changing display yet.
+	st, _ = session_scores(&sess, gen, true, true, r1_scores)
+	testing.expect(t, st.effect.second, "round 1 with again=true must request second round")
+	testing.expect(t, !st.effect.apply, "round 1 held must not touch display yet")
+	testing.expect_value(t, st.marked, "橋")
+
+	// Round 2 fails -> round 1 (`箸`) is applied!
+	st, _ = session_scores(&sess, gen, false, false)
+	testing.expect(t, st.effect.apply, "failed round 2 must apply held round 1")
+	testing.expect_value(t, st.marked, "箸")
+
+	// Duplicate score for same finalized generation is ignored (`revised_once`).
+	st, _ = session_scores(&sess, gen, true, false, r1_scores)
+	testing.expect(t, !st.effect.apply, "already-final generation must not apply again")
+}
+
+@(test)
+test_undo_focus_loss_secure_and_mod_keys :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Type and Enter commits, enabling one-shot undo.
+	_, _ = type_ascii_string(&sess, "tenki", &doc)
+	st, _ := session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, st.inserted, "天気")
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+
+	// Control+Backspace restores composition once.
+	st, _ = session_key(&sess, Key{kind = .Backspace, mods = {.Control}})
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.reading, "てんき")
+	testing.expect_value(t, st.marked, "天気")
+	testing.expect_value(t, st.restored_kana, u16(3))
+
+	// Focus loss (Commit) inserts displayed text and clears undo.
+	st, _ = session_key(&sess, Key{kind = .Commit})
+	testing.expect_value(t, st.inserted, "天気")
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+	st, _ = session_key(&sess, Key{kind = .Undo})
+	testing.expect(t, st.pass, "Undo after focus loss Commit must pass through")
+
+	// Command/Control shortcut inserts composition first and passes through.
+	_, _ = type_ascii_string(&sess, "neko", &doc)
+	st, _ = session_key(&sess, Key{kind = .Char, r = 'c', mods = {.Command}})
+	testing.expect_value(t, st.inserted, "猫")
+	testing.expect(t, st.pass, "Command shortcut must pass through after committing")
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+
+	// Secure mode commits open composition and passes all subsequent keys through.
+	_, _ = type_ascii_string(&sess, "inu", &doc)
+	st, _ = session_set_secure(&sess, true)
+	testing.expect_value(t, st.inserted, "犬")
+	testing.expect(t, st.pass, "set_secure(true) must set pass")
+	st, _ = session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect(t, st.pass && st.marked == "" && st.inserted == "", "secure mode must pass keys untouched")
+}
+
+// ---------------------------------------------------------------------------
+// Randomised 100,000-key reading-preservation test (S04 acceptance criterion 3)
+// ---------------------------------------------------------------------------
+
+@(private = "file")
+Rng :: struct {
+	state: u64,
+}
+
+@(private = "file")
+rng_next :: proc(r: ^Rng) -> u64 {
+	// xorshift64*
+	x := r.state
+	x ~= x >> 12
+	x ~= x << 25
+	x ~= x >> 27
+	r.state = x
+	return x * 2685821657736338717
+}
+
+@(private = "file")
+rng_intn :: proc(r: ^Rng, n: int) -> int {
+	return int(rng_next(r) % u64(n))
+}
+
+@(private = "file")
+pop_last_utf8_rune :: proc(b: ^strings.Builder) -> bool {
+	s := strings.to_string(b^)
+	if len(s) == 0 do return false
+	i := len(s) - 1
+	for i > 0 && (s[i] & 0xC0) == 0x80 {
+		i -= 1
+	}
+	resize(&b.buf, i)
+	return true
+}
+
+@(private = "file")
+verify_session_segs_match_reading :: proc(reading: string, disp: []Session_Segment) -> bool {
+	pos := 0
+	for sg in disp {
+		if pos + len(sg.reading) > len(reading) do return false
+		if reading[pos:pos + len(sg.reading)] != sg.reading do return false
+		pos += len(sg.reading)
+	}
+	return pos == len(reading)
+}
+
+@(test)
+test_random_100k_keys_reading_preservation :: proc(t: ^testing.T) {
+	SEED :: u64(0x5EED_C0DE_2026_0004)
+	NUM_KEYS :: 100_000
+
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	rng := Rng{state = SEED}
+
+	// Independent oracle tracking the exact expected reading string:
+	//   oracle_doc_reading + oracle_active_reading == doc_reading + session.reading
+	oracle_doc: strings.Builder
+	oracle_active: strings.Builder
+	oracle_last_commit: strings.Builder
+	actual_doc_reading: strings.Builder
+	strings.builder_init_len_cap(&oracle_doc, 0, 131072)
+	strings.builder_init_len_cap(&oracle_active, 0, 256)
+	strings.builder_init_len_cap(&oracle_last_commit, 0, 256)
+	strings.builder_init_len_cap(&actual_doc_reading, 0, 131072)
+	defer {
+		strings.builder_destroy(&oracle_doc)
+		strings.builder_destroy(&oracle_active)
+		strings.builder_destroy(&oracle_last_commit)
+		strings.builder_destroy(&actual_doc_reading)
+	}
+
+	oracle_kana := kana.State{}
+	typed_kana: i64 = 0
+	erased_kana: i64 = 0
+	inserted_kana: i64 = 0
+	restored_kana: i64 = 0
+	used_manual_cand := false
+
+	ascii_pool := "aiueokstnhmyrwgzdbp.,-12A!?"
+	jis_pool := [?]rune{'あ', 'い', 'う', 'か', 'き', 'く', 'ん', '。'}
+
+	for step_idx in 0 ..< NUM_KEYS {
+		roll := rng_intn(&rng, 100)
+		key: Key
+		is_mode_toggle := false
+		is_scores := false
+
+		if roll < 62 {
+			b := ascii_pool[rng_intn(&rng, len(ascii_pool))]
+			key = Key{kind = .Char, r = rune(b)}
+		} else if roll < 68 {
+			key = Key{kind = .Char, r = jis_pool[rng_intn(&rng, len(jis_pool))]}
+		} else if roll < 76 {
+			key = Key{kind = .Backspace}
+		} else if roll < 82 {
+			key = Key{kind = .Enter}
+		} else if roll < 87 {
+			key = Key{kind = .Space}
+		} else if roll < 90 {
+			key = Key{kind = .Escape}
+		} else if roll < 92 {
+			key = Key{kind = .Left, mods = {.Shift} if rng_intn(&rng, 2) == 0 else {}}
+		} else if roll < 94 {
+			key = Key{kind = .Right, mods = {.Shift} if rng_intn(&rng, 2) == 0 else {}}
+		} else if roll < 96 {
+			key = Key{kind = .Down if rng_intn(&rng, 2) == 0 else .Up}
+		} else if roll < 97 {
+			key = Key{kind = .Undo}
+		} else if roll < 98 {
+			key = Key{kind = .Commit}
+		} else if roll < 99 {
+			is_mode_toggle = true
+		} else {
+			is_scores = true
+		}
+
+		// Snapshot pre-step state needed to drive the independent oracle cleanly.
+		prev_mode := sess.comp.mode
+		prev_live := sess.comp.live
+		prev_escaped := sess.comp.escaped
+		prev_reading_len := sess.comp.reading
+		prev_undo := sess.comp.undo
+		prev_pending_len := oracle_kana.pending_len
+		prev_has_seg_cands := len(sess.seg_cands) > 0
+		prev_focused_cand := sess.focused_cand
+		prev_seg_cands_len := len(sess.seg_cands)
+
+		st: Step_Output
+		err: Error
+		if is_mode_toggle {
+			st, err = session_set_live(&sess, !prev_live)
+		} else if is_scores {
+			cands := session_candidates(&sess)
+			sc_buf: [MAX_CANDIDATES]i32
+			for i in 0 ..< min(len(cands), int(MAX_CANDIDATES)) {
+				sc_buf[i] = i32(-1000 - rng_intn(&rng, 4000))
+			}
+			st, err = session_scores(&sess, sess.comp.gen, rng_intn(&rng, 4) != 0, rng_intn(&rng, 3) == 0, sc_buf[:min(len(cands), int(MAX_CANDIDATES))])
+		} else {
+			st, err = session_key(&sess, key)
+		}
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.path_ok_failures, u32(0))
+
+		// Verify display_segs always covers [0, comp.reading) contiguously on every step (LT1).
+		assert_display_segs_cover_reading(t, &sess, "random-100k")
+
+		// Advance independent oracle according to the exact key rules.
+		if !is_mode_toggle && !is_scores {
+			switch key.kind {
+			case .Char:
+				// Digit in Choose selects candidate without emitting reading.
+				if prev_mode == .Choose && key.r >= '1' && key.r <= '9' && prev_has_seg_cands {
+					// No reading change.
+					_ = prev_focused_cand
+					_ = prev_seg_cands_len
+				} else {
+					// Sentence end auto-commit before new char in live Edit.
+					if prev_live && prev_mode == .Edit && !prev_escaped && prev_pending_len == 0 && len(strings.to_string(oracle_active)) > 0 {
+						act_s := strings.to_string(oracle_active)
+						// Check if ends with sentence end.
+						if strings.has_suffix(act_s, "。") || strings.has_suffix(act_s, "！") ||
+						   strings.has_suffix(act_s, "？") || strings.has_suffix(act_s, "!") ||
+						   strings.has_suffix(act_s, "?") {
+							strings.write_string(&oracle_doc, act_s)
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+							prev_reading_len = 0
+							prev_mode = .Empty
+						}
+					}
+
+					if key.r >= 0 && key.r < 0x80 {
+						buf: [MAX_KANA_EMIT_BYTES]u8
+						olen, n_r, _ := kana_feed_byte(sess.kana_rules, sess.kana_pool, &oracle_kana, u8(key.r), buf[:])
+						if prev_mode == .Convert || prev_mode == .Choose {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+							prev_reading_len = 0
+						}
+						if n_r > 0 {
+							if u16(n_r) > compose.MAX_READING - prev_reading_len {
+								strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+								inserted_kana += i64(prev_reading_len)
+								strings.builder_reset(&oracle_active)
+							}
+							strings.write_bytes(&oracle_active, buf[:olen])
+							typed_kana += i64(n_r)
+						}
+					} else {
+						// Flush pending first.
+						if oracle_kana.pending_len > 0 {
+							fbuf: [MAX_KANA_EMIT_BYTES]u8
+							flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+							if fr > 0 {
+								if prev_mode == .Convert || prev_mode == .Choose || u16(fr) > compose.MAX_READING - prev_reading_len {
+									strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+									inserted_kana += i64(prev_reading_len)
+									strings.builder_reset(&oracle_active)
+									prev_reading_len = 0
+									prev_mode = .Edit
+								}
+								strings.write_bytes(&oracle_active, fbuf[:flen])
+								typed_kana += i64(fr)
+								prev_reading_len += u16(fr)
+							}
+						}
+						rb, rl := utf8.encode_rune(key.r)
+						if prev_mode == .Convert || prev_mode == .Choose || 1 > compose.MAX_READING - prev_reading_len {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+						}
+						strings.write_bytes(&oracle_active, rb[:rl])
+						typed_kana += 1
+					}
+					// If cap trim committed a prefix from oracle_active, move that prefix to oracle_doc.
+					// (The prefix length is `st.effect.insert` minus any prior commit already moved.)
+				}
+			case .Backspace:
+				if prev_pending_len > 0 {
+					er := kana.erase(oracle_kana)
+					oracle_kana = er.next
+				} else if prev_mode != .Empty {
+					_ = pop_last_utf8_rune(&oracle_active)
+					erased_kana += 1
+				}
+			case .Enter:
+				if prev_mode != .Choose {
+					if oracle_kana.pending_len > 0 {
+						fbuf: [MAX_KANA_EMIT_BYTES]u8
+						flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+						if fr > 0 {
+							if prev_mode == .Convert || u16(fr) > compose.MAX_READING - prev_reading_len {
+								strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+								inserted_kana += i64(prev_reading_len)
+								strings.builder_reset(&oracle_active)
+								prev_reading_len = 0
+							}
+							strings.write_bytes(&oracle_active, fbuf[:flen])
+							typed_kana += i64(fr)
+							prev_reading_len += u16(fr)
+						}
+					}
+					if prev_reading_len > 0 {
+						act := strings.to_string(oracle_active)
+						strings.builder_reset(&oracle_last_commit)
+						strings.write_string(&oracle_last_commit, act)
+						strings.write_string(&oracle_doc, act)
+						inserted_kana += i64(prev_reading_len)
+						strings.builder_reset(&oracle_active)
+					}
+				}
+			case .Space:
+				if oracle_kana.pending_len > 0 {
+					fbuf: [MAX_KANA_EMIT_BYTES]u8
+					flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+					if fr > 0 {
+						if prev_mode == .Convert || prev_mode == .Choose || u16(fr) > compose.MAX_READING - prev_reading_len {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+						}
+						strings.write_bytes(&oracle_active, fbuf[:flen])
+						typed_kana += i64(fr)
+					}
+				}
+			case .Escape:
+				oracle_kana = kana.State{}
+				if prev_mode == .Edit && (!prev_live || prev_escaped) {
+					erased_kana += i64(prev_reading_len)
+					strings.builder_reset(&oracle_active)
+				}
+			case .Left, .Right:
+				if .Shift in key.mods && prev_mode != .Empty && !(prev_mode == .Edit && (!prev_live || prev_escaped)) && oracle_kana.pending_len > 0 {
+					fbuf: [MAX_KANA_EMIT_BYTES]u8
+					flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+					if fr > 0 {
+						if prev_mode == .Convert || prev_mode == .Choose || u16(fr) > compose.MAX_READING - prev_reading_len {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+						}
+						strings.write_bytes(&oracle_active, fbuf[:flen])
+						typed_kana += i64(fr)
+					}
+				}
+			case .Commit:
+				if oracle_kana.pending_len > 0 {
+					fbuf: [MAX_KANA_EMIT_BYTES]u8
+					flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+					if fr > 0 {
+						if prev_mode == .Convert || prev_mode == .Choose || u16(fr) > compose.MAX_READING - prev_reading_len {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+						}
+						strings.write_bytes(&oracle_active, fbuf[:flen])
+						typed_kana += i64(fr)
+					}
+				}
+				if len(strings.to_string(oracle_active)) > 0 {
+					act := strings.to_string(oracle_active)
+					strings.write_string(&oracle_doc, act)
+					inserted_kana += i64(utf8.rune_count_in_string(act))
+					strings.builder_reset(&oracle_active)
+				}
+				strings.builder_reset(&oracle_last_commit)
+			case .Undo:
+				if prev_mode == .Empty && prev_pending_len == 0 && prev_undo > 0 {
+					lc := strings.to_string(oracle_last_commit)
+					// Remove lc from end of oracle_doc (and actual_doc_reading) and restore to active.
+					od := strings.to_string(oracle_doc)
+					if strings.has_suffix(od, lc) {
+						resize(&oracle_doc.buf, len(od) - len(lc))
+					}
+					ad := strings.to_string(actual_doc_reading)
+					if strings.has_suffix(ad, lc) {
+						resize(&actual_doc_reading.buf, len(ad) - len(lc))
+					}
+					strings.write_string(&oracle_active, lc)
+					restored_kana += i64(prev_undo)
+					strings.builder_reset(&oracle_last_commit)
+				}
+			case .Up, .Down, .Page_Up, .Page_Down, .Pass_Mod:
+			}
+		}
+
+		// Track whether user navigated candidate list (explicit transliterations like fullwidth ASCII can change ASCII).
+		if prev_mode == .Choose && (key.kind == .Space || key.kind == .Up || key.kind == .Down || (key.kind == .Char && key.r >= '1' && key.r <= '9')) {
+			used_manual_cand = true
+		}
+
+		// Sync cap-trim boundary transfers in oracle_active -> oracle_doc without altering total concatenation.
+		if st.inserted_reading != "" {
+			strings.write_string(&actual_doc_reading, st.inserted_reading)
+			if !used_manual_cand && !verify_protected_spans(st.inserted_reading, st.inserted) {
+				testing.fail_now(t, fmt.tprintf("step %d: protected span changed: reading=%q surface=%q", step_idx, st.inserted_reading, st.inserted))
+			}
+			if sess.comp.mode == .Empty || sess.comp.reading == 0 {
+				used_manual_cand = false
+			}
+		}
+		if sess.comp.mode == .Empty {
+			used_manual_cand = false
+		}
+
+		// Sync oracle_active prefix split when cap trim occurred (total oracle_doc + oracle_active is untouched!).
+		if len(strings.to_string(oracle_active)) > len(st.reading) {
+			extra := len(strings.to_string(oracle_active)) - len(st.reading)
+			act_s := strings.to_string(oracle_active)
+			strings.write_string(&oracle_doc, act_s[:extra])
+			inserted_kana += i64(utf8.rune_count_in_string(act_s[:extra]))
+			rem := act_s[extra:]
+			copy(oracle_active.buf[:len(rem)], transmute([]u8)rem)
+			resize(&oracle_active.buf, len(rem))
+		}
+
+		// Verify invariants at EVERY SINGLE KEY:
+		// 1. Exact string equality of inserted reading and active composition reading!
+		if strings.to_string(actual_doc_reading) != strings.to_string(oracle_doc) ||
+		   st.reading != strings.to_string(oracle_active) ||
+		   oracle_kana.pending_len != sess.kana_state.pending_len {
+			testing.fail_now(t, fmt.tprintf(
+				"step %d (key=%v): reading mismatch!\nactual_doc_len=%d oracle_doc_len=%d\nactual_act=%q oracle_act=%q\nactual_pend=%d oracle_pend=%d",
+				step_idx, key,
+				len(strings.to_string(actual_doc_reading)), len(strings.to_string(oracle_doc)),
+				st.reading, strings.to_string(oracle_active),
+				sess.kana_state.pending_len, oracle_kana.pending_len,
+			))
+		}
+		// 2. Display segments partition active reading identically.
+		if sess.comp.mode != .Empty {
+			if !verify_session_segs_match_reading(st.reading, session_display_segs(&sess)) {
+				testing.fail_now(t, fmt.tprintf("step %d: display_segs reading mismatch for %q", step_idx, st.reading))
+			}
+		}
+		// 3. Exact rune-count conservation equation: typed + restored == inserted + erased + active.
+		active_kana := i64(sess.comp.reading)
+		if typed_kana + restored_kana != inserted_kana + erased_kana + active_kana {
+			testing.fail_now(t, fmt.tprintf(
+				"step %d: count mismatch: typed(%d) + restored(%d) != inserted(%d) + erased(%d) + active(%d)",
+				step_idx, typed_kana, restored_kana, inserted_kana, erased_kana, active_kana,
+			))
+		}
+	}
+
+	// Final Commit flushes all remaining composition text cleanly.
+	fin, ferr := session_key(&sess, Key{kind = .Commit})
+	testing.expect_value(t, ferr, Error.None)
+	if fin.inserted_reading != "" {
+		strings.write_string(&actual_doc_reading, fin.inserted_reading)
+	}
+	if oracle_kana.pending_len > 0 {
+		fbuf: [MAX_KANA_EMIT_BYTES]u8
+		flen, _, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+		strings.write_bytes(&oracle_active, fbuf[:flen])
+	}
+	strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+	strings.builder_reset(&oracle_active)
+
+	testing.expect_value(t, strings.to_string(actual_doc_reading), strings.to_string(oracle_doc))
+	testing.expect_value(t, sess.comp.reading, u16(0))
+	testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+
+	fmt.printf("random_100k_keys PASS: seed=0x%x keys=%d typed=%d inserted=%d erased=%d restored=%d doc_bytes=%d\n",
+		SEED, NUM_KEYS, typed_kana, inserted_kana, erased_kana, restored_kana, len(strings.to_string(actual_doc_reading)))
+}
+
+// Backspacing into a settled segment must replace its stale kanji surface with the shortened kana reading.
+@(test)
+test_backspace_into_settled_segment :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Type "きょうはいいてんき" (9 kana) so "きょうは" -> "今日は" settles (4 settled, 5 trailing >= 4).
+	last, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, sess.comp.settled >= 4, fmt.tprintf("expected settled >= 4, got %d", sess.comp.settled))
+	testing.expect_value(t, last.reading, "きょうはいいてんき")
+
+	// Backspace 5 times to remove "いいてんき", leaving settled "今日は" intact.
+	for _ in 0 ..< 5 {
+		st, berr := session_key(&sess, Key{kind = .Backspace})
+		testing.expect_value(t, berr, Error.None)
+		last = st
+	}
+	testing.expect_value(t, last.reading, "きょうは")
+	testing.expect_value(t, last.marked, "今日は")
+
+	// One more backspace shrinks into the settled segment: surface must revert to shortened kana "きょう".
+	st, berr := session_key(&sess, Key{kind = .Backspace})
+	testing.expect_value(t, berr, Error.None)
+	testing.expect_value(t, st.reading, "きょう")
+	testing.expect_value(t, st.marked, "きょう")
+
+	// Enter commits "きょう", not stale "今日は".
+	fin, ferr := session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, ferr, Error.None)
+	testing.expect_value(t, fin.inserted, "きょう")
+	testing.expect_value(t, fin.inserted_reading, "きょう")
+}
+
+// M1: Resize must be a no-op in classic Edit / escaped live Edit, refuse settled segments,
+// and invalidate pre-resize model scores and held round-1 candidates.
+@(test)
+test_resize_guards_and_stale_scores :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// (a) Classic Edit: Shift+Left must keep raw kana (`classic_quiet`).
+	{
+		sess, _ := session_init(&eng, live = false, model_off = true)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhaii", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.marked, "きょうはいい")
+
+		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.marked, "きょうはいい")
+	}
+
+	// (b) Live Edit after Escape: Shift+Left must keep raw kana and escaped=true.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, _ = type_ascii_string(&sess, "kyouhaii", &doc)
+		st, err := session_key(&sess, Key{kind = .Escape})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "きょうはいい")
+		testing.expect(t, sess.comp.escaped, "Escape in live Edit must set escaped=true")
+
+		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.marked, "きょうはいい")
+		testing.expect(t, sess.comp.escaped, "Shift+Left in escaped live Edit must keep escaped=true")
+	}
+
+	// (c) Settled prefix: resize on a settled segment must be a no-op and preserve settled_end/constraints;
+	// resizing an unsettled trailing segment must succeed without touching the settled prefix.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, sess.settled_end >= 4, "expected settled_end >= 4")
+		settled_before := sess.settled_end
+		marked_before := strings.clone(st.marked)
+		defer delete(marked_before)
+
+		// Focus is segment 0 ([0, 4), settled): Shift+Left must do nothing.
+		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, sess.settled_end, settled_before)
+		testing.expect_value(t, st.marked, marked_before)
+		testing.expect_value(t, session_display_segs(&sess)[0].end, u16(4))
+
+		// Move focus to unsettled segment 1 (`いい`, [4, 6)) and shrink it: settled prefix [0, 4) stays intact!
+		_, _ = session_key(&sess, Key{kind = .Right})
+		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, sess.settled_end, settled_before)
+		testing.expect_value(t, session_display_segs(&sess)[0].end, u16(4))
+		testing.expect_value(t, session_display_segs(&sess)[0].surface, "今日は")
+		testing.expect_value(t, session_display_segs(&sess)[1].end, u16(5))
+	}
+
+	// (d1) Pre-resize scores arriving after resize must NOT apply to post-resize candidates.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhaii", &doc)
+		testing.expect_value(t, err, Error.None)
+		gen := st.gen
+		pre_n := len(session_candidates(&sess))
+		testing.expect(t, pre_n >= 2, "expected >= 2 candidates before resize")
+
+		// Resize segment 0 from [0, 4) to [0, 3): must set cancel and invalidate pre-resize scores.
+		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.cancel, "valid resize must cancel in-flight model request")
+		resized_marked := strings.clone(st.marked)
+		defer delete(resized_marked)
+		resized_end0 := session_display_segs(&sess)[0].end
+		testing.expect_value(t, resized_end0, u16(3))
+
+		// Pre-resize model scores arrive for the same gen: must be ignored!
+		pre_scores := make([]i32, pre_n)
+		defer delete(pre_scores)
+		for _, i in pre_scores do pre_scores[i] = i32(-9000 + i * 500)
+		st, err = session_scores(&sess, gen, true, false, pre_scores)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.apply, "pre-resize scores must not apply after resize")
+		testing.expect_value(t, st.marked, resized_marked)
+		testing.expect_value(t, session_display_segs(&sess)[0].end, resized_end0)
+	}
+
+	// (d2) Held round-1 candidate before resize must be cleared and never overwrite resized display
+	// on either round-2 completion or Space.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhaii", &doc)
+		testing.expect_value(t, err, Error.None)
+		gen := st.gen
+		cands := session_candidates(&sess)
+		r1_scores := make([]i32, len(cands))
+		defer delete(r1_scores)
+		for c, i in cands {
+			r1_scores[i] = -50 if strings.has_prefix(c.surface, "京") else -9000
+		}
+
+		// Hold round 1 (again = true).
+		st, err = session_scores(&sess, gen, true, true, r1_scores)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.second, "expected round 1 to be held")
+		testing.expect(t, sess.has_pending_model, "expected pending_model_cand before resize")
+
+		// Resize segment 0: clears pending_model_cand and sets cancel.
+		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.cancel, "resize must set cancel")
+		testing.expect(t, !sess.has_pending_model, "resize must clear pending_model_cand")
+		resized_marked := strings.clone(st.marked)
+		defer delete(resized_marked)
+
+		// Late round-2 failure for the pre-resize gen must NOT apply the cleared round-1 candidate.
+		st, err = session_scores(&sess, gen, false, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.apply, "round 2 after resize must not apply stale round 1")
+		testing.expect_value(t, st.marked, resized_marked)
+
+		// Pressing Space must open Choose on the resized display without reverting to pre-resize round 1.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		testing.expect_value(t, st.marked, resized_marked)
+	}
+}
+
+// M2: Round-2 extra_cands must not be dropped when last_cands has 16 entries,
+// and session_scores must pick the strictly higher effective mixed score across both rounds.
+@(test)
+test_round2_extra_cands_full_16_and_best_of_both_rounds :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// Build an extra round-2 candidate for reading "きょうははし" (`きょうは` [0,4) + `はし` [4,6))
+	// distinct from the top-16 surfaces if needed, or with custom segments.
+	extra_segs := [?]Segment_Output{
+		{start = 0, end = 4, reading = "きょうは", surface = "教葉", first_lid = 3, last_rid = 3},
+		{start = 4, end = 6, reading = "はし", surface = "端", first_lid = 3, last_rid = 3},
+	}
+	extra_cands := [?]Candidate_Output{
+		{
+			surface  = "教葉端",
+			cost     = 4000,
+			path_len = 2,
+			segs     = extra_segs[:],
+		},
+	}
+
+	// Case 1: 16 last_cands + round-2 extra_cand strictly beats held round 1 -> round 2 wins!
+	{
+		sess, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhahasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		gen := st.gen
+		cands := session_candidates(&sess)
+		testing.expect_value(t, len(cands), int(MAX_CANDIDATES))
+
+		// Round 1 picks cands[1] (mixed score = 10*(-500) - 7*cands[1].cost).
+		r1_scores := make([]i32, len(cands))
+		defer delete(r1_scores)
+		for _, i in r1_scores do r1_scores[i] = -9000
+		r1_scores[1] = -500
+
+		st, err = session_scores(&sess, gen, true, true, r1_scores)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.second, "round 1 must request round 2")
+
+		// Round 2 scores extra_cands[0] with lp500 = -10 (mixed score = -100 - 28000 = -28100).
+		// Make sure round 1 had a lower score by giving r1_scores[1] = -5000 if needed;
+		// here let's check directly: cost(cands[1]) >= 4000 -> -5000 - 28000 = -33000 < -28100.
+		r2_scores := [?]i32{-10}
+		st, err = session_scores(&sess, gen, true, false, r2_scores[:], extra_cands[:])
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.apply, "round 2 must apply winning extra candidate")
+		testing.expect_value(t, st.marked, "教葉端")
+	}
+
+	// Case 2: 16 last_cands + round-2 extra_cand scores WORSE than held round 1 -> held round 1 wins!
+	{
+		sess, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhahasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		gen := st.gen
+		cands := session_candidates(&sess)
+		testing.expect_value(t, len(cands), int(MAX_CANDIDATES))
+
+		r1_winner_surf := strings.clone(cands[1].surface)
+		defer delete(r1_winner_surf)
+
+		r1_scores := make([]i32, len(cands))
+		defer delete(r1_scores)
+		for _, i in r1_scores do r1_scores[i] = -9000
+		r1_scores[1] = -10
+
+		st, err = session_scores(&sess, gen, true, true, r1_scores)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.second, "round 1 must request round 2")
+
+		// Round 2 gives extra_cands[0] a much worse score -> held round-1 winner must be preserved!
+		r2_scores := [?]i32{-8000}
+		st, err = session_scores(&sess, gen, true, false, r2_scores[:], extra_cands[:])
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.apply, "round 2 completion must apply held round-1 winner")
+		testing.expect_value(t, st.marked, r1_winner_surf)
+	}
+}
+
+// M3: Continuing to type after backspacing into a settled segment must keep the settled boundary
+// segment-aligned (rolled back to 0) so model scores still apply and unsettled segments are not marked fixed.
+@(test)
+test_backspace_into_settled_then_type_and_score :: proc(t: ^testing.T) {
+	local_entries := [?]Sess_Mock_Entry{
+		{"きょう", "今日", 3, 3, 2000},
+		{"きょう", "京", 3, 3, 2600},
+		{"は", "は", 5, 5, 1000},
+		{"いい", "いい", 3, 3, 1800},
+		{"てんき", "天気", 3, 3, 1900},
+		// Merged 4-kana word spanning across old settled offset 3:
+		{"きょうい", "脅威", 3, 3, 1500},
+		{"きょうい", "胸囲", 3, 3, 2200},
+		// Split 3+1 reading:
+		{"か", "か", 5, 5, 1000},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(local_entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// Subtest 1: Merged segment `[0, 4)` (`きょうい` -> `脅威` / `胸囲`) still receives model scores.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		// Settle `[0, 4)` (`きょうは` -> `今日は`).
+		_, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, sess.settled_end >= 4, "expected settled_end >= 4")
+
+		// Backspace 6 times: `きょうはいいてんき` (9) -> `きょう` (3), shrinking into settled `[0, 4)`.
+		for _ in 0 ..< 6 {
+			_, berr := session_key(&sess, Key{kind = .Backspace})
+			testing.expect_value(t, berr, Error.None)
+		}
+		testing.expect_value(t, sess.settled_end, u16(0))
+		testing.expect_value(t, active_reading(&sess), "きょう")
+
+		// Switch model_off = false and type `i` -> `きょうい` merges into single segment `[0, 4)` (`脅威`).
+		sess.model_off = false
+		st, err2 := session_key(&sess, Key{kind = .Char, r = 'i'})
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.reading, "きょうい")
+		testing.expect_value(t, st.marked, "脅威")
+		gen := st.gen
+
+		cands := session_candidates(&sess)
+		scores := make([]i32, len(cands))
+		defer delete(scores)
+		found_kyoui := false
+		for c, i in cands {
+			if c.surface == "胸囲" {
+				scores[i] = -50
+				found_kyoui = true
+			} else {
+				scores[i] = -9000
+			}
+		}
+		testing.expect(t, found_kyoui, "expected 胸囲 in candidates")
+
+		st, err2 = session_scores(&sess, gen, true, false, scores)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect(t, st.effect.apply, "model score must apply after backspacing into settled segment")
+		testing.expect_value(t, st.marked, "胸囲")
+	}
+
+	// Subtest 2: Split `[0, 3) | [3, 4)` (`きょう` + `か`): segment `[0, 3)` must NOT be marked fixed,
+	// and model scores can revise it to `京か`.
+	{
+		sess, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&sess)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, sess.settled_end >= 4, "expected settled_end >= 4")
+
+		for _ in 0 ..< 6 {
+			_, berr := session_key(&sess, Key{kind = .Backspace})
+			testing.expect_value(t, berr, Error.None)
+		}
+		testing.expect_value(t, sess.settled_end, u16(0))
+
+		sess.model_off = false
+		st, err2 := type_ascii_string(&sess, "ka", &doc)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.reading, "きょうか")
+		for sg in session_display_segs(&sess) {
+			testing.expect(t, !sg.fixed, "unsettled segment after settled rollback must not be falsely marked fixed")
+		}
+
+		cands := session_candidates(&sess)
+		scores := make([]i32, len(cands))
+		defer delete(scores)
+		found_kyo := false
+		for c, i in cands {
+			if c.surface == "京か" {
+				scores[i] = -50
+				found_kyo = true
+			} else {
+				scores[i] = -9000
+			}
+		}
+		testing.expect(t, found_kyo, "expected 京か in candidates")
+
+		st, err2 = session_scores(&sess, st.gen, true, false, scores)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect(t, st.effect.apply, "model score must revise unsettled segment after rollback")
+		testing.expect_value(t, st.marked, "京か")
+	}
+}
+
+// L1: Backspacing an entire trailing segment must preserve a preceding user-chosen fixed segment.
+@(test)
+test_backspace_trailing_seg_preserves_chosen_fixed_seg :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Type `hasi` -> `橋`, Space -> Choose, '2' -> choose `箸` (fixed).
+	_, _ = type_ascii_string(&sess, "hasi", &doc)
+	_, _ = session_key(&sess, Key{kind = .Space})
+	cands, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(cands) >= 2, "expected >= 2 candidates for はし")
+	chosen := strings.clone(cands[1].surface)
+	defer delete(chosen)
+
+	st, err := session_key(&sess, Key{kind = .Char, r = '2'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, chosen)
+
+	// Type `ki` -> appends trailing segment `[2, 3)` (`木`), then Backspace pops `[2, 3)`.
+	st, err = type_ascii_string(&sess, "ki", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, strings.has_prefix(st.marked, chosen), "chosen segment must remain fixed")
+
+	st, err = session_key(&sess, Key{kind = .Backspace})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, chosen)
+	testing.expect_value(t, len(session_display_segs(&sess)), 1)
+	testing.expect(t, session_display_segs(&sess)[0].fixed, "unshrunk user-fixed segment must remain fixed")
+
+	// Enter commits the user-chosen surface, not raw kana.
+	fin, ferr := session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, ferr, Error.None)
+	testing.expect_value(t, fin.inserted, chosen)
+}
+
+// L2: session_undo_done in classic mode must populate s.last_cands when eff.request is true
+// so model scores delivered before Space are honored.
+@(test)
+test_classic_undo_populates_last_cands_for_scores :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = false, model_off = false)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Classic mode: type `hasi`, Space -> `橋`, Enter -> commits and enables undo.
+	_, _ = type_ascii_string(&sess, "hasi", &doc)
+	_, _ = session_key(&sess, Key{kind = .Space})
+	st, err := session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "橋")
+
+	// Control+Backspace restores composition in classic Edit with eff.request=true and populated last_cands.
+	st, err = session_key(&sess, Key{kind = .Backspace, mods = {.Control}})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.marked, "はし")
+	testing.expect(t, st.effect.request, "classic undo of >=2 kana must request model scoring")
+	cands := session_candidates(&sess)
+	testing.expect(t, len(cands) >= 2, "classic undo must populate s.last_cands")
+	gen := st.gen
+
+	// Deliver model scores preferring `箸` before Space.
+	scores := make([]i32, len(cands))
+	defer delete(scores)
+	found_hashi := false
+	for c, i in cands {
+		if c.surface == "箸" {
+			scores[i] = -50
+			found_hashi = true
+		} else {
+			scores[i] = -9000
+		}
+	}
+	testing.expect(t, found_hashi, "expected 箸 in classic undo candidates")
+
+	st, err = session_scores(&sess, gen, true, false, scores)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "はし") // classic_quiet
+	testing.expect(t, !st.effect.apply, "classic Edit must stay kana until Space")
+
+	// Space must convert directly to the model winner `箸`!
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Convert)
+	testing.expect_value(t, st.marked, "箸")
+}
+
+// H1 / Design 14: Unloaded dictionary (`dictfile.View{}`) uses built-in fallback romaji rules,
+// never violates core/lattice.forward preconditions, and commits everything as kana.
+@(test)
+test_unloaded_dict_session_kana_fallback :: proc(t: ^testing.T) {
+	eng, eerr := init(dictfile.View{})
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	for live_mode in ([2]bool{false, true}) {
+		sess, serr := session_init(&eng, live = live_mode, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouhaii", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "きょうはいい")
+		testing.expect_value(t, st.path_ok_failures, u32(0))
+
+		// Pressing Space twice enters Choose mode while staying kana and never crashing.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "きょうはいい")
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		testing.expect_value(t, st.marked, "きょうはいい")
+
+		// First Enter closes Choose -> Edit (live) or Convert (classic); second Enter commits kana.
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		want_after_choose := compose.Mode.Edit if live_mode else compose.Mode.Convert
+		testing.expect_value(t, st.mode, want_after_choose)
+		testing.expect_value(t, st.marked, "きょうはいい")
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "きょうはいい")
+		testing.expect_value(t, st.marked, "")
+
+		// Syllabic n, doubled consonants, tch, punctuation, and final-n flush.
+		_, err = type_ascii_string(&sess, "konbu,gakkou,matcha,hon", &doc)
+		testing.expect_value(t, err, Error.None)
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "こんぶ、がっこう、まっちゃ、ほん")
+	}
+}
+
+// T4: Shell takes committed reading counts (`eff.insert`) and score acceptance (`eff.accepted`)
+// directly from core/compose transitions across all four modes, the length limit, stale/repeated
+// scores, and held round 1 resolution.
+@(test)
+test_t4_shell_follows_compose_transitions_and_scores :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// 1. Score acceptance in all four modes: Empty, Edit (live & classic), Convert, Choose,
+	//    plus stale gen, repeated scores after finalization, and held round 1 -> round 2 fail/win.
+	{
+		sess, _ := session_init(&eng, live = false, model_off = false)
+		defer session_destroy(&sess)
+
+		// Mode.Empty: scores rejected (`eff.accepted == false`).
+		st, err := session_scores(&sess, 1, true, false, []i32{-10})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Empty)
+		testing.expect(t, !st.effect.accepted)
+		testing.expect(t, !st.effect.apply)
+		testing.expect(t, !sess.has_pending_model)
+
+		// Mode.Edit (classic): type `hasi` -> scores accepted, held round 1, round 2 fails -> kept for Space.
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+		st, err = type_ascii_string(&sess, "hasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		gen := st.gen
+		cands := session_candidates(&sess)
+		testing.expect(t, len(cands) >= 2)
+
+		r1 := make([]i32, len(cands))
+		defer delete(r1)
+		for c, i in cands {
+			r1[i] = -50 if c.surface == "箸" else -9000
+		}
+
+		// Stale gen (0 and gen-1): rejected, no state change.
+		st, err = session_scores(&sess, 0, true, false, r1)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.accepted)
+		testing.expect(t, !sess.has_pending_model)
+
+		st, err = session_scores(&sess, gen - 1, true, false, r1)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.accepted)
+		testing.expect(t, !sess.has_pending_model)
+
+		// Held round 1 (`again = true`): accepted = true, second = true, apply = false.
+		st, err = session_scores(&sess, gen, true, true, r1)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.accepted)
+		testing.expect(t, st.effect.second)
+		testing.expect(t, !st.effect.apply)
+		testing.expect(t, sess.has_pending_model)
+		testing.expect_value(t, st.marked, "はし")
+
+		// Round 2 fails (`ok = false`): accepted = true, classic_quiet keeps apply = false, held round 1 kept.
+		st, err = session_scores(&sess, gen, false, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.accepted)
+		testing.expect(t, !st.effect.apply)
+		testing.expect(t, sess.has_pending_model)
+
+		// Repeated score after finalization: rejected (`eff.accepted == false`).
+		r_alt := make([]i32, len(cands))
+		defer delete(r_alt)
+		for c, i in cands {
+			r_alt[i] = -50 if c.surface == "橋" else -9000
+		}
+		st, err = session_scores(&sess, gen, true, false, r_alt)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.accepted)
+
+		// Space -> Mode.Convert applies held round 1 (`箸`).
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Convert)
+		testing.expect_value(t, st.marked, "箸")
+
+		// Typing in Mode.Convert commits `箸` (2 kana) and starts Edit with `あ` (1 kana).
+		st, err = session_key(&sess, Key{kind = .Char, r = 'a'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.insert, u16(2))
+		testing.expect_value(t, st.inserted, "箸")
+		testing.expect_value(t, st.inserted_reading, "はし")
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.marked, "あ")
+
+		// Mode.Convert (late score after Space) and Mode.Choose (choice_frozen).
+		_, _ = session_key(&sess, Key{kind = .Backspace})
+		st, err = type_ascii_string(&sess, "hasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		gen2 := st.gen
+		cands2 := session_candidates(&sess)
+		r_late := make([]i32, len(cands2))
+		defer delete(r_late)
+		for c, i in cands2 {
+			r_late[i] = -50 if c.surface == "箸" else -9000
+		}
+		// Space -> Mode.Convert before score arrives.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Convert)
+		// Held round 1 in Convert, then round 2 fails -> applies round 1 once!
+		st, err = session_scores(&sess, gen2, true, true, r_late)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.accepted)
+		testing.expect(t, st.effect.second)
+		testing.expect(t, !st.effect.apply)
+		st, err = session_scores(&sess, gen2, false, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.accepted)
+		testing.expect(t, st.effect.apply)
+		testing.expect_value(t, st.marked, "箸")
+
+		// Second Space -> Mode.Choose; typing another kana commits `箸` via `eff.insert == 2`.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		// Scores in Choose are rejected (`choice_frozen`).
+		st, err = session_scores(&sess, gen2, true, false, r_late)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.accepted)
+
+		st, err = session_key(&sess, Key{kind = .Char, r = 'a'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.insert, u16(2))
+		testing.expect_value(t, st.inserted, "箸")
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.marked, "あ")
+	}
+
+	// 2. Live Edit held round 1 + round 2 failure + repeated score + length limit commit count (`eff.insert`).
+	{
+		sess, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "hasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		gen := st.gen
+		cands := session_candidates(&sess)
+		r1 := make([]i32, len(cands))
+		defer delete(r1)
+		for c, i in cands {
+			r1[i] = -50 if c.surface == "箸" else -9000
+		}
+		st, err = session_scores(&sess, gen, true, true, r1)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.accepted && st.effect.second && !st.effect.apply)
+		st, err = session_scores(&sess, gen, false, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.effect.accepted && st.effect.apply)
+		testing.expect_value(t, st.marked, "箸")
+		// Repeated score rejected.
+		st, err = session_scores(&sess, gen, true, false, r1)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !st.effect.accepted)
+
+		// Length limit: fill to MAX_READING (64) directly in classic Edit via direct kana, then 65th kana triggers commit-first via `eff.insert`.
+		_, _ = session_key(&sess, Key{kind = .Enter})
+		_, _ = session_set_live(&sess, false)
+		for _ in 0 ..< int(compose.MAX_READING) {
+			st, err = session_key(&sess, Key{kind = .Char, r = 'あ'})
+			testing.expect_value(t, err, Error.None)
+			// At 48 kana, cap trim commits leading kana and `eff.insert` equals committed rune count!
+			if st.effect.insert > 0 {
+				testing.expect_value(t, u16(utf8.rune_count_in_string(st.inserted_reading)), st.effect.insert)
+			}
+		}
+		// Force a direct MAX_READING boundary overflow in compose (bypassing cap trim by sitting at 64 in Convert):
+		// Reset to 64 kana via raw Edit in classic mode where cap trim already kept reading <= 47;
+		// verify every insert step matched `eff.insert` exactly.
+		fin, ferr := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		testing.expect_value(t, u16(utf8.rune_count_in_string(fin.inserted_reading)), fin.effect.insert)
+	}
+}
+
+// P1: Staged commit lifecycle in engine.Session (`staged_commits = true`).
+@(test)
+test_staged_commits_and_pending_safety :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	sess, _ := session_init(&eng, live = true, model_off = true, staged_commits = true)
+	defer session_destroy(&sess)
+
+	// Type `あ`, Enter -> commit is staged, undo is NOT offered until Confirmed.
+	st, err := session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "あ")
+
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "あ")
+	testing.expect_value(t, sess.comp.pending_insert, u16(1))
+	testing.expect_value(t, sess.comp.undo, u16(0))
+	psurf, pread, pkana := session_pending_commit(&sess)
+	testing.expect_value(t, psurf, "あ")
+	testing.expect_value(t, pread, "あ")
+	testing.expect_value(t, pkana, u16(1))
+
+	// Pre-mutation failure keeps staged commit intact and undo unavailable.
+	_ = session_commit_done(&sess, .Failed)
+	testing.expect_value(t, sess.comp.pending_insert, u16(1))
+	testing.expect_value(t, sess.comp.undo, u16(0))
+	psurf, _, pkana = session_pending_commit(&sess)
+	testing.expect_value(t, psurf, "あ")
+	testing.expect_value(t, pkana, u16(1))
+
+	// Confirming unlocks undo and clears pending storage.
+	_ = session_commit_done(&sess, .Confirmed)
+	testing.expect_value(t, sess.comp.pending_insert, u16(0))
+	testing.expect_value(t, sess.comp.undo, u16(1))
+	_, _, pkana = session_pending_commit(&sess)
+	testing.expect_value(t, pkana, u16(0))
+
+	// Unknown outcome clears pending storage without offering undo.
+	_, _ = session_key(&sess, Key{kind = .Char, r = 'i'})
+	_, _ = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, sess.comp.pending_insert, u16(1))
+	_ = session_commit_done(&sess, .Unknown)
+	testing.expect_value(t, sess.comp.pending_insert, u16(0))
+	testing.expect_value(t, sess.comp.undo, u16(0))
+
+	// Secure entry with a pending commit clears pending without requesting an insertion.
+	_, _ = session_key(&sess, Key{kind = .Char, r = 'a'})
+	_, _ = session_key(&sess, Key{kind = .Enter})
+	_ = session_commit_done(&sess, .Failed)
+	sec, serr := session_set_secure(&sess, true)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, sec.effect.insert, u16(0))
+	testing.expect_value(t, sec.inserted, "")
+	testing.expect_value(t, sess.comp.pending_insert, u16(0))
+}
+
+@(test)
+test_choose_escape_restores_preview_and_tracks_gen :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	st, err := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "橋")
+	gen0 := sess.seg_cands_gen
+
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Choose)
+	testing.expect(t, sess.seg_cands_gen > gen0)
+	gen1 := sess.seg_cands_gen
+
+	// Move down to preview candidate 1, then Escape must close Choose and restore candidate 0.
+	st, err = session_key(&sess, Key{kind = .Down})
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, st.marked != "橋")
+
+	st, err = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.marked, "橋")
+
+	// Re-opening advances seg_cands_gen again.
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, sess.seg_cands_gen > gen1)
+}
+
+@(test)
+test_session_focus_candidate_syncs_preview_return_arrows_and_escape :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	_, err := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	st, serr2 := session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, serr2, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Choose)
+
+	cands, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(cands) >= 4)
+	cand0, err0 := strings.clone(cands[0].surface)
+	testing.expect_value(t, err0, runtime.Allocator_Error.None)
+	defer delete(cand0)
+	cand2, err2 := strings.clone(cands[2].surface)
+	testing.expect_value(t, err2, runtime.Allocator_Error.None)
+	defer delete(cand2)
+	cand3, err3 := strings.clone(cands[3].surface)
+	testing.expect_value(t, err3, runtime.Allocator_Error.None)
+	defer delete(cand3)
+
+	// Focus candidate 2 while staying in Choose: updates focused_cand and marked preview.
+	st, err = session_focus_candidate(&sess, 2)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Choose)
+	testing.expect_value(t, sess.focused_cand, 2)
+	testing.expect_value(t, st.marked, cand2)
+
+	// Down steps from 2 -> 3, Up returns to 2.
+	st, err = session_key(&sess, Key{kind = .Down})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_cand, 3)
+	testing.expect_value(t, st.marked, cand3)
+
+	st, err = session_key(&sess, Key{kind = .Up})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_cand, 2)
+	testing.expect_value(t, st.marked, cand2)
+
+	// Out-of-range index is ignored safely.
+	st, err = session_focus_candidate(&sess, 999)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_cand, 2)
+	testing.expect_value(t, st.marked, cand2)
+
+	// Escape restores candidate 0.
+	st, err = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.marked, cand0)
+
+	// Re-open, focus candidate 2, Return confirms candidate 2, second Return commits it.
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	st, err = session_focus_candidate(&sess, 2)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, cand2)
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Edit)
+	testing.expect_value(t, st.marked, cand2)
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, cand2)
+}
+
+@(test)
+test_kana_emit_overflow_not_swallowed_lt15 :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	// 1. Exact-fit worst-case combined emit:
+	//    Rule "a" -> 12 bytes ("ああああ") with 4-byte carry "bcde";
+	//    Rule "a123" (longer prefix so "a","1","2" stays pending until "z");
+	//    Rule "z" -> 12 bytes ("いいいい").
+	//    Input "a","1","2","z": matches "a" (12B) + raw carry+rem "bcde12" (6B) + "z" (12B) = 30B <= 32B.
+	//    Also with 3-byte rem ("a1234" not possible since in_len<=4; max rem is 2 for in_len=1, buf_len=4, or pending_len=4 -> rem=3, +4 carry = 7B -> 12+7+12 = 31B).
+	{
+		romaji := [?]Sess_Mock_Romaji{
+			{"a", "ああああ", "bcde"},
+			{"a123", "う", ""},
+			{"z", "いいいい", ""},
+		}
+		md := build_sess_mock_dict(entries[:], romaji[:])
+		defer sess_mock_destroy(&md)
+
+		eng, eerr := init(md.view)
+		testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+		defer destroy(&eng)
+
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		for ch in ([?]rune{'a', '1', '2', 'z'}) {
+			_, err := session_key(&sess, Key{kind = .Char, r = ch})
+			testing.expect_value(t, err, Error.None)
+		}
+		st, err := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "ああああbcde12いいいい")
+	}
+
+	// 2. Over-limit rule (33 bytes = 11x あ, exceeds 32-byte emit buffer):
+	//    Must return an error instead of silently swallowing the key.
+	{
+		romaji := [?]Sess_Mock_Romaji{
+			{"u", "あああああああああああ", ""},
+		}
+		md := build_sess_mock_dict(entries[:], romaji[:])
+		defer sess_mock_destroy(&md)
+
+		eng, eerr := init(md.view)
+		testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+		defer destroy(&eng)
+
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		st, err := session_key(&sess, Key{kind = .Char, r = 'u'})
+		testing.expect_value(t, err, Error.Bad_Romaji)
+		testing.expect_value(t, st.marked, "")
+		testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+	}
+}
+
+// H1 regression: with staged_commits = true, flushing pending romaji ('n' -> 'ん') on top of
+// 40 settled kana immediately before a whole-composition commit (Enter, Commit, Pass_Mod, or
+// session_set_secure(true)) must NOT run try_cap_trim and must commit all 41 kana atomically.
+@(test)
+test_h1_40_settled_kana_plus_pending_n_atomic_commits :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	want_prefix := strings.repeat("今日は", 10)
+	defer delete(want_prefix)
+	want_41 := strings.concatenate({want_prefix, "ん"})
+	defer delete(want_41)
+	want_rd_prefix := strings.repeat("きょうは", 10)
+	defer delete(want_rd_prefix)
+	want_rd_41 := strings.concatenate({want_rd_prefix, "ん"})
+	defer delete(want_rd_41)
+
+	setup_40_plus_n :: proc(t: ^testing.T, eng: ^Engine) -> Session {
+		sess, serr := session_init(eng, live = true, model_off = true, staged_commits = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+		for _ in 0 ..< 10 {
+			_, err := type_ascii_string(&sess, "kyouha", &doc)
+			testing.expect_value(t, err, Error.None)
+		}
+		testing.expect_value(t, sess.comp.reading, u16(40))
+		testing.expect(t, sess.comp.settled > 0)
+		testing.expect_value(t, sess.comp.pending_insert, u16(0))
+		_, err := session_key(&sess, Key{kind = .Char, r = 'n'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, sess.kana_state.pending_len, u8(1))
+		testing.expect_value(t, sess.comp.reading, u16(40))
+		testing.expect_value(t, sess.comp.pending_insert, u16(0))
+		return sess
+	}
+
+	// 1. Enter
+	{
+		sess := setup_40_plus_n(t, &eng)
+		defer session_destroy(&sess)
+		st, err := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.insert, u16(41))
+		testing.expect_value(t, st.inserted, want_41)
+		testing.expect_value(t, st.inserted_reading, want_rd_41)
+		testing.expect_value(t, sess.comp.pending_insert, u16(41))
+		testing.expect_value(t, sess.comp.reading, u16(0))
+		testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+		testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+		psurf, pread, pkana := session_pending_commit(&sess)
+		testing.expect_value(t, psurf, want_41)
+		testing.expect_value(t, pread, want_rd_41)
+		testing.expect_value(t, pkana, u16(41))
+	}
+
+	// 2. Commit (commitComposition: / deactivateServer: / mode switch)
+	{
+		sess := setup_40_plus_n(t, &eng)
+		defer session_destroy(&sess)
+		st, err := session_key(&sess, Key{kind = .Commit})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.insert, u16(41))
+		testing.expect_value(t, st.inserted, want_41)
+		testing.expect_value(t, st.inserted_reading, want_rd_41)
+		testing.expect_value(t, sess.comp.pending_insert, u16(41))
+		testing.expect_value(t, sess.comp.reading, u16(0))
+		testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+		testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+	}
+
+	// 3. Pass_Mod (Cmd/Ctrl shortcut)
+	{
+		sess := setup_40_plus_n(t, &eng)
+		defer session_destroy(&sess)
+		st, err := session_key(&sess, Key{kind = .Pass_Mod, mods = {.Command}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.pass)
+		testing.expect_value(t, st.effect.insert, u16(41))
+		testing.expect_value(t, st.inserted, want_41)
+		testing.expect_value(t, st.inserted_reading, want_rd_41)
+		testing.expect_value(t, sess.comp.pending_insert, u16(41))
+		testing.expect_value(t, sess.comp.reading, u16(0))
+		testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+		testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+	}
+
+	// 4. session_set_secure(true)
+	{
+		sess := setup_40_plus_n(t, &eng)
+		defer session_destroy(&sess)
+		st, err := session_set_secure(&sess, true)
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, st.pass)
+		testing.expect_value(t, st.effect.insert, u16(41))
+		testing.expect_value(t, st.inserted, want_41)
+		testing.expect_value(t, st.inserted_reading, want_rd_41)
+		testing.expect_value(t, sess.comp.pending_insert, u16(0))
+		testing.expect_value(t, sess.comp.reading, u16(0))
+		testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+		testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// L1-composition-bugs: reproduction & regression tests (LT1, LT2, LT3, LT4, LT5, LT12, LP12)
+// ---------------------------------------------------------------------------
+
+@(private = "file")
+L1_Fail_Allocator :: struct {
+	backing: runtime.Allocator,
+	armed:   bool,
+	count:   int,
+	fail_at: int,
+	refused: int,
+}
+
+@(private = "file")
+l1_fail_alloc_proc :: proc(
+	data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	fa := (^L1_Fail_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if fa.armed {
+			idx := fa.count
+			fa.count += 1
+			if idx == fa.fail_at {
+				fa.refused += 1
+				return nil, .Out_Of_Memory
+			}
+		}
+	}
+	return fa.backing.procedure(fa.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+l1_fail_allocator :: proc(fa: ^L1_Fail_Allocator) -> runtime.Allocator {
+	return runtime.Allocator{procedure = l1_fail_alloc_proc, data = fa}
+}
+
+@(private = "file")
+assert_display_segs_cover_reading :: proc(t: ^testing.T, sess: ^Session, ctx_label: string) {
+	segs := session_display_segs(sess)
+	rd := active_reading(sess)
+	if sess.comp.reading == 0 {
+		testing.expectf(t, len(segs) == 0, "%s: expected 0 display_segs when reading==0, got %d", ctx_label, len(segs))
+		return
+	}
+	testing.expectf(t, len(segs) > 0, "%s: expected non-empty display_segs for reading=%d", ctx_label, sess.comp.reading)
+	if len(segs) == 0 do return
+	testing.expectf(t, segs[0].start == 0, "%s: display_segs[0].start=%d != 0", ctx_label, segs[0].start)
+	b: strings.Builder
+	strings.builder_init(&b)
+	defer strings.builder_destroy(&b)
+	prev_end: u16 = 0
+	for sg, i in segs {
+		testing.expectf(t, sg.start == prev_end, "%s: gap/overlap at seg %d: start=%d prev_end=%d", ctx_label, i, sg.start, prev_end)
+		testing.expectf(t, sg.start < sg.end && sg.end <= sess.comp.reading, "%s: invalid seg %d bounds [%d,%d) vs reading=%d", ctx_label, i, sg.start, sg.end, sess.comp.reading)
+		strings.write_string(&b, sg.reading)
+		prev_end = sg.end
+	}
+	testing.expectf(t, prev_end == sess.comp.reading, "%s: display_segs end=%d != reading=%d", ctx_label, prev_end, sess.comp.reading)
+	testing.expectf(t, strings.to_string(b) == rd, "%s: concatenated seg readings %q != active_reading %q", ctx_label, strings.to_string(b), rd)
+}
+
+// LT1: Switching to classic mode with a settled prefix must not discard the settled prefix
+// when model scores arrive before or after Space, or when toggling live back on.
+@(test)
+test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"わたし", "私", 3, 3, 1800},
+		{"わたし", "渡し", 3, 3, 2800},
+		{"は", "は", 5, 5, 1000},
+		{"ねこ", "猫", 3, 3, 1800},
+		{"ねこ", "ねこ", 3, 3, 2600},
+		{"です", "です", 5, 5, 1500},
+		{"ですよ", "ですよ", 5, 5, 1400},
+		{"よ", "よ", 5, 5, 1600},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	deliver_equal_scores :: proc(t: ^testing.T, sess: ^Session) -> Step_Output {
+		cands := session_candidates(sess)
+		testing.expect(t, len(cands) > 0)
+		sc: [MAX_CANDIDATES]i32
+		n := min(len(cands), int(MAX_CANDIDATES))
+		for i in 0 ..< n {
+			sc[i] = -1000
+		}
+		st, err := session_scores(sess, sess.comp.gen, true, false, sc[:n])
+		testing.expect_value(t, err, Error.None)
+		return st
+	}
+
+	// Case 1: scores arrive BEFORE Space after switching live off with settled prefix
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		for r in "わたしはねこです" {
+			_, err := session_key(&sess, Key{kind = .Char, r = r})
+			testing.expect_value(t, err, Error.None)
+			assert_display_segs_cover_reading(t, &sess, "LT1-c1-type")
+		}
+		st := deliver_equal_scores(t, &sess)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c1-scores1")
+		testing.expect_value(t, sess.comp.settled, u16(4))
+		testing.expect_value(t, st.marked, "私は猫です")
+
+		err: Error
+		st, err = session_set_live(&sess, false)
+		testing.expect_value(t, err, Error.None)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c1-live-off")
+
+		st, err = session_key(&sess, Key{kind = .Char, r = 'よ'})
+		testing.expect_value(t, err, Error.None)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c1-yo")
+
+		st = deliver_equal_scores(t, &sess)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c1-scores2")
+
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c1-space")
+		testing.expect_value(t, st.mode, compose.Mode.Convert)
+		testing.expect(t, strings.has_prefix(st.marked, "私は"))
+		testing.expect_value(t, st.marked, "私は猫ですよ")
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "私は猫ですよ")
+		testing.expect_value(t, st.inserted_reading, "わたしはねこですよ")
+	}
+
+	// Case 2: scores arrive AFTER Space
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		for r in "わたしはねこです" {
+			_, err := session_key(&sess, Key{kind = .Char, r = r})
+			testing.expect_value(t, err, Error.None)
+		}
+		_ = deliver_equal_scores(t, &sess)
+		testing.expect_value(t, sess.comp.settled, u16(4))
+
+		_, err := session_set_live(&sess, false)
+		testing.expect_value(t, err, Error.None)
+		_, err = session_key(&sess, Key{kind = .Char, r = 'よ'})
+		testing.expect_value(t, err, Error.None)
+
+		st, serr2 := session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, serr2, Error.None)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c2-space")
+		testing.expect(t, strings.has_prefix(st.marked, "私は"))
+
+		st = deliver_equal_scores(t, &sess)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c2-scores-after")
+		testing.expect_value(t, st.marked, "私は猫ですよ")
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "私は猫ですよ")
+		testing.expect_value(t, st.inserted_reading, "わたしはねこですよ")
+	}
+
+	// Case 3: live off -> scores arrive -> live back ON
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		for r in "わたしはねこです" {
+			_, err := session_key(&sess, Key{kind = .Char, r = r})
+			testing.expect_value(t, err, Error.None)
+		}
+		_ = deliver_equal_scores(t, &sess)
+		testing.expect_value(t, sess.comp.settled, u16(4))
+
+		_, err := session_set_live(&sess, false)
+		testing.expect_value(t, err, Error.None)
+		_, err = session_key(&sess, Key{kind = .Char, r = 'よ'})
+		testing.expect_value(t, err, Error.None)
+		_ = deliver_equal_scores(t, &sess)
+
+		st, err2 := session_set_live(&sess, true)
+		testing.expect_value(t, err2, Error.None)
+		assert_display_segs_cover_reading(t, &sess, "LT1-c3-live-back-on")
+		testing.expect_value(t, st.marked, "私は猫ですよ")
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "私は猫ですよ")
+		testing.expect_value(t, st.inserted_reading, "わたしはねこですよ")
+	}
+}
+
+// LT2: Failed allocation when growing output or undo buffers must preserve the full composition,
+// publish no truncated UTF-8, and allow clean retry across 127-, 128-, and 129-byte boundaries.
+@(test)
+test_l1_lt2_failed_output_alloc_preserves_composition_and_utf8 :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// Build exact 127-, 128-, and 129-byte compositions in classic mode:
+	// 127 bytes = 42 * 'あ' (126 bytes) + 1 * 'A' (1 byte) = 43 runes
+	// 128 bytes = 42 * 'あ' (126 bytes) + 2 * 'A' (2 bytes) = 44 runes
+	// 129 bytes = 43 * 'あ' (129 bytes) = 43 runes
+	Case_Spec :: struct {
+		name:     string,
+		a_count:  int,
+		ascii_n:  int,
+		want_len: int,
+		trigger:  Key_Kind,
+	}
+	cases := [?]Case_Spec{
+		{"127B-Enter", 42, 1, 127, .Enter},
+		{"128B-Enter", 42, 2, 128, .Enter},
+		{"129B-Enter", 43, 0, 129, .Enter},
+		{"129B-Commit", 43, 0, 129, .Commit},
+	}
+
+	for tc in cases {
+		// Inject allocation failure at every allocation point during commit (0..12).
+		for fail_idx in 0 ..< 12 {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+
+			want_b: strings.Builder
+			strings.builder_init(&want_b)
+			defer strings.builder_destroy(&want_b)
+			for _ in 0 ..< tc.a_count {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+				testing.expect_value(t, err, Error.None)
+				strings.write_string(&want_b, "あ")
+			}
+			for _ in 0 ..< tc.ascii_n {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'A'})
+				testing.expect_value(t, err, Error.None)
+				strings.write_byte(&want_b, 'A')
+			}
+			want_str := strings.to_string(want_b)
+			testing.expect_value(t, len(want_str), tc.want_len)
+			want_runes := u16(tc.a_count + tc.ascii_n)
+			testing.expect_value(t, sess.comp.reading, want_runes)
+
+			// Arm failure injector right before the commit step.
+			fa.armed = true
+			fa.count = 0
+			fa.refused = 0
+			st, err := session_key(&sess, Key{kind = tc.trigger})
+			fa.armed = false
+
+			if fa.refused > 0 {
+				testing.expectf(t, err == .Out_Of_Memory, "%s fail_at=%d: expected Out_Of_Memory, got %v (mode=%v ins_len=%d)", tc.name, fail_idx, err, st.mode, len(st.inserted))
+				testing.expectf(t, st.inserted == "", "%s fail_at=%d: partial inserted text %d bytes", tc.name, fail_idx, len(st.inserted))
+				testing.expectf(t, st.effect.insert == 0, "%s fail_at=%d: non-zero insert effect %d", tc.name, fail_idx, st.effect.insert)
+				testing.expectf(t, sess.comp.mode == .Edit, "%s fail_at=%d: composition lost (mode=%v)", tc.name, fail_idx, sess.comp.mode)
+				testing.expectf(t, sess.comp.reading == want_runes, "%s fail_at=%d: reading shrunk %d -> %d", tc.name, fail_idx, want_runes, sess.comp.reading)
+				testing.expectf(t, strings.to_string(sess.out_inserted) == "", "%s fail_at=%d: out_inserted retains partial bytes", tc.name, fail_idx)
+
+				// Retry with allocations succeeding: must insert the complete, valid UTF-8 text once.
+				st2, err2 := session_key(&sess, Key{kind = tc.trigger})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, st2.mode, compose.Mode.Empty)
+				testing.expect_value(t, st2.inserted, want_str)
+				testing.expect_value(t, st2.inserted_reading, want_str)
+				testing.expect(t, utf8.valid_string(st2.inserted))
+				testing.expect_value(t, st2.effect.insert, want_runes)
+				if tc.trigger == .Enter {
+					testing.expect_value(t, sess.comp.undo, want_runes)
+					testing.expect_value(t, strings.to_string(sess.last_commit_surface), want_str)
+					testing.expect_value(t, strings.to_string(sess.last_commit_reading), want_str)
+				}
+			} else {
+				testing.expect_value(t, err, Error.None)
+				testing.expect_value(t, st.inserted, want_str)
+				testing.expect(t, utf8.valid_string(st.inserted))
+				break
+			}
+		}
+	}
+
+	// Prefix-commit (hard-cap trim at 48 runes = 144 bytes > 128) with failure injection at EVERY allocation
+	// during the cap-triggering step (measured first, then each allocation index failed in turn).
+	total_cap_allocs := 0
+	{
+		fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+		sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+		for _ in 0 ..< 47 {
+			_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+			testing.expect_value(t, err, Error.None)
+		}
+		fa.armed = true
+		fa.count = 0
+		st, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+		fa.armed = false
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, utf8.rune_count_in_string(st.inserted), 48)
+		total_cap_allocs = fa.count
+	}
+	saw_cap_oom := false
+	for fail_idx in 0 ..< total_cap_allocs {
+		fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+		sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		for _ in 0 ..< 47 {
+			_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+			testing.expect_value(t, err, Error.None)
+		}
+		testing.expect_value(t, sess.comp.reading, u16(47))
+
+		// 48th 'あ' crosses CAP_HARD (48) and triggers commit_prefix_boundary of 144 bytes.
+		fa.armed = true
+		fa.count = 0
+		fa.refused = 0
+		st, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+		fa.armed = false
+
+		testing.expect_value(t, fa.refused, 1)
+		if err == .Out_Of_Memory {
+			saw_cap_oom = true
+			testing.expect_value(t, st.inserted, "")
+			testing.expect_value(t, strings.to_string(sess.out_inserted), "")
+			testing.expect(t, sess.comp.reading >= 47)
+			// Retrying Enter commits the complete intact composition cleanly.
+			st2, err2 := session_key(&sess, Key{kind = .Enter})
+			testing.expect_value(t, err2, Error.None)
+			testing.expect(t, utf8.valid_string(st2.inserted))
+			testing.expect(t, utf8.rune_count_in_string(st2.inserted) >= 47)
+		} else {
+			// Failure occurred only in best-effort classic candidate precomputation: commit must still be complete valid UTF-8.
+			testing.expect_value(t, err, Error.None)
+			testing.expect(t, utf8.valid_string(st.inserted))
+			testing.expect_value(t, utf8.rune_count_in_string(st.inserted), 48)
+		}
+	}
+	testing.expect(t, saw_cap_oom)
+
+	// M1: Growing out_marked from 128 to 129 bytes (43rd 'あ' in classic mode and 128B + pending 'k')
+	// must never silently truncate to invalid UTF-8 with Error.None.
+	{
+		total_43_allocs := 0
+		{
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for _ in 0 ..< 42 {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+				testing.expect_value(t, err, Error.None)
+			}
+			fa.armed = true
+			fa.count = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+			fa.armed = false
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, len(st.marked), 129)
+			testing.expect(t, utf8.valid_string(st.marked))
+			total_43_allocs = fa.count
+		}
+		saw_marked_oom := false
+		for fail_idx in 0 ..< total_43_allocs {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for _ in 0 ..< 42 {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+				testing.expect_value(t, err, Error.None)
+			}
+			fa.armed = true
+			fa.count = 0
+			fa.refused = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+			fa.armed = false
+			testing.expect_value(t, fa.refused, 1)
+			testing.expect(t, utf8.valid_string(st.marked))
+			assert_display_segs_cover_reading(t, &sess, "M1-43rd-a")
+			if err == .Out_Of_Memory {
+				saw_marked_oom = true
+				testing.expect_value(t, st.marked, "")
+				testing.expect_value(t, sess.comp.reading, u16(42))
+				st2, err2 := session_key(&sess, Key{kind = .Char, r = 'あ'})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, len(st2.marked), 129)
+				testing.expect(t, utf8.valid_string(st2.marked))
+			} else {
+				testing.expect_value(t, err, Error.None)
+				testing.expect_value(t, len(st.marked), 129)
+				testing.expect_value(t, sess.comp.reading, u16(43))
+			}
+		}
+		testing.expect(t, saw_marked_oom)
+
+		// 128B (42*'あ' + 2*'A') + pending 'k' -> 129B marked growth.
+		fa := L1_Fail_Allocator{backing = context.allocator, fail_at = 0}
+		sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+		for _ in 0 ..< 42 {
+			_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+			testing.expect_value(t, err, Error.None)
+		}
+		for _ in 0 ..< 2 {
+			_, err := session_key(&sess, Key{kind = .Char, r = 'A'})
+			testing.expect_value(t, err, Error.None)
+		}
+		fa.armed = true
+		fa.count = 0
+		fa.refused = 0
+		st, err := session_key(&sess, Key{kind = .Char, r = 'k'})
+		fa.armed = false
+		testing.expect_value(t, fa.refused, 1)
+		testing.expect_value(t, err, Error.Out_Of_Memory)
+		testing.expect_value(t, st.marked, "")
+		testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+		assert_display_segs_cover_reading(t, &sess, "M1-128B-pending-k")
+		st2, err2 := session_key(&sess, Key{kind = .Char, r = 'k'})
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, len(st2.marked), 129)
+		testing.expect(t, utf8.valid_string(st2.marked))
+	}
+}
+
+// H1: OOM injection at every allocation site during live-mode prefix cap-trim (boundary < reading),
+// Convert rollover, sentence-end rollover, and finalize_whole_commit overflow must never lose
+// committed text or break display_segs coverage.
+@(test)
+test_l1_lt2_oom_live_cap_trim_and_rollovers :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"わたし", "私", 3, 3, 1800},
+		{"は", "は", 5, 5, 1000},
+		{"ねこ", "猫", 3, 3, 1800},
+		{"です", "です", 5, 5, 1500},
+		{"よ", "よ", 5, 5, 1500},
+		{"。", "。", 5, 5, 500},
+		{"あ", "あ", 5, 5, 1500},
+		{"い", "い", 5, 5, 1500},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Live-mode prefix cap-trim (boundary < reading): 40 kana ("わたしはねこです" * 5) + 'よ'.
+	phrase := "わたしはねこです"
+	for staged in ([2]bool{false, true}) {
+		total_allocs := 0
+		{
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+			sess, serr := session_init(&eng, live = true, model_off = true, allocator = l1_fail_allocator(&fa), staged_commits = staged)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for _ in 0 ..< 5 {
+				for r in phrase {
+					_, err := session_key(&sess, Key{kind = .Char, r = r})
+					testing.expect_value(t, err, Error.None)
+				}
+			}
+			testing.expect_value(t, sess.comp.reading, u16(40))
+			testing.expect(t, sess.settled_end > 0)
+
+			fa.armed = true
+			fa.count = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = 'よ'})
+			fa.armed = false
+			testing.expect_value(t, err, Error.None)
+			ins_n := utf8.rune_count_in_string(st.inserted_reading)
+			testing.expect(t, ins_n > 0 && ins_n < 41)
+			testing.expect_value(t, ins_n + int(sess.comp.reading), 41)
+			assert_display_segs_cover_reading(t, &sess, "H1-live-cap-baseline")
+			total_allocs = fa.count
+		}
+
+		saw_oom := false
+		for fail_idx in 0 ..< total_allocs {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+			sess, serr := session_init(&eng, live = true, model_off = true, allocator = l1_fail_allocator(&fa), staged_commits = staged)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for _ in 0 ..< 5 {
+				for r in phrase {
+					_, err := session_key(&sess, Key{kind = .Char, r = r})
+					testing.expect_value(t, err, Error.None)
+				}
+			}
+
+			fa.armed = true
+			fa.count = 0
+			fa.refused = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = 'よ'})
+			fa.armed = false
+
+			testing.expect_value(t, fa.refused, 1)
+			testing.expect(t, utf8.valid_string(st.inserted))
+			testing.expect(t, utf8.valid_string(st.marked))
+			assert_display_segs_cover_reading(t, &sess, "H1-live-cap")
+
+			if err == .Out_Of_Memory {
+				saw_oom = true
+				testing.expectf(t, st.inserted == "", "live-cap staged=%v fail_at=%d: non-empty inserted on OOM", staged, fail_idx)
+				testing.expectf(t, strings.to_string(sess.out_inserted) == "", "live-cap staged=%v fail_at=%d: orphaned out_inserted", staged, fail_idx)
+				testing.expect_value(t, sess.comp.pending_insert, u16(0))
+				testing.expectf(t, sess.comp.reading == 40 || sess.comp.reading == 41, "live-cap staged=%v fail_at=%d: lost kana reading=%d", staged, fail_idx, sess.comp.reading)
+				want_n := int(sess.comp.reading)
+				st2, err2 := session_key(&sess, Key{kind = .Enter})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, utf8.rune_count_in_string(st2.inserted_reading), want_n)
+			} else {
+				testing.expect_value(t, err, Error.None)
+				ins_n := utf8.rune_count_in_string(st.inserted_reading)
+				testing.expectf(t, ins_n > 0 && ins_n < 41, "live-cap staged=%v fail_at=%d: expected partial trim, got ins_n=%d", staged, fail_idx, ins_n)
+				testing.expect_value(t, ins_n + int(sess.comp.reading), 41)
+				if staged {
+					testing.expect_value(t, sess.comp.pending_insert, u16(ins_n))
+					_ = session_commit_done(&sess, .Confirmed)
+				}
+				st2, err2 := session_key(&sess, Key{kind = .Enter})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, ins_n + utf8.rune_count_in_string(st2.inserted_reading), 41)
+			}
+		}
+		testing.expect(t, saw_oom)
+	}
+
+	// 2. Classic Convert rollover of 43 'あ' (129B) on typing 'い'.
+	{
+		total_allocs := 0
+		{
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for _ in 0 ..< 43 {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+				testing.expect_value(t, err, Error.None)
+			}
+			_, err := session_key(&sess, Key{kind = .Space})
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, sess.comp.mode, compose.Mode.Convert)
+
+			fa.armed = true
+			fa.count = 0
+			st, err2 := session_key(&sess, Key{kind = .Char, r = 'い'})
+			fa.armed = false
+			testing.expect_value(t, err2, Error.None)
+			testing.expect_value(t, len(st.inserted), 129)
+			testing.expect_value(t, st.marked, "い")
+			assert_display_segs_cover_reading(t, &sess, "H1-convert-rollover-baseline")
+			total_allocs = fa.count
+		}
+		testing.expect(t, total_allocs > 0)
+		for fail_idx in 0 ..< total_allocs {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for _ in 0 ..< 43 {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'あ'})
+				testing.expect_value(t, err, Error.None)
+			}
+			_, _ = session_key(&sess, Key{kind = .Space})
+
+			fa.armed = true
+			fa.count = 0
+			fa.refused = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = 'い'})
+			fa.armed = false
+
+			testing.expect_value(t, fa.refused, 1)
+			assert_display_segs_cover_reading(t, &sess, "H1-convert-rollover")
+			if err == .Out_Of_Memory {
+				testing.expect_value(t, st.inserted, "")
+				testing.expect_value(t, strings.to_string(sess.out_inserted), "")
+				testing.expect_value(t, sess.comp.mode, compose.Mode.Convert)
+				testing.expect_value(t, sess.comp.reading, u16(43))
+				st2, err2 := session_key(&sess, Key{kind = .Char, r = 'い'})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, len(st2.inserted), 129)
+				testing.expect_value(t, st2.marked, "い")
+				assert_display_segs_cover_reading(t, &sess, "H1-convert-rollover-retry")
+			} else {
+				testing.expect_value(t, err, Error.None)
+				testing.expect_value(t, len(st.inserted), 129)
+				testing.expect_value(t, st.marked, "い")
+				testing.expect_value(t, sess.comp.reading, u16(1))
+			}
+		}
+	}
+
+	// 3. Live sentence-end rollover after "ねこ。" on typing 'あ', 'a', and pending 'k'.
+	for next_r in ([?]rune{'あ', 'a', 'k'}) {
+		want_marked := "あ" if next_r != 'k' else "k"
+		want_reading: u16 = 1 if next_r != 'k' else 0
+		total_allocs := 0
+		{
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+			sess, serr := session_init(&eng, live = true, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for r in "ねこ。" {
+				_, err := session_key(&sess, Key{kind = .Char, r = r})
+				testing.expect_value(t, err, Error.None)
+			}
+			fa.armed = true
+			fa.count = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = next_r})
+			fa.armed = false
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, st.inserted, "猫。")
+			testing.expect_value(t, st.marked, want_marked)
+			assert_display_segs_cover_reading(t, &sess, "H1-sentence-rollover-baseline")
+			total_allocs = fa.count
+		}
+		for fail_idx in 0 ..< total_allocs {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+			sess, serr := session_init(&eng, live = true, model_off = true, allocator = l1_fail_allocator(&fa))
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			for r in "ねこ。" {
+				_, err := session_key(&sess, Key{kind = .Char, r = r})
+				testing.expect_value(t, err, Error.None)
+			}
+			fa.armed = true
+			fa.count = 0
+			fa.refused = 0
+			st, err := session_key(&sess, Key{kind = .Char, r = next_r})
+			fa.armed = false
+
+			testing.expect_value(t, fa.refused, 1)
+			assert_display_segs_cover_reading(t, &sess, "H1-sentence-rollover")
+			if err == .Out_Of_Memory {
+				testing.expect_value(t, st.inserted, "")
+				testing.expect_value(t, strings.to_string(sess.out_inserted), "")
+				testing.expect_value(t, sess.comp.mode, compose.Mode.Edit)
+				testing.expect_value(t, sess.comp.reading, u16(3))
+				testing.expect_value(t, active_reading(&sess), "ねこ。")
+				st2, err2 := session_key(&sess, Key{kind = .Char, r = next_r})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, st2.inserted, "猫。")
+				testing.expect_value(t, st2.marked, want_marked)
+				assert_display_segs_cover_reading(t, &sess, "H1-sentence-rollover-retry")
+			} else {
+				testing.expect_value(t, err, Error.None)
+				testing.expect_value(t, st.inserted, "猫。")
+				testing.expect_value(t, st.marked, want_marked)
+				testing.expect_value(t, sess.comp.reading, want_reading)
+			}
+		}
+	}
+
+	// 4. finalize_whole_commit overflow branch (reading == MAX_READING + pending 'n' + Enter).
+	for staged in ([2]bool{false, true}) {
+		setup_max_reading :: proc(s: ^Session, t: ^testing.T) {
+			// Fill reading to exact MAX_READING (64) without hitting cap-trim by typing in staged mode
+			// while a prior prefix commit is pending, then confirming it, then adding pending 'n'.
+			s.comp.mode = .Edit
+			s.comp.reading = compose.MAX_READING
+			s.comp.gen = 10
+			s.reading_bytes = 0
+			for _ in 0 ..< int(compose.MAX_READING) {
+				ok := append_reading_utf8(s, transmute([]u8)string("あ"), int(s.reading_bytes / 3))
+				testing.expect(t, ok)
+			}
+			rerr := set_raw_kana_display(s)
+			testing.expect_value(t, rerr, runtime.Allocator_Error.None)
+			_, err := session_key(s, Key{kind = .Char, r = 'n'})
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, s.comp.reading, compose.MAX_READING)
+			testing.expect_value(t, s.kana_state.pending_len, u8(1))
+		}
+
+		total_allocs := 0
+		{
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa), staged_commits = staged)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			setup_max_reading(&sess, t)
+			fa.armed = true
+			fa.count = 0
+			st, err := session_key(&sess, Key{kind = .Enter})
+			fa.armed = false
+			testing.expect_value(t, err, Error.None)
+			want_ins := 65 if !staged else 64
+			testing.expect_value(t, utf8.rune_count_in_string(st.inserted_reading), want_ins)
+			assert_display_segs_cover_reading(t, &sess, "H1-finalize-overflow-baseline")
+			total_allocs = fa.count
+		}
+		for fail_idx in 0 ..< total_allocs {
+			fa := L1_Fail_Allocator{backing = context.allocator, fail_at = fail_idx}
+			sess, serr := session_init(&eng, live = false, model_off = true, allocator = l1_fail_allocator(&fa), staged_commits = staged)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+			setup_max_reading(&sess, t)
+
+			fa.armed = true
+			fa.count = 0
+			fa.refused = 0
+			st, err := session_key(&sess, Key{kind = .Enter})
+			fa.armed = false
+
+			testing.expect_value(t, fa.refused, 1)
+			assert_display_segs_cover_reading(t, &sess, "H1-finalize-overflow")
+			if err == .Out_Of_Memory {
+				testing.expect_value(t, st.inserted, "")
+				testing.expect_value(t, strings.to_string(sess.out_inserted), "")
+				testing.expect_value(t, sess.comp.reading, compose.MAX_READING)
+				testing.expect_value(t, sess.kana_state.pending_len, u8(1))
+				st2, err2 := session_key(&sess, Key{kind = .Enter})
+				testing.expect_value(t, err2, Error.None)
+				want_ins := 65 if !staged else 64
+				testing.expect_value(t, utf8.rune_count_in_string(st2.inserted_reading), want_ins)
+				assert_display_segs_cover_reading(t, &sess, "H1-finalize-overflow-retry")
+			} else {
+				testing.expect_value(t, err, Error.None)
+				want_ins := 65 if !staged else 64
+				testing.expect_value(t, utf8.rune_count_in_string(st.inserted_reading), want_ins)
+			}
+		}
+	}
+}
+
+// L1: Entering secure mode at exact MAX_READING (64) with pending romaji and pending_insert == 0
+// must flush all 64 displayed kana plus the flushed pending romaji instead of dropping them.
+@(test)
+test_l1_secure_at_max_reading_flushes_composition :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = false, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	sess.comp.mode = .Edit
+	sess.comp.reading = compose.MAX_READING
+	sess.comp.gen = 10
+	for i in 0 ..< int(compose.MAX_READING) {
+		ok := append_reading_utf8(&sess, transmute([]u8)string("あ"), i)
+		testing.expect(t, ok)
+	}
+	rerr := set_raw_kana_display(&sess)
+	testing.expect_value(t, rerr, runtime.Allocator_Error.None)
+	_, err := session_key(&sess, Key{kind = .Char, r = 'n'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.comp.reading, compose.MAX_READING)
+	testing.expect_value(t, sess.comp.pending_insert, u16(0))
+	testing.expect_value(t, sess.kana_state.pending_len, u8(1))
+
+	st, serr2 := session_set_secure(&sess, true)
+	testing.expect_value(t, serr2, Error.None)
+	testing.expect_value(t, sess.comp.secure, true)
+	testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+	testing.expect_value(t, sess.comp.reading, u16(0))
+	testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+	testing.expect_value(t, st.effect.insert, u16(65))
+	testing.expect_value(t, utf8.rune_count_in_string(st.inserted), 65)
+	testing.expect(t, strings.has_suffix(st.inserted, "ん"))
+	testing.expect(t, utf8.valid_string(st.inserted))
+}
+
+// LT3: Flushing pending romaji (k, ky, n) before Enter, FocusOut (.Commit), or Pass_Mod
+// after Escape or Backspace must preserve the displayed prefix without reconverting it to kanji.
+@(test)
+test_l1_lt3_pending_flush_before_commit_preserves_display :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	Pending_Case :: struct {
+		pend:   string,
+		suffix: string,
+	}
+	pendings := [?]Pending_Case{
+		{"k", "k"},
+		{"ky", "ky"},
+		{"n", "ん"},
+	}
+	triggers := [?]Key{
+		{kind = .Enter},
+		{kind = .Commit},
+		{kind = .Pass_Mod, mods = {.Command}},
+	}
+
+	for pc in pendings {
+		for trig in triggers {
+			// Path A: ね こ Escape <pending> <trigger>
+			{
+				sess, serr := session_init(&eng, live = true, model_off = true)
+				testing.expect_value(t, serr, runtime.Allocator_Error.None)
+				defer session_destroy(&sess)
+
+				_, err := session_key(&sess, Key{kind = .Char, r = 'ね'})
+				testing.expect_value(t, err, Error.None)
+				st, err2 := session_key(&sess, Key{kind = .Char, r = 'こ'})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, st.marked, "猫")
+
+				st, err2 = session_key(&sess, Key{kind = .Escape})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, st.marked, "ねこ")
+
+				for b in pc.pend {
+					st, err2 = session_key(&sess, Key{kind = .Char, r = b})
+					testing.expect_value(t, err2, Error.None)
+				}
+				want_marked, _ := strings.concatenate({"ねこ", pc.pend})
+				defer delete(want_marked)
+				testing.expect_value(t, st.marked, want_marked)
+
+				st, err2 = session_key(&sess, trig)
+				testing.expect_value(t, err2, Error.None)
+				want_ins, _ := strings.concatenate({"ねこ", pc.suffix})
+				defer delete(want_ins)
+				testing.expectf(t, st.inserted == want_ins, "Escape+%s+%v: got inserted %q, want %q", pc.pend, trig.kind, st.inserted, want_ins)
+				testing.expect_value(t, st.mode, compose.Mode.Empty)
+				testing.expect_value(t, st.marked, "")
+			}
+
+			// Path B: ね こ た Backspace <pending> <trigger>
+			{
+				sess, serr := session_init(&eng, live = true, model_off = true)
+				testing.expect_value(t, serr, runtime.Allocator_Error.None)
+				defer session_destroy(&sess)
+
+				for r in "ねこた" {
+					_, err := session_key(&sess, Key{kind = .Char, r = r})
+					testing.expect_value(t, err, Error.None)
+				}
+				st, err2 := session_key(&sess, Key{kind = .Backspace})
+				testing.expect_value(t, err2, Error.None)
+				testing.expect_value(t, st.marked, "ねこ")
+
+				for b in pc.pend {
+					st, err2 = session_key(&sess, Key{kind = .Char, r = b})
+					testing.expect_value(t, err2, Error.None)
+				}
+				st, err2 = session_key(&sess, trig)
+				testing.expect_value(t, err2, Error.None)
+				want_ins, _ := strings.concatenate({"ねこ", pc.suffix})
+				defer delete(want_ins)
+				testing.expectf(t, st.inserted == want_ins, "Backspace+%s+%v: got inserted %q, want %q", pc.pend, trig.kind, st.inserted, want_ins)
+				testing.expect_value(t, st.mode, compose.Mode.Empty)
+			}
+		}
+	}
+
+	// Space retains explicit conversion semantics after Escape + pending 'k'.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'こ'})
+		_, _ = session_key(&sess, Key{kind = .Escape})
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'k'})
+		st, err := session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		testing.expect(t, strings.has_prefix(st.marked, "猫"))
+	}
+}
+
+// LT4: Refused undo (intervening composition, pending-only edit, duplicate undo_done, or rejected client)
+// must never expose saved text, never overwrite active composition/pending, and never truncate a document.
+@(test)
+test_l1_lt4_refused_undo_leaves_composition_and_pending_intact :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Intervening composition: ね こ Enter い ぬ Undo
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'こ'})
+		st, _ := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, st.inserted, "猫")
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'い'})
+		st, _ = session_key(&sess, Key{kind = .Char, r = 'ぬ'})
+		testing.expect_value(t, st.marked, "犬")
+
+		ls, lr, beff := session_undo_begin(&sess)
+		testing.expect_value(t, ls, "")
+		testing.expect_value(t, lr, "")
+		testing.expect_value(t, beff.accepted, false)
+		testing.expect_value(t, sess.comp.undoing, false)
+
+		// Even a stray session_undo_done(true) must be refused and leave 犬 intact.
+		ust, uerr := session_undo_done(&sess, true)
+		testing.expect_value(t, uerr, Error.None)
+		testing.expect_value(t, ust.restored_kana, u16(0))
+		testing.expect_value(t, ust.effect.accepted, false)
+		testing.expect_value(t, ust.marked, "犬")
+		testing.expect_value(t, active_reading(&sess), "いぬ")
+	}
+
+	// 2. Pending-only edit: a Enter k Undo
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'a'})
+		st, _ := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, st.inserted, "あ")
+		st, _ = session_key(&sess, Key{kind = .Char, r = 'k'})
+		testing.expect_value(t, st.marked, "k")
+
+		ls, lr, beff := session_undo_begin(&sess)
+		testing.expect_value(t, ls, "")
+		testing.expect_value(t, lr, "")
+		testing.expect_value(t, beff.accepted, false)
+		testing.expect_value(t, sess.comp.undoing, false)
+
+		ust, uerr := session_undo_done(&sess, true)
+		testing.expect_value(t, uerr, Error.None)
+		testing.expect_value(t, ust.restored_kana, u16(0))
+		testing.expect_value(t, ust.marked, "k")
+		testing.expect_value(t, sess.kana_state.pending_len, u8(1))
+	}
+
+	// 3. Valid undo once, then duplicate undo_done refused.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'こ'})
+		st, _ := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, st.inserted, "猫")
+
+		ls, lr, beff := session_undo_begin(&sess)
+		testing.expect_value(t, beff.accepted, true)
+		testing.expect_value(t, ls, "猫")
+		testing.expect_value(t, lr, "ねこ")
+
+		ust1, err1 := session_undo_done(&sess, true)
+		testing.expect_value(t, err1, Error.None)
+		testing.expect_value(t, ust1.effect.accepted, true)
+		testing.expect_value(t, ust1.restored_kana, u16(2))
+		testing.expect_value(t, ust1.marked, "猫")
+
+		ust2, err2 := session_undo_done(&sess, true)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, ust2.effect.accepted, false)
+		testing.expect_value(t, ust2.restored_kana, u16(0))
+		testing.expect_value(t, ust2.marked, "猫")
+	}
+}
+
+// LT5: Old model results must never revise the display after a pending append, pending Backspace,
+// or session_reset; an uninterrupted failed round 2 still applies round 1.
+@(test)
+test_l1_lt5_stale_model_after_pending_edit_or_reset :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"ねこ", "猫", 3, 3, 1800},
+		{"ねこ", "ねこ", 3, 3, 2200},
+		{"はし", "橋", 3, 3, 1800},
+		{"はし", "箸", 3, 3, 2100},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	find_cand_idx :: proc(cands: []Candidate_Output, surf: string) -> int {
+		for c, i in cands {
+			if c.surface == surf do return i
+		}
+		return -1
+	}
+
+	// Case 1: round 1 held preferring "ねこ", then pending 'k', then round 2 fails -> display must stay "猫k".
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		st, _ := session_key(&sess, Key{kind = .Char, r = 'こ'})
+		testing.expect_value(t, st.marked, "猫")
+		gen_old := st.gen
+
+		cands := session_candidates(&sess)
+		idx_neko := find_cand_idx(cands, "ねこ")
+		testing.expect(t, idx_neko >= 0)
+		sc: [MAX_CANDIDATES]i32
+		n := min(len(cands), int(MAX_CANDIDATES))
+		for i in 0 ..< n {
+			sc[i] = -50000
+		}
+		sc[idx_neko] = -100
+
+		err: Error
+		st, err = session_scores(&sess, gen_old, true, true, sc[:n])
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.second, true)
+		testing.expect_value(t, sess.comp.held, true)
+
+		st, err = session_key(&sess, Key{kind = .Char, r = 'k'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "猫k")
+
+		// Deliver old round 2 failure and old round 1 success for gen_old: both must be ignored!
+		st, err = session_scores(&sess, gen_old, false, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.accepted, false)
+		testing.expect_value(t, st.marked, "猫k")
+
+		st, err = session_scores(&sess, gen_old, true, false, sc[:n])
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.effect.accepted, false)
+		testing.expect_value(t, st.marked, "猫k")
+	}
+
+	// Case 2: pending 'k' then pending Backspace -> old scores from before 'k' AND before Backspace ignored.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		st, _ := session_key(&sess, Key{kind = .Char, r = 'こ'})
+		gen_before_k := st.gen
+
+		cands := session_candidates(&sess)
+		idx_neko := find_cand_idx(cands, "ねこ")
+		testing.expect(t, idx_neko >= 0)
+		sc: [MAX_CANDIDATES]i32
+		n := min(len(cands), int(MAX_CANDIDATES))
+		for i in 0 ..< n do sc[i] = -50000
+		sc[idx_neko] = -100
+
+		st, _ = session_key(&sess, Key{kind = .Char, r = 'k'})
+		gen_with_k := st.gen
+		st, _ = session_key(&sess, Key{kind = .Backspace})
+		testing.expect_value(t, st.marked, "猫")
+
+		st, _ = session_scores(&sess, gen_before_k, true, false, sc[:n])
+		testing.expect_value(t, st.effect.accepted, false)
+		testing.expect_value(t, st.marked, "猫")
+
+		st, _ = session_scores(&sess, gen_with_k, true, false, sc[:n])
+		testing.expect_value(t, st.effect.accepted, false)
+		testing.expect_value(t, st.marked, "猫")
+	}
+
+	// Case 3: session_reset -> retained gen + scores from "はし" must NOT apply to "ねこ".
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'は'})
+		st, _ := session_key(&sess, Key{kind = .Char, r = 'し'})
+		testing.expect_value(t, st.marked, "橋")
+		gen_hashi := st.gen
+
+		session_reset(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		st, _ = session_key(&sess, Key{kind = .Char, r = 'こ'})
+		testing.expect_value(t, st.marked, "猫")
+
+		cands := session_candidates(&sess)
+		idx_neko := find_cand_idx(cands, "ねこ")
+		testing.expect(t, idx_neko >= 0)
+		sc: [MAX_CANDIDATES]i32
+		n := min(len(cands), int(MAX_CANDIDATES))
+		for i in 0 ..< n do sc[i] = -50000
+		sc[idx_neko] = -100
+
+		st, _ = session_scores(&sess, gen_hashi, true, false, sc[:n])
+		testing.expect_value(t, st.effect.accepted, false)
+		testing.expect_value(t, st.marked, "猫")
+	}
+
+	// Positive witness: uninterrupted failed round 2 still applies held round 1.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ね'})
+		st, _ := session_key(&sess, Key{kind = .Char, r = 'こ'})
+		gen_cur := st.gen
+		cands := session_candidates(&sess)
+		idx_neko := find_cand_idx(cands, "ねこ")
+		sc: [MAX_CANDIDATES]i32
+		n := min(len(cands), int(MAX_CANDIDATES))
+		for i in 0 ..< n do sc[i] = -50000
+		sc[idx_neko] = -100
+
+		st, _ = session_scores(&sess, gen_cur, true, true, sc[:n])
+		testing.expect_value(t, st.effect.second, true)
+		st, _ = session_scores(&sess, gen_cur, false, false)
+		testing.expect_value(t, st.effect.accepted, true)
+		testing.expect_value(t, st.effect.apply, true)
+		testing.expect_value(t, st.marked, "ねこ")
+	}
+}
+
+// LT12: Flushing pending 'n' at the hard cap on Enter or Space must consume the key
+// and retain the aggregate insertion effect (never pass Enter/Space through).
+@(test)
+test_l1_lt12_cap_flush_consumes_enter_and_space :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	for trigger in ([?]Key_Kind{.Space, .Enter}) {
+		// 46 'A' + pending "ny" (flushes to "んy" = 2 runes -> hits 48 cap)
+		// 47 'A' + pending "n"  (flushes to "ん"  = 1 rune  -> hits 48 cap)
+		// 48 'A' (47 + 'A' already commits on 48th in classic; test 46 + 'n' + 'y' and 47 + 'n')
+		Cap_Case :: struct {
+			prefix_a: int,
+			pend:     string,
+			want_n:   int,
+			suffix:   string,
+		}
+		cap_cases := [?]Cap_Case{
+			{46, "n", 47, "ん"},
+			{47, "n", 48, "ん"},
+			{46, "ny", 48, "ny"},
+		}
+		for cc in cap_cases {
+			sess, serr := session_init(&eng, live = false, model_off = true)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&sess)
+
+			for _ in 0 ..< cc.prefix_a {
+				_, err := session_key(&sess, Key{kind = .Char, r = 'A'})
+				testing.expect_value(t, err, Error.None)
+			}
+			for ch in cc.pend {
+				_, err := session_key(&sess, Key{kind = .Char, r = ch})
+				testing.expect_value(t, err, Error.None)
+			}
+			testing.expect_value(t, sess.comp.reading, u16(cc.prefix_a))
+
+			st, err2 := session_key(&sess, Key{kind = trigger})
+			testing.expect_value(t, err2, Error.None)
+			testing.expectf(t, !st.pass, "LT12 %v prefix=%d pend=%s: key must be consumed", trigger, cc.prefix_a, cc.pend)
+			if trigger == .Enter || cc.want_n == 48 {
+				testing.expectf(t, st.effect.insert == u16(cc.want_n), "LT12 %v prefix=%d: expected insert=%d, got %d", trigger, cc.prefix_a, cc.want_n, st.effect.insert)
+				testing.expect_value(t, utf8.rune_count_in_string(st.inserted), cc.want_n)
+				testing.expect_value(t, utf8.rune_count_in_string(st.inserted_reading), cc.want_n)
+				testing.expect_value(t, st.mode, compose.Mode.Empty)
+				testing.expect(t, strings.has_suffix(st.inserted, cc.suffix))
+			} else {
+				// 46 + 'n' = 47 < CAP_HARD on Space: converts without committing, still consumed.
+				testing.expect_value(t, st.mode, compose.Mode.Convert)
+				testing.expect_value(t, st.effect.insert, u16(0))
+			}
+		}
+	}
+
+	// Empty session still passes Enter and Space through.
+	{
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		st_s, _ := session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, st_s.pass, true)
+		testing.expect_value(t, st_s.effect.insert, u16(0))
+
+		st_e, _ := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, st_e.pass, true)
+		testing.expect_value(t, st_e.effect.insert, u16(0))
+	}
+}
+
+// LP12: Turning live conversion off while typing in Edit must immediately show raw kana
+// (preserving pending romaji), while Choose keeps the open list frozen.
+@(test)
+test_l1_lp12_live_toggle_shows_raw_kana_in_classic_edit :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Live Edit ("今日") -> live off -> raw kana ("きょう"), subsequent Enter inserts "きょう".
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyou", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "今日")
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+
+		st, err = session_set_live(&sess, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.marked, "きょう")
+		testing.expect_value(t, st.inserted, "")
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.inserted, "きょう")
+	}
+
+	// 2. Live Edit with pending romaji ("今日k") -> live off -> "きょうk".
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		st, err := type_ascii_string(&sess, "kyouk", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "今日k")
+
+		st, err = session_set_live(&sess, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, "きょうk")
+		testing.expect_value(t, st.pending, "k")
+		testing.expect_value(t, st.inserted, "")
+	}
+
+	// 3. Choose (open list): toggling live off keeps list open; choosing transitions to Convert without insertion.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err := type_ascii_string(&sess, "hasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		st, err2 := session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		before_marked, _ := strings.clone(st.marked)
+		defer delete(before_marked)
+
+		st, err2 = session_set_live(&sess, false)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		testing.expect_value(t, st.marked, before_marked)
+		testing.expect_value(t, st.inserted, "")
+
+		st, err2 = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Convert)
+		testing.expect_value(t, st.inserted, "")
+
+		// Toggling live back ON from Convert moves to live Edit without insertion and keeps the chosen text.
+		st, err2 = session_set_live(&sess, true)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.inserted, "")
+		testing.expect_value(t, st.marked, before_marked)
+
+		// Opening Choose in classic mode and toggling live ON keeps list open; choosing returns to live Edit.
+		_, _ = session_set_live(&sess, false)
+		_, _ = session_key(&sess, Key{kind = .Space}) // Edit -> Convert
+		st, err2 = session_key(&sess, Key{kind = .Space}) // Convert -> Choose
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		st, err2 = session_set_live(&sess, true)
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		testing.expect_value(t, st.inserted, "")
+		st, err2 = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.inserted, "")
+	}
+}
+
+// L1 random property test: after every step (including live/classic toggles with settled prefixes,
+// model score deliveries in both orders, pending edits, resets, Space/Choose/Resize/Escape/Backspace/Enter),
+// displayed segments always contiguously cover [0, comp.reading) with exact reading reconstruction.
+@(test)
+test_l1_random_display_segments_cover_reading :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"わたし", "私", 3, 3, 1800},
+		{"わたし", "渡し", 3, 3, 2800},
+		{"は", "は", 5, 5, 1000},
+		{"ねこ", "猫", 3, 3, 1800},
+		{"ねこ", "ねこ", 3, 3, 2300},
+		{"です", "です", 5, 5, 1500},
+		{"ですよ", "ですよ", 5, 5, 1400},
+		{"よ", "よ", 5, 5, 1600},
+		{"きょう", "今日", 3, 3, 1800},
+		{"はし", "橋", 3, 3, 1900},
+		{"はし", "箸", 3, 3, 2100},
+		{"いぬ", "犬", 3, 3, 1800},
+		{"。", "。", 5, 5, 500},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	rng := Rng{state = 0x11c0_ffee_2026_1228}
+	kana_pool := [?]rune{'わ', 'た', 'し', 'は', 'ね', 'こ', 'で', 'す', 'よ', 'き', 'ょ', 'う', 'い', 'ぬ', '。'}
+	ascii_pool := [?]u8{'a', 'i', 'k', 'n', 'y', 's', 't', 'h'}
+	saved_gen: u32 = 0
+
+	STEPS :: 5000
+	for step_i in 0 ..< STEPS {
+		roll := rng_intn(&rng, 100)
+		err: Error
+		if roll < 42 {
+			r := kana_pool[rng_intn(&rng, len(kana_pool))]
+			_, err = session_key(&sess, Key{kind = .Char, r = r})
+		} else if roll < 56 {
+			b := ascii_pool[rng_intn(&rng, len(ascii_pool))]
+			_, err = session_key(&sess, Key{kind = .Char, r = rune(b)})
+		} else if roll < 68 {
+			// Deliver scores for either current gen or stale saved_gen.
+			cands := session_candidates(&sess)
+			n := min(len(cands), int(MAX_CANDIDATES))
+			sc: [MAX_CANDIDATES]i32
+			for i in 0 ..< n {
+				sc[i] = i32(-1000 - rng_intn(&rng, 5000))
+			}
+			use_gen := sess.comp.gen if rng_intn(&rng, 4) != 0 else saved_gen
+			ok_flag := rng_intn(&rng, 4) != 0
+			again_flag := rng_intn(&rng, 3) == 0
+			if sess.comp.gen > 0 && rng_intn(&rng, 3) == 0 {
+				saved_gen = sess.comp.gen
+			}
+			_, err = session_scores(&sess, use_gen, ok_flag, again_flag, sc[:n])
+		} else if roll < 76 {
+			_, err = session_set_live(&sess, !sess.comp.live)
+		} else if roll < 82 {
+			_, err = session_key(&sess, Key{kind = .Space})
+		} else if roll < 86 {
+			_, err = session_key(&sess, Key{kind = .Backspace})
+		} else if roll < 90 {
+			_, err = session_key(&sess, Key{kind = .Escape})
+		} else if roll < 94 {
+			_, err = session_key(&sess, Key{kind = .Enter})
+		} else if roll < 96 {
+			_, err = session_key(&sess, Key{kind = .Left, mods = {.Shift} if rng_intn(&rng, 2) == 0 else {}})
+		} else if roll < 98 {
+			_, err = session_key(&sess, Key{kind = .Right, mods = {.Shift} if rng_intn(&rng, 2) == 0 else {}})
+		} else if roll < 99 {
+			_, err = session_key(&sess, Key{kind = .Commit})
+		} else {
+			if sess.comp.gen > 0 {
+				saved_gen = sess.comp.gen
+			}
+			session_reset(&sess)
+		}
+		testing.expectf(t, err == .None, "step %d failed with err=%v", step_i, err)
+		assert_display_segs_cover_reading(t, &sess, "l1-random")
+		testing.expectf(t, sess.comp.settled <= sess.comp.reading, "step %d: settled=%d > reading=%d", step_i, sess.comp.settled, sess.comp.reading)
+		testing.expectf(t, sess.settled_end <= sess.comp.reading, "step %d: settled_end=%d > reading=%d", step_i, sess.settled_end, sess.comp.reading)
+		// In classic Edit, displayed surface must equal raw reading (LP12 / classic_quiet).
+		if !sess.comp.live && sess.comp.mode == .Edit && sess.comp.reading > 0 {
+			segs := session_display_segs(&sess)
+			b: strings.Builder
+			strings.builder_init(&b)
+			defer strings.builder_destroy(&b)
+			for sg in segs {
+				strings.write_string(&b, sg.surface)
+			}
+			testing.expectf(t, strings.to_string(b) == active_reading(&sess), "step %d: classic Edit surface %q != reading %q", step_i, strings.to_string(b), active_reading(&sess))
+		}
+	}
+}
+
+@(test)
+test_lp4_pending_romaji_invalidates_undo_and_abort_mark :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	// 1. Commit "あ", then type pending romaji 'k' and erase it: undo must be invalidated via core/compose.cancel_undo.
+	_, err := session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.comp.undo, u16(1))
+
+	_, err = session_key(&sess, Key{kind = .Char, r = 'k'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.kana_state.pending_len, u8(1))
+	testing.expect_value(t, sess.comp.undo, u16(0))
+
+	_, err = session_key(&sess, Key{kind = .Backspace})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+	testing.expect_value(t, sess.comp.undo, u16(0))
+	undo_out, uerr := session_key(&sess, Key{kind = .Undo})
+	testing.expect_value(t, uerr, Error.None)
+	testing.expect(t, undo_out.pass)
+
+	// 2. session_abort_mark clears unbacked active composition (kana + pending), and preserves staged pending_insert.
+	_, err = session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Char, r = 'k'})
+	testing.expect_value(t, err, Error.None)
+	ae := session_abort_mark(&sess)
+	testing.expect(t, ae.cancel)
+	testing.expect_value(t, sess.comp.mode, compose.Mode.Empty)
+	testing.expect_value(t, sess.comp.reading, u16(0))
+	testing.expect_value(t, sess.kana_state.pending_len, u8(0))
+}
+
+// ---------------------------------------------------------------------------
+// L4-candidate-bugs: reproduction & regression tests (LT6, LT7, LT8, LT9, LT10, LT11, LP15)
+// ---------------------------------------------------------------------------
+
+// LT6: Resizing an earlier segment must keep confirmed choices on segments it does not touch,
+// and reject a resize that would overlap a separately fixed segment.
+@(test)
+test_l4_lt6_resize_preserves_disjoint_fixed_segments :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{key = "わたし", value = "私", lid = 3, rid = 3, cost = 1200},
+		{key = "は", value = "は", lid = 5, rid = 5, cost = 800},
+		{key = "わたしは", value = "私は", lid = 3, rid = 5, cost = 1500},
+		{key = "わた", value = "綿", lid = 3, rid = 3, cost = 1400},
+		{key = "しは", value = "司馬", lid = 3, rid = 3, cost = 1600},
+		{key = "ねこ", value = "猫", lid = 3, rid = 3, cost = 1000},
+		{key = "ねこ", value = "ねこ", lid = 3, rid = 3, cost = 1500},
+		{key = "です", value = "です", lid = 6, rid = 6, cost = 900},
+		{key = "です", value = "デス", lid = 3, rid = 3, cost = 1400},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Type "わたしはねこです" -> [0..4 私は] [4..6 猫] [6..8 です] (unsettled since model_off=false).
+	st, err := type_ascii_string(&sess, "watasihanekodesu", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私は猫です")
+	testing.expect_value(t, sess.settled_end, u16(0))
+
+	// Open candidate list, move to segment 1 ("ねこ"), choose "ねこ" (fixing [4, 6)).
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	st, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	cands1, _ := session_seg_candidates(&sess)
+	neko_hira_idx := -1
+	for c, i in cands1 {
+		if c.surface == "ねこ" {
+			neko_hira_idx = i
+			break
+		}
+	}
+	testing.expect(t, neko_hira_idx >= 0)
+	st, err = session_choose(&sess, neko_hira_idx)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私はねこです")
+
+	// Move back to segment 0 ([0, 4)) and shrink it to [0, 3) with Shift+Left.
+	// The disjoint fixed choice [4, 6) = "ねこ" MUST survive!
+	st, err = session_key(&sess, Key{kind = .Left})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_seg, 0)
+
+	st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.display_segs[0].end, u16(3))
+	segs_after_shrink := session_display_segs(&sess)
+	found_neko := false
+	for sg in segs_after_shrink {
+		if sg.start == 4 && sg.end == 6 && sg.surface == "ねこ" && sg.fixed {
+			found_neko = true
+		}
+	}
+	testing.expectf(t, found_neko, "LT6: shrink of [0,4)->[0,3) lost disjoint fixed [4,6)='ねこ'; marked=%q", st.marked)
+
+	// Expanding [0, 3) back to [0, 4) does not touch [4, 6) and must still keep "ねこ".
+	st, err = session_key(&sess, Key{kind = .Right, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.display_segs[0].end, u16(4))
+	testing.expect_value(t, st.marked, "私はねこです")
+
+	// Expanding [0, 4) to [0, 5) would consume the separately fixed [4, 6) = "ねこ": must be rejected!
+	st, err = session_key(&sess, Key{kind = .Right, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.display_segs[0].end, u16(4))
+	testing.expect_value(t, st.marked, "私はねこです")
+
+	// Final commit preserves "ねこ".
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "私はねこです")
+
+	// Also verify typing more text after a non-overlapping shrink preserves the right-hand fixed segment,
+	// and settled-boundary guard still rejects resizing a settled segment.
+	session_reset(&sess)
+	_, err = type_ascii_string(&sess, "watasihaneko", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	cands_n, _ := session_seg_candidates(&sess)
+	n_idx := -1
+	for c, i in cands_n {
+		if c.surface == "ねこ" {
+			n_idx = i
+			break
+		}
+	}
+	testing.expect(t, n_idx >= 0)
+	_, err = session_choose(&sess, n_idx)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Left})
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
+	testing.expect_value(t, err, Error.None)
+	// Appending "です" after shrink triggers live conversion; fixed [4, 6) = "ねこ" must survive.
+	st, err = type_ascii_string(&sess, "desu", &doc)
+	testing.expect_value(t, err, Error.None)
+	has_fixed_neko := false
+	for sg in session_display_segs(&sess) {
+		if sg.start == 4 && sg.end == 6 && sg.surface == "ねこ" && sg.fixed {
+			has_fixed_neko = true
+		}
+	}
+	testing.expect(t, has_fixed_neko)
+}
+
+// LT7: Escape in the list restores the pre-list surface and metadata, moving to another segment
+// restores an unconfirmed preview, and a no-op horizontal key at an edge changes neither order
+// nor numbers of an open list.
+@(test)
+test_l4_lt7_escape_restores_pre_list_and_noop_horiz_preserves_list :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{key = "わたしは", value = "私は", lid = 3, rid = 5, cost = 1000},
+		{key = "わたしは", value = "わたしは", lid = 3, rid = 5, cost = 1500},
+		{key = "ねこ", value = "猫", lid = 3, rid = 3, cost = 1000},
+		{key = "ねこ", value = "ねこ", lid = 3, rid = 3, cost = 1500},
+		{key = "ねこ", value = "根子", lid = 4, rid = 4, cost = 1800},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// Part 1: Exact LT7 reproduction — "ねこ", Space, 2 ("ねこ"), Space, Down (preview "猫"),
+	// Left (at edge: must NOT rebuild list!), 2 (must STILL pick candidate 2 = "猫", NOT "ねこ"!).
+	_, err := type_ascii_string(&sess, "neko", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	cands0, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(cands0) >= 3)
+	// Choose "ねこ"
+	neko_idx := -1
+	for c, i in cands0 {
+		if c.surface == "ねこ" {
+			neko_idx = i
+			break
+		}
+	}
+	testing.expect(t, neko_idx > 0)
+	st, err2 := session_choose(&sess, neko_idx)
+	testing.expect_value(t, err2, Error.None)
+	testing.expect_value(t, st.marked, "ねこ")
+
+	// Open list again: snapshot order & generation.
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	cands_before_src, _ := session_seg_candidates(&sess)
+	snap := make([]string, len(cands_before_src))
+	defer {
+		for s in snap do delete(s)
+		delete(snap)
+	}
+	for c, i in cands_before_src {
+		snap[i] = strings.clone(c.surface)
+	}
+	gen_before := sess.seg_cands_gen
+
+	// Down previews candidate 1 ("猫").
+	st, err = session_key(&sess, Key{kind = .Down})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, snap[1])
+	testing.expect_value(t, sess.focused_cand, 1)
+
+	// Left at left edge and Right at right edge move nothing: list order, gen, and focus must NOT change!
+	st, err = session_key(&sess, Key{kind = .Left})
+	testing.expect_value(t, err, Error.None)
+	cands_after_left, focus_after_left := session_seg_candidates(&sess)
+	testing.expect_value(t, sess.seg_cands_gen, gen_before)
+	testing.expect_value(t, focus_after_left, 1)
+	testing.expect_value(t, len(cands_after_left), len(snap))
+	for i in 0 ..< min(len(cands_after_left), len(snap)) {
+		testing.expectf(t, cands_after_left[i].surface == snap[i], "LT7: no-op Left reordered cand[%d]: got %q want %q", i, cands_after_left[i].surface, snap[i])
+	}
+
+	st, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.seg_cands_gen, gen_before)
+	testing.expect_value(t, sess.focused_cand, 1)
+
+	// Escape must still restore the pre-list surface ("ねこ"), even after the no-op Left/Right!
+	st, err = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "ねこ")
+	// Verify Escape followed by additional typing keeps the restored confirmed "ねこ" and appends "あ".
+	st, err = type_ascii_string(&sess, "a", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "ねこあ")
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "ねこあ")
+
+	// Also verify Escape followed by immediate Enter commits the restored surface AND metadata (POS IDs).
+	_, err = type_ascii_string(&sess, "neko", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.display_segs[0].surface, "猫")
+	testing.expect_value(t, sess.display_segs[0].first_lid, u16(3))
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	// Focus "根子" (lid=4, rid=4, proper noun), then Escape must restore "猫" and lid=3, rid=3!
+	cands_r, _ := session_seg_candidates(&sess)
+	neko_pn_idx := -1
+	for c, i in cands_r {
+		if c.surface == "根子" {
+			neko_pn_idx = i
+			break
+		}
+	}
+	testing.expect(t, neko_pn_idx >= 0)
+	st, err = session_focus_candidate(&sess, neko_pn_idx)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.display_segs[0].first_lid, u16(4))
+	st, err = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "猫")
+	testing.expect_value(t, sess.display_segs[0].first_lid, u16(3))
+	testing.expect_value(t, sess.display_segs[0].last_rid, u16(3))
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "猫")
+
+	// Part 2: Moving Right to segment 1 while previewing an unconfirmed candidate on segment 0
+	// must restore segment 0's pre-list surface instead of leaving the unconfirmed preview behind,
+	// and a no-op Right at the right edge must keep segment 1's list order & focus unchanged.
+	_, err = type_ascii_string(&sess, "watasihaneko", &doc)
+	testing.expect_value(t, err, Error.None)
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私は猫")
+	// Preview candidate 1 on segment 0 ("わたしは") without confirming.
+	st, err = session_key(&sess, Key{kind = .Down})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "わたしは猫")
+	// Move Right to segment 1: segment 0 must revert to "私は"!
+	st, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私は猫")
+	// Preview on segment 1, then press Right at the right edge: list gen & focus must stay unchanged!
+	st, err = session_key(&sess, Key{kind = .Down})
+	testing.expect_value(t, err, Error.None)
+	gen_seg1 := sess.seg_cands_gen
+	focus_seg1 := sess.focused_cand
+	st, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.seg_cands_gen, gen_seg1)
+	testing.expect_value(t, sess.focused_cand, focus_seg1)
+	// Escape restores segment 1 too; Enter commits "私は猫".
+	st, err = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私は猫")
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "私は猫")
+}
+
+// LT8: Space opens the currently focused segment, including in a 3-segment composition and
+// after a late model resegmentation changes segment count/indices.
+@(test)
+test_l4_lt8_space_opens_focused_segment_and_preserves_across_resegmentation :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{key = "わたしは", value = "私は", lid = 3, rid = 5, cost = 1000},
+		{key = "わたしは", value = "わたしは", lid = 3, rid = 5, cost = 1500},
+		{key = "ねこ", value = "猫", lid = 3, rid = 3, cost = 1000},
+		{key = "ねこ", value = "ねこ", lid = 3, rid = 3, cost = 1500},
+		{key = "です", value = "です", lid = 6, rid = 6, cost = 1000},
+		{key = "です", value = "デス", lid = 3, rid = 3, cost = 1400},
+		// Alternative single-segment covering [0, 6) to trigger resegmentation under model scoring.
+		{key = "わたしはねこ", value = "私ハ猫", lid = 3, rid = 3, cost = 2500},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// 1. 3-segment composition: [0..4 私は] [4..6 猫] [6..8 です].
+	// Move focus to segment 1 ("ねこ") BEFORE pressing Space, then press Space.
+	st, err := type_ascii_string(&sess, "watasihanekodesu", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(sess.display_segs), 3)
+	st, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_seg, 1)
+
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_seg, 1)
+	cands_seg1, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(cands_seg1) > 0 && cands_seg1[0].surface == "猫")
+
+	// Escape, move focus to segment 2 ("です"), then Space -> opens segment 2 ("です")!
+	st, err = session_key(&sess, Key{kind = .Escape})
+	testing.expect_value(t, err, Error.None)
+	st, err = session_key(&sess, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_seg, 2)
+
+	// 2. Late model resegmentation merges [0..4) + [4..6) into [0..6) ("私ハ猫") + [6..8) ("です").
+	// Focused reading position 6 ("です") must follow [6..8) to its new segment index 1!
+	cands_all := session_candidates(&sess)
+	merged_idx := -1
+	for c, i in cands_all {
+		if c.surface == "私ハ猫です" {
+			merged_idx = i
+			break
+		}
+	}
+	testing.expect(t, merged_idx >= 0)
+	lp := make([]i32, len(cands_all))
+	defer delete(lp)
+	for i in 0 ..< len(lp) {
+		lp[i] = -50000
+	}
+	lp[merged_idx] = -100
+	st, err = session_scores(&sess, sess.comp.gen, true, false, lp)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私ハ猫です")
+	testing.expect_value(t, len(sess.display_segs), 2)
+	testing.expect_value(t, sess.focused_seg, 1)
+	testing.expect_value(t, sess.display_segs[sess.focused_seg].reading, "です")
+
+	// Pressing Space now must open [6..8) ("です"), NOT [0..6)!
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.focused_seg, 1)
+	cands_seg2, _ := session_seg_candidates(&sess)
+	desu_kata := -1
+	for c, i in cands_seg2 {
+		if c.surface == "デス" {
+			desu_kata = i
+			break
+		}
+	}
+	testing.expect(t, desu_kata >= 0)
+	st, err = session_choose(&sess, desu_kata)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "私ハ猫デス")
+
+	// 3. Classic mode: Convert, move focus to segment 2, then Space opens segment 2 (not segment 0).
+	sess_cl, clerr := session_init(&eng, live = false, model_off = true)
+	testing.expect_value(t, clerr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess_cl)
+	_, err = type_ascii_string(&sess_cl, "watasihanekodesu", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess_cl, Key{kind = .Space}) // Convert
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess_cl, Key{kind = .Right}) // seg 1
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess_cl, Key{kind = .Right}) // seg 2 ("です")
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess_cl.focused_seg, 2)
+	_, err = session_key(&sess_cl, Key{kind = .Space}) // Choose on seg 2
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess_cl.focused_seg, 2)
+	cl_cands, _ := session_seg_candidates(&sess_cl)
+	testing.expect(t, len(cl_cands) > 0 && cl_cands[0].surface == "です")
+}
+
+// LT9: Choosing a candidate or keeping a surface must carry its own grammatical POS IDs
+// (and proper-noun metadata) into subsequent conversions and commits.
+@(test)
+test_l4_lt9_chosen_and_kept_surfaces_carry_own_pos_ids :: proc(t: ^testing.T) {
+	// POS 3 = Noun ("橋" 3/3), POS 6 = Verb stem ("派し" 6/6).
+	// Connection matrix biases "た" -> "他" after POS 3, and "た" -> "た" after POS 6.
+	entries := [?]Sess_Mock_Entry{
+		{key = "はし", value = "橋", lid = 3, rid = 3, cost = 1000},
+		{key = "はし", value = "派し", lid = 6, rid = 6, cost = 1500},
+		{key = "た", value = "他", lid = 3, rid = 3, cost = 1200},
+		{key = "た", value = "た", lid = 7, rid = 7, cost = 1300},
+		{key = "ねこ", value = "猫", lid = 3, rid = 3, cost = 1000},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	// Set connection costs so rid=3 strongly prefers "他"(lid=3) and rid=6 strongly prefers "た"(lid=7).
+	pc := md.view.pos_count
+	md.connections[3 * pc + 3] = -2000 // 橋(rid=3) -> 他(lid=3)
+	md.connections[3 * pc + 7] = 2000  // 橋(rid=3) -> た(lid=7)
+	md.connections[6 * pc + 3] = 2000  // 派し(rid=6) -> 他(lid=3)
+	md.connections[6 * pc + 7] = -2000 // 派し(rid=6) -> た(lid=7)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// Sanity check fresh conversions with bos_rid=3 vs bos_rid=6.
+	fresh3, ferr3 := convert(&eng, "た", nil, 3)
+	testing.expect_value(t, ferr3, Error.None)
+	defer free_convert_result(&fresh3)
+	testing.expect_value(t, fresh3.candidates[0].surface, "他")
+
+	fresh6, ferr6 := convert(&eng, "た", nil, 6)
+	testing.expect_value(t, ferr6, Error.None)
+	defer free_convert_result(&fresh6)
+	testing.expect_value(t, fresh6.candidates[0].surface, "た")
+
+	// 1. Choosing "派し" via candidate list must commit with bos_rid == 6,
+	//    and the next word "た" + Space must match fresh conversion with bos_rid == 6 ("た").
+	sess, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	_, err := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	cands, _ := session_seg_candidates(&sess)
+	hasi_v_idx := -1
+	for c, i in cands {
+		if c.surface == "派し" {
+			hasi_v_idx = i
+			break
+		}
+	}
+	testing.expect(t, hasi_v_idx >= 0)
+	st, cerr := session_choose(&sess, hasi_v_idx)
+	testing.expect_value(t, cerr, Error.None)
+	testing.expect_value(t, st.marked, "派し")
+	testing.expect_value(t, sess.display_segs[0].first_lid, u16(6))
+	testing.expect_value(t, sess.display_segs[0].last_rid, u16(6))
+
+	st, err = session_key(&sess, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.inserted, "派し")
+	testing.expect_value(t, sess.bos_rid, u16(6))
+
+	_, err = type_ascii_string(&sess, "ta", &doc)
+	testing.expect_value(t, err, Error.None)
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "た")
+	_, _ = session_key(&sess, Key{kind = .Enter})
+
+	// 2. Kept surface from model ranking in `run_conversion` must carry its own POS IDs (6/6),
+	//    NOT the dictionary top candidate's POS IDs (3/3).
+	session_reset(&sess)
+	_, err = type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	all_c := session_candidates(&sess)
+	m_idx := -1
+	for c, i in all_c {
+		if c.surface == "派し" {
+			m_idx = i
+			break
+		}
+	}
+	testing.expect(t, m_idx >= 0)
+	lp := make([]i32, len(all_c))
+	defer delete(lp)
+	for i in 0 ..< len(lp) do lp[i] = -50000
+	lp[m_idx] = -100
+	st, err = session_scores(&sess, sess.comp.gen, true, false, lp)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "派し")
+	testing.expect_value(t, sess.display_segs[0].last_rid, u16(6))
+
+	// Continue typing "ねこ": `keep_surface` keeps "派し" on [0, 2); its POS IDs must remain 6/6!
+	_, err = type_ascii_string(&sess, "neko", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, len(sess.display_segs) >= 2)
+	testing.expect_value(t, sess.display_segs[0].surface, "派し")
+	testing.expect_value(t, sess.display_segs[0].first_lid, u16(6))
+	testing.expect_value(t, sess.display_segs[0].last_rid, u16(6))
+
+	// 3. Multi-token candidate in segment_candidates carries actual path endpoints (first_lid=3, last_rid=7)
+	//    and transliterations carry defined fallback POS (number_pos for digits, unknown_pos for katakana).
+	mt_cands, mterr := segment_candidates(&eng, "はした")
+	testing.expect_value(t, mterr, Error.None)
+	defer free_seg_candidates(mt_cands)
+	found_mt := false
+	found_kata := false
+	for c in mt_cands {
+		if c.surface == "派した" {
+			testing.expect_value(t, c.first_lid, u16(6))
+			testing.expect_value(t, c.last_rid, u16(7))
+			found_mt = true
+		}
+		if c.surface == "ハシタ" && c.kind == .Fullwidth_Katakana {
+			testing.expect_value(t, c.first_lid, eng.unknown_pos)
+			testing.expect_value(t, c.last_rid, eng.unknown_pos)
+			found_kata = true
+		}
+	}
+	testing.expect(t, found_mt)
+	testing.expect(t, found_kata)
+
+	dig_cands, dgerr := segment_candidates(&eng, "123")
+	testing.expect_value(t, dgerr, Error.None)
+	defer free_seg_candidates(dig_cands)
+	found_fw_dig := false
+	found_kanji_num := false
+	for c in dig_cands {
+		if c.surface == "１２３" {
+			testing.expect_value(t, c.first_lid, eng.number_pos)
+			testing.expect_value(t, c.last_rid, eng.number_pos)
+			found_fw_dig = true
+		}
+		if c.surface == "百二十三" {
+			testing.expect_value(t, c.first_lid, eng.number_pos)
+			testing.expect_value(t, c.last_rid, eng.number_pos)
+			found_kanji_num = true
+		}
+	}
+	testing.expect(t, found_fw_dig)
+	testing.expect(t, found_kanji_num)
+}
+
+// LT10: Choosing a replacement for digits or Latin letters (e.g. full-width digits, kanji numerals,
+// full-width Latin) must keep following text ranked by the model while still rejecting forged
+// changes to unfixed protected spans or fixed constraints.
+@(test)
+test_l4_lt10_fixed_protected_replacement_allows_model_ranking_and_rejects_forgeries :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{key = "はし", value = "橋", lid = 3, rid = 3, cost = 1000},
+		{key = "はし", value = "箸", lid = 3, rid = 3, cost = 1200},
+		{key = "はし", value = "端", lid = 3, rid = 3, cost = 1400},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	// 1. Type "123", open list, choose full-width "１２３", then type "はし" and rank with model preferring "箸".
+	_, err := type_ascii_string(&sess, "123", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	cands, _ := session_seg_candidates(&sess)
+	fw_idx := -1
+	for c, i in cands {
+		if c.surface == "１２３" {
+			fw_idx = i
+			break
+		}
+	}
+	testing.expect(t, fw_idx >= 0)
+	st, cerr := session_choose(&sess, fw_idx)
+	testing.expect_value(t, cerr, Error.None)
+	testing.expect_value(t, st.marked, "１２３")
+
+	st, err = type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "１２３橋")
+
+	all_c := session_candidates(&sess)
+	hashi2_idx := -1
+	for c, i in all_c {
+		if c.surface == "１２３箸" {
+			hashi2_idx = i
+			break
+		}
+	}
+	testing.expect(t, hashi2_idx >= 0)
+	lp := make([]i32, len(all_c))
+	defer delete(lp)
+	for i in 0 ..< len(lp) do lp[i] = -50000
+	lp[hashi2_idx] = -100
+
+	// Direct rerank_candidates must find the admissible "１２３箸".
+	ch := rerank_candidates(all_c, lp, active_reading(&sess), sess.constraints[:])
+	testing.expect(t, ch.found)
+	testing.expect_value(t, ch.idx, u32(hashi2_idx))
+
+	// Delivering through session_scores must update display to "１２３箸".
+	st, err = session_scores(&sess, sess.comp.gen, true, false, lp)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "１２３箸")
+
+	// 2. Kanji numeral fixed [0,3) = "百二十三" + adjacent unfixed protected Latin "abc" + "はし":
+	//    Valid candidate "百二十三abc箸" is admissible; forged "百二十三abd箸" (mutated protected Latin)
+	//    and forged "百二十四abc箸" (mutated fixed numeral) and forged "123abc箸" (dropped fixed) are refused!
+	cs := [1]Constraint{{start = 0, end = 3, value = "百二十三"}}
+	seg_ok := [3]Segment_Output{
+		{start = 0, end = 3, reading = "123", surface = "百二十三"},
+		{start = 3, end = 6, reading = "abc", surface = "abc"},
+		{start = 6, end = 8, reading = "はし", surface = "箸"},
+	}
+	seg_forged_latin := [3]Segment_Output{
+		{start = 0, end = 3, reading = "123", surface = "百二十三"},
+		{start = 3, end = 6, reading = "abc", surface = "abd"},
+		{start = 6, end = 8, reading = "はし", surface = "箸"},
+	}
+	seg_forged_fixed := [3]Segment_Output{
+		{start = 0, end = 3, reading = "123", surface = "百二十四"},
+		{start = 3, end = 6, reading = "abc", surface = "abc"},
+		{start = 6, end = 8, reading = "はし", surface = "箸"},
+	}
+	seg_forged_raw := [3]Segment_Output{
+		{start = 0, end = 3, reading = "123", surface = "123"},
+		{start = 3, end = 6, reading = "abc", surface = "abc"},
+		{start = 6, end = 8, reading = "はし", surface = "箸"},
+	}
+	c_forged := [4]Candidate_Output{
+		{surface = "百二十三abd箸", cost = 1000, segs = seg_forged_latin[:]},
+		{surface = "百二十四abc箸", cost = 1000, segs = seg_forged_fixed[:]},
+		{surface = "123abc箸", cost = 1000, segs = seg_forged_raw[:]},
+		{surface = "百二十三abc箸", cost = 1000, segs = seg_ok[:]},
+	}
+	lp_f := [4]i32{-10, -10, -10, -500}
+	ch_f := rerank_candidates(c_forged[:], lp_f[:], "123abcはし", cs[:])
+	testing.expect(t, ch_f.found)
+	testing.expect_value(t, ch_f.idx, u32(3))
+
+	// Round-2 extra candidates with the same fixed replacement and forged rejection.
+	ch_r2 := rerank_extra_candidates(c_forged[:], lp_f[:], "123abcはし", &c_forged[3], cs[:])
+	testing.expect(t, ch_r2.found)
+	testing.expect_value(t, ch_r2.idx, u32(3))
+
+	// Without any fixed constraint, changing raw "123" to "１２３" is still rejected!
+	seg_unfixed_forged := [2]Segment_Output{
+		{start = 0, end = 3, reading = "123", surface = "１２３"},
+		{start = 3, end = 5, reading = "はし", surface = "箸"},
+	}
+	c_unfixed := [1]Candidate_Output{{surface = "１２３箸", cost = 1000, segs = seg_unfixed_forged[:]}}
+	lp_u := [1]i32{-10}
+	ch_u := rerank_candidates(c_unfixed[:], lp_u[:], "123はし", nil)
+	testing.expect(t, !ch_u.found)
+
+	// 3. Protected run split by a middle fixed constraint ("a123bはし" with [1,4)="１２３"):
+	//    Valid "a１２３b箸" is admissible; forged "x１２３b箸" or "a１２３c箸" are rejected.
+	cs_mid := [1]Constraint{{start = 1, end = 4, value = "１２３"}}
+	seg_mid_ok := [4]Segment_Output{
+		{start = 0, end = 1, reading = "a", surface = "a"},
+		{start = 1, end = 4, reading = "123", surface = "１２３"},
+		{start = 4, end = 5, reading = "b", surface = "b"},
+		{start = 5, end = 7, reading = "はし", surface = "箸"},
+	}
+	seg_mid_bad1 := [4]Segment_Output{
+		{start = 0, end = 1, reading = "a", surface = "x"},
+		{start = 1, end = 4, reading = "123", surface = "１２３"},
+		{start = 4, end = 5, reading = "b", surface = "b"},
+		{start = 5, end = 7, reading = "はし", surface = "箸"},
+	}
+	seg_mid_bad2 := [4]Segment_Output{
+		{start = 0, end = 1, reading = "a", surface = "a"},
+		{start = 1, end = 4, reading = "123", surface = "１２３"},
+		{start = 4, end = 5, reading = "b", surface = "c"},
+		{start = 5, end = 7, reading = "はし", surface = "箸"},
+	}
+	c_mid := [3]Candidate_Output{
+		{surface = "x１２３b箸", cost = 1000, segs = seg_mid_bad1[:]},
+		{surface = "a１２３c箸", cost = 1000, segs = seg_mid_bad2[:]},
+		{surface = "a１２３b箸", cost = 1000, segs = seg_mid_ok[:]},
+	}
+	lp_mid := [3]i32{-10, -10, -500}
+	ch_mid := rerank_candidates(c_mid[:], lp_mid[:], "a123bはし", cs_mid[:])
+	testing.expect(t, ch_mid.found)
+	testing.expect_value(t, ch_mid.idx, u32(2))
+
+	// 4. Choosing full-width Latin ("ＡＢＣ" for "ABC") still allows model ranking on following "はし".
+	session_reset(&sess)
+	_, err = type_ascii_string(&sess, "ABC", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	abc_cands, _ := session_seg_candidates(&sess)
+	fw_abc := -1
+	for c, i in abc_cands {
+		if c.surface == "ＡＢＣ" {
+			fw_abc = i
+			break
+		}
+	}
+	testing.expect(t, fw_abc >= 0)
+	_, err = session_choose(&sess, fw_abc)
+	testing.expect_value(t, err, Error.None)
+	st, err = type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	all_abc := session_candidates(&sess)
+	abc_hashi2 := -1
+	for c, i in all_abc {
+		if c.surface == "ＡＢＣ箸" {
+			abc_hashi2 = i
+			break
+		}
+	}
+	testing.expect(t, abc_hashi2 >= 0)
+	lp_abc := make([]i32, len(all_abc))
+	defer delete(lp_abc)
+	for i in 0 ..< len(lp_abc) do lp_abc[i] = -50000
+	lp_abc[abc_hashi2] = -100
+	st, err = session_scores(&sess, sess.comp.gen, true, false, lp_abc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "ＡＢＣ箸")
+}
+
+// LT11: When a model result has arrived, opening the candidate list orders scored candidates by
+// effective mixed score (including round 1 + round 2), followed by unscored candidates in fixed order,
+// and freezes the list against late score arrivals.
+@(test)
+test_l4_lt11_candidate_list_follows_model_ranking_order :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{key = "はし", value = "橋", lid = 3, rid = 3, cost = 1000},
+		{key = "はし", value = "派し", lid = 6, rid = 6, cost = 1100},
+		{key = "はし", value = "端", lid = 3, rid = 3, cost = 1200},
+		{key = "はし", value = "箸", lid = 3, rid = 3, cost = 1300},
+		{key = "はし", value = "嘴", lid = 3, rid = 3, cost = 1400},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	_, err := type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+
+	// Deliberately reverse dictionary order: 嘴 > 箸 > 端 > 橋 > 派し.
+	all_c := session_candidates(&sess)
+	lp := make([]i32, len(all_c))
+	defer delete(lp)
+	for c, i in all_c {
+		switch c.surface {
+		case "嘴":
+			lp[i] = -1000
+		case "箸":
+			lp[i] = -2000
+		case "端":
+			lp[i] = -3000
+		case "橋":
+			lp[i] = -4000
+		case "派し":
+			lp[i] = -5000
+		case:
+			lp[i] = -9000
+		}
+	}
+	st, err2 := session_scores(&sess, sess.comp.gen, true, false, lp)
+	testing.expect_value(t, err2, Error.None)
+	testing.expect_value(t, st.marked, "嘴")
+
+	// Open candidate list: must be in exact model score order: 嘴, 箸, 端, 橋, 派し, followed by unscored!
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	seg_cands, focus := session_seg_candidates(&sess)
+	testing.expect_value(t, focus, 0)
+	testing.expect(t, len(seg_cands) >= 6)
+	testing.expect_value(t, seg_cands[0].surface, "嘴")
+	testing.expect_value(t, seg_cands[1].surface, "箸")
+	testing.expect_value(t, seg_cands[2].surface, "端")
+	testing.expect_value(t, seg_cands[3].surface, "橋")
+	testing.expect_value(t, seg_cands[4].surface, "派し")
+
+	// Digit '2' must select "箸" (the #2 model candidate, NOT dictionary #2 "派し")!
+	st, err = session_key(&sess, Key{kind = .Char, r = '2'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "箸")
+
+	// Round 1 held + Round 2 extra candidate beating #2: merged order reflected on Space.
+	session_reset(&sess)
+	_, err = type_ascii_string(&sess, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	all_c2 := session_candidates(&sess)
+	lp1 := make([]i32, len(all_c2))
+	defer delete(lp1)
+	for c, i in all_c2 {
+		switch c.surface {
+		case "橋":
+			lp1[i] = -1000
+		case "端":
+			lp1[i] = -3000
+		case:
+			lp1[i] = -8000
+		}
+	}
+	// Hold round 1 (again = true).
+	st, err = session_scores(&sess, sess.comp.gen, true, true, lp1)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, st.effect.second)
+
+	// Deliver round 2 with an extra candidate "箸" scoring -2000 (between "橋" and "端")
+	// and a duplicate "橋" scoring worse (-9000) which must not duplicate or demote "橋".
+	r2_segs0 := [1]Segment_Output{{start = 0, end = 2, reading = "はし", surface = "箸", first_lid = 3, last_rid = 3}}
+	r2_segs1 := [1]Segment_Output{{start = 0, end = 2, reading = "はし", surface = "橋", first_lid = 3, last_rid = 3}}
+	extra := [2]Candidate_Output{
+		{surface = "箸", cost = 1300, segs = r2_segs0[:]},
+		{surface = "橋", cost = 1000, segs = r2_segs1[:]},
+	}
+	lp2 := [2]i32{-2000, -9000}
+	st, err = session_scores(&sess, sess.comp.gen, true, false, lp2[:], extra[:])
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "橋")
+
+	st, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	sc2, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(sc2) >= 3)
+	testing.expect_value(t, sc2[0].surface, "橋")
+	testing.expect_value(t, sc2[1].surface, "箸")
+	testing.expect_value(t, sc2[2].surface, "端")
+	// Ensure no duplicate "橋" in list.
+	hashi_count := 0
+	for c in sc2 {
+		if c.surface == "橋" do hashi_count += 1
+	}
+	testing.expect_value(t, hashi_count, 1)
+
+	// Late score delivery while the list is open (Choose) must be ignored (list remains frozen).
+	lp_late := [2]i32{-10, -10}
+	_, err = session_scores(&sess, sess.comp.gen, true, false, lp_late[:], extra[:])
+	testing.expect_value(t, err, Error.None)
+	sc_after_late, _ := session_seg_candidates(&sess)
+	testing.expect_value(t, sc_after_late[0].surface, "橋")
+	testing.expect_value(t, sc_after_late[1].surface, "箸")
+	testing.expect_value(t, sc_after_late[2].surface, "端")
+
+	// Classic mode: scores arrive in Edit, first Space applies #1, second Space opens in score order.
+	sess_cl, clerr := session_init(&eng, live = false, model_off = false)
+	testing.expect_value(t, clerr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess_cl)
+	_, err = type_ascii_string(&sess_cl, "hasi", &doc)
+	testing.expect_value(t, err, Error.None)
+	cl_all := session_candidates(&sess_cl)
+	cl_lp := make([]i32, len(cl_all))
+	defer delete(cl_lp)
+	for c, i in cl_all {
+		switch c.surface {
+		case "端":
+			cl_lp[i] = -1000
+		case "嘴":
+			cl_lp[i] = -2000
+		case "箸":
+			cl_lp[i] = -3000
+		case:
+			cl_lp[i] = -9000
+		}
+	}
+	// Hold round 1, then fail round 2: round 1's ordered list must survive into classic Convert & Choose.
+	_, err = session_scores(&sess_cl, sess_cl.comp.gen, true, true, cl_lp)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_scores(&sess_cl, sess_cl.comp.gen, false, false, nil)
+	testing.expect_value(t, err, Error.None)
+	st, err = session_key(&sess_cl, Key{kind = .Space}) // Convert -> applies "端"
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.marked, "端")
+	st, err = session_key(&sess_cl, Key{kind = .Space}) // Choose -> opens [端, 嘴, 箸, ...]
+	testing.expect_value(t, err, Error.None)
+	cl_sc, _ := session_seg_candidates(&sess_cl)
+	testing.expect(t, len(cl_sc) >= 3)
+	testing.expect_value(t, cl_sc[0].surface, "端")
+	testing.expect_value(t, cl_sc[1].surface, "嘴")
+	testing.expect_value(t, cl_sc[2].surface, "箸")
+}
+
+// LP15 (engine side): After pressing Down 9 times in a list of 18 candidates, the sliding
+// viewport shows indices 1..9 (NOT fixed page 9..17), so digit '1' must select index 1.
+@(test)
+test_l4_lp15_engine_sliding_viewport_digit_selection :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{key = "こう", value = "高", lid = 3, rid = 3, cost = 1000},
+		{key = "こう", value = "校", lid = 3, rid = 3, cost = 1010},
+		{key = "こう", value = "公", lid = 3, rid = 3, cost = 1020},
+		{key = "こう", value = "工", lid = 3, rid = 3, cost = 1030},
+		{key = "こう", value = "口", lid = 3, rid = 3, cost = 1040},
+		{key = "こう", value = "行", lid = 3, rid = 3, cost = 1050},
+		{key = "こう", value = "光", lid = 3, rid = 3, cost = 1060},
+		{key = "こう", value = "交", lid = 3, rid = 3, cost = 1070},
+		{key = "こう", value = "考", lid = 3, rid = 3, cost = 1080},
+		{key = "こう", value = "好", lid = 3, rid = 3, cost = 1090},
+		{key = "こう", value = "広", lid = 3, rid = 3, cost = 1100},
+		{key = "こう", value = "後", lid = 3, rid = 3, cost = 1110},
+		{key = "こう", value = "向", lid = 3, rid = 3, cost = 1120},
+		{key = "こう", value = "幸", lid = 3, rid = 3, cost = 1130},
+		{key = "こう", value = "効", lid = 3, rid = 3, cost = 1140},
+		{key = "こう", value = "構", lid = 3, rid = 3, cost = 1150},
+		{key = "こう", value = "講", lid = 3, rid = 3, cost = 1160},
+		{key = "こう", value = "項", lid = 3, rid = 3, cost = 1170},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	_, err := type_ascii_string(&sess, "kou", &doc)
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+
+	cands, _ := session_seg_candidates(&sess)
+	testing.expect(t, len(cands) >= 18)
+	want_idx1 := strings.clone(cands[1].surface)
+	defer delete(want_idx1)
+
+	// Press Down 9 times: focus moves to index 9, sliding viewport starts at index 1 (rows 1..9).
+	for _ in 0 ..< 9 {
+		_, err = session_key(&sess, Key{kind = .Down})
+		testing.expect_value(t, err, Error.None)
+	}
+	testing.expect_value(t, sess.focused_cand, 9)
+
+	// Digit '1' must pick the first visible row (index 1, NOT index 9)!
+	st, derr := session_key(&sess, Key{kind = .Char, r = '1'})
+	testing.expect_value(t, derr, Error.None)
+	testing.expect_value(t, st.marked, want_idx1)
+}
+
+// S11: All four punctuation styles (`、。`, `，．`, `、．`, `，。`), including `n,` / `n.`
+// and sentence-end rollover after `．` when period style is enabled.
+@(test)
+test_s11_punctuation_styles :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	Case :: struct {
+		style: Punctuation,
+		want:  string,
+	}
+	cases := [?]Case{
+		{.Kuten_Touten, "ん、ん。"},
+		{.Comma_Period, "ん，ん．"},
+		{.Kuten_Period, "ん、ん．"},
+		{.Comma_Touten, "ん，ん。"},
+	}
+
+	for tc in cases {
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		session_set_punctuation(&sess, tc.style)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		_, err := type_ascii_string(&sess, "n,n.", &doc)
+		testing.expect_value(t, err, Error.None)
+		st, err2 := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err2, Error.None)
+		strings.write_string(&doc, st.inserted)
+		testing.expect_value(t, strings.to_string(doc), tc.want)
+
+		strings.builder_destroy(&doc)
+		session_destroy(&sess)
+	}
+
+	// Live mode sentence-end rollover after `．` when Comma_Period is selected.
+	sess, serr := session_init(&eng, live = true, model_off = true)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&sess)
+	session_set_punctuation(&sess, .Comma_Period)
+
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	st1, err1 := type_ascii_string(&sess, "kyou.", &doc)
+	testing.expect_value(t, err1, Error.None)
+	testing.expect(t, strings.has_suffix(st1.marked, "．"), "marked ends with ．")
+	testing.expect_value(t, strings.to_string(doc), "")
+
+	// Typing next character rolls over the sentence ending with `．`.
+	st2, err2 := session_key(&sess, Key{kind = .Char, r = 'a'})
+	testing.expect_value(t, err2, Error.None)
+	testing.expect(t, strings.has_suffix(st2.inserted, "．"), "sentence ending with ． rolled over")
+	testing.expect_value(t, st2.marked, "あ")
+}
+
+// K1 Acceptance #3: exhaustive check over the shipped 323-rule Mozc romaji table
+// (well-formedness, every rule reachable, complete gojuon/voiced/half-voiced/small/contracted
+// typeability) plus negative checks proving deliberate breakage is caught.
+@(test)
+test_k1_shipped_romaji_table_exhaustive :: proc(t: ^testing.T) {
+	rules, pool, err := compile_fallback_kana_rules(context.allocator)
+	testing.expect_value(t, err, runtime.Allocator_Error.None)
+	defer delete(rules)
+	defer delete(pool)
+
+	testing.expect_value(t, len(rules), 323)
+	ok, reason := verify_romaji_table(rules, pool)
+	testing.expect(t, ok, reason)
+
+	// Negative 1: empty table fails.
+	ok_empty, _ := verify_romaji_table(nil, pool)
+	testing.expect(t, !ok_empty, "empty rule table must fail")
+
+	// Negative 2: invalid in_len (0 and 5) fails.
+	{
+		bad := make([]kana.Rule, len(rules))
+		defer delete(bad)
+		copy(bad, rules)
+		bad[0].in_len = 0
+		ok0, _ := verify_romaji_table(bad, pool)
+		testing.expect(t, !ok0, "in_len=0 must fail")
+
+		bad[0].in_len = 5
+		ok5, _ := verify_romaji_table(bad, pool)
+		testing.expect(t, !ok5, "in_len=5 must fail")
+	}
+
+	// Negative 3: invalid carry_len (5) fails.
+	{
+		bad := make([]kana.Rule, len(rules))
+		defer delete(bad)
+		copy(bad, rules)
+		bad[0].carry_len = 5
+		okc, _ := verify_romaji_table(bad, pool)
+		testing.expect(t, !okc, "carry_len=5 must fail")
+	}
+
+	// Negative 4: out_len > 12 or out-of-bounds pool fails.
+	{
+		bad := make([]kana.Rule, len(rules))
+		defer delete(bad)
+		copy(bad, rules)
+		bad[0].out_len = 13
+		okl, _ := verify_romaji_table(bad, pool)
+		testing.expect(t, !okl, "out_len=13 must fail")
+
+		bad[0].out_len = 3
+		bad[0].out_off = u32(len(pool))
+		okoob, _ := verify_romaji_table(bad, pool)
+		testing.expect(t, !okoob, "out_off out of bounds must fail")
+	}
+
+	// Negative 5: invalid UTF-8 output fails.
+	{
+		bad_pool := make([]u8, len(pool))
+		defer delete(bad_pool)
+		copy(bad_pool, pool)
+		bad_pool[rules[0].out_off] = 0xFF
+		oku, _ := verify_romaji_table(rules, bad_pool)
+		testing.expect(t, !oku, "invalid UTF-8 rule output must fail")
+	}
+
+	// Negative 6: conflicting duplicate/shadowed rule fails.
+	{
+		bad := make([]kana.Rule, len(rules) + 1)
+		defer delete(bad)
+		copy(bad, rules)
+		dup := rules[0]
+		dup.out_off = rules[1].out_off
+		dup.out_len = rules[1].out_len
+		bad[len(rules)] = dup
+		okd, _ := verify_romaji_table(bad, pool)
+		testing.expect(t, !okd, "conflicting duplicate rule input must fail")
+	}
+
+	// Negative 7: breaking a required kana rule ("ka" -> wrong output, or deleting "kyo"/"ga"/"pa"/"ltu") fails.
+	find_rule := proc(rs: []kana.Rule, inp: string) -> int {
+		for &r, idx in rs {
+			if int(r.in_len) == len(inp) && string(r.input[:r.in_len]) == inp {
+				return idx
+			}
+		}
+		return -1
+	}
+
+	for broken_key in ([?]string{"ka", "ga", "pa", "kyo", "ltu"}) {
+		idx := find_rule(rules, broken_key)
+		testing.expect(t, idx >= 0, "expected rule must exist")
+		if idx >= 0 {
+			bad := make([]kana.Rule, len(rules) - 1)
+			defer delete(bad)
+			copy(bad[:idx], rules[:idx])
+			copy(bad[idx:], rules[idx + 1:])
+			okm, _ := verify_romaji_table(bad, pool)
+			testing.expect(t, !okm, "deleting required kana rule must fail")
+		}
+	}
+
+	// Negative 8: corrupting "ka" output to "き" fails kana coverage check.
+	{
+		ka_idx := find_rule(rules, "ka")
+		ki_idx := find_rule(rules, "ki")
+		testing.expect(t, ka_idx >= 0 && ki_idx >= 0)
+		if ka_idx >= 0 && ki_idx >= 0 {
+			bad := make([]kana.Rule, len(rules))
+			defer delete(bad)
+			copy(bad, rules)
+			bad[ka_idx].out_off = rules[ki_idx].out_off
+			bad[ka_idx].out_len = rules[ki_idx].out_len
+			okw, _ := verify_romaji_table(bad, pool)
+			testing.expect(t, !okw, "corrupted ka output must fail")
+		}
+	}
+}
+
+// K1 Acceptance #2, #4, #5: direct kana voicing through core/kana.apply_voicing +
+// core/compose.replace_last, lattice reset, settled prefix preservation, late model
+// invalidation, 64-kana reading limit, OOM preservation, final reading in commit/undo,
+// and direct-kana punctuation styles.
+@(test)
+test_k1_direct_kana_voicing_and_punctuation :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"きょう", "今日", 3, 3, 1200},
+		{"きょうは", "今日は", 3, 3, 1300},
+		{"は", "は", 5, 5, 1000},
+		{"いい", "いい", 3, 3, 1400},
+		{"てんき", "天気", 3, 3, 1500},
+		{"きか", "気化", 3, 3, 1500},
+		{"きが", "飢餓", 3, 3, 1500},
+		{"がっこう", "学校", 3, 3, 1400},
+		{"ぱん", "パン", 3, 3, 1400},
+		{"ゔぁ", "ヴァ", 3, 3, 1400},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Live mode voicing resets lattice cleanly: き + か -> 気化, then ゛ -> きが -> 飢餓.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		st1, e1 := session_key(&sess, Key{kind = .Char, r = 'き'})
+		testing.expect_value(t, e1, Error.None)
+		testing.expect_value(t, st1.marked, "き")
+
+		st2, e2 := session_key(&sess, Key{kind = .Char, r = 'か'})
+		testing.expect_value(t, e2, Error.None)
+		testing.expect_value(t, st2.marked, "気化")
+		gen_before := st2.gen
+
+		st3, e3 := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, e3, Error.None)
+		testing.expect_value(t, st3.reading, "きが")
+		testing.expect_value(t, st3.marked, "飢餓")
+		testing.expect(t, st3.gen != gen_before, "voicing advances compose generation")
+		testing.expect_value(t, st3.effect.accepted, true)
+		testing.expect_value(t, st3.effect.cancel, true)
+		testing.expect_value(t, st3.effect.request, true)
+
+		// Stale model answer for pre-voicing generation is ignored.
+		late, le := session_scores(&sess, gen_before, true, false)
+		testing.expect_value(t, le, Error.None)
+		testing.expect_value(t, late.effect.accepted, false)
+		testing.expect_value(t, late.marked, "飢餓")
+
+		// Commit and undo preserve the final voiced reading "きが" (not "きか゛").
+		fin, fe := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, fe, Error.None)
+		testing.expect_value(t, fin.inserted, "飢餓")
+		testing.expect_value(t, fin.inserted_reading, "きが")
+
+		usurf, uread, ueff := session_undo_begin(&sess)
+		testing.expect_value(t, ueff.accepted, true)
+		testing.expect_value(t, usurf, "飢餓")
+		testing.expect_value(t, uread, "きが")
+		ud, ude := session_undo_done(&sess, true)
+		testing.expect_value(t, ude, Error.None)
+		testing.expect_value(t, ud.reading, "きが")
+		testing.expect_value(t, ud.marked, "飢餓")
+	}
+
+	// 2. Standalone voicing marks at start and after bases that take none stay visible as ゛ / ゜,
+	//    and non-JIS direct ゛ stays literal without voicing the preceding kana.
+	{
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		st0, _ := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, st0.reading, "゛")
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'あ', jis_kana = true})
+		st1, _ := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, st1.reading, "゛あ゛")
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'か', jis_kana = true})
+		st2, _ := session_key(&sess, Key{kind = .Char, r = '゜', jis_kana = true}) // か has no handakuten
+		testing.expect_value(t, st2.reading, "゛あ゛か゜")
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'は', jis_kana = true})
+		st3, _ := session_key(&sess, Key{kind = .Char, r = '゜', jis_kana = true}) // は -> ぱ
+		testing.expect_value(t, st3.reading, "゛あ゛か゜ぱ")
+		st4, _ := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true}) // ぱ has no dakuten
+		testing.expect_value(t, st4.reading, "゛あ゛か゜ぱ゛")
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'か'})
+		st5, _ := session_key(&sess, Key{kind = .Char, r = '゛'}) // non-JIS literal mark does not voice
+		testing.expect_value(t, st5.reading, "゛あ゛か゜ぱ゛か゛")
+	}
+
+	// 3. Voicing at the 47-kana hard-cap boundary replaces the 47th kana in place without rollover,
+	//    and the 48th kana triggers the hard-cap commit with the voiced kana preserved.
+	{
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		for _ in 0 ..< 46 {
+			_, _ = session_key(&sess, Key{kind = .Char, r = 'あ', jis_kana = true})
+		}
+		st47, e47 := session_key(&sess, Key{kind = .Char, r = 'か', jis_kana = true})
+		testing.expect_value(t, e47, Error.None)
+		testing.expect_value(t, sess.comp.reading, u16(47))
+		testing.expect_value(t, st47.inserted, "")
+
+		stv, ev := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, ev, Error.None)
+		testing.expect_value(t, sess.comp.reading, u16(47))
+		testing.expect_value(t, stv.inserted, "")
+		testing.expect(t, strings.has_suffix(stv.reading, "が"), "47th kana voiced in place")
+
+		// 48th kana triggers CAP_HARD (48) commit containing the final voiced kana 'が'.
+		st48, e48 := session_key(&sess, Key{kind = .Char, r = 'い', jis_kana = true})
+		testing.expect_value(t, e48, Error.None)
+		testing.expect(t, strings.contains(st48.inserted, "が"), "committed text contains final voiced が")
+		testing.expect(t, !strings.contains(st48.inserted_reading, "か゛"), "committed reading has が, not か゛")
+	}
+
+	// 4. Voicing after a settled part preserves settled prefix segments intact.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		for r in ([]rune{'き', 'ょ', 'う', 'は', 'い', 'い', 'て', 'ん', 'き'}) {
+			_, err := session_key(&sess, Key{kind = .Char, r = r, jis_kana = true})
+			testing.expect_value(t, err, Error.None)
+		}
+		testing.expect(t, sess.settled_end > 0, "prefix settled before voicing")
+		settled_before := sess.settled_end
+
+		_, e1 := session_key(&sess, Key{kind = .Char, r = 'か', jis_kana = true})
+		testing.expect_value(t, e1, Error.None)
+		st_v, e2 := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, e2, Error.None)
+		testing.expect(t, sess.settled_end >= settled_before, "settled boundary stays monotone after voicing")
+		testing.expect(t, strings.has_prefix(st_v.marked, "今日"), "settled prefix preserved after voicing")
+		testing.expect(t, strings.has_suffix(st_v.reading, "が"), "last kana voiced after settled part")
+	}
+
+	// 5. OOM during voicing leaves active composition and reading intact with zero corruption.
+	{
+		fa := L1_Fail_Allocator{backing = context.allocator, fail_at = -1}
+		alloc := l1_fail_allocator(&fa)
+
+		sess, serr := session_init(&eng, live = true, model_off = true, allocator = alloc)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer {
+			fa.armed = false
+			fa.fail_at = -1
+			session_destroy(&sess)
+		}
+
+		_, e1 := session_key(&sess, Key{kind = .Char, r = 'き', jis_kana = true})
+		testing.expect_value(t, e1, Error.None)
+		st2, e2 := session_key(&sess, Key{kind = .Char, r = 'か', jis_kana = true})
+		testing.expect_value(t, e2, Error.None)
+		testing.expect_value(t, st2.marked, "気化")
+		gen_before := sess.comp.gen
+
+		// Fail allocation 0 during voicing: state must roll back cleanly.
+		fa.count = 0
+		fa.fail_at = 0
+		fa.armed = true
+		_, ev := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		fa.armed = false
+		testing.expect_value(t, ev, Error.Out_Of_Memory)
+		testing.expect_value(t, active_reading(&sess), "きか")
+		testing.expect_value(t, sess.comp.gen, gen_before)
+
+		// Recovery once memory is available again.
+		fa.fail_at = -1
+		st3, e3 := session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, e3, Error.None)
+		testing.expect_value(t, st3.reading, "きが")
+		testing.expect_value(t, st3.marked, "飢餓")
+	}
+
+	// 6. Direct JIS kana punctuation (、/。) honors configured punctuation style and sentence-end rollover,
+	//    while non-JIS direct punctuation is kept literal.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+		session_set_punctuation(&sess, .Comma_Period)
+
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'き', jis_kana = true})
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'ょ', jis_kana = true})
+		_, _ = session_key(&sess, Key{kind = .Char, r = 'う', jis_kana = true})
+		st_c, _ := session_key(&sess, Key{kind = .Char, r = '、', jis_kana = true})
+		testing.expect(t, strings.has_suffix(st_c.marked, "，"), "direct JIS kana 、 rewritten to ，")
+		st_p, _ := session_key(&sess, Key{kind = .Char, r = '。', jis_kana = true})
+		testing.expect(t, strings.has_suffix(st_p.marked, "．"), "direct JIS kana 。 rewritten to ．")
+		st_next, _ := session_key(&sess, Key{kind = .Char, r = 'あ', jis_kana = true})
+		testing.expect(t, strings.has_suffix(st_next.inserted, "．"), "direct JIS kana sentence-end rollover on ．")
+		testing.expect_value(t, st_next.marked, "あ")
+
+		st_lit, _ := session_key(&sess, Key{kind = .Char, r = '、'})
+		testing.expect(t, strings.has_suffix(st_lit.marked, "、"), "non-JIS direct 、 kept literal")
+	}
+}

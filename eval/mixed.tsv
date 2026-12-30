@@ -1,0 +1,26 @@
+# Synthetic mixed digits, Latin, and symbols evaluation set (protected spans)
+# reading	expected
+2026ねん	2026年
+100えん	100円
+3がつ15にち	3月15日
+12じ30ふん	12時30分
+50%おふ	50%オフ
+APIせってい	API設定
+macOSたいおう	macOS対応
+UTF-8へんかん	UTF-8変換
+ver2.0こうかい	ver2.0公開
+CPUしようりつ	CPU使用率
+1000めーとる	1000メートル
+3.14159	3.14159
+24じかん	24時間
+365にち	365日
+HTTPえらー404	HTTPエラー404
+JSONふぁいる	JSONファイル
+C++こんぱいら	C++コンパイラ
+Wi-Fiせつぞく	Wi-Fi接続
+USB-Cけーぶる	USB-Cケーブル
+10ねんまえ	10年前
+5ふんご	5分後
+3000えん	3000円
+1ばんめ	1番目
+PDFふぁいる	PDFファイル

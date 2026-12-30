@@ -1,0 +1,440 @@
+{
+  "workflowId": "konbu-ime",
+  "description": "Fable 5.2 research, Opus 5.6 design, Neon review, Neon implementation in three lanes with at most two heavy checks, measured Lean and Quint coverage, Neon implementation review",
+  "defaults": {
+    "maxLoopIterations": 300,
+    "nodeTimeoutMs": 10800000,
+    "fanoutConcurrency": 3
+  },
+  "entryStepId": "research",
+  "nodes": [
+    {
+      "id": "research",
+      "nodeFile": "nodes/node-research.json"
+    },
+    {
+      "id": "design",
+      "nodeFile": "nodes/node-design.json"
+    },
+    {
+      "id": "design-review",
+      "nodeFile": "nodes/node-design-review.json"
+    },
+    {
+      "id": "final-review",
+      "nodeFile": "nodes/node-final-review.json"
+    },
+    {
+      "id": "reopen",
+      "nodeFile": "nodes/node-reopen.json"
+    },
+    {
+      "id": "accepted",
+      "nodeFile": "nodes/node-accepted.json"
+    },
+    {
+      "id": "blocked",
+      "nodeFile": "nodes/node-blocked.json"
+    },
+    {
+      "id": "dispatch",
+      "nodeFile": "nodes/node-dispatch.json"
+    },
+    {
+      "id": "claim",
+      "nodeFile": "nodes/node-claim.json"
+    },
+    {
+      "id": "implement-a",
+      "nodeFile": "nodes/node-implement-a.json"
+    },
+    {
+      "id": "verify-a",
+      "nodeFile": "nodes/node-verify-a.json"
+    },
+    {
+      "id": "impl-review-a",
+      "nodeFile": "nodes/node-impl-review-a.json"
+    },
+    {
+      "id": "publish-a",
+      "nodeFile": "nodes/node-publish-a.json"
+    },
+    {
+      "id": "implement-b",
+      "nodeFile": "nodes/node-implement-b.json"
+    },
+    {
+      "id": "verify-b",
+      "nodeFile": "nodes/node-verify-b.json"
+    },
+    {
+      "id": "impl-review-b",
+      "nodeFile": "nodes/node-impl-review-b.json"
+    },
+    {
+      "id": "publish-b",
+      "nodeFile": "nodes/node-publish-b.json"
+    },
+    {
+      "id": "implement-c",
+      "nodeFile": "nodes/node-implement-c.json"
+    },
+    {
+      "id": "verify-c",
+      "nodeFile": "nodes/node-verify-c.json"
+    },
+    {
+      "id": "impl-review-c",
+      "nodeFile": "nodes/node-impl-review-c.json"
+    },
+    {
+      "id": "publish-c",
+      "nodeFile": "nodes/node-publish-c.json"
+    },
+    {
+      "id": "lanes-joined",
+      "nodeFile": "nodes/node-lanes-joined.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "research",
+      "nodeId": "research",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "design"
+        }
+      ]
+    },
+    {
+      "id": "design",
+      "nodeId": "design",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "design-review"
+        }
+      ]
+    },
+    {
+      "id": "design-review",
+      "nodeId": "design-review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "dispatch",
+          "label": "approved"
+        },
+        {
+          "toStepId": "design",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "final-review",
+      "nodeId": "final-review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "accepted",
+          "label": "approved"
+        },
+        {
+          "toStepId": "reopen",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "reopen",
+      "nodeId": "reopen",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "claim",
+          "fanout": {
+            "groupId": "lanes-final",
+            "itemsFrom": "/lanes",
+            "itemVariable": "lane",
+            "concurrency": 3,
+            "joinStepId": "lanes-joined",
+            "failurePolicy": "collect-partial",
+            "writeOwnership": {
+              "mode": "shared-workspace"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "accepted",
+      "nodeId": "accepted",
+      "role": "worker"
+    },
+    {
+      "id": "blocked",
+      "nodeId": "blocked",
+      "role": "worker"
+    },
+    {
+      "id": "dispatch",
+      "nodeId": "dispatch",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "claim",
+          "fanout": {
+            "groupId": "lanes",
+            "itemsFrom": "/lanes",
+            "itemVariable": "lane",
+            "concurrency": 3,
+            "joinStepId": "lanes-joined",
+            "failurePolicy": "collect-partial",
+            "writeOwnership": {
+              "mode": "shared-workspace"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "claim",
+      "nodeId": "claim",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "implement-a",
+          "label": "lane_a"
+        },
+        {
+          "toStepId": "implement-b",
+          "label": "lane_b"
+        },
+        {
+          "toStepId": "implement-c",
+          "label": "lane_c"
+        },
+        {
+          "toStepId": "claim",
+          "label": "wait"
+        },
+        {
+          "toStepId": "lanes-joined",
+          "label": "finished"
+        }
+      ]
+    },
+    {
+      "id": "implement-a",
+      "nodeId": "implement-a",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "verify-a"
+        }
+      ]
+    },
+    {
+      "id": "verify-a",
+      "nodeId": "verify-a",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "impl-review-a",
+          "label": "review"
+        },
+        {
+          "toStepId": "publish-a",
+          "label": "publish"
+        },
+        {
+          "toStepId": "implement-a",
+          "label": "retry"
+        },
+        {
+          "toStepId": "lanes-joined",
+          "label": "exhausted"
+        }
+      ]
+    },
+    {
+      "id": "impl-review-a",
+      "nodeId": "impl-review-a",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "publish-a",
+          "label": "approved"
+        },
+        {
+          "toStepId": "implement-a",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "publish-a",
+      "nodeId": "publish-a",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "claim",
+          "label": "published"
+        },
+        {
+          "toStepId": "verify-a",
+          "label": "stale"
+        }
+      ]
+    },
+    {
+      "id": "implement-b",
+      "nodeId": "implement-b",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "verify-b"
+        }
+      ]
+    },
+    {
+      "id": "verify-b",
+      "nodeId": "verify-b",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "impl-review-b",
+          "label": "review"
+        },
+        {
+          "toStepId": "publish-b",
+          "label": "publish"
+        },
+        {
+          "toStepId": "implement-b",
+          "label": "retry"
+        },
+        {
+          "toStepId": "lanes-joined",
+          "label": "exhausted"
+        }
+      ]
+    },
+    {
+      "id": "impl-review-b",
+      "nodeId": "impl-review-b",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "publish-b",
+          "label": "approved"
+        },
+        {
+          "toStepId": "implement-b",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "publish-b",
+      "nodeId": "publish-b",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "claim",
+          "label": "published"
+        },
+        {
+          "toStepId": "verify-b",
+          "label": "stale"
+        }
+      ]
+    },
+    {
+      "id": "implement-c",
+      "nodeId": "implement-c",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "verify-c"
+        }
+      ]
+    },
+    {
+      "id": "verify-c",
+      "nodeId": "verify-c",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "impl-review-c",
+          "label": "review"
+        },
+        {
+          "toStepId": "publish-c",
+          "label": "publish"
+        },
+        {
+          "toStepId": "implement-c",
+          "label": "retry"
+        },
+        {
+          "toStepId": "lanes-joined",
+          "label": "exhausted"
+        }
+      ]
+    },
+    {
+      "id": "impl-review-c",
+      "nodeId": "impl-review-c",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "publish-c",
+          "label": "approved"
+        },
+        {
+          "toStepId": "implement-c",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "publish-c",
+      "nodeId": "publish-c",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "claim",
+          "label": "published"
+        },
+        {
+          "toStepId": "verify-c",
+          "label": "stale"
+        }
+      ]
+    },
+    {
+      "id": "lanes-joined",
+      "nodeId": "lanes-joined",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "final-review",
+          "label": "all_done"
+        },
+        {
+          "toStepId": "blocked",
+          "label": "blocked"
+        }
+      ]
+    }
+  ],
+  "loop": {
+    "kind": "design-implement-review",
+    "required": false,
+    "description": "Ends as accepted only after the final Neon review approves."
+  }
+}

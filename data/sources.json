@@ -1,0 +1,202 @@
+{
+  "dataset": "mozc",
+  "repository": "https://github.com/google/mozc",
+  "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+  "destination": ".raven/downloads/mozc",
+  "notes": [
+    "All files are fetched from github.com/google/mozc at pinned revision 83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb.",
+    "src/data/single_kanji/README.md (SHA-256 d17fdf3601ec902da922c50f12f12d59ba3cc92cf8e9b667caa988c1a0fa6d1e) was read in full and holds no further licence terms; it only describes single_kanji.tsv and variant_rule.txt. The repository BSD-3-Clause LICENSE governs single_kanji, symbol, rules, and preedit files.",
+    "src/data/dictionary_oss/* falls under the mixed dictionary licences (BSD-3-Clause, IPAdic/NAIST, ICOT Free Software, and Okinawa dictionary Public Domain); full texts are checked into licenses/."
+  ],
+  "files": [
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/LICENSE",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5734,
+      "sha256": "44cdd923b91ea9199293abecc2762c70c87dbf1e581c027a94c416368d1a648c",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "Upstream licence notices"
+    },
+    {
+      "path": "src/data/dictionary_oss/README.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/README.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5750,
+      "sha256": "6b1de66bc6fa30e0b45dc45b8c8f6c57bd78aff923c261a3efffac8eb86f7bac",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "Dictionary provenance and licence notices"
+    },
+    {
+      "path": "src/data/dictionary_oss/id.def",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/id.def",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 151747,
+      "sha256": "07a05a268c3783b7e02b36e4aa591555a2dd19a1f3c93891576740761c154f2d",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "POS ID feature definitions (2,672 IDs)"
+    },
+    {
+      "path": "src/data/dictionary_oss/connection_single_column.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/connection_single_column.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 36432016,
+      "sha256": "07aa59453223ecbff74739b5219da7bfdc6a3691a6f8a13a56fc2d4d509432c5",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "Dense 2672x2672 POS transition connection cost matrix"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary00.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary00.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 7116989,
+      "sha256": "5b81c3daccdb4cd61606d61f136ed1f553df64ffde3f3ebcb586e389fb298f83",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 0"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary01.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary01.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 6379446,
+      "sha256": "1cc98c17fb138adacfa380074519923b3509fa6b153eb2bb71ca0889e090c80a",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 1"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary02.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary02.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 6494587,
+      "sha256": "5541d559213a80dfd63c81b1e6976f20d5321342103cdb1e3b8aeb727fb4f99f",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 2"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary03.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary03.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 7372198,
+      "sha256": "2f40116c3fc09edea0989f2856f556a34d25f1cc239b56e7243e175c30290a8f",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 3"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary04.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary04.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5353550,
+      "sha256": "1b08889c527afc3dad403f89452d1fc60187fed8131eb1101ffadb0ecb82bc9a",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 4"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary05.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary05.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5285824,
+      "sha256": "614b4b8246173e68d80bfaae897dfb4990eac3ee9c8bb2eedc3c1f2a3d681d00",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 5"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary06.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary06.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5342760,
+      "sha256": "f22dd6184e46e49ec302b42746626af3d4e0ecd269b3b96316e57343af777c34",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 6"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary07.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary07.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5296651,
+      "sha256": "d05ecfb3d4e4ae721637dba56ff63057255ebb8e350b0e2996796df9323a5755",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 7"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary08.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary08.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 4859395,
+      "sha256": "b5446c22b68efed2f8b070abd8b127d352a74c21398e59ab40dbf5b4f8ae8906",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 8"
+    },
+    {
+      "path": "src/data/dictionary_oss/dictionary09.txt",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss/dictionary09.txt",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 6656826,
+      "sha256": "1258bf824c44186917a6501884f336b7c04aad1983e7d7e60573800ef39aa886",
+      "licence": "BSD-3-Clause; IPAdic (NAIST); ICOT Free Software; Okinawa Public Domain",
+      "use": "System dictionary entries part 9"
+    },
+    {
+      "path": "src/data/rules/segmenter.def",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/rules/segmenter.def",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 10128,
+      "sha256": "faf14ec987a12e36c796b35b4f84e210c6a780f5ae52bddc7f80accc58861b21",
+      "licence": "BSD-3-Clause",
+      "use": "Segment boundary rules between POS ID pairs"
+    },
+    {
+      "path": "src/data/rules/boundary.def",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/rules/boundary.def",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 25140,
+      "sha256": "756608fa8359c9a8c0af5661522412db860939f32833a4cb75ff63219d8dbd14",
+      "licence": "BSD-3-Clause",
+      "use": "Segment prefix and suffix penalty rules"
+    },
+    {
+      "path": "src/data/rules/pos_matcher_rule.def",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/rules/pos_matcher_rule.def",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 5496,
+      "sha256": "e6097a6ead67c4d92ec03c2a16b787d352f60a4980cd2b5be60ce52de8adb815",
+      "licence": "BSD-3-Clause",
+      "use": "POS class bitmasks per POS ID"
+    },
+    {
+      "path": "src/data/symbol/symbol.tsv",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/symbol/symbol.tsv",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 148756,
+      "sha256": "bc68b032a195f203dccba6f95667424199ba9b185fee2be64eeaa959253c097a",
+      "licence": "BSD-3-Clause",
+      "use": "Symbol candidate extras by reading"
+    },
+    {
+      "path": "src/data/single_kanji/single_kanji.tsv",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/single_kanji/single_kanji.tsv",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 108795,
+      "sha256": "bfa6a4be1319a144f770ba281dfc04091a05320e334357f949b293dc5f9c3d0c",
+      "licence": "BSD-3-Clause",
+      "use": "Single-kanji candidate extras by reading"
+    },
+    {
+      "path": "src/data/single_kanji/README.md",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/single_kanji/README.md",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 1053,
+      "sha256": "d17fdf3601ec902da922c50f12f12d59ba3cc92cf8e9b667caa988c1a0fa6d1e",
+      "licence": "BSD-3-Clause (read: holds no further licence terms)",
+      "use": "Checked licence provenance for single_kanji data"
+    },
+    {
+      "path": "src/data/preedit/romanji-hiragana.tsv",
+      "url": "https://raw.githubusercontent.com/google/mozc/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/preedit/romanji-hiragana.tsv",
+      "revision": "83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb",
+      "size": 2963,
+      "sha256": "fcb900e311d32ced05499c86e236d1084fb0c0937398deb6311fc6c7287a7821",
+      "licence": "BSD-3-Clause",
+      "use": "Romaji-to-hiragana conversion rule table"
+    }
+  ]
+}

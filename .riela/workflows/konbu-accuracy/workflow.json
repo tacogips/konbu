@@ -1,0 +1,120 @@
+{
+  "workflowId": "konbu-accuracy",
+  "description": "Neon improves conversion accuracy and speed in measured rounds with self review; sealed questions guard against overfitting",
+  "defaults": {
+    "maxLoopIterations": 200,
+    "nodeTimeoutMs": 10800000
+  },
+  "entryStepId": "prepare",
+  "nodes": [
+    {
+      "id": "prepare",
+      "nodeFile": "nodes/node-prepare.json"
+    },
+    {
+      "id": "improve",
+      "nodeFile": "nodes/node-improve.json"
+    },
+    {
+      "id": "measure",
+      "nodeFile": "nodes/node-measure.json"
+    },
+    {
+      "id": "self-review",
+      "nodeFile": "nodes/node-self-review.json"
+    },
+    {
+      "id": "decide",
+      "nodeFile": "nodes/node-decide.json"
+    },
+    {
+      "id": "handoff",
+      "nodeFile": "nodes/node-handoff.json"
+    },
+    {
+      "id": "done",
+      "nodeFile": "nodes/node-done.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "prepare",
+      "nodeId": "prepare",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "improve"
+        }
+      ]
+    },
+    {
+      "id": "improve",
+      "nodeId": "improve",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "measure"
+        }
+      ]
+    },
+    {
+      "id": "measure",
+      "nodeId": "measure",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "improve",
+          "label": "more"
+        },
+        {
+          "toStepId": "self-review",
+          "label": "review"
+        }
+      ]
+    },
+    {
+      "id": "self-review",
+      "nodeId": "self-review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "decide"
+        }
+      ]
+    },
+    {
+      "id": "decide",
+      "nodeId": "decide",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "improve",
+          "label": "again"
+        },
+        {
+          "toStepId": "self-review",
+          "label": "rereview"
+        },
+        {
+          "toStepId": "handoff",
+          "label": "finished"
+        }
+      ]
+    },
+    {
+      "id": "handoff",
+      "nodeId": "handoff",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "done"
+        }
+      ]
+    },
+    {
+      "id": "done",
+      "nodeId": "done",
+      "role": "worker"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# Synthetic boundary rules
+PREFIX 助詞,(格助詞|連体化) 3000
+PREFIX 名詞,一般, 0
+SUFFIX 名詞,一般, 300
+SUFFIX 記号,句点 500

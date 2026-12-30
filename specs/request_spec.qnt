@@ -1,0 +1,651 @@
+module request_spec {
+  import request as m from "./extracted/request"
+
+  type Action =
+    | Init(int)
+    | Publish({ ticket: int, kind: int })
+    | Take
+    | Finish(int)
+    | Reload
+    | Opened({ version: int, ok: bool })
+    | Invalidate(int)
+    | Deliver({ ticket: int, model_version: int, initial: int, expired: bool })
+    | Stop
+
+  pure def kind_of(k: int): m::Kind =
+    if (k == 1) m::Kind_Rank
+    else if (k == 2) m::Kind_Check
+    else m::Kind_None
+
+  pure def status_of(s: int): m::Finish_Status =
+    if (s == 0) m::Finish_Status_Done
+    else if (s == 1) m::Finish_Status_Cancelled
+    else if (s == 2) m::Finish_Status_Deadline
+    else m::Finish_Status_Failed
+
+  pure def delivery_of(d: int): m::Delivery =
+    if (d == 0) m::Delivery_Drop
+    else if (d == 1) m::Delivery_Status
+    else m::Delivery_Scores
+
+  pure val Z: m::Slots = {
+    waiting: 0,
+    running: 0,
+    waiting_kind: m::Kind_None,
+    running_kind: m::Kind_None,
+    latest: 0,
+    latest_invalidated: false,
+    cancel: false,
+    stopping: false,
+    model: m::Model_Loading,
+    want: 1,
+    have: 0,
+    fails: 0,
+  }
+
+  pure def init_slots(mode: int): m::Slots =
+    if (mode == 0) Z
+    else if (mode == 1) { ...Z, model: m::Model_Ready, have: 1, fails: 0 }
+    else { ...Z, model: m::Model_Ready, have: 1, fails: 2 }
+
+  var st: m::Slots
+  var prev: m::Slots
+  var last: Action
+  var faulted: bool
+  var steps: int
+
+  // Observables of the last transition result (checked by replay too)
+  var last_pub_ok: bool
+  var last_replaced: int
+  var last_task: m::Task
+  var last_delivery: m::Delivery
+  var last_fin_ticket: int
+  var last_dropped: int
+  var last_inv_ok: bool
+  var last_del_out: m::Delivery
+  var last_del_ticket: int
+  var last_del_ver: int
+  var last_del_expired: bool
+  var saw_deliver_downgraded: bool
+
+  // Harness ghost state (scalars for fast Apalache SMT solving)
+  var opening_ver: int
+  var running_ver: int
+  var last_fin_ver: int
+  var fail_transitions: int
+  var published_count: int
+  var ended_count: int
+  var taken_count: int
+  var finished_count: int
+  var active_ticket: int
+  var double_ended: bool
+  var saw_reload_while_open: bool
+  var saw_second_open: bool
+
+  pure def live_count(s: m::Slots): int =
+    (if (s.waiting != 0) 1 else 0) +
+    (if (s.running != 0 and s.running_kind != m::Kind_None and s.running == s.latest) 1 else 0)
+
+  action init = {
+    nondet init_mode = Set(0, 1, 2).oneOf()
+    val z = init_slots(init_mode)
+    all {
+      st' = z,
+      prev' = z,
+      last' = Init(init_mode),
+      faulted' = false,
+      steps' = 0,
+      last_pub_ok' = false,
+      last_replaced' = 0,
+      last_task' = m::Task_Wait,
+      last_delivery' = m::Delivery_Drop,
+      last_fin_ticket' = 0,
+      last_dropped' = 0,
+      last_inv_ok' = false,
+      last_del_out' = m::Delivery_Drop,
+      last_del_ticket' = 0,
+      last_del_ver' = 0,
+      last_del_expired' = false,
+      saw_deliver_downgraded' = false,
+      opening_ver' = 0,
+      running_ver' = 0,
+      last_fin_ver' = 0,
+      fail_transitions' = 0,
+      published_count' = 0,
+      ended_count' = 0,
+      taken_count' = 0,
+      finished_count' = 0,
+      active_ticket' = 0,
+      double_ended' = false,
+      saw_reload_while_open' = false,
+      saw_second_open' = false,
+    }
+  }
+
+  action do_publish = {
+    nondet mode = Set(0, 1, 2, 3, 4).oneOf()
+    val k = if (mode == 0) 0 else if (mode == 3) 2 else 1
+    val t = if (mode == 4) st.latest else st.latest + 1
+    val r = m::publish(st, t, kind_of(k))
+    val queued = not(r.fault) and r.ret.outcome == m::Publish_Outcome_Queued
+    val end_wait = if (queued and r.ret.replaced != 0) 1 else 0
+    val end_run = if (queued and st.running != 0 and st.running_kind != m::Kind_None and st.running == st.latest) 1 else 0
+    val bad_end = queued and r.ret.replaced != 0 and r.ret.replaced != st.waiting
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = Publish({ ticket: t, kind: k }),
+      faulted' = (faulted or r.fault),
+      steps' = steps + 1,
+      last_pub_ok' = (r.ret.outcome == m::Publish_Outcome_Queued),
+      last_replaced' = r.ret.replaced,
+      last_task' = m::Task_Wait,
+      last_delivery' = m::Delivery_Drop,
+      last_fin_ticket' = 0,
+      last_dropped' = 0,
+      last_inv_ok' = false,
+      last_del_out' = m::Delivery_Drop,
+      last_del_ticket' = 0,
+      last_del_ver' = 0,
+      last_del_expired' = false,
+      saw_deliver_downgraded' = saw_deliver_downgraded,
+      opening_ver' = opening_ver,
+      running_ver' = running_ver,
+      last_fin_ver' = 0,
+      fail_transitions' = fail_transitions,
+      published_count' = if (queued) published_count + 1 else published_count,
+      ended_count' = ended_count + end_wait + end_run,
+      taken_count' = taken_count,
+      finished_count' = finished_count,
+      active_ticket' = active_ticket,
+      double_ended' = (double_ended or bad_end),
+      saw_reload_while_open' = saw_reload_while_open,
+      saw_second_open' = saw_second_open,
+    }
+  }
+
+  action do_take = {
+    all {
+      opening_ver == 0,
+      {
+        val r = m::take(st)
+        val ok = not(r.fault)
+        val got_open = ok and r.ret == m::Task_Open
+        val got_score = ok and r.ret == m::Task_Score
+        all {
+          st' = if (r.fault) st else r.st,
+          prev' = st,
+          last' = Take,
+          faulted' = (faulted or r.fault),
+          steps' = steps + 1,
+          last_pub_ok' = false,
+          last_replaced' = 0,
+          last_task' = r.ret,
+          last_delivery' = m::Delivery_Drop,
+          last_fin_ticket' = 0,
+          last_dropped' = 0,
+          last_inv_ok' = false,
+          last_del_out' = m::Delivery_Drop,
+          last_del_ticket' = 0,
+          last_del_ver' = 0,
+          last_del_expired' = false,
+          saw_deliver_downgraded' = saw_deliver_downgraded,
+          opening_ver' = if (got_open) st.want else opening_ver,
+          running_ver' = if (got_score) st.have else running_ver,
+          last_fin_ver' = 0,
+          fail_transitions' = fail_transitions,
+          published_count' = published_count,
+          ended_count' = ended_count,
+          taken_count' = if (got_score) taken_count + 1 else taken_count,
+          finished_count' = finished_count,
+          active_ticket' = if (got_score) r.st.running else active_ticket,
+          double_ended' = (double_ended or (got_score and active_ticket != 0)),
+          saw_reload_while_open' = saw_reload_while_open,
+          saw_second_open' = (saw_second_open or (got_open and saw_reload_while_open)),
+        }
+      }
+    }
+  }
+
+  action do_finish = {
+    nondet sc = Set(0, 1, 2, 3).oneOf()
+    all {
+      opening_ver == 0,
+      st.running != 0 or steps == 0,
+      {
+        val r = m::finish(st, status_of(sc))
+        val ok = not(r.fault)
+        val did_finish = ok and r.ret.ticket != 0
+        val end_run = if (did_finish and r.ret.delivery != m::Delivery_Drop) 1 else 0
+        val end_drop = if (ok and r.ret.dropped != 0) 1 else 0
+        val bad_fin = did_finish and r.ret.ticket != active_ticket
+        val bad_drop = ok and r.ret.dropped != 0 and r.ret.dropped != st.waiting
+        val bad_del = did_finish and r.ret.delivery != m::Delivery_Drop and (st.running != st.latest or st.running_kind == m::Kind_None)
+        all {
+          st' = if (r.fault) st else r.st,
+          prev' = st,
+          last' = Finish(sc),
+          faulted' = (faulted or r.fault),
+          steps' = steps + 1,
+          last_pub_ok' = false,
+          last_replaced' = 0,
+          last_task' = m::Task_Wait,
+          last_delivery' = r.ret.delivery,
+          last_fin_ticket' = r.ret.ticket,
+          last_dropped' = r.ret.dropped,
+          last_inv_ok' = false,
+          last_del_out' = m::Delivery_Drop,
+          last_del_ticket' = 0,
+          last_del_ver' = 0,
+          last_del_expired' = false,
+          saw_deliver_downgraded' = saw_deliver_downgraded,
+          opening_ver' = opening_ver,
+          running_ver' = if (did_finish) 0 else running_ver,
+          last_fin_ver' = if (did_finish) running_ver else 0,
+          fail_transitions' = if (did_finish and st.model == m::Model_Ready and status_of(sc) == m::Finish_Status_Failed) fail_transitions + 1 else fail_transitions,
+          published_count' = published_count,
+          ended_count' = ended_count + end_run + end_drop,
+          taken_count' = taken_count,
+          finished_count' = if (did_finish) finished_count + 1 else finished_count,
+          active_ticket' = if (did_finish) 0 else active_ticket,
+          double_ended' = (double_ended or bad_fin or bad_drop or bad_del),
+          saw_reload_while_open' = saw_reload_while_open,
+          saw_second_open' = saw_second_open,
+        }
+      }
+    }
+  }
+
+  action do_reload = {
+    val r = m::reload(st)
+    val ok = not(r.fault)
+    val end_drop = if (ok and r.ret != 0) 1 else 0
+    val bad_drop = ok and r.ret != 0 and r.ret != st.waiting
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = Reload,
+      faulted' = (faulted or r.fault),
+      steps' = steps + 1,
+      last_pub_ok' = false,
+      last_replaced' = 0,
+      last_task' = m::Task_Wait,
+      last_delivery' = m::Delivery_Drop,
+      last_fin_ticket' = 0,
+      last_dropped' = r.ret,
+      last_inv_ok' = false,
+      last_del_out' = m::Delivery_Drop,
+      last_del_ticket' = 0,
+      last_del_ver' = 0,
+      last_del_expired' = false,
+      saw_deliver_downgraded' = saw_deliver_downgraded,
+      opening_ver' = opening_ver,
+      running_ver' = running_ver,
+      last_fin_ver' = 0,
+      fail_transitions' = fail_transitions,
+      published_count' = published_count,
+      ended_count' = ended_count + end_drop,
+      taken_count' = taken_count,
+      finished_count' = finished_count,
+      active_ticket' = active_ticket,
+      double_ended' = (double_ended or bad_drop),
+      saw_reload_while_open' = (saw_reload_while_open or (ok and not(st.stopping) and opening_ver != 0)),
+      saw_second_open' = saw_second_open,
+    }
+  }
+
+  action do_opened = {
+    nondet ok_flag = Set(true, false).oneOf()
+    val ver = opening_ver
+    all {
+      opening_ver != 0 or steps == 0,
+      {
+        val r = m::opened(st, ver, ok_flag)
+        val no_f = not(r.fault)
+        val applied = no_f and st.running == 0 and ver != 0 and ver <= st.want
+        val end_drop = if (applied and r.ret != 0) 1 else 0
+        val bad_drop = applied and r.ret != 0 and r.ret != st.waiting
+        all {
+          st' = if (r.fault) st else r.st,
+          prev' = st,
+          last' = Opened({ version: ver, ok: ok_flag }),
+          faulted' = (faulted or r.fault),
+          steps' = steps + 1,
+          last_pub_ok' = false,
+          last_replaced' = 0,
+          last_task' = m::Task_Wait,
+          last_delivery' = m::Delivery_Drop,
+          last_fin_ticket' = 0,
+          last_dropped' = r.ret,
+          last_inv_ok' = false,
+          last_del_out' = m::Delivery_Drop,
+          last_del_ticket' = 0,
+          last_del_ver' = 0,
+          last_del_expired' = false,
+          saw_deliver_downgraded' = saw_deliver_downgraded,
+          opening_ver' = if (applied) 0 else opening_ver,
+          running_ver' = running_ver,
+          last_fin_ver' = 0,
+          fail_transitions' = fail_transitions,
+          published_count' = published_count,
+          ended_count' = ended_count + end_drop,
+          taken_count' = taken_count,
+          finished_count' = finished_count,
+          active_ticket' = active_ticket,
+          double_ended' = (double_ended or bad_drop),
+          saw_reload_while_open' = saw_reload_while_open,
+          saw_second_open' = saw_second_open,
+        }
+      }
+    }
+  }
+
+  action do_invalidate = {
+    nondet t = Set(0, st.waiting, st.running, st.latest).oneOf()
+    val r = m::invalidate(st, t)
+    val ok = not(r.fault)
+    val was_live = t != 0 and (st.waiting == t or (st.running == t and st.running_kind != m::Kind_None and t == st.latest))
+    val end_inv = if (ok and r.ret and was_live) 1 else 0
+    val valid_inv = t != 0 and (was_live or (t == st.latest and not(st.latest_invalidated)))
+    val bad_inv = ok and r.ret and not(valid_inv)
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = Invalidate(t),
+      faulted' = (faulted or r.fault),
+      steps' = steps + 1,
+      last_pub_ok' = false,
+      last_replaced' = 0,
+      last_task' = m::Task_Wait,
+      last_delivery' = m::Delivery_Drop,
+      last_fin_ticket' = 0,
+      last_dropped' = 0,
+      last_inv_ok' = r.ret,
+      last_del_out' = m::Delivery_Drop,
+      last_del_ticket' = 0,
+      last_del_ver' = 0,
+      last_del_expired' = false,
+      saw_deliver_downgraded' = saw_deliver_downgraded,
+      opening_ver' = opening_ver,
+      running_ver' = running_ver,
+      last_fin_ver' = 0,
+      fail_transitions' = fail_transitions,
+      published_count' = published_count,
+      ended_count' = ended_count + end_inv,
+      taken_count' = taken_count,
+      finished_count' = finished_count,
+      active_ticket' = active_ticket,
+      double_ended' = (double_ended or bad_inv),
+      saw_reload_while_open' = saw_reload_while_open,
+      saw_second_open' = saw_second_open,
+    }
+  }
+
+  action do_deliver = {
+    val prev_t = if (st.latest > 0) st.latest - 1 else 0
+    val prev_v = if (st.want > 1) st.want - 1 else 0
+    nondet mode = Set(0, 1, 2, 3, 4, 5).oneOf()
+    val t = if (mode == 1) prev_t else st.latest
+    val ver = if (mode == 2) prev_v else st.want
+    val init_d = if (mode == 5) 0 else if (mode == 4) 1 else 2
+    val exp = (mode == 3)
+    val r = m::deliver(st, t, ver, delivery_of(init_d), exp)
+    val ok = not(r.fault)
+    val downgraded = ok and delivery_of(init_d) == m::Delivery_Scores and r.ret != m::Delivery_Scores
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = Deliver({ ticket: t, model_version: ver, initial: init_d, expired: exp }),
+      faulted' = (faulted or r.fault),
+      steps' = steps + 1,
+      last_pub_ok' = false,
+      last_replaced' = 0,
+      last_task' = m::Task_Wait,
+      last_delivery' = m::Delivery_Drop,
+      last_fin_ticket' = 0,
+      last_dropped' = 0,
+      last_inv_ok' = false,
+      last_del_out' = r.ret,
+      last_del_ticket' = t,
+      last_del_ver' = ver,
+      last_del_expired' = exp,
+      saw_deliver_downgraded' = (saw_deliver_downgraded or downgraded),
+      opening_ver' = opening_ver,
+      running_ver' = running_ver,
+      last_fin_ver' = 0,
+      fail_transitions' = fail_transitions,
+      published_count' = published_count,
+      ended_count' = ended_count,
+      taken_count' = taken_count,
+      finished_count' = finished_count,
+      active_ticket' = active_ticket,
+      double_ended' = double_ended,
+      saw_reload_while_open' = saw_reload_while_open,
+      saw_second_open' = saw_second_open,
+    }
+  }
+
+  action do_stop = {
+    all {
+      not(st.stopping),
+      {
+        val r = m::stop(st)
+        val ok = not(r.fault)
+        val end_drop = if (ok and r.ret != 0) 1 else 0
+        val bad_drop = ok and r.ret != 0 and r.ret != st.waiting
+        all {
+          st' = if (r.fault) st else r.st,
+          prev' = st,
+          last' = Stop,
+          faulted' = (faulted or r.fault),
+          steps' = steps + 1,
+          last_pub_ok' = false,
+          last_replaced' = 0,
+          last_task' = m::Task_Wait,
+          last_delivery' = m::Delivery_Drop,
+          last_fin_ticket' = 0,
+          last_dropped' = r.ret,
+          last_inv_ok' = false,
+          last_del_out' = m::Delivery_Drop,
+          last_del_ticket' = 0,
+          last_del_ver' = 0,
+          last_del_expired' = false,
+          saw_deliver_downgraded' = saw_deliver_downgraded,
+          opening_ver' = opening_ver,
+          running_ver' = running_ver,
+          last_fin_ver' = 0,
+          fail_transitions' = fail_transitions,
+          published_count' = published_count,
+          ended_count' = ended_count + end_drop,
+          taken_count' = taken_count,
+          finished_count' = finished_count,
+          active_ticket' = active_ticket,
+          double_ended' = (double_ended or bad_drop),
+          saw_reload_while_open' = saw_reload_while_open,
+          saw_second_open' = saw_second_open,
+        }
+      }
+    }
+  }
+
+  action step = any {
+    do_publish,
+    do_take,
+    do_finish,
+    do_opened,
+    any {
+      do_reload,
+      do_invalidate,
+      any {
+        do_deliver,
+        do_stop,
+      },
+    },
+  }
+
+  // ---- Independent protocol invariants (design 9.1) ----
+
+  val no_fault = not(faulted)
+
+  val one_running = and {
+    st.running == active_ticket,
+    st.running != 0 implies st.running <= st.latest,
+    (last == Take and prev.running != 0) implies (last_task == m::Task_Wait and st == prev),
+  }
+
+  val latest_wins = and {
+    last_delivery == m::Delivery_Scores implies (last_fin_ticket == st.latest and last_fin_ticket == prev.running and prev.running_kind != m::Kind_None),
+    last_del_out == m::Delivery_Scores implies (last_del_ticket == st.latest and last_del_ticket != 0 and not(st.latest_invalidated)),
+  }
+
+  val finish_once = and {
+    taken_count == finished_count + (if (st.running != 0) 1 else 0),
+    not(double_ended),
+  }
+
+  val cancel_reaches =
+    (st.running != 0 and st.running != st.latest) implies st.cancel
+
+  val stop_drains = and {
+    prev.stopping implies (last != Take or last_task == m::Task_Stop or last_task == m::Task_Wait),
+    (last == Take and prev.stopping and prev.running == 0) implies last_task == m::Task_Stop,
+    last == Stop implies (st.stopping and st.waiting == 0 and (prev.running != 0 implies st.cancel)),
+  }
+
+  val off_after_three = and {
+    st.fails <= 3,
+    st.fails >= 3 implies st.model == m::Model_Off,
+    (st.model == m::Model_Off and last == Take) implies last_task != m::Task_Score,
+    (last == Reload and not(prev.stopping)) implies (st.fails == 0 and st.model == m::Model_Loading and st.want == prev.want + 1),
+  }
+
+  val ready_is_wanted = and {
+    st.model == m::Model_Ready implies st.have == st.want,
+    (prev.model != m::Model_Ready and last == Take) implies last_task != m::Task_Score,
+    (last == Take and prev.running == 0 and not(prev.stopping) and prev.want != prev.have) implies last_task == m::Task_Open,
+    (last == Take and prev.running == 0 and not(prev.stopping) and prev.want == prev.have and prev.model == m::Model_Ready and prev.waiting != 0) implies last_task == m::Task_Score,
+  }
+
+  val reload_cancels = and {
+    last_delivery == m::Delivery_Scores implies (st.model == m::Model_Ready and st.have == st.want and last_fin_ver == st.want and not(st.stopping)),
+    last_del_out == m::Delivery_Scores implies (st.model == m::Model_Ready and st.have == st.want and last_del_ver == st.want and not(st.stopping) and not(last_del_expired)),
+  }
+
+  val none_forgotten = and {
+    not(double_ended),
+    published_count == ended_count + live_count(st),
+    st.waiting == 0 implies st.waiting_kind == m::Kind_None,
+    st.running == 0 implies st.running_kind == m::Kind_None,
+    st.waiting != 0 implies st.waiting == st.latest,
+    (st.waiting != 0 and st.running != 0) implies st.running < st.waiting,
+  }
+
+  val transition_contract = match last {
+    | Init(_) => true
+    | Publish(p) => {
+        val rank_busy = (prev.waiting != 0 and prev.waiting_kind == m::Kind_Rank) or (prev.running != 0 and prev.running_kind == m::Kind_Rank)
+        val should_refuse = prev.stopping or prev.model == m::Model_Off or kind_of(p.kind) == m::Kind_None or p.ticket == 0 or p.ticket <= prev.latest or (kind_of(p.kind) == m::Kind_Check and rank_busy)
+        if (should_refuse) {
+          not(last_pub_ok) and st == prev and last_replaced == 0
+        } else {
+          last_pub_ok and st.waiting == p.ticket and st.waiting_kind == kind_of(p.kind) and st.latest == p.ticket and not(st.latest_invalidated) and last_replaced == prev.waiting and (prev.running != 0 implies st.cancel)
+        }
+      }
+    | Take =>
+        if (prev.running != 0) (last_task == m::Task_Wait and st == prev)
+        else if (prev.stopping) (last_task == m::Task_Stop and st == prev)
+        else if (prev.want != prev.have) (last_task == m::Task_Open and st == prev)
+        else if (prev.model == m::Model_Ready and prev.waiting != 0) (last_task == m::Task_Score and st.running == prev.waiting and st.running_kind == prev.waiting_kind and st.waiting == 0 and st.waiting_kind == m::Kind_None and not(st.cancel))
+        else (last_task == m::Task_Wait and st == prev)
+    | Finish(sc) => {
+        if (prev.running == 0) {
+          last_delivery == m::Delivery_Drop and last_fin_ticket == 0 and st == prev
+        } else {
+          val s = status_of(sc)
+          val stale = prev.running != prev.latest or prev.running_kind == m::Kind_None
+          val expect_off = prev.model == m::Model_Ready and s == m::Finish_Status_Failed and prev.fails + 1 >= 3
+          val expect_del =
+            if (stale) m::Delivery_Drop
+            else if (s != m::Finish_Status_Done or prev.cancel or prev.model != m::Model_Ready or prev.have != prev.want or prev.stopping or expect_off) m::Delivery_Status
+            else m::Delivery_Scores
+          and {
+            st.running == 0,
+            st.running_kind == m::Kind_None,
+            not(st.cancel),
+            last_fin_ticket == prev.running,
+            last_delivery == expect_del,
+            (prev.model == m::Model_Ready and s == m::Finish_Status_Done) implies st.fails == 0,
+            (prev.model == m::Model_Ready and s == m::Finish_Status_Failed) implies st.fails == prev.fails + 1,
+            expect_off implies (st.model == m::Model_Off and st.waiting == 0 and last_dropped == prev.waiting),
+          }
+        }
+      }
+    | Reload =>
+        if (prev.stopping) {
+          st == prev and last_dropped == 0
+        } else {
+          st.want == prev.want + 1 and st.model == m::Model_Loading and st.fails == 0 and st.waiting == 0 and last_dropped == prev.waiting and (prev.running != 0 implies st.cancel)
+        }
+    | Opened(o) =>
+        if (prev.running != 0 or o.version == 0 or o.version > prev.want) {
+          st == prev and last_dropped == 0
+        } else if (o.version != prev.want) {
+          st.have == o.version and st.model == m::Model_Loading and last_dropped == 0
+        } else if (o.ok and not(prev.stopping)) {
+          st.have == o.version and st.model == m::Model_Ready and st.fails == 0 and last_dropped == 0
+        } else {
+          st.have == o.version and st.model == m::Model_Off and st.waiting == 0 and last_dropped == prev.waiting
+        }
+    | Invalidate(t) =>
+        if (t == 0) {
+          not(last_inv_ok) and st == prev
+        } else if (prev.waiting == t) {
+          last_inv_ok and st.waiting == 0 and st.waiting_kind == m::Kind_None and st.latest_invalidated
+        } else if (prev.running == t and prev.running_kind != m::Kind_None and t == prev.latest) {
+          last_inv_ok and st.running_kind == m::Kind_None and st.cancel and st.latest_invalidated
+        } else if (t == prev.latest and not(prev.latest_invalidated)) {
+          last_inv_ok and st.latest_invalidated and st.waiting == prev.waiting and st.running == prev.running
+        } else {
+          not(last_inv_ok) and st == prev
+        }
+    | Deliver(d) => {
+        val init_del = delivery_of(d.initial)
+        val expect_del =
+          if (init_del == m::Delivery_Drop or d.ticket == 0 or d.ticket != prev.latest or prev.latest_invalidated) m::Delivery_Drop
+          else if (init_del != m::Delivery_Scores or prev.stopping or d.expired) m::Delivery_Status
+          else if (prev.model != m::Model_Ready or prev.have != prev.want or d.model_version != prev.want) m::Delivery_Status
+          else m::Delivery_Scores
+        st == prev and last_del_out == expect_del
+      }
+    | Stop =>
+        st.stopping and st.waiting == 0 and st.waiting_kind == m::Kind_None and last_dropped == prev.waiting and (prev.running != 0 implies st.cancel)
+  }
+
+  val safe = and {
+    no_fault,
+    one_running,
+    latest_wins,
+    finish_once,
+    cancel_reaches,
+    stop_drains,
+    off_after_three,
+    ready_is_wanted,
+    reload_cancels,
+    none_forgotten,
+    transition_contract,
+  }
+
+  // ---- Reachability witnesses (each MUST be violated by simulation) ----
+
+  val reload_lands_witness =
+    not(saw_reload_while_open and saw_second_open and st.model == m::Model_Ready and st.have == st.want)
+
+  val off_after_three_witness =
+    not(st.fails == 3 and st.model == m::Model_Off and fail_transitions >= 3)
+
+  val scores_delivered_witness =
+    not(last_delivery == m::Delivery_Scores)
+
+  val deliver_downgraded_witness =
+    not(saw_deliver_downgraded)
+}

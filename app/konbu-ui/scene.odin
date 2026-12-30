@@ -1,0 +1,990 @@
+package konbu_ui
+
+// App state, gekko scene orchestration, input routing, and settings/download actions.
+// Contains zero direct Apple framework imports; page layouts live in `pages.odin`.
+
+import "base:runtime"
+import "core:strings"
+
+import paint "gekko:scene_paint"
+import tf "gekko:text_field"
+import ui "gekko:ui"
+import window "gekko:window"
+
+import "konbu:core/fix"
+import "konbu:correct"
+import "konbu:dictfile"
+import "konbu:model"
+import model_fetch "konbu:model/fetch"
+import "konbu:settings"
+
+DEFAULT_WIDTH  :: 720.0
+DEFAULT_HEIGHT :: 560.0
+MIN_WIDTH      :: 320.0
+MIN_HEIGHT     :: 240.0
+TOP_BAR_HEIGHT :: 48.0
+
+MAX_SCENE_QUADS  :: 1024
+MAX_SCENE_LABELS :: 512
+MAX_MODELS       :: 8
+MAX_CONTROLS     :: 256
+
+Page :: enum u8 {
+	Settings,
+	Models,
+	Check,
+}
+
+// Stable window-local control IDs for ui hit-testing and effect routing.
+// Download and Cancel have distinct ID ranges so releasing Cancel can never start a download (LP13).
+ID_TAB_SETTINGS         :: ui.ID(1)
+ID_TAB_MODELS           :: ui.ID(2)
+ID_TAB_CHECK            :: ui.ID(3)
+ID_TOGGLE_LIVE          :: ui.ID(10)
+ID_MODEL_ZENZ           :: ui.ID(20)
+ID_MODEL_NAGAMOCHI      :: ui.ID(21)
+ID_MODEL_NONE           :: ui.ID(22)
+ID_TOGGLE_CONTEXT       :: ui.ID(30)
+ID_PUNCT_KUTEN_TOUTEN   :: ui.ID(40)
+ID_PUNCT_COMMA_PERIOD   :: ui.ID(41)
+ID_PUNCT_KUTEN_PERIOD   :: ui.ID(42)
+ID_PUNCT_COMMA_TOUTEN   :: ui.ID(43)
+ID_MODEL_ACTION_BASE    :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
+ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
+ID_SCROLLBAR_TRACK      :: ui.ID(300)
+ID_CHECK_PASTE          :: ui.ID(400)
+ID_CHECK_RUN            :: ui.ID(401)
+ID_CHECK_CANCEL         :: ui.ID(402)
+ID_CHECK_APPLY_ALL      :: ui.ID(403)
+ID_CHECK_REVERT         :: ui.ID(404)
+ID_CHECK_COPY           :: ui.ID(405)
+ID_CHECK_CLEAR          :: ui.ID(406)
+ID_CHECK_FIELD          :: ui.ID(407)
+ID_CHECK_APPLY_ONE_BASE :: ui.ID(500) // Apply finding i (500 .. 531)
+ID_CHECK_ALT_BASE       :: ui.ID(600) // Select alt k of finding i (600 + i*8 + k)
+ID_CHECK_ROW_BASE       :: ui.ID(900) // Focus finding i (900 .. 931)
+
+check_alt_control_id :: proc "contextless" (finding_idx, alt_idx: int) -> ui.ID {
+	return ui.ID(u64(ID_CHECK_ALT_BASE) + u64(finding_idx) * 8 + u64(alt_idx))
+}
+
+check_apply_one_control_id :: proc "contextless" (finding_idx: int) -> ui.ID {
+	return ui.ID(u64(ID_CHECK_APPLY_ONE_BASE) + u64(finding_idx))
+}
+
+Control_Entry :: struct {
+	id:   ui.ID,
+	rect: ui.Rect,
+}
+
+Model_View :: struct {
+	entry:         model_fetch.Model_Entry,
+	size:          u64,
+	url:           string,
+	install_state: model_fetch.Install_State,
+	installed:     bool, // true iff install_state == .Installed
+}
+
+App_Config :: struct {
+	initial_page:         Page,
+	manifest_path:        string, // default "models/models.json"
+	dict_path:            string, // optional override for Check page dictionary
+	base_url:             string, // optional override (e.g. file:// in tests)
+	unattended:           bool,
+	smoke:                bool,
+	config_override:      rawptr,
+	progress_hook:        model_fetch.Progress_Proc,
+	progress_user:        rawptr,
+	unattended_step:      proc(app: ^App, w: ^window.Window),
+	unattended_user:      rawptr,
+	// Optional Check-page overrides for deterministic offline tests (never touch real pasteboard/downloads).
+	has_clipboard:        bool,
+	clipboard:            tf.Clipboard,
+	has_dict_override:    bool,
+	dict_view_override:   dictfile.View,
+	has_check_adapter:    bool,
+	check_adapter:        model.Adapter,
+	check_model_dir:      string,
+	has_check_thresholds: bool,
+	check_thresholds:     correct.Thresholds,
+}
+
+App :: struct {
+	allocator:          runtime.Allocator,
+	config:             App_Config,
+	paths:              settings.Paths,
+	page:               Page,
+	cfg:                settings.Settings,
+	load_status:        settings.Load_Status,
+	save_error:         settings.Error,
+	status_msg:         string,
+	manifest_error:     bool,
+	models:             [MAX_MODELS]Model_View,
+	model_count:        int,
+	downloads:          Download_Manager,
+	dl_snap:            Download_Snapshot,
+	last_dl_version:    u64,
+	// Check page state & gekko text_field
+	check:              Check_State,
+	check_clipboard:    tf.Clipboard,
+	check_field:        tf.Field,
+	check_field_ready:  bool,
+	check_slot:         tf.Slot,
+	check_slot_ready:   bool,
+	check_field_rect:   ui.Rect,
+	check_field_drag:   bool,
+	native_view:        rawptr,
+	// gekko scene & scroll state
+	scene:              ui.Window,
+	scene_ready:        bool,
+	generation:         u64,
+	width:              f64,
+	height:             f64,
+	scale:              f64,
+	dirty:              bool,
+	scroll_y:           [Page]f64,
+	content_height:     [Page]f64,
+	scrollbar_rect:     ui.Rect,
+	scrollbar_dragging: bool,
+	hover_id:           ui.ID,
+	pressed_id:         ui.ID,
+	pressed_dl_id:      u64,
+	controls:           [MAX_CONTROLS]Control_Entry,
+	control_count:      int,
+	labels:             [dynamic]paint.Label,
+	label_strings:      [dynamic]string,
+	// runtime window handles (non-owning; valid between init and close)
+	win:                ^window.Window,
+	poll_timer:         window.Service_Timer,
+	poll_timer_active:  bool,
+	// observability counters for tests
+	draws:              int,
+	clicks_handled:     int,
+	smoke_stage:        int,
+}
+
+@(private = "file")
+set_status :: proc(app: ^App, msg: string) {
+	if len(app.status_msg) > 0 {
+		delete(app.status_msg, app.allocator)
+		app.status_msg = ""
+	}
+	if len(msg) > 0 {
+		if cloned, cerr := strings.clone(msg, app.allocator); cerr == nil {
+			app.status_msg = cloned
+		}
+	}
+}
+
+@(private = "file")
+clear_labels :: proc(app: ^App) {
+	for s in app.label_strings {
+		delete(s, app.allocator)
+	}
+	clear(&app.label_strings)
+	clear(&app.labels)
+}
+
+@(private)
+record_control :: proc(app: ^App, id: ui.ID, r: ui.Rect) {
+	if app.control_count < MAX_CONTROLS {
+		app.controls[app.control_count] = Control_Entry{id = id, rect = r}
+		app.control_count += 1
+	}
+}
+
+app_control_rect :: proc(app: ^App, id: ui.ID) -> (ui.Rect, bool) {
+	if app == nil {
+		return {}, false
+	}
+	for i in 0 ..< app.control_count {
+		if app.controls[i].id == id {
+			return app.controls[i].rect, true
+		}
+	}
+	return {}, false
+}
+
+// app_has_label_containing reports whether the current committed scene contains a label
+// matching `substr` (used by tests to verify licence, size, source, progress and error text).
+app_has_label_containing :: proc(app: ^App, substr: string) -> bool {
+	if app == nil || len(substr) == 0 {
+		return false
+	}
+	for lbl in app.labels {
+		if strings.contains(lbl.text, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// app_max_scroll returns the maximum vertical scroll offset for the active page at the current window height.
+app_max_scroll :: proc(app: ^App) -> f64 {
+	if app == nil {
+		return 0.0
+	}
+	view_h := max(max(app.height, 1.0) - TOP_BAR_HEIGHT, 1.0)
+	return max(0.0, app.content_height[app.page] - view_h)
+}
+
+// app_set_scroll sets the vertical scroll offset for the current page, clamped to [0, max_scroll].
+app_set_scroll :: proc(app: ^App, y: f64) {
+	if app == nil {
+		return
+	}
+	clamped := clamp(y, 0.0, app_max_scroll(app))
+	if clamped != app.scroll_y[app.page] {
+		app.scroll_y[app.page] = clamped
+		app.dirty = true
+		_ = app_rebuild_scene(app)
+		if app.win != nil {
+			window.request_display(app.win)
+		}
+	}
+}
+
+@(private = "file")
+refresh_installed_flags :: proc(app: ^App) {
+	for i in 0 ..< app.model_count {
+		mv := &app.models[i]
+		st, _ := model_fetch.inspect_model(
+			app.paths.models_dir,
+			mv.entry.name,
+			mv.entry.adapter,
+			app.allocator,
+		)
+		mv.install_state = st
+		mv.installed = (st == .Installed)
+	}
+}
+
+@(private = "file")
+on_check_field_changed :: proc(user: rawptr, c: tf.Change) {
+	app := (^App)(user)
+	if app == nil {
+		return
+	}
+	if c.text_changed {
+		check_reset_on_edit(app)
+	}
+	app.dirty = true
+	if app.scene_ready {
+		_ = app_rebuild_scene(app)
+	}
+	if app.win != nil {
+		window.request_display(app.win)
+	}
+}
+
+@(private)
+sync_check_slot :: proc(app: ^App) {
+	if app == nil || !app.check_slot_ready || !app.check_field_ready {
+		return
+	}
+	if app.page == .Check {
+		_, _ = tf.slot_show(&app.check_slot, &app.check_field)
+	} else {
+		_, _ = tf.slot_show(&app.check_slot, nil)
+	}
+}
+
+app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> bool {
+	if app == nil || allocator.procedure == nil {
+		return false
+	}
+	app^ = {}
+	app.allocator = allocator
+	app.config = cfg
+	if len(app.config.manifest_path) == 0 {
+		app.config.manifest_path = "models/models.json"
+	}
+	app.page = cfg.initial_page
+	app.width = DEFAULT_WIDTH
+	app.height = DEFAULT_HEIGHT
+	app.scale = 1.0
+
+	paths, perr := settings.resolve_paths(allocator)
+	if perr != .None {
+		return false
+	}
+	app.paths = paths
+
+	published := false
+	defer if !published {
+		app_destroy(app)
+	}
+
+	if !download_init(&app.downloads, allocator) {
+		return false
+	}
+
+	if !check_init(&app.check, allocator) {
+		return false
+	}
+
+	app.check_clipboard = cfg.clipboard if cfg.has_clipboard else tf.system_clipboard()
+	tf_cfg := tf.Config{
+		multiline   = true,
+		limit       = tf.MAX_MULTI_BYTES,
+		line_breaks = .Reject,
+		undo_bytes  = 2 * tf.MAX_MULTI_BYTES,
+		resolve     = .Commit,
+		clipboard   = app.check_clipboard,
+	}
+	tf_hooks := tf.Hooks{
+		user    = rawptr(app),
+		changed = on_check_field_changed,
+	}
+	if tf.init(&app.check_field, tf_cfg, tf_hooks, "", allocator) != .None {
+		return false
+	}
+	app.check_field_ready = true
+
+	ui.window_init(&app.scene, allocator)
+	app.scene_ready = true
+
+	lerr, lserr: runtime.Allocator_Error
+	app.labels, lerr = make([dynamic]paint.Label, 0, MAX_SCENE_LABELS, allocator)
+	app.label_strings, lserr = make([dynamic]string, 0, MAX_SCENE_LABELS, allocator)
+	if lerr != nil || lserr != nil {
+		return false
+	}
+
+	// Load settings without overwriting broken files.
+	lr := settings.load(app.paths.settings_file, allocator)
+	app.cfg = lr.settings
+	app.load_status = lr.status
+	switch lr.status {
+	case .Ok:
+		set_status(app, "Settings loaded")
+	case .Not_Found:
+		set_status(app, "Using defaults")
+	case .Broken:
+		set_status(app, "Broken settings.json: using defaults (not overwritten)")
+	}
+
+	// Load model catalogue from models.json.
+	entries, mok := model_fetch.load_all_models(app.config.manifest_path, allocator)
+	if mok {
+		count := min(len(entries), MAX_MODELS)
+		for i in 0 ..< count {
+			app.models[i] = Model_View{
+				entry = entries[i],
+				size  = model_fetch.total_download_size(entries[i]),
+				url   = model_fetch.source_url(entries[i], app.config.base_url, allocator),
+			}
+		}
+		for i in count ..< len(entries) {
+			model_fetch.destroy_model_entry(&entries[i], allocator)
+		}
+		delete(entries, allocator)
+		app.model_count = count
+		refresh_installed_flags(app)
+	} else {
+		app.manifest_error = true
+	}
+
+	app.dirty = true
+	if !app_rebuild_scene(app) {
+		return false
+	}
+
+	published = true
+	return true
+}
+
+app_destroy :: proc(app: ^App) {
+	if app == nil {
+		return
+	}
+	if app.poll_timer_active {
+		_ = window.timer_release(&app.poll_timer)
+		app.poll_timer_active = false
+	}
+	if app.check_slot_ready {
+		_, _ = tf.slot_show(&app.check_slot, nil)
+		_ = tf.slot_destroy(&app.check_slot)
+		app.check_slot_ready = false
+	}
+	check_destroy(&app.check)
+	if app.check_field_ready {
+		_ = tf.destroy(&app.check_field)
+		app.check_field_ready = false
+	}
+	download_shutdown(&app.downloads)
+	clear_labels(app)
+	delete(app.labels)
+	delete(app.label_strings)
+	if app.scene_ready {
+		ui.window_close(&app.scene)
+		app.scene_ready = false
+	}
+	for i in 0 ..< app.model_count {
+		model_fetch.destroy_model_entry(&app.models[i].entry, app.allocator)
+		delete(app.models[i].url, app.allocator)
+	}
+	app.model_count = 0
+	if len(app.status_msg) > 0 {
+		delete(app.status_msg, app.allocator)
+		app.status_msg = ""
+	}
+	settings.destroy_paths(&app.paths, app.allocator)
+	app^ = {}
+}
+
+@(private = "file")
+rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
+	w := f32(max(app.width, 1.0))
+	h := f32(max(app.height, 1.0))
+
+	clear_labels(app)
+	app.control_count = 0
+
+	if ui.begin_frame(&app.scene, ui.Rect{0, 0, w, h}) != .None {
+		return 0, false
+	}
+
+	_ = ui.add_decoration(&app.scene, ui.Rect{0, 0, w, h}, .Ordinary, COLOR_BG)
+
+	scroll := f32(app.scroll_y[app.page])
+	switch app.page {
+	case .Settings:
+		content_h = build_settings_page(app, w, h, scroll)
+	case .Models:
+		content_h = build_models_page(app, w, h, scroll)
+	case .Check:
+		content_h = build_check_page(app, w, h, scroll)
+	}
+	app.content_height[app.page] = content_h
+
+	draw_scrollbar(app, w, h, content_h)
+
+	// Top tab bar drawn last so it always stays crisply above scrolled content.
+	_ = ui.add_decoration(&app.scene, ui.Rect{0, 0, w, f32(TOP_BAR_HEIGHT)}, .Ordinary, COLOR_BAR)
+	_ = ui.add_decoration(&app.scene, ui.Rect{0, f32(TOP_BAR_HEIGHT) - 1, w, 1}, .Ordinary, COLOR_BORDER)
+
+	tab_w := min(f32(84 if w < 420 else 104), max((w - 52) / 3.0, 40))
+	tab_settings := ui.Rect{16, 9, tab_w, 30}
+	tab_models := ui.Rect{16 + tab_w + 8, 9, tab_w, 30}
+	tab_check := ui.Rect{16 + (tab_w + 8) * 2, 9, tab_w, 30}
+	draw_bar_button(app, ID_TAB_SETTINGS, tab_settings, "Settings", app.page == .Settings)
+	draw_bar_button(app, ID_TAB_MODELS, tab_models, "Models", app.page == .Models)
+	draw_bar_button(app, ID_TAB_CHECK, tab_check, "Check", app.page == .Check)
+
+	if app.dl_snap.active && w >= 520 {
+		push_label(app, "Download in progress...", 11.5, COLOR_ACCENT, f64(w) - 180, 16, 160, 20)
+	}
+
+	_, cerr := ui.commit_frame(&app.scene)
+	if cerr != .None {
+		return 0, false
+	}
+	return content_h, true
+}
+
+app_rebuild_scene :: proc(app: ^App) -> bool {
+	if app == nil || !app.scene_ready {
+		return false
+	}
+	_, ok := rebuild_scene_pass(app)
+	if !ok {
+		return false
+	}
+	max_sc := app_max_scroll(app)
+	clamped := clamp(app.scroll_y[app.page], 0.0, max_sc)
+	if clamped != app.scroll_y[app.page] {
+		app.scroll_y[app.page] = clamped
+		if _, ok2 := rebuild_scene_pass(app); !ok2 {
+			return false
+		}
+	}
+	app.generation += 1
+	app.dirty = false
+	return true
+}
+
+@(private = "file")
+save_settings :: proc(app: ^App, want: settings.Settings, changed: settings.Fields) {
+	merged, err := settings.save_fields(app.paths.settings_file, want, changed, app.allocator)
+	app.save_error = err
+	if err == .None {
+		app.cfg = merged
+		app.load_status = .Ok
+		set_status(app, "Saved to settings.json")
+	} else {
+		set_status(app, "Failed to save settings.json")
+	}
+}
+
+@(private = "file")
+is_cancel_id :: proc "contextless" (id: ui.ID, model_count: int) -> (int, bool) {
+	raw_id := u64(id)
+	base := u64(ID_MODEL_CANCEL_BASE)
+	if raw_id >= base && raw_id < base + u64(model_count) {
+		return int(raw_id - base), true
+	}
+	return -1, false
+}
+
+@(private = "file")
+is_download_id :: proc "contextless" (id: ui.ID, model_count: int) -> (int, bool) {
+	raw_id := u64(id)
+	base := u64(ID_MODEL_ACTION_BASE)
+	if raw_id >= base && raw_id < base + u64(model_count) {
+		return int(raw_id - base), true
+	}
+	return -1, false
+}
+
+@(private = "file")
+is_check_apply_one_id :: proc "contextless" (id: ui.ID, count: int) -> (int, bool) {
+	raw_id := u64(id)
+	base := u64(ID_CHECK_APPLY_ONE_BASE)
+	if raw_id >= base && raw_id < base + u64(count) {
+		return int(raw_id - base), true
+	}
+	return -1, false
+}
+
+@(private = "file")
+is_check_alt_id :: proc "contextless" (id: ui.ID, count: int) -> (finding_idx: int, alt_idx: int, ok: bool) {
+	raw_id := u64(id)
+	base := u64(ID_CHECK_ALT_BASE)
+	if raw_id >= base && raw_id < base + u64(count) * 8 {
+		off := int(raw_id - base)
+		return off / 8, off % 8, true
+	}
+	return -1, -1, false
+}
+
+@(private = "file")
+is_check_row_id :: proc "contextless" (id: ui.ID, count: int) -> (int, bool) {
+	raw_id := u64(id)
+	base := u64(ID_CHECK_ROW_BASE)
+	if raw_id >= base && raw_id < base + u64(count) {
+		return int(raw_id - base), true
+	}
+	return -1, false
+}
+
+@(private = "file")
+activate_control :: proc(app: ^App, id: ui.ID) {
+	switch id {
+	case ID_TAB_SETTINGS:
+		app.page = .Settings
+		sync_check_slot(app)
+		app.dirty = true
+	case ID_TAB_MODELS:
+		app.page = .Models
+		sync_check_slot(app)
+		refresh_installed_flags(app)
+		app.dirty = true
+	case ID_TAB_CHECK:
+		app.page = .Check
+		sync_check_slot(app)
+		check_sync_model(app)
+		app.dirty = true
+	case ID_TOGGLE_LIVE:
+		want := app.cfg
+		want.live = !want.live
+		save_settings(app, want, {.Live})
+		app.dirty = true
+	case ID_MODEL_ZENZ:
+		want := app.cfg
+		want.model = .Zenz_V3_5_XSmall
+		save_settings(app, want, {.Model})
+		check_sync_model(app)
+		app.dirty = true
+	case ID_MODEL_NAGAMOCHI:
+		want := app.cfg
+		want.model = .Nagamochi_V1_Stage2
+		save_settings(app, want, {.Model})
+		check_sync_model(app)
+		app.dirty = true
+	case ID_MODEL_NONE:
+		want := app.cfg
+		want.model = .None
+		save_settings(app, want, {.Model})
+		check_sync_model(app)
+		app.dirty = true
+	case ID_TOGGLE_CONTEXT:
+		want := app.cfg
+		want.use_context = !want.use_context
+		save_settings(app, want, {.Context})
+		app.dirty = true
+	case ID_PUNCT_KUTEN_TOUTEN:
+		want := app.cfg
+		want.punctuation = .Kuten_Touten
+		save_settings(app, want, {.Punctuation})
+		app.dirty = true
+	case ID_PUNCT_COMMA_PERIOD:
+		want := app.cfg
+		want.punctuation = .Comma_Period
+		save_settings(app, want, {.Punctuation})
+		app.dirty = true
+	case ID_PUNCT_KUTEN_PERIOD:
+		want := app.cfg
+		want.punctuation = .Kuten_Period
+		save_settings(app, want, {.Punctuation})
+		app.dirty = true
+	case ID_PUNCT_COMMA_TOUTEN:
+		want := app.cfg
+		want.punctuation = .Comma_Touten
+		save_settings(app, want, {.Punctuation})
+		app.dirty = true
+	case ID_CHECK_PASTE:
+		check_paste_from_clipboard(app)
+		app.dirty = true
+	case ID_CHECK_RUN:
+		check_start_run(app)
+		app.dirty = true
+	case ID_CHECK_CANCEL:
+		check_cancel_run(app)
+		app.dirty = true
+	case ID_CHECK_APPLY_ALL:
+		_ = check_apply_all_eligible(app)
+		app.dirty = true
+	case ID_CHECK_REVERT:
+		_ = check_revert_all(app)
+		app.dirty = true
+	case ID_CHECK_COPY:
+		_ = check_copy_result(app)
+		app.dirty = true
+	case ID_CHECK_CLEAR:
+		check_clear_text(app)
+		app.dirty = true
+	case ID_CHECK_FIELD:
+		sync_check_slot(app)
+		app.dirty = true
+	case:
+		// LP13: Cancel and Download are distinct control IDs. Cancel NEVER starts a download.
+		if idx, is_cancel := is_cancel_id(id, app.model_count); is_cancel {
+			if app.dl_snap.active && app.dl_snap.model_index == idx &&
+			   (app.pressed_dl_id == 0 || app.dl_snap.download_id == app.pressed_dl_id) {
+				download_cancel(&app.downloads)
+			}
+			app.dirty = true
+		} else if dl_idx, is_dl := is_download_id(id, app.model_count); is_dl {
+			if !app.dl_snap.active {
+				mv := &app.models[dl_idx]
+				_ = download_start(&app.downloads, Download_Request{
+					model_index     = dl_idx,
+					model_name      = mv.entry.name,
+					out_dir         = app.paths.models_dir,
+					manifest_path   = app.config.manifest_path,
+					base_url        = app.config.base_url,
+					config_override = app.config.config_override,
+					progress_hook   = app.config.progress_hook,
+					progress_user   = app.config.progress_user,
+				})
+				// S11a L1: poll regardless of started (captures start failure and fast completion).
+				app.dl_snap = download_poll(&app.downloads)
+				app.last_dl_version = app.dl_snap.version
+				if app.dl_snap.just_finished {
+					refresh_installed_flags(app)
+				}
+			}
+			app.dirty = true
+		} else if f_idx, is_apply := is_check_apply_one_id(id, len(app.check.findings)); is_apply {
+			_ = check_apply_one(app, f_idx)
+			app.dirty = true
+		} else if fa_idx, alt_idx, is_alt := is_check_alt_id(id, len(app.check.findings)); is_alt {
+			_ = check_select_alt(app, fa_idx, alt_idx)
+			app.dirty = true
+		} else if row_idx, is_row := is_check_row_id(id, len(app.check.findings)); is_row {
+			if app.check.fix.phase == .Showing && row_idx >= 0 && row_idx < int(app.check.fix.count) {
+				app.check.fix.cursor = u8(row_idx)
+				app.dirty = true
+			}
+		}
+	}
+}
+
+@(private = "file")
+apply_scrollbar_y :: proc(app: ^App, py: f64) {
+	tr := app.scrollbar_rect
+	if tr.height <= 0 {
+		return
+	}
+	max_sc := app_max_scroll(app)
+	if max_sc <= 0 {
+		return
+	}
+	frac := clamp((py - f64(tr.top)) / f64(tr.height), 0.0, 1.0)
+	app.scroll_y[app.page] = frac * max_sc
+	app.dirty = true
+}
+
+@(private = "file")
+on_ui_effect :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
+	app := (^App)(user)
+	if app == nil {
+		return
+	}
+	#partial switch e.kind {
+	case .Move:
+		if app.hover_id != e.id {
+			app.hover_id = e.id
+			app.dirty = true
+		}
+	case .Down:
+		app.pressed_id = e.id
+		if _, is_cancel := is_cancel_id(e.id, app.model_count); is_cancel {
+			app.pressed_dl_id = app.dl_snap.download_id
+		} else {
+			app.pressed_dl_id = 0
+		}
+		if e.id == ID_SCROLLBAR_TRACK {
+			app.scrollbar_dragging = true
+			apply_scrollbar_y(app, f64(e.point.y))
+		} else if e.id == ID_CHECK_FIELD && app.page == .Check && app.check_field_ready {
+			sync_check_slot(app)
+			app.check_field_drag = true
+			_ = tf.press(&app.check_field, f64(e.point.x), f64(e.point.y), false)
+		}
+		app.dirty = true
+	case .Up:
+		if app.scrollbar_dragging {
+			app.scrollbar_dragging = false
+		} else if app.check_field_drag {
+			app.check_field_drag = false
+			tf.release(&app.check_field)
+		} else if app.pressed_id == e.id {
+			pick := ui.window_pick(w, e.point)
+			if pick.kind == .Target && pick.id == e.id {
+				app.clicks_handled += 1
+				activate_control(app, e.id)
+			}
+		}
+		app.pressed_id = ui.NO_ID
+		app.pressed_dl_id = 0
+		app.dirty = true
+	case .Cancel:
+		app.scrollbar_dragging = false
+		if app.check_field_drag {
+			app.check_field_drag = false
+			tf.release(&app.check_field)
+		}
+		app.pressed_id = ui.NO_ID
+		app.pressed_dl_id = 0
+		app.dirty = true
+	}
+}
+
+app_handle_pointer :: proc(app: ^App, e: window.Pointer) {
+	if app == nil || !app.scene_ready {
+		return
+	}
+	if e.kind == .Drag && app.scrollbar_dragging {
+		apply_scrollbar_y(app, e.y)
+		if app.dirty {
+			_ = app_rebuild_scene(app)
+			if app.win != nil {
+				window.request_display(app.win)
+			}
+		}
+		return
+	}
+	if e.kind == .Drag && app.check_field_drag && app.check_field_ready {
+		if tf.drag(&app.check_field, e.x, e.y) {
+			app.dirty = true
+			_ = app_rebuild_scene(app)
+			if app.win != nil {
+				window.request_display(app.win)
+			}
+		}
+		return
+	}
+	pt := ui.Point{f32(e.x), f32(e.y)}
+	fx: ui.Effects
+	deliver := true
+	switch e.kind {
+	case .Enter, .Move, .Drag:
+		fx = ui.input_move(&app.scene, pt)
+		if (e.kind == .Enter || e.kind == .Move) && app.hover_id != ui.NO_ID {
+			if ui.window_pick(&app.scene, pt).kind != .Target {
+				app.hover_id = ui.NO_ID
+				app.dirty = true
+			}
+		}
+	case .Leave:
+		deliver = false
+		if app.hover_id != ui.NO_ID {
+			app.hover_id = ui.NO_ID
+			app.dirty = true
+		}
+	case .Down:
+		fx = ui.input_down(&app.scene, pt)
+	case .Up:
+		fx = ui.input_up(&app.scene, pt)
+	}
+	if deliver {
+		ui.deliver(&app.scene, fx, on_ui_effect, app)
+	}
+	if app.dirty {
+		_ = app_rebuild_scene(app)
+		if app.win != nil {
+			window.request_display(app.win)
+		}
+	}
+}
+
+app_handle_scroll :: proc(app: ^App, e: window.Scroll) {
+	if app == nil || !app.scene_ready {
+		return
+	}
+	max_sc := app_max_scroll(app)
+	if max_sc <= 0 {
+		return
+	}
+	// macOS scrollingDeltaY is negative when scrolling down toward later content.
+	delta := -e.dy if e.precise else -e.dy * 24.0
+	next := clamp(app.scroll_y[app.page] + delta, 0.0, max_sc)
+	if next != app.scroll_y[app.page] {
+		app.scroll_y[app.page] = next
+		app.dirty = true
+		_ = app_rebuild_scene(app)
+		if app.win != nil {
+			window.request_display(app.win)
+		}
+	}
+}
+
+app_handle_key :: proc(app: ^App, e: window.Key) -> bool {
+	if app == nil || e.kind != .Down {
+		return false
+	}
+	if .Command in e.modifiers && (e.key_code == window.KEY_W || e.key_code == window.KEY_Q) {
+		if app.win != nil {
+			window.request_close(app.win)
+		}
+		return true
+	}
+	view_h := max(app.height - TOP_BAR_HEIGHT, 80.0)
+	max_sc := app_max_scroll(app)
+	switch e.key_code {
+	case window.KEY_1:
+		activate_control(app, ID_TAB_SETTINGS)
+	case window.KEY_2:
+		activate_control(app, ID_TAB_MODELS)
+	case window.KEY_3:
+		activate_control(app, ID_TAB_CHECK)
+	case window.KEY_DOWN:
+		if app.page == .Check && app.check.fix.phase == .Showing && app.check.fix.count > 0 {
+			_ = fix.move(&app.check.fix, .Next)
+			app.dirty = true
+		} else {
+			app.scroll_y[app.page] = clamp(app.scroll_y[app.page] + 40.0, 0.0, max_sc)
+			app.dirty = true
+		}
+	case window.KEY_UP:
+		if app.page == .Check && app.check.fix.phase == .Showing && app.check.fix.count > 0 {
+			_ = fix.move(&app.check.fix, .Prev)
+			app.dirty = true
+		} else {
+			app.scroll_y[app.page] = clamp(app.scroll_y[app.page] - 40.0, 0.0, max_sc)
+			app.dirty = true
+		}
+	case window.KEY_RIGHT:
+		if app.page == .Check && app.check.fix.phase == .Showing && int(app.check.fix.cursor) < len(app.check.findings) {
+			ci := int(app.check.fix.cursor)
+			n_alts := len(app.check.findings[ci].finding.alternatives)
+			if n_alts > 1 {
+				next_alt := (app.check.findings[ci].chosen_alt + 1) % n_alts
+				_ = check_select_alt(app, ci, next_alt)
+				app.dirty = true
+			}
+		} else {
+			return false
+		}
+	case window.KEY_LEFT:
+		if app.page == .Check && app.check.fix.phase == .Showing && int(app.check.fix.cursor) < len(app.check.findings) {
+			ci := int(app.check.fix.cursor)
+			n_alts := len(app.check.findings[ci].finding.alternatives)
+			if n_alts > 1 {
+				prev_alt := (app.check.findings[ci].chosen_alt + n_alts - 1) % n_alts
+				_ = check_select_alt(app, ci, prev_alt)
+				app.dirty = true
+			}
+		} else {
+			return false
+		}
+	case window.KEY_RETURN:
+		if app.page == .Check && app.check.fix.phase == .Showing && app.check.fix.count > 0 {
+			_ = check_apply_one(app, int(app.check.fix.cursor))
+			app.dirty = true
+		} else {
+			return false
+		}
+	case window.KEY_ESCAPE:
+		if app.page == .Check && app.check.fix.phase == .Checking {
+			check_cancel_run(app)
+			app.dirty = true
+		} else {
+			return false
+		}
+	case window.KEY_PAGE_DOWN:
+		app.scroll_y[app.page] = clamp(app.scroll_y[app.page] + view_h * 0.85, 0.0, max_sc)
+		app.dirty = true
+	case window.KEY_PAGE_UP:
+		app.scroll_y[app.page] = clamp(app.scroll_y[app.page] - view_h * 0.85, 0.0, max_sc)
+		app.dirty = true
+	case window.KEY_HOME:
+		app.scroll_y[app.page] = 0.0
+		app.dirty = true
+	case window.KEY_END:
+		app.scroll_y[app.page] = max_sc
+		app.dirty = true
+	case:
+		return false
+	}
+	if app.dirty {
+		_ = app_rebuild_scene(app)
+		if app.win != nil {
+			window.request_display(app.win)
+		}
+	}
+	return true
+}
+
+// app_click_control simulates a pointer down+up at the center of `id` through the exact
+// production pointer handler and gekko ui hit-test pipeline.
+app_click_control :: proc(app: ^App, id: ui.ID) -> bool {
+	r, ok := app_control_rect(app, id)
+	if !ok {
+		return false
+	}
+	cx := f64(r.left) + f64(r.width) * 0.5
+	cy := f64(r.top) + f64(r.height) * 0.5
+	app_handle_pointer(app, window.Pointer{kind = .Down, x = cx, y = cy, click_count = 1})
+	app_handle_pointer(app, window.Pointer{kind = .Up, x = cx, y = cy, click_count = 1})
+	return true
+}
+
+app_poll_download :: proc(app: ^App) -> bool {
+	if app == nil {
+		return false
+	}
+	snap := download_poll(&app.downloads)
+	changed := snap.version != app.last_dl_version || snap.just_finished
+	app.dl_snap = snap
+	if _, is_cancel := is_cancel_id(app.pressed_id, app.model_count); is_cancel {
+		if !snap.active || (app.pressed_dl_id != 0 && snap.download_id != app.pressed_dl_id) {
+			app.pressed_id = ui.NO_ID
+			app.pressed_dl_id = 0
+		}
+	}
+	if snap.just_finished {
+		refresh_installed_flags(app)
+	}
+	if changed {
+		app.last_dl_version = snap.version
+		app.dirty = true
+		_ = app_rebuild_scene(app)
+		if app.win != nil {
+			window.request_display(app.win)
+		}
+	}
+	return changed
+}

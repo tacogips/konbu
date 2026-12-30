@@ -1,0 +1,17 @@
+{
+  "id": "research",
+  "description": "Fable 5.2 research and basic design",
+  "executionBackend": "claude-code-agent",
+  "model": "claude-fable-5-2",
+  "modelFreeze": true,
+  "effort": "high",
+  "agentSandbox": "danger-full-access",
+  "promptTemplateFile": "prompts/research.md",
+  "variables": {},
+  "output": {
+    "description": "Return the JSON object named at the end of the prompt.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  }
+}

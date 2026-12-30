@@ -1,0 +1,4 @@
+# Synthetic POS matcher rules
+Functional ^(助詞|助動詞)
+GeneralNoun ^名詞,一般,*,*,*,*,*$
+JapanesePunctuations 記号,(句点|読点)

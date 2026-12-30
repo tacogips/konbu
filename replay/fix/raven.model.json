@@ -1,0 +1,7 @@
+{
+  "spec": "specs/fix_spec.qnt",
+  "module": "fix_spec",
+  "package": "main",
+  "prefix": "fix",
+  "action": { "var": "last" }
+}

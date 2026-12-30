@@ -1,0 +1,4 @@
+POS	CHAR	Reading (space separated)	description	additional description	category	memo	unicode
+句読点	。	くてん まる	句点		OTHER
+記号	☆	ほし きごう	白星		GENERAL
+記号	★	ほし きごう	黒星		GENERAL

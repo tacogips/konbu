@@ -1,0 +1,470 @@
+[tools]
+python = "3.13.18"
+odin = "dev-2026-12"
+java = "temurin-21.0.13.1+2.0.LTS"
+
+[tools."github:quint-co/quint"]
+version = "0.35.0"
+format = "raw"
+bin = "quint"
+
+[tools."github:quint-co/quint".platforms]
+macos-x64 = { asset_pattern = "quint-macos-amd64" }
+macos-arm64 = { asset_pattern = "quint-macos-arm64" }
+linux-x64 = { asset_pattern = "quint-linux-amd64" }
+linux-arm64 = { asset_pattern = "quint-linux-arm64" }
+windows-x64 = { asset_pattern = "quint-pc-amd64.exe", bin = "quint.exe" }
+
+[tools."github:leanprover/lean4"]
+version = "4.36.0"
+strip_components = 1
+bin_path = "bin"
+filter_bins = ["lean", "lake"]
+
+[tools."github:leanprover/lean4".platforms]
+macos-x64 = { asset_pattern = "lean-*-darwin.tar.zst" }
+macos-arm64 = { asset_pattern = "lean-*-darwin_aarch64.tar.zst" }
+linux-x64 = { asset_pattern = "lean-*-linux.tar.zst" }
+linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
+windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
+
+[env]
+_.path = ["./bin"]
+# Select only the Lean executable while Raven is pinned to the initial revision.
+RAVEN_TOOL_LEAN = { value = """{% if env.RAVEN_TOOL_LEAN %}{{ env.RAVEN_TOOL_LEAN }}{% else %}{{ tools["github:leanprover/lean4"].path }}/bin/lean{% if os() == "windows" %}.exe{% endif %}{% endif %}""", tools = true }
+RAVEN_SPEC_ROOT = "vendor/raven/tests/parity_native"
+
+[tasks.odin]
+description = "Build, run, or test an Odin package with output outside the checkout"
+raw_args = true
+run = "python -B scripts/odin-build.py"
+
+[tasks.coverage]
+description = "Verify Lean and Quint coverage, obligations, replay, and mutants for core/"
+depends = ["build:ir"]
+run = "python -B scripts/coverage.py"
+
+[tasks."coverage:full"]
+description = "Run coverage verification with check and mutant caching disabled"
+depends = ["build:ir"]
+run = "python -B scripts/coverage.py --no-cache"
+
+[tasks."data:fetch"]
+description = "Download missing Mozc dictionary sources and verify size and SHA-256"
+depends = ["builds:prepare"]
+run = "python -B scripts/fetch.py"
+
+[tasks."dict:build"]
+description = "Compile .raven/konbu.dict twice, verify determinism, size <= 80 MB, preconditions, and source parity"
+depends = ["data:fetch"]
+run = '''
+set -eu
+flags=$(python -B scripts/odin_flags.py release)
+# shellcheck disable=SC2086
+odin build cmd/konbu-dict $flags -out:.raven/konbu-dict
+.raven/konbu-dict build .raven/downloads/mozc .raven/konbu.dict
+.raven/konbu-dict build .raven/downloads/mozc .raven/konbu.dict.check
+cmp .raven/konbu.dict .raven/konbu.dict.check
+rm -f .raven/konbu.dict.check
+size=$(stat -f%z .raven/konbu.dict)
+if [ "$size" -gt 80000000 ]; then
+  echo "konbu.dict too large: $size bytes > 80000000" >&2
+  exit 1
+fi
+.raven/konbu-dict verify .raven/konbu.dict
+.raven/konbu-dict check-source .raven/downloads/mozc .raven/konbu.dict
+'''
+
+[tasks."build:eval"]
+description = "Build .raven/konbu-eval with release flags and publish it atomically"
+depends = ["builds:prepare"]
+run = "python -B scripts/build_eval.py"
+
+[tasks."eval:dict"]
+description = "Evaluate dictionary conversion accuracy, invariants, latency and footprint against .raven/konbu.dict"
+depends = ["dict:build", "build:eval"]
+run = '''
+set -eu
+.raven/konbu-eval dict --dict .raven/konbu.dict --eval-dir eval --out .raven/eval/report.json
+python -B -c "import json; r = json.load(open('.raven/eval/report.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks."eval:typing"]
+description = "Evaluate live typing stability, reading preservation, full Mozc romaji table, and eval/typing.tsv against .raven/konbu.dict"
+depends = ["dict:build", "build:eval"]
+run = '''
+set -eu
+.raven/konbu-eval typing --dict .raven/konbu.dict --eval-dir eval --out .raven/eval/typing.json
+python -B -c "import json; r = json.load(open('.raven/eval/typing.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks."eval:context"]
+description = "Evaluate default model context ranking on eval/context.tsv and eval/mozc.tsv, live vs classic equivalence, and model typing stability"
+depends = ["dict:build", "model:fetch", "build:eval"]
+run = '''
+set -eu
+python -B tests/test_eval_context.py
+.raven/konbu-eval context --dict .raven/konbu.dict --model-dir .raven/models/zenz-v3.5-xsmall --eval-dir eval --out .raven/eval/context.json
+python -B -c "import json; r = json.load(open('.raven/eval/context.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks."eval:keys"]
+description = "Evaluate 300 key events in the fake client against a blocked model adapter via konbu --self-test --bench and merge into .raven/eval/report.json"
+depends = ["dict:build", "model:fetch", "bundle"]
+run = '''
+set -eu
+mkdir -p .raven/eval
+bin/Konbu.app/Contents/MacOS/konbu --self-test --bench \
+  --dict .raven/konbu.dict \
+  --typing eval/typing.tsv \
+  --model-dir .raven/models/zenz-v3.5-xsmall \
+  --out .raven/eval/keys.json
+python -B -c "
+import json, pathlib
+keys = json.loads(pathlib.Path('.raven/eval/keys.json').read_text(encoding='utf-8'))
+assert keys['gates']['all_passed'], keys['gates']
+rep_path = pathlib.Path('.raven/eval/report.json')
+rep = {}
+if rep_path.is_file():
+    try:
+        loaded = json.loads(rep_path.read_text(encoding='utf-8'))
+        if isinstance(loaded, dict):
+            rep = loaded
+    except Exception:
+        rep = {}
+rep['keys'] = keys
+tmp = rep_path.with_suffix('.json.tmp')
+tmp.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+tmp.replace(rep_path)
+"
+'''
+
+[tasks."eval:check"]
+description = "Evaluate range correction false-alarm, auto-correction, planted recall, 2000-char timing, and special checks against real dict and default model"
+depends = ["dict:build", "model:fetch", "build:eval"]
+run = '''
+set -eu
+python -B tests/test_eval_check.py
+.raven/konbu-eval check --dict .raven/konbu.dict --model-dir .raven/models/zenz-v3.5-xsmall --eval-dir eval --out .raven/eval/check.json
+python -B -c "import json; r = json.load(open('.raven/eval/check.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks.bundle]
+description = "Build and ad-hoc sign bin/Konbu.app with binary, dictionary, Info.plist, icon and notices (never installs or registers)"
+depends = ["builds:prepare"]
+run = '''
+set -eu
+if [ ! -f .raven/konbu.dict ] || ! python -B -c "import struct, sys; b = open('.raven/konbu.dict', 'rb').read(12); sys.exit(0 if len(b) == 12 and b[:8] == b'KNBDICT1' and struct.unpack('<I', b[8:12])[0] == 3 else 1)"; then
+  mise run dict:build
+fi
+python -B scripts/bundle.py build --dict .raven/konbu.dict --out bin/Konbu.app
+'''
+
+[tasks."bundle:check"]
+description = "Verify bin/Konbu.app plist, notices, ad-hoc signature, system-only linkage, selectors, and --self-test"
+depends = ["builds:prepare"]
+run = "python -B scripts/bundle.py check --app bin/Konbu.app --typing eval/typing.tsv"
+[tasks.test]
+description = "Run offline verification: test:product, then test:coverage-tool"
+run = [{ task = "test:product" }, { task = "test:coverage-tool" }]
+
+[tasks."test:product"]
+description = "Run the packages, safety, unit and harness tests"
+depends = ["verify:packages", "verify:safety", "build:ir"]
+run = '''
+set -eu
+python -B tests/build_paths.py
+python -B tests/test_harness_timeout.py
+python -B tests/test_fetch.py
+python -B tests/test_parity.py
+python -B tests/test_eval_context.py
+python -B tests/test_eval_check.py
+python -B tests/test_build_eval.py
+python -B tests/test_packages.py
+python -B tests/test_tool_identity.py
+python -B tests/test_verification.py
+python -B scripts/run_tests.py
+python -B tests/test_ui.py
+python -B tests/test_model_fetch_lifecycle.py
+'''
+
+[tasks."test:coverage-tool"]
+description = "Run the negative suite of the coverage tool"
+depends = ["build:ir"]
+run = "python -B tests/coverage_negative.py"
+
+[tasks."model:fetch"]
+description = "Fetch, verify SHA-256 and convert a model (default zenz-v3.5-xsmall, or 'all') into .raven/models"
+depends = ["builds:prepare"]
+usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+run = '''
+set -eu
+target="${usage_model:-zenz-v3.5-xsmall}"
+rflags=$(python -B scripts/odin_flags.py release)
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py build cmd/konbu-model $rflags
+bin_path=$(python -B -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from odin_paths import build_dir; print(build_dir(Path('cmd/konbu-model')) / 'konbu-model')")
+if [ "$target" = "all" ]; then
+  models=$("$bin_path" list --manifest models/models.json)
+else
+  models="$target"
+fi
+for m in $models; do
+  "$bin_path" fetch "$m" --dir .raven/models
+done
+'''
+
+[tasks."model:conformance"]
+description = "Run adapter conformance on real weights (default zenz-v3.5-xsmall, or 'all')"
+depends = ["builds:prepare"]
+usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+run = '''
+set -eu
+target="${usage_model:-zenz-v3.5-xsmall}"
+rflags=$(python -B scripts/odin_flags.py release)
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py build cmd/konbu-model $rflags
+bin_path=$(python -B -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from odin_paths import build_dir; print(build_dir(Path('cmd/konbu-model')) / 'konbu-model')")
+if [ "$target" = "all" ]; then
+  models=$("$bin_path" list --manifest models/models.json)
+else
+  models="$target"
+fi
+for m in $models; do
+  "$bin_path" conformance "$m" --dir .raven/models
+done
+'''
+
+[tasks."model:parity"]
+description = "Verify token ids, argmax and full-precision logits on 200 prompts and full vocabulary against reference (default zenz-v3.5-xsmall, or 'all')"
+depends = ["builds:prepare"]
+usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+run = '''
+set -eu
+target="${usage_model:-zenz-v3.5-xsmall}"
+rflags=$(python -B scripts/odin_flags.py release)
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py build cmd/konbu-model $rflags
+python -B scripts/parity.py --model "$target" --dir .raven/models
+'''
+
+[tasks."model:bench"]
+description = "Measure whole-request latency (cold, warm, 2s/10s idle, 60/120/200ms spacing, keep-awake) and energy/GPU time (default zenz-v3.5-xsmall, or 'all')"
+depends = ["builds:prepare"]
+usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+run = '''
+set -eu
+target="${usage_model:-zenz-v3.5-xsmall}"
+rflags=$(python -B scripts/odin_flags.py release)
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py build cmd/konbu-model $rflags
+bin_path=$(python -B -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from odin_paths import build_dir; print(build_dir(Path('cmd/konbu-model')) / 'konbu-model')")
+if [ "$target" = "all" ]; then
+  models=$("$bin_path" list --manifest models/models.json)
+else
+  models="$target"
+fi
+for m in $models; do
+  "$bin_path" bench "$m" --dir .raven/models --out ".raven/bench/$m.json"
+done
+'''
+
+[tasks."raven:checkout"]
+description = "Initialize the pinned Raven Git submodule"
+run = "python -B scripts/raven-setup.py"
+
+[tasks."builds:prepare"]
+depends = ["raven:checkout"]
+description = "Link Raven and Apalache scratch directories to per-checkout storage"
+run = "python -IB vendor/raven/cli/build_paths.py --project ."
+
+[tasks."builds:migrate"]
+depends = ["raven:checkout"]
+description = "Move existing local scratch directories to per-checkout storage while idle"
+run = "python -IB vendor/raven/cli/build_paths.py --project . --migrate"
+
+[tasks."build:cli"]
+depends = ["builds:prepare"]
+description = "Build Raven from the pinned Git submodule"
+sources = ["vendor/raven/cli/*", "vendor/raven/ir/args/*.odin", "vendor/raven/.git", "scripts/raven-setup.py"]
+outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint", ".raven/raven-cli.stamp.json"]
+run = [
+  "odin build vendor/raven/cli -o:none -out:.raven/raven-boot",
+  ".raven/raven-boot install bin",
+  "python -B scripts/tool_identity.py",
+]
+
+[tasks."build:ir"]
+description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
+depends = ["build:cli"]
+run = "python -B scripts/build_ir_worker.py"
+
+[tasks."verify:safety"]
+description = "Find unsafe thread, defer and memory patterns and test the safe examples"
+depends = ["builds:prepare"]
+run = '''
+set -eu
+safety=.agents/odin-safety
+python -B "$safety/check.py"
+python -B "$safety/test_check.py"
+flags=$(python -B scripts/odin_flags.py check)
+# shellcheck disable=SC2086
+odin check core/text -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/dict -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/rank -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/segs -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/lattice -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/kana -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/request -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/compose -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/fix -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check core/verify -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check dictfile -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check engine -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check correct -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check cmd/konbu-dict $flags
+# shellcheck disable=SC2086
+odin check cmd/konbu-cli $flags
+# shellcheck disable=SC2086
+odin check cmd/konbu-eval $flags
+# shellcheck disable=SC2086
+odin check tools/odin_scan $flags
+# shellcheck disable=SC2086
+odin check replay/request $flags
+# shellcheck disable=SC2086
+odin check replay/compose $flags
+# shellcheck disable=SC2086
+odin check replay/fix $flags
+# shellcheck disable=SC2086
+odin check model -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/bpe -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/zenz -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/zenz/metal -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/rwkv -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/rwkv/metal -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/gpt2 -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/gpt2/metal -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check model/fetch -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check cmd/konbu-model $flags
+# shellcheck disable=SC2086
+odin check settings -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check imk -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check app/konbu $flags
+# shellcheck disable=SC2086
+odin check worker -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check panel -no-entry-point $flags
+# shellcheck disable=SC2086
+odin check app/konbu-ui $flags
+# shellcheck disable=SC2086
+odin check tests/panel_bench $flags
+python -B scripts/odin-build.py test "$safety/examples" -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+'''
+
+[tasks."verify:packages"]
+description = "Enforce konbu package import boundaries and Darwin import placement from scripts/packages.json"
+depends = ["builds:prepare"]
+run = "python -B scripts/verify_packages.py"
+
+[tasks."verify:gekko"]
+description = "Check and test the new and changed gekko packages (overlay, native_menu, popup)"
+depends = ["build:cli"]
+run = '''
+set -eu
+cflags=$(python -B scripts/odin_flags.py check)
+tflags=$(python -B scripts/odin_flags.py test)
+bflags=$(python -B scripts/odin_flags.py base)
+deps=.agents/skills/odin-package-design/scripts/deps.py
+
+# Package boundaries, portability and static safety on changed gekko packages.
+python -B .agents/skills/odin-package-design/scripts/darwin_imports.py vendor/gekko/popup --portable .
+python -B .agents/skills/odin-package-design/scripts/darwin_imports.py vendor/gekko/overlay
+python -B .agents/skills/odin-package-design/scripts/darwin_imports.py vendor/gekko/native_menu
+python -B "$deps" vendor/gekko/popup \
+  --collection gekko=vendor/gekko \
+  --forbid vendor/gekko/window --forbid vendor/gekko/metal --forbid vendor/gekko/ui \
+  --forbid vendor/gekko/scene_paint --forbid vendor/gekko/overlay --forbid vendor/gekko/native_menu \
+  --forbid-tests-under vendor/gekko/popup
+python -B "$deps" vendor/gekko/overlay \
+  --collection gekko=vendor/gekko \
+  --forbid vendor/gekko/window --forbid vendor/gekko/metal --forbid vendor/gekko/ui \
+  --forbid vendor/gekko/scene_paint --forbid vendor/gekko/text \
+  --forbid vendor/gekko/native_menu --forbid vendor/gekko/popup \
+  --forbid-tests-under vendor/gekko/overlay
+python -B "$deps" vendor/gekko/native_menu \
+  --collection gekko=vendor/gekko \
+  --forbid vendor/gekko/window --forbid vendor/gekko/metal --forbid vendor/gekko/ui \
+  --forbid vendor/gekko/scene_paint --forbid vendor/gekko/text \
+  --forbid vendor/gekko/overlay --forbid vendor/gekko/popup \
+  --forbid-tests-under vendor/gekko/native_menu
+(cd vendor/gekko && python -B ../../.agents/odin-safety/check.py --strict overlay native_menu popup/list.odin popup/list_test.odin)
+
+# Ensure no product-specific names appear in general gekko packages.
+if grep -rni "konbu" vendor/gekko/overlay vendor/gekko/native_menu vendor/gekko/popup; then
+  echo "Product-specific name found in vendor/gekko" >&2
+  exit 1
+fi
+
+# Strict compiler checks.
+# shellcheck disable=SC2086
+odin check vendor/gekko/overlay -no-entry-point $cflags
+# shellcheck disable=SC2086
+odin check vendor/gekko/native_menu -no-entry-point $cflags
+# shellcheck disable=SC2086
+odin check vendor/gekko/popup -no-entry-point $cflags
+
+# Generate Lean placement oracle rows for popup/place_test.odin.
+mkdir -p .raven/gekko/popup/olean
+python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --output .raven/gekko/popup/olean/popup/Place.olean -- env RAVEN_LEAN_SRC=vendor/gekko RAVEN_LEAN_OLEAN=.raven/gekko/popup/olean ./bin/raven-lean olean vendor/gekko/popup/Place.lean
+python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --input vendor/gekko/popup/PlaceDriver.lean --output .raven/gekko/popup/rows.txt -- sh -ec 'LEAN_PATH=.raven/gekko/popup/olean lean -DwarningAsError=true --run vendor/gekko/popup/PlaceDriver.lean > .raven/gekko/popup/rows.txt'
+
+# Run unit tests (main-thread inline for AppKit packages; single-threaded with oracle for popup).
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py test vendor/gekko/overlay $tflags -define:ODIN_TEST_INLINE=true
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py test vendor/gekko/native_menu $tflags -define:ODIN_TEST_INLINE=true
+# shellcheck disable=SC2086
+POPUP_PLACE_ORACLE=.raven/gekko/popup/rows.txt python -B scripts/odin-build.py test vendor/gekko/popup $tflags -define:ODIN_TEST_THREADS=1
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py run vendor/gekko/popup/consumer $bflags
+'''
+
+[tasks."verify:ui"]
+description = "Test settings, shared model fetch, and konbu-ui settings/model/check pages in gekko unattended mode without showing a window"
+depends = ["builds:prepare"]
+run = '''
+set -eu
+tflags=$(python -B scripts/odin_flags.py test)
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py test settings $tflags -define:ODIN_TEST_THREADS=1
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py test model/fetch $tflags
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py test app/konbu-ui $tflags -define:ODIN_TEST_INLINE=true
+python -B tests/test_ui.py
+python -B tests/test_model_fetch_lifecycle.py
+'''

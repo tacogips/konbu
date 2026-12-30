@@ -1,0 +1,11 @@
+{
+  "id": "blocked",
+  "nodeType": "command",
+  "variables": {},
+  "command": {
+    "executable": "/bin/echo",
+    "arguments": [
+      "{\"accepted\":false,\"blocked\":true}"
+    ]
+  }
+}

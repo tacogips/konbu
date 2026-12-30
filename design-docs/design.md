@@ -1,0 +1,972 @@
+# konbu detailed design
+
+Date: 2026-12-27. This document implements [requirements.md](requirements.md). It refines
+[basic-design.md](basic-design.md) and uses the evidence in [research.md](research.md). Where it
+differs from the basic design, this document wins; section 1 lists the differences. The build order
+is in [../impl-plans/slices.json](../impl-plans/slices.json).
+
+This version resolves the findings of [reviews/design-review.md](reviews/design-review.md). Section 20 lists
+each finding, what was checked and where the change is.
+
+Conventions: "kana" as a length means one hiragana character of the reading. MB is 10^6 bytes.
+*Measured* means a command was run on the development machine; the log or probe is named.
+
+## 1. Claims checked, and what changed
+
+The probes are in `.raven/experiments/design/` and `design2/`, which expire. The results needed are copied here.
+The machine was loaded (load average 8 to 13) during all of them.
+
+| Claim or open question | Check | Result and consequence |
+|---|---|---|
+| Core packages can import each other (`lattice` imports `dict`, `session` imports `lattice`) | `raven-ir check` and `ir/frontend.odin:555` | **Wrong.** Every import except `raven:spec` is rejected (`E_IMPORT`). Core packages are therefore self-contained and are composed by a shell package, `engine` (section 3). A procedure may have only one result, so multi-value results are structs |
+| One package can serve Lean and Quint | `extract-quint` on a package with an unbounded loop | Quint extraction rejects the **whole package** if one loop has no bound of at most 1024. State machines (Quint) and algorithms over slices (Lean) are separate packages |
+| Theorems about extracted loops are practical | `lp/proofs/Q.lean` | **Yes.** `path_ok_sound` (section 5.4) was proved on the Lean text extracted from real Odin: no `sorry`, axiom audit passed. The unchanged proof fails when `<=` becomes `<` in the Odin source. One prove run takes about 3 s |
+| Quint on extracted state machines is practical | `spec/sess_spec.qnt` | Apalache checked four invariants to depth 8 over `u32` generations in 6 s |
+| Branch positions can be read from Odin source | `procs/main.odin`, `core:odin/parser` | Works. The coverage command is built on it |
+| Tokenizer pre-tokenization might differ from the reference | Every entry of `vocab.json` decoded to bytes | **Resolved.** None of the 6,000 tokens spans more than one character or crosses a character boundary. No merge can join two characters, so the pre-tokenizer cannot change the result. BPE runs inside one character |
+| An Odin run-time class can subclass `IMKInputController` | `imk/main.odin` | The framework links, the class registers, `handleEvent:client:` is called with type `B@:@@`. `commitComposition:` is not in the superclass, so its type string is written by hand (`v@:@`). Behaviour inside a real client is **not verified** |
+| gekko must run a window session inside a foreign loop | `scene_paint.capture`, `cap/main.odin` | **Not needed.** `capture` renders a scene to pixels without a window or loop: first call 31 ms, then 0.27 to 0.35 ms for nine rows at 480×480 pixels, 1.3 ms after 2 s idle. A small overlay package shows those pixels in a panel (section 11). This replaces additions 3 and 4 of the basic design |
+| Metal never wins for the default model | Model card of zenz-v3.5-xsmall; `kernel-probe.log` | **Too strong.** The probe used a naive `f32` shader. The author's card reports 16-token batches at 1.64 ms on Metal against 1.90 ms on two CPU threads (M2 Pro, claimed). konbu writes the Metal path and compares whole requests (section 8.6) |
+| λ = 0.3 | Reference scorer at six values, `logs/design-lambda.log` | Mozc rows, zenz-v3.5-xsmall Q8: 77.2, 79.2, 80.1, **81.1**, 80.5, 80.5 % for λ = 0.1, 0.3, 0.5, 0.7, 1.0, 1.5. Context cases: 13 of 18 at 0.5 and 0.7, otherwise 12. nagamochi: 87.6 % at 0.5. The start value is 0.7. The basic design's 82 % is slightly above anything measured, so it is a target and not a gate |
+| Dictionary file 65 to 70 MB | Section sizes added up with the reverse index | **About 75 MB.** The reverse index was undercounted. The limit is 80 MB |
+| Symbol, single-kanji and romaji data unread | Fetched from the pinned Mozc revision | `symbol/symbol.tsv`, `single_kanji/single_kanji.tsv` and `preedit/romanji-hiragana.tsv` exist. They fall under the repository's BSD-3-Clause `LICENSE`; only `src/data/dictionary*` has the additional IPAdic, ICOT and Okinawa terms |
+| Safetensors hashes unknown | `x-linked-etag` of the pinned revisions | Recorded in section 8.1. The files were not downloaded in this step |
+| `insertText:replacementRange:` with an unsupported range fails | `IMKInputSession.h` | It does **not** fail. The range is **ignored** and the text goes to the cursor, which would duplicate text. Section 10.4 has the guard |
+| `raven verify` can stay in `mise run test` | `vendor/raven/cli/main.odin:106` | It hard-codes `specs/counter.qnt`. The template sample cannot be removed while that command is used, so `test` calls the underlying commands itself |
+
+Added after the review:
+
+| Claim or open question | Check | Result and consequence |
+|---|---|---|
+| A fault-freedom theorem can be told from a partial-correctness theorem by a machine | `design2/Check.lean`, `logs/design2-nofault.log` | **Yes.** `raven-ir` emits `P_no_fault` for each procedure that can fault. A 40-line Lean check accepts a real no-fault theorem for `relax` and rejects seven bad ones: assumed success, success hidden in a definition, contradictory hypotheses, constants as arguments, another theorem's witness, a missing witness, and another conclusion (section 15.1, step 4) |
+| The checker can import proof modules | `raven-lean olean` with `RAVEN_LEAN_SRC` and `RAVEN_LEAN_OLEAN` | Works. It publishes the `.olean` files of the proof and its imports. `raven-lean prove` deletes them, which explains the earlier failure |
+| Replay runners can be compiled with konbu's flags | `design2/replay.sh`, `logs/design2-replay.log` | `raven-quint simulate`, then `odin build` with the shared flags: 20 traces replayed on the plain and on an instrumented package, and a changed package was caught with field and step. `raven-quint test` cannot do this, since it passes no collection flags |
+| A Quint `safe` that forgets faults can be detected | A forced overflow at the start of each of four transitions | The unchanged `safe` was violated in all four, 0.3 s each (step 5) |
+| A real controller can be created without a server | `design2/ctl`, `logs/design2-controller.log` | With server and client `nil`, `initWithServer:delegate:client:` through `super`, the ivar, `dealloc` and the session table work. With any other object as client the framework raises `unexpected client proxy of class ...`. The self-test therefore uses `nil` and replaces the `Client` table |
+| Exceptions from client calls can be stopped | `design2/exc`, `logs/design2-exception.log` | Odin has no `@catch`. A small Objective-C object file that sends the message inside `@try` catches a raised `NSRangeException`, with `-o:none` and `-o:speed` (section 8.7) |
+| `single_kanji/README.md` may hold licence terms | Read at the pinned revision (SHA-256 `d17fdf36...a6d1e`) | It only describes the files. No further notice is needed. `variant_rule.txt` is not used |
+
+Two decisions the basic design left open are settled. Accelerate is allowed, since R7 allows small libraries for
+kernels; its record is in section 8.7. For the default model the owner decided on 2026-12-27 (R7): build the CPU path and
+the Metal path and ship the one that whole-request measurements show is faster. The second model is Metal-first.
+
+## 2. Principles
+
+1. The dictionary answers every key inside the key event. The model only revises a result that is
+   already on screen, and nothing waits for it.
+2. The model never writes text. It scores surfaces that the lattice produced.
+3. Text the user typed is never lost and never inserted twice. Every rule that touches this is in a
+   core package with a theorem or an invariant.
+4. Decisions live in `core/`, effects outside it. The shell copies data and calls frameworks.
+5. One working path per feature. An optional path that loses its measurement is not shipped.
+
+## 3. Packages
+
+```
+core/text      core/kana    core/dict     core/lattice   core/segs   core/rank   core/verify (Lean)
+core/compose   core/request core/fix                                                (Quint)
+      │  imported only by the packages below; no core package imports another
+dictfile ─ engine ─ worker ─ imk (darwin) ─ app/konbu
+              │        └ model ─ model/zenz ─ model/zenz/metal    model/rwkv ─ model/rwkv/metal    model/gpt2 ─ model/gpt2/metal    model/bpe
+              └ correct
+panel (gekko overlay)      app/konbu-ui (gekko window)      cmd/{konbu-dict, konbu-model, konbu-cli, konbu-eval}
+```
+
+| Package | Responsibility and public procedures | May import |
+|---|---|---|
+| `core/text` | Offsets and ranges over UTF-8 bytes: `unit_count`, `utf16_of_byte`, `byte_of_utf16`, `range_ok`, `shift_range`, `sentence_end` | `raven:spec` |
+| `core/kana` | Romaji automaton and JIS Kana layout/voicing: `match`, `step`, `flush`, `erase`, `jis_kana_lookup`, `jis_number_key`, `apply_voicing` | `raven:spec` |
+| `core/dict` | Pure access to dictionary sections: `key_hash`, `key_equal`, `find_key`, `token_span`, `pack_token`, `unpack_token`, `find_value`, `edge_cost`, plus v3 packed primitives (`pack/unpack_pos_pair`, `pack/unpack_compact_token`, `pack/unpack_u24_rev`, `bytes_cmp`, `read_leader_span`, `find_compact_block`, `find_token_block`, `popcount64`, `edge_cost_compact`) | `raven:spec` |
+| `core/lattice` | Nodes, Viterbi, N-best, certificates: `add_node`, `relax`, `forward`, `feasible`, `path_ok`, `path_cost`, `heap_push`, `heap_pop`, `next_best` | `raven:spec` |
+| `core/segs` | Segment boundaries, sticky surfaces, settling, long-text chunk boundary selection: `split_path`, `keep_surface`, `settle`, `commit_boundary`, `resize`, `is_protected_codepoint`, `is_sentence_end_codepoint`, `is_closing_quote_codepoint`, `is_clause_punct_codepoint`, `is_safe_chunk_cut`, `find_punctuation_cut`, `choose_segment_cut` | `raven:spec` |
+| `core/rank` | Fixed-point mixing, constraints, effective dictionary weight and 5-beam generation gating: `mix`, `admissible`, `choose`, `gain`, `effective_dict_weight`, `beam_candidate_cost`, `any_exact_argmax`, `should_run_generation` | `raven:spec` |
+| `core/verify` | Pure reading verifier for generated surfaces (kana, dictionary readings with rendaku/sokuonbin, protected ASCII spans, numbers, dates, counters, decimals, and positional-only `ぶんの` fractions): `verify_reading`, `verify_protected_spans`, `match_dict_entry`, `match_japanese_integer`, `parse_arabic_int`, `parse_kanji_numeral`, and character/numeral tables | `raven:spec` |
+| `core/compose` | Composition state machine (section 7.1) | `raven:spec` |
+| `core/request` | Request and model-loading protocol state machine (section 9.1) | `raven:spec` |
+| `core/fix` | Correction flow state machine (section 10.3) | `raven:spec` |
+| `dictfile` | `open`, `close`, `view`: owns the mapping, checks the header | `core/dict`, `core:os`, `core:sys/posix` |
+| `engine` | `init`, `destroy`, `convert`, `candidates`, `build_request`, `apply_scores`, `key`: owns the buffers, composes the core packages, produces display text | `core/*`, `dictfile`, `model` |
+| `correct` | `analyse`, `build_requests`, `findings`: reading recovery and findings | `core/*`, `dictfile`, `engine`, `model` |
+| `model` | Adapter interface, shared context sanitization (`context.odin`), request and score types, `quantize`, the fake adapter, the conformance suite | nothing |
+| `model/zenz`, `model/rwkv`, `model/gpt2` | One specialised engine each, with the CPU path | `model`, `model/bpe`; Accelerate in a `_darwin` file |
+| `model/bpe` | Encoding of one text with a compiled merge table (8.4) | nothing |
+| `model/zenz/metal`, `model/rwkv/metal`, `model/gpt2/metal` | Shaders and encoding | the parent package, Metal |
+| `model/fetch` | Atomic model download, SHA-256 verification, conversion dispatch, and inspection | `model`, `model/bpe`, CPU adapter packages |
+| `worker` | One thread, the slot, cancellation, hand-off to the main queue | `core/request`, `model` |
+| `panel` | Rows to pixels and placement | gekko (`overlay`, `popup`, `scene_paint`, `ui`) |
+| `imk` | Controller class, client calls, menu, secure input | `engine`, `correct`, `worker`, `panel`, gekko `native_menu`, system frameworks |
+| `settings` | Read and write the settings file | `core:encoding/json`, `core:os` |
+| `app/konbu` | `main`, wiring, adapter table | all of the above |
+| `app/konbu-ui` | Settings and check window, a separate process | `engine`, `correct`, `worker`, `settings`, gekko |
+| `cmd/konbu-dict` | Dictionary compiler and verifier | `core/dict`, `dictfile` |
+| `cmd/konbu-model` | Fetch, verify and convert weights | `model/*` |
+| `cmd/konbu-cli` | Headless typing and conversion for tests and debugging | `engine`, `correct`, `worker`, adapters |
+| `cmd/konbu-eval` | R10 measurements | the same as `konbu-cli` |
+
+`mise run verify:packages` enforces: `core/*` imports nothing but `raven:spec`; `engine`, `correct`,
+`worker` and `imk` never reach `model/zenz`, `model/rwkv` or `model/gpt2`; the adapters never reach each other;
+`cmd/*` never reaches `imk` or gekko, so measurements that need the controller are a mode of `app/konbu` (section 16); no product package reaches `vendor/raven`, except the `spec`
+markers, which compile to nothing.
+
+All builds use one flag list, kept in `scripts/odin_flags.py` and used by every task:
+`-collection:konbu=. -collection:gekko=vendor/gekko
+-collection:raven=vendor/raven/tests/parity_native
+-custom-attribute:raven_checked,raven_wrap -vet`. Checks and tests use `-o:none`; shipped binaries and
+benchmarks use `-o:speed` with bounds checks on.
+
+### 3.1 The rule for core code
+
+- Fixed-width integers, enums, value structs, fixed arrays and slices as parameters. One result.
+- Every procedure is `@(raven_checked)`. Overflow, a bad index or a bad slice is a fault in the
+  extracted model. A theorem or invariant shows that no fault occurs under stated preconditions.
+  Compiled Odin wraps on overflow, so the shell must establish those preconditions. Each one is a
+  named constant or a check at a boundary (input length, file header).
+- Loops in Quint packages have static bounds.
+
+## 4. Data and formats
+
+### 4.1 Sources
+
+`mise run data:fetch` downloads missing files and always checks size and SHA-256 against
+`data/sources.json` (URL, revision, SHA-256, licence, use). The Mozc files come from revision
+`83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb` into `.raven/downloads/mozc`. Nothing downloaded is committed.
+The requests use a generic client name and carry no project detail.
+
+### 4.2 `konbu.dict`
+
+`konbu-dict build SRC OUT` writes one deterministic little-endian file (format version 3, magic `KNBDICT1`, 15 sections starting on 16 KB pages). Files with older format versions (v1/v2) are rejected at `dictfile.open` with `Error.Old_Version` and a message directing the caller to rebuild; `mise run bundle` checks the header version and rebuilds automatically if needed.
+
+| Section | Element | Size |
+|---|---|---:|
+| Header | magic `KNBDICT1`, version `3`, input SHA-256, 15-section table (offset, length, count) | 16 KB |
+| Key blocks & directory | 32-key front-coded sorted blocks (`U+3041..U+3096` → 1..86, `ー` → 87, other characters escaped as 255 + UTF-8), 8 B `Block_Entry{byte_off, aux_base}` directory with token-count deltas; binary search + block scan | 3.60 MB |
+| Token POS pairs & compact tokens | deduplicated `u32` `(lid:12, rid:12, cost_hi:8)` table (2 active bits of `cost >> 14` in `cost_hi`) + 6-byte tokens (`value_idx:20, pair_id:14, cost_lo:14`); per key sorted by cost, then value | 7.74 MB |
+| Value blocks & directory | 32-value front-coded sorted compact-encoded UTF-8 blocks (deduplicated), 8 B directory with reverse-index deltas | 3.76 MB |
+| Value → tokens (`Val_Tok_U24`) | packed 3-byte `u24` token indices per value, for reading recovery | 3.85 MB |
+| Connections | lossless row-mode + 64-bit bitmask + per-chunk `popcount64` rank table + 875,729 sparse `i16` non-default entries (queried via `core/dict.edge_cost_compact`; `engine` materializes a dense local table over active lattice POS IDs that grows dynamically from initial stride 128) | 2.72 MB |
+| Segmenter, penalties, POS classes & rules | 40 deduplicated segmenter bitset rows + `row_map`, prefix/suffix penalties, POS classes & rules | 0.05 MB |
+| Extras & romaji rules | symbol and single-kanji lists by whole key (candidate list only) and compiled romaji rules | 0.28 MB |
+
+Sum **22.15 MB** (`22,151,168` bytes, `21.12 MiB`, down from `75.51 MB` / `72.02 MiB` in v1; limit 80 MB). The key of a token is found via `core/dict.find_token_block` over `Key_Block_Dir` followed by a scan within that 32-key block. Every encoded and decoded key/value length is bounded by `MAX_COMPACT_STR_BYTES = 512` bytes, checked both when built and when read.
+
+`konbu-dict verify FILE` checks every index, every cost and boundary-penalty bound, every romaji rule bound (input ≤ 4 bytes, carry ≤ 4 bytes, UTF-8 output ≤ 12 bytes so the worst-case combined `kana.step` emission fits in `MAX_KANA_EMIT_BYTES = 32` bytes), every decoded word length (`≤ 512` bytes), and every section invariant once after a build, and `check-source` verifies all 1,281,963 entries and all 2,672 × 2,672 connection and segmenter pairs against the Mozc sources. `dictfile.open` validates the header, rejects old/foreign/truncated files, and checks every section offset and length (overflow-safe), every `Key_Block_Dir` / `Val_Block_Dir` entry, leader span, and strict lexicographic block-leader order, every connection `row_bases` / `chunk_ranks` / trailing mask bit, and every segmenter `row_map` entry before returning a `View`, establishing the `core/dict` preconditions at open time. The product reads the dictionary from its signed bundle.
+
+### 4.3 Other formats
+
+- **Romaji rules**: compiled into the same file from `romanji-hiragana.tsv` (input, output, carry).
+- **Weights** (`konbu.weights`): header (magic, adapter name, source SHA-256, tensor table), then
+  sections that start on 16 KB pages. Each backend maps only the sections it uses, without a copy.
+
+  | Section | zenz | RWKV | Used by |
+  |---|---:|---:|---|
+  | N-gram tables (16.8 M values), `f16` | 34 MB | none | both backends |
+  | Matrices, `f16`; for zenz 14.4 M values, with the embedding, which is also the output head | 29 MB | 199 MB | Metal (`half` buffers) |
+  | The same matrices, `f32` | 58 MB | none | Accelerate and plain Odin |
+  | Tokenizer (compiled merge table) | under 1 MB | under 1 MB | both |
+
+  Accelerate needs `f32` and Metal should read `half`. Converting when the model opens would cost up to 58 MB of private memory, so the
+  zenz file holds the matrices twice: about 121 MB on disk, 92 MB mapped by the CPU path, 63 MB by the Metal path. Because the measurement of 8.6
+  selected Metal as the default backend, `konbu-model fetch` always writes both sections and verifies both views before installing, and `bpe.open_from_bytes` validates every `byte_to_token` and merge token index against `vocab_size`. The RWKV CPU path
+  is a reference and fallback; it widens `f16` rows into a scratch block while multiplying and is slow by design.
+  BF16 to `f32` is exact. BF16 to `f16` is exact in the normal range of `f16`; smaller values are rounded, and the converter prints how many. A value
+  above the `f16` range fails the conversion.
+- **Settings**: `~/Library/Application Support/konbu/settings.json` with `live` (default true), `model`
+  (`zenz-v3.5-xsmall`, `nagamochi-v1-stage2` or `none`), `context` (default true) and `punctuation`.
+  Saving merges only the changed fields onto the latest readable file on disk, preserves unknown top-level JSON values losslessly (exact raw lexemes, including integers outside signed 64-bit range), and refuses to overwrite an existing file that cannot be read. A broken readable file gives the defaults and a note in the menu; it is not overwritten
+  until the user saves.
+- **Paths** come from one procedure. `KONBU_HOME` replaces the Application Support directory in tests.
+
+## 5. Conversion engine
+
+### 5.1 Input
+
+konbu supports two Japanese input styles alongside direct Latin (`Roman`):
+
+- **Romaji input** (`dev.tacogips.inputmethod.konbu.Japanese`, menu **Japanese – Romaji**): `core/kana` consumes one ASCII byte at a time with up to 4 pending bytes. The longest matching rule wins; a doubled consonant emits `っ`; `n` before a consonant other than `y` emits `ん`; `flush` turns a final `n` into `ん` and leaves other pending bytes as typed. Digits, Latin capitals and symbols enter the reading as themselves and become protected.
+- **Direct JIS kana input** (`dev.tacogips.inputmethod.konbu.Kana`, menu **Japanese – Kana**): `imk` translates macOS virtual key codes (`0x00..=0x5F`) and Shift through the pure table `core/kana.jis_kana_lookup` (JIS X 6002:1980 and Mozc `src/data/preedit/mac-kana.tsv`, independent of the active Latin layout). On keyboards without JIS-only keys (`0x5D` `¥`, `0x5E` `_`, `0x5F`), every ordinary Japanese kana remains typeable via `0x32` (`kVK_ANSI_Grave` → `ろ`) and `Shift+0x1B` (`kVK_ANSI_Minus` → `ー`).
+  - **Voicing (`゛` / `゜`)**: `core/kana.apply_voicing` maps exactly the 21 hiragana bases that have a precomposed dakuten form (`う` → `ゔ`, `か..こ`, `さ..そ`, `た..と`, `は..ほ`) and the 5 bases that have a precomposed handakuten form (`は..ほ`), leaving every other codepoint unchanged. `engine` applies this to the last editable kana through `core/compose.replace_last` (resetting the incremental lattice, preserving settled prefixes and constraints, advancing `gen`, cancelling stale model work, and storing only the final precomposed reading such as `が` in commit data, undo and range checks). An inapplicable voicing mark (at the start of a composition, outside `Edit`, after a settled/fixed kana, or after a base without a precomposed voiced form) falls through as standalone `゛` or `゜`, matching macOS Japanese Kana input.
+  - **Candidate selection, range check, punctuation and modifiers**: while the candidate list is open (`Choose`), unshifted number-row keys `1`..`9` (`core/kana.jis_number_key`) keep choosing candidates 1..9 instead of typing `ぬ`..`よ` (while `Shift` + key or other kana keys commit and start a new kana composition); while the range-correction findings panel is `Showing`, unshifted `a` and `z` keep their apply-all/revert bindings. Direct-kana `、` and `。` honor the configured punctuation style identically to romaji output. `Command` and `Control` commit and pass through, `Option` bypasses the JIS kana table to use event characters (dead keys pass through), and `Caps Lock` does not disrupt JIS kana lookup. Switching between Romaji, Kana and Roman mid-composition commits any active composition (flushing pending romaji first) before changing mode.
+- **Assurance split for input**:
+  - *Proved in Lean 4 (`proofs/KanaProofs.lean`)*: `match`, `step`, `flush`, `erase` progress and fault freedom under `ValidState`/`ValidRules`; `jis_kana_lookup` totality, bounds safety, and reachability of all ordinary Japanese kana (both on JIS keyboards and on ANSI keyboards without `0x5D`/`0x5E`/`0x5F`); `jis_number_key` totality and specification; `apply_voicing` exact domain, fault freedom, UTF-8/UTF-16 length preservation, and reachability of all 26 voiced/half-voiced hiragana.
+  - *Model checked in Quint (`specs/compose_spec.qnt`) and replayed natively (`replay/compose`)*: `core/compose.replace_last` preserves every composition invariant (`no_text_lost`, `settled_prefix`, `classic_quiet`, `choice_frozen`, `request_current`, `secure_silent`, `bounded`, `no_fault`) with reachability witness `replace_last_witness`.
+  - *Exhaustively checked in tests (`mise run test` and `eval:typing`)*: `engine.verify_romaji_table` checks every precondition `KanaProofs.lean` assumes about the shipped 323-rule Mozc romaji table (well-formedness, no conflicting duplicate keys, valid UTF-8 and output length bounds, every rule reachable through `kana.step`/`kana.flush`, and complete typeability of all gojuon, voiced, half-voiced, small, contracted and mark forms), with negative tests that break rules on purpose; `core/kana` tests compare all 128 key codes with/without Shift against the cited Mozc `mac-kana.tsv` reference and test `apply_voicing` exhaustively across the BMP.
+  - *Tested only (not proved)*: AppKit `NSEvent` translation (`imk/key_darwin.odin`), menu items and mode switching (`imk/controller_darwin.odin`), `app/bundle/Info.plist` (`bundle:check`), and live macOS keyboard hardware/TIS delivery (documented in `docs/manual-check.md`).
+  - *Assumed*: macOS HIToolbox virtual key codes match `Events.h` on the user's keyboard hardware, and `konbu.dict` was compiled from a valid Mozc `romanji-hiragana.tsv` (checked by `konbu-dict verify` and `eval:typing`).
+
+### 5.2 Lattice
+
+- Reading limit: 64 characters (`MAX_READING`). `compose` keeps it at 48 or less (section 7.3).
+- At each position: every dictionary key that is a prefix of the rest, at most 33 probes; at most 64
+  tokens per key, which are the cheapest because of the sort order. One fallback node per
+  character. One node for a run of digits, Latin letters or katakana.
+- Capacity: 4,096 nodes in a fixed array. 64 places are reserved for fallback nodes, so a full lattice
+  still has a path. The largest lattice measured had 1,046 nodes at 23 kana.
+- Costs as in Mozc: word cost + connection cost, `boundary.def` penalties at both ends, POS id of the
+  last committed word at the start.
+- Typing at the end keeps all nodes that end before the last changed position and adds columns.
+  A differential test compares this with a full rebuild for every prefix of every evaluation row.
+
+### 5.3 Whole-sentence candidates
+
+`next_best` is the backward A* of the probe with the forward cost as exact heuristic. It stops at 16
+distinct surfaces or 2,000 pops. `feasible` and `path_ok` run on the result, in tests and
+evaluation always, and in the product for `path_ok`, which is linear in the path. If `path_ok` is
+false, the reading itself is the only candidate, so a defect shows kana and not wrong text.
+
+**Second search.** When the best-scored candidate reports that the model preferred another token,
+`next_best` continues with a filter "surface starts with this prefix", up to 5,000 pops, and the up to
+8 new surfaces are scored in one more request. There is one extra round, and it is one step of the *same* revision:
+
+1. The result of round 1 arrives on the main thread. If a second round is wanted and at least 25 ms of the deadline remain, the engine
+   keeps the scores, publishes round 2 with the **same absolute deadline**, and does not touch the display (`held` in 7.1).
+2. When round 2 ends, the display changes once: with the best of both rounds if it was `Done`, otherwise with the result of round 1.
+3. If no second round is wanted, or time or new surfaces are missing, round 1 is applied at once.
+
+So round 2 can never cost the result of round 1, and the text on screen is revised at most once per key. A new key makes both rounds stale.
+The filter replaces the basic design's constrained search: it needs no new algorithm, and it is the guarantee. It can miss a path
+that an exhaustive search would find; the evaluation reports how often the round changes a result and how often it was dropped for time.
+
+### 5.4 Theorems
+
+All theorems are about the Lean text that `raven-ir extract-lean` produces from the production source.
+Specifications such as `Tiles` are written independently of the code. Optimality is proved through a
+**certificate**: instead of proving that the Viterbi loop is optimal, we prove that a result accepted by
+the small checker `feasible` is optimal, and run the checker.
+
+Most of these theorems say "if the procedure returns `y`, then `P y`". That is empty if the procedure faults, so each procedure that can
+fault also has a separate **no-fault theorem**, listed in the second table.
+
+| Theorem | Statement |
+|---|---|
+| `Lattice.path_ok_sound` | `path_ok nodes path n = ok true` implies that the nodes cover `0..n` without gap or overlap, in order (**proved in the probe**) |
+| `Lattice.path_ok_complete` | A tiling path is accepted |
+| `Lattice.relax_least` | After `relax`, the cost is the minimum of the old cost and the new edge |
+| `Lattice.feasible_optimal` | If `feasible` accepts the costs, no tiling path is cheaper than the final cost; with equality along the chosen path, that path is optimal |
+| `Lattice.path_cost_exact` | `path_cost` is the sum of word, edge and penalty costs, without overflow for 64 nodes and the bounds of 4.2 |
+| `Lattice.heap_pop_min`, `heap_push_perm` | `pop` returns a minimum; both keep the multiset and the heap order |
+| `Lattice.next_best_sound` | Every result satisfies the filter, differs from the earlier ones and is not cheaper than the one before |
+| `Dict.find_key_sound`, `find_key_complete` | A returned index has the wanted key; a present key is found if its probe chain has no gap |
+| `Dict.unpack_pack`, `token_span_bounds` | Tokens decode to what was encoded; spans lie inside the array |
+| `Dict.unpack_pack_pos_pair`, `pack_unpack_pos_pair`, `unpack_pack_compact_token`, `unpack_compact_token_oob`, `unpack_pack_u24_rev`, `pack_unpack_u24_rev` | Packed v3 POS pairs, 6-byte tokens (`value_idx:20, pair_id:14, cost_lo:14`), and 3-byte reverse-index entries round-trip without bit loss |
+| `Dict.bytes_cmp_spec`, `read_leader_span_spec`, `read_leader_span_bounds`, `find_compact_block_sound`, `find_compact_block_complete`, `find_compact_block_bad_leader`, `find_token_block_spec` | Lexicographic block-leader comparisons and binary searches over validated v3 key/value/token directories return valid in-bounds blocks bracketing the query |
+| `Dict.popcount64_spec`, `edge_cost_compact_spec` | SWAR `popcount64` equals exact bit count; `edge_cost_compact` returns the exact `i16` cost from the row-mode + 64-bit bitmask + chunk-rank format for every `(rid, lid)` |
+| `Kana.step_progress`, `flush_empty` | Each step emits a kana or keeps at most 4 pending bytes, with no byte lost; after `flush` nothing is pending |
+| `Kana.jis_kana_lookup_spec`, `jis_kana_ordinary_japanese_typeable`, `jis_kana_ansi_typeable`, `jis_kana_voiced_typeable`, `jis_number_key_spec` | JIS key lookup matches the independent JIS X 6002 / macOS Kana table for every `(u16, bool)`, never reads outside the table, and reaches every ordinary Japanese kana (both with and without JIS-only keys) and every voiced/half-voiced hiragana; `jis_number_key` maps number-row 1..9 |
+| `Kana.apply_voicing_spec`, `apply_voicing_exact_domain`, `apply_voicing_len_preserved` | `apply_voicing` maps exactly the 21 dakuten and 5 handakuten hiragana bases to their precomposed forms, leaves every other codepoint unchanged, and preserves UTF-8 and UTF-16 encoded length for all `u32` inputs |
+| `Segs.split_partition` | Segments partition the path |
+| `Segs.settle_monotone`, `commit_boundary_settled` | The settled boundary never moves back on append and is always a segment boundary |
+| `Segs.keep_surface_reading` | A kept surface belongs to a segment with the same reading span |
+| `Segs.find_punctuation_cut_spec`, `choose_segment_cut_progress_safe` | Long-text chunk cuts strictly advance within `min(len, pos + max_len)` and never split a protected ASCII span when another safe cut exists |
+| `Rank.choose_mem`, `choose_max` | The choice is an admissible input, and no admissible input has a higher mixed score |
+| `Rank.admissible_protected` | A candidate that changes a protected or fixed span is never admissible |
+| `Rank.mix_exact` | The `i64` mixing does not overflow for scores in ±2^31 and costs up to 2^31 |
+| `Rank.effective_dict_weight_spec`, `beam_candidate_cost_spec`, `any_exact_argmax_spec`, `should_run_generation_spec` | Effective dictionary weight selects `context_dict_weight` when `use_context_weight && has_context`; beam candidate cost adds the clamped penalty with saturation; 5-beam generation runs only in `full` mode when unconstrained, within deadline, and not already covered by an exact argmax with high probability mass |
+| `Verify.verify_reading_spec`, `verify_reading_sound`, `match_japanese_integer_positional_only`, `verify_protected_spans_spec` | Any surface accepted by `verify_reading` has valid codepoints, keeps every maximal protected ASCII span in order, and decomposes into valid parts whose readings cover the input; `ぶんの` fractions accept positional integers only |
+| `Text.utf16_roundtrip`, `range_ok_bounds`, `shift_range_disjoint` | Offsets round-trip on character boundaries; accepted ranges lie inside the text; shifting keeps later findings on their text |
+
+`raven-ir` emits a proposition `P_no_fault` for every procedure `P` that can fault. The theorem `P_ok` states: under these preconditions,
+`P_no_fault` holds. The preconditions are the only assumptions the shell must establish. Each has a witness theorem that shows it can be met.
+
+| No-fault theorems | Precondition | Established by |
+|---|---|---|
+| `Lattice.add_node_ok`, `relax_ok`, `forward_ok` | `Bounded_Lattice`: at most 4,096 nodes, offsets at most 64, ids below 2672, word costs 0..32,767, connection array of 2672² entries, path costs at most 64 × 3 × 32,767 | `konbu-dict verify`, the limit in 5.1, the capacity check in `add_node` |
+| `Lattice.feasible_ok`, `path_cost_ok`, `next_best_ok` | `Bounded_Lattice`; for `path_cost` also `path_ok = true` | the same; `path_ok` runs first |
+| `Lattice.path_ok_ok` | slice lengths fit in `u32`, nothing else. It must hold for any input, because it guards the rest | the type of the buffers |
+| `Lattice.heap_push_ok`, `heap_pop_ok` | `size` ≤ capacity; not full, not empty | the caller's test of the returned size |
+| `Dict.find_key_ok`, `find_value_ok`, `key_hash_ok`, `key_equal_ok`, `token_span_ok`, `edge_cost_ok`, plus v3 `*_ok` (`pack/unpack_*`, `bytes_cmp_ok`, `read_leader_span_ok`, `find_compact_block_ok`, `find_token_block_ok`, `popcount64_ok`, `edge_cost_compact_ok`) | `Verified_File` / `VerifiedBlockDir` / `VerifiedTokenDir` / `VerifiedCompactConns`: section lengths of 4.2, ascending directory offsets and strictly ascending valid leader spans (`hmono`), validated row bases, chunk ranks, and ids below 2672 | `konbu-dict verify`; `dictfile.open` validates header, directories, leader order, connection ranks, and bounds |
+| `Kana.match_ok`, `step_ok`, `flush_ok`, `erase_ok`, `jis_kana_lookup_ok`, `jis_number_key_ok`, `apply_voicing_ok` | at most 4 pending bytes and a valid rule table for romaji (`match`/`step`/`flush`/`erase`); unconditional (none) for `jis_kana_lookup`, `jis_number_key`, `apply_voicing` | `step_progress`; `konbu-dict verify` and `engine.verify_romaji_table`; unconditional for JIS/voicing |
+| `Segs.split_path_ok`, `keep_surface_ok`, `settle_ok`, `commit_boundary_ok`, `resize_ok`, `is_safe_chunk_cut_ok`, `find_punctuation_cut_ok`, `choose_segment_cut_ok` | `path_ok = true`, at most 64 segments; long-text chunking up to `MAX_LONG_RUNES` (2^20) runes | `path_ok`, 5.1 |
+| `Rank.mix_ok`, `admissible_ok`, `choose_ok`, `gain_ok`, `effective_dict_weight_ok`, `beam_candidate_cost_ok`, `any_exact_argmax_ok`, `should_run_generation_ok` | at most 16 candidates (`MAX_CANDIDATES`), costs at most 2^31 − 1 | `MAX_CANDIDATES`, `path_cost_exact` |
+| `Verify.*_ok` | reading ≤ 64 runes, surface ≤ 128 runes, `dict_readings.size ≤ 65,536`, `dict_entries.size ≤ 4,096` | chunk limit in `core/segs` and slice caps in the caller |
+| `Text.*_ok` | text of at most 2^20 bytes, offsets inside it | the limits of 5.1 and 10.1 |
+
+The names are the plan; the coverage command decides which are needed, because it asks for one per emitted `P_no_fault`.
+The Quint packages need none of them: their `safe` contains `no_fault`, and step 5 of 15.1 tests that it does.
+
+N-best optimality beyond the first path is **not** proved. It is tested against enumeration of all paths on
+generated lattices of up to 12 nodes.
+
+### 5.5 What comes from Mozc
+
+The table in basic design 2.1 stands, with these changes: symbols and single kanji are **ported** as
+extras in the candidate list, since the data and licence are now read. Number forms are limited to
+half-width, full-width and kanji digits. The compound and number heuristics of the candidate filter
+stay out until the evaluation shows a need.
+
+## 6. Ranking with the model
+
+- `model.quantize` turns a log-probability into `round(lp * 500)` as `i32`. NaN, infinity or a positive value
+  makes the whole response `Failed`.
+- `mix = 10 * lp500 - 7 * cost` in `i64`, which is λ = 0.7 in Mozc's cost scale (1/500 nat).
+- `admissible` rejects a candidate whose protected spans or fixed segments differ from the base.
+- Name margin: a candidate that replaces a proper-noun node of the dictionary's best path must win by
+  1,500 cost units (3 nats) × 10. λ and the margin are tuned only on the `tune` half of the evaluation set.
+- Ties keep the dictionary order.
+
+## 7. Live conversion
+
+### 7.1 State machine `core/compose`
+
+```odin
+Mode          :: enum u8 { Empty, Edit, Convert, Choose }
+Commit_Result :: enum u8 { Confirmed, Failed, Unknown }
+// Edit: typing. Convert: classic conversion shown in the text. Choose: the candidate list is open.
+Compose :: struct {
+    mode: Mode, live, secure: bool,
+    reading, settled: u16,       // kana; settled is a prefix of reading
+    gen: u32,                    // changes with every edit
+    refined: u32,                // the generation whose model result is final, or 0
+    held: bool,                  // round 1 of this generation is kept, round 2 is running
+    has_result: bool,            // a usable model result exists for this generation
+    escaped: bool,               // live mode: first Escape showed raw kana; second clears
+    undo: u16,                   // kana of the last confirmed Enter commit that can still be restored, or 0
+    undoing: bool,               // two-step undo_begin / undo_done in progress
+    pending_insert: u16,         // kana staged for insertion, awaiting client confirmation (0..=64)
+    pending_undo: bool,          // true iff pending_insert came from Enter and may enable undo on confirm
+}
+Effect  :: struct { insert, keep: u16, convert, request, second, apply, accepted, cancel, close_list, pass, show_raw: bool }
+```
+
+Transitions, each `proc(s: ^Compose, ...) -> Effect`: `type_kana(n)`, `erase`, `enter`, `space`, `choose`,
+`escape`, `finish` (deactivation, mode change, `commitComposition:`), `settle(boundary)` (monotonic settled prefix from `core/segs`), `trim(boundary)` (the cap of 7.3), `commit_done(status)`, `scores(gen, ok, again)`, `pending_edit` (appending or erasing a pending romaji byte without emitting kana), `replace_last` (in-place replacement of the last unsettled editable kana, used by JIS voicing `゛`/`゜`),
+`undo_begin`, `undo_done(ok)`, `set_secure(on)`, `set_live(on)`, `cancel_undo` (invalidates saved undo on the first new input including pending romaji bytes), `abort_mark` (discards an active composition whose initial client mark was definitively refused, without dropping a staged `pending_insert`). `insert` says how many kana from the front are
+staged for insertion, `accepted` says whether `scores`, `replace_last`, `undo_begin`, or `undo_done` accepted the transition, and `show_raw` tells the shell to rebuild the raw-kana display when entering classic `Edit`. The shell takes these decisions directly from `Effect` and never repeats them.
+
+`pending_edit` advances `gen`, cancels in-flight scoring, and clears any held/cached model result while composing so results from before a pending key or pending Backspace are stale. Resets keep `gen` monotonic so a retained score from before a reset never matches a new composition.
+
+Switching `live` off (`set_live(false)`) during `Edit` sets `show_raw = true` so classic `Edit` immediately shows raw kana (keeping any pending romaji, settled prefix segments, and fixed choices intact); during `Choose` it keeps the candidate list open and frozen so the user's open choice is not disturbed, and choosing or closing the list transitions to `Convert` (or `Edit` when `live` is turned back on).
+
+Every commit-producing transition (`enter`, `finish`, `trim`, and commit-first `type_kana`) stages `pending_insert` without offering undo until `commit_done(Confirmed)`. A pre-mutation failure (`commit_done(Failed)`) keeps `pending_insert` and its session-owned text intact for retry on the same non-secure client and blocks a second commit from dropping active text; an indeterminate result or client switch (`commit_done(Unknown)`) clears `pending_insert` without retrying blindly and without offering undo. Entering secure input clears any already-pending commit without writing it to the secure field. All commit output, pending, and undo buffers are reserved before mutating composition state so allocation failure leaves the composition intact and never truncates UTF-8.
+
+`scores` is the only entry for model results. For another generation, or one that is already final, it does nothing (`accepted = false`). With `ok` and `again` in round 1 it sets
+`held` and asks for round 2 (`second`, `accepted`). In every other case the generation becomes final (`accepted`), and `apply` is set if there is a result (`ok`, or
+`held` from round 1), except in `Edit` with `live` off, where the result is kept but the kana stay on screen. `space` with `held` set makes round 1 final first.
+
+Quint invariants, in `specs/compose_spec.qnt` over the **extracted** transitions. The harness keeps its own
+counters `typed`, `erased`, `inserted`, `unknown_inserted` and `restored`.
+
+| Invariant | Meaning |
+|---|---|
+| `no_text_lost` | `typed + restored = inserted + unknown_inserted + erased + reading + pending_insert` after every step |
+| `pending_commit_safe` | `pending_insert <= 64`; `pending_undo` holds only for an unconfirmed `Enter` commit; while `pending_insert > 0`, `undo = 0` and `undoing = false` |
+| `stale_ignored` | `scores` with another generation changes nothing |
+| `revised_once` | `scores` sets `apply` at most once per generation |
+| `held_resolved` | A round 2 that failed or was late applies round 1; `held` is never set for a final generation |
+| `choice_frozen` | A model result in `Choose` changes nothing |
+| `classic_quiet` | With `live` off, nothing is applied in `Edit`; the kana stay |
+| `settled_prefix` | `settled <= reading`; it only shrinks through erase, commit or escape |
+| `empty_is_empty` | `Empty` exactly when `reading = 0`; then `settled = 0` |
+| `secure_silent` | In secure mode: `reading = 0`, `pending_insert = 0`, no request, no conversion, and `pass` is set |
+| `request_current` | A request is always for the generation just created |
+| `undo_once` | Each confirmed `Enter` commit is restored at most once, never before confirmation and never after another edit |
+| `bounded` | `reading <= 64`, `undo <= 64`, `pending_insert <= 64` |
+| `no_fault` | No checked operation overflows; an edit at the last generation starts a new session |
+
+Witnesses that must be reachable: a restored commit, an ignored stale result, a commit by `trim`, a choice, a second round
+that failed with the first applied, a classic conversion that uses a model result before Space and one after it, a failed commit that later confirms, a commit resolved as `Unknown`, a pending-romaji edit invalidating a held round-1 result, switching live conversion off in `Edit` emitting `show_raw`, a cancelled undo (`cancel_undo`), an aborted refused mark (`abort_mark`), and an in-place last-kana replacement (`replace_last`).
+
+### 7.2 What the user sees
+
+- **Every key** updates the marked text inside the key event from the dictionary. There is no timer.
+- **Short input.** A reading of 1 kana stays kana. Pending romaji is shown as typed at the end.
+- **No flicker between the dictionary and the model.** Without a rule, each key would show the dictionary's
+  choice and the model's choice a few milliseconds later. `keep_surface` prevents this: if the new
+  segmentation contains a segment with the same reading span as a displayed segment, the displayed surface
+  stays. Only the last segment and changed boundaries take the dictionary's text. The model can still revise
+  a kept surface that is not settled.
+- **Settling.** A segment settles when at least 4 kana follow it, it was unchanged in two consecutive displays,
+  and either a model result covered it, the model is off, or 8 kana follow it. Settled segments are fixed
+  values. The model cannot change them.
+- **A model result** is applied once per generation, only if `choose` prefers it, only to unsettled segments. Both rounds of 5.3 count as one result.
+
+### 7.3 Commit, edit, undo
+
+- **Enter** inserts what is displayed; any trailing pending romaji is resolved via `kana.flush` and appended without reconverting the already-displayed prefix. A sentence end (`。？！` or half-width) followed by one more key inserts
+  everything through that character.
+- **Cap.** When the reading passes 40 kana, the settled segments beyond the last 24 kana are inserted. With no
+  settled segment, the first segment is inserted when the reading reaches 48. If flushing pending romaji on Return or Space triggers a hard-cap commit that consumes the composition, the key is consumed and reports its full insertion.
+- **Backspace** removes the last pending byte or kana. The last segment then shows its reading until the next key,
+  so deleting does not make new kanji appear. **Escape** shows the whole reading as kana; a second Escape clears it.
+- **Space** opens the candidates of the focused segment. Arrows move the focus, Shift with arrows resizes, digits,
+  Return or a click choose. A chosen surface is a fixed value. The list opens in the ranked order if the model result is there, and
+  does not change while it is open.
+- **Classic conversion** (`live` off). While the user types, kana is shown, but every key still makes a request, exactly as in live mode. The first
+  **Space** converts in place (`Convert`) and uses the model result if it has arrived, which is the usual case; otherwise it shows the dictionary's
+  result, and the late model result may revise it once. The second Space opens the list, which is then frozen. Enter
+  inserts, Escape returns to kana, and typing another kana inserts the conversion and starts a new composition. Live and classic mode thus
+  give the same first result for the same reading and context, and the evaluation checks this.
+- **Keys with Command or Control** that konbu does not use insert the composition first and then pass.
+- **Undo** is Control + Backspace after a confirmed Enter commit. Conditions: the client supports document access (10.4), the collapsed cursor is still at the exact UTF-16 endpoint recorded when the commit was confirmed (checked by range as well as content), no new input (including a pending romaji byte, via `core/compose.cancel_undo`) has occurred, and the text before the cursor still equals what was inserted. The marked text is set over that range, and
+  `markedRange` is read back. If the location differs, the marked text is removed, the composition stays closed
+  and nothing else changes. If the post-call read-back is indeterminate (for example `markedRange` failed or prefix overlap prevents safe recovery), konbu retains the indeterminate undo state with its target range and reconciles against `markedRange` and exact contents before the next edit, Return or focus loss, resuming the restored composition if confirmed, closing it if the commit is confirmed intact, and never overwriting an unresolved mark with a new mark. The application's own undo is not touched.
+- **Focus loss** inserts the displayed text. Composition text is never dropped.
+
+## 8. Models
+
+### 8.1 Table of models
+
+`models/models.json` is checked in and holds name, adapter, repository, revision, files with size and SHA-256, and the
+licence as published.
+
+| | Default | Opt-in (`rwkv`) | Opt-in (`gpt2`, 90M) | Opt-in (`gpt2`, 310M) |
+|---|---|---|---|---|
+| Name | `zenz-v3.5-xsmall` | `nagamochi-v1-stage2` | `genmai-90M` | `genmai-310M` |
+| Repository, revision | `Miwa-Keita/zenz-v3.5-xsmall`, `d67a9356f6c6fa87c3968598f361ef5b57c585a5` | `Miwa-Keita/nagamochi-v1-stage2`, `bb607baf138d1994462077910f8c1e029ec6a74d` | `subdiox/genmai-90M`, `a82a1eccd66094a394c1922de76df33de2130b8a` | `subdiox/genmai-310M`, `4faabbb5329b66eeb527a4f475e82847fddbf584` |
+| Base model | — | — | `Miwa-Keita/zenz-v3.2-small-gguf` | `Miwa-Keita/zenz-v2.5-medium` |
+| Weights file | `model.safetensors`, 62,409,640 B, `63e6a354...` | `model.safetensors`, 199,313,576 B, `4cd95ae7...` | `model.safetensors`, 361,816,704 B, `1295ecdd...` (locally quantized to `Q8_G64`) | `model-8bit.safetensors`, 335,939,120 B, `19c25202...` (published `Q8_G64`) |
+| Licence | CC BY-SA 4.0 (metadata tag) | Weights Apache-2.0, tokenizer CC BY-SA 4.0 | CC BY-SA 4.0 | CC BY-SA 4.0 |
+
+`zenz-v3.5-xsmall` stays the default in `settings` until `G3-genmai-default`. Full SHA-256 digests and attributions (including the CC BY-SA 4.0 licence text and local 8-bit conversion notices) are pinned in `models/models.json` and `licenses/MODELS.md`, and bundled under `Konbu.app/Contents/Resources/licenses/`.
+
+The hashes are those announced by the server for the pinned revision. `konbu-model fetch NAME [--dir DIR]`
+runs `/usr/bin/curl` with `--proto =https`, writes to a temporary file, checks size and hash, converts the
+weights and renames the result into place. An interrupted run leaves the old model usable. konbu never downloads by itself: the
+user starts it in the settings window or in a terminal. In development `DIR` is `.raven/models`.
+No model is bundled. **Replacing a model** means choosing another name in the settings. A new version of a
+supported family is a new row in the table; a new family is a new adapter package.
+
+### 8.2 Adapter interface
+
+```odin
+package model
+MAX_CANDIDATES :: 16
+MAX_BEAMS      :: 5
+Status  :: enum u8 { Invalid, Done, Cancelled, Deadline, Failed }     // zero is not success
+Error   :: enum u8 { None, Not_Found, Bad_Format, Wrong_Model, Memory, Device }
+Info    :: struct { name: string, max_tokens: int, weights_bytes: i64, backend: string, rank_deadline_ms: u16, supports_right_context: bool }
+Request :: struct { left, right, reading: string, candidates: []string, deadline: time.Tick, trace: ^Trace, allow_self_lm_skip: bool }
+Score   :: struct { log_prob: f32, diverge_at: i32, wanted: [8]u8, wanted_len: u8, kkc_log_prob: f32, has_kkc_log_prob: bool }   // diverge_at -1: agreed
+Generate_Request    :: struct { left, right, reading: string, num_beams: int, max_new_tokens: int, deadline: time.Tick, trace: ^Trace }
+Generated_Candidate :: struct { surface: string, log_prob: f32 }
+Handle  :: distinct rawptr
+Adapter :: struct {
+    name:             string,
+    rank_deadline_ms: u16,
+    open:             proc(dir: string, allocator: runtime.Allocator) -> (Handle, Error),
+    close:            proc(h: Handle),
+    info:             proc(h: Handle) -> Info,
+    score:            proc(h: Handle, r: Request, cancel: ^u32, out: []Score) -> Status,
+    fits:             proc(h: Handle, r: Request) -> bool,
+    generate:         proc(h: Handle, r: Generate_Request, cancel: ^u32, out: []Generated_Candidate, allocator: runtime.Allocator) -> (int, Status),
+}
+```
+
+`open`, `score`, `fits`, `generate` (optional; `nil` for models without generation) and `close` are called only by the worker, one at a time. `fits` checks whether the request (reading, trimmed context, and every candidate) fits within the open model's exact token budget using its compiled tokenizer, performing no inference, state mutation, or GPU work. `rank_deadline_ms` is 60 for zenz and 200 for RWKV and GPT-2 (`genmai-90M` / `genmai-310M`), carried both statically on `Adapter` (so the worker adopts the new model's budget the moment a model change is accepted, before `open` finishes, and validates the opened adapter's `Info` against it) and on `Info`, since the reference
+runs put one rescoring of the second model near 130 ms on the CPU; a common limit of 60 ms would drop its results. Strings are borrowed for the call. `cancel` is read with
+acquire order. `out` is meaningful only for `Done`. Every adapter also re-checks cancellation and the absolute deadline after its last CPU level or GPU completion and before returning `Done`, while keeping valid completed cache/snapshot state intact. Tokens, caches, state, Metal objects and threads do not
+appear in the interface. `diverge_at` is the byte offset in the candidate where the model preferred `wanted`.
+
+The **conformance suite** is one test procedure that takes an `Adapter`: repeated calls agree; reused state
+agrees with a fresh handle; candidate order does not matter; a set cancel flag gives `Cancelled` and leaves the handle usable; a passed
+deadline gives `Deadline`; a missing, truncated or wrong-model file gives an error; the empty context, 16 candidates,
+an over-long context and `fits` agreement on valid vs oversized requests work. It runs on the fake adapter, on both adapters with tiny synthetic weights inside `mise run test`,
+and on both with the real weights in `mise run model:conformance`.
+
+### 8.3 Prompt
+
+`EE02 left` `EE07 right` `EE00 reading in katakana` `EE01`, with empty parts left out (`zenz` and `rwkv`). Left context: at most 40
+characters in the current paragraph; right: at most 40 up to the end of the sentence. Private-use characters are
+removed from the context, space becomes U+3000, newlines are dropped. These context-cleaning rules live once in
+`model/context.odin` (`sanitize_left`, `sanitize_right`, `has_lexical_right_context`) and are shared by every adapter
+(`model/zenz`, `model/rwkv`, `model/gpt2`). If prompt plus longest candidate exceeds 256
+tokens, the left context is cut from its start, then the right from its end. If the reading alone does not fit, the
+request is not made.
+
+### 8.4 zenz engine
+
+Layers as in research 4.1, with fixed shapes and one source file per part (tokenizer, weights, router, n-gram memory,
+attention, FFN and experts, head). One request:
+
+The tokenizer is shared code, `model/bpe`: byte-level BPE inside one character (section 1). It reads only the compiled merge table in
+`konbu.weights`. The two published formats are parsed once, by `konbu-model` during conversion: `vocab.json` with `merges.txt` for zenz,
+`tokenizer.json` for nagamochi. Special tokens come from the same files and are checked against the ids the engine expects.
+
+1. Tokenize; keep the longest common token prefix of the cached prompt; run the new prompt tokens.
+2. Merge the candidates into a token trie and process it level by level, one batch of rows per level.
+3. For each candidate add the log-probabilities, including the end token, and note the first divergence.
+
+The key/value cache belongs to the handle: 256 tokens × 8 layers × 128 values × 4 bytes = 1 MB. Candidate rows go to a
+scratch area. Cancel and deadline are checked between levels, so the bound for stopping is one level.
+
+### 8.5 RWKV engine
+
+Metal-first: one command buffer per request with all rows of the trie, half-float weights wrapped without a copy. Reuse is a state
+snapshot of 2.4 MB at the end of the prompt and one before the reading. The CPU path in Odin is the reference and
+the fallback. The only code shared with zenz is `model/bpe`.
+
+### 8.5b GPT-2 / genmai engine (`model/gpt2`, `model/gpt2/metal`)
+
+One parameterised GPT-2 engine serves both `genmai-90M` (12 layers, 768 hidden dim, 12 heads) and `genmai-310M` (24 layers, 1,024 hidden dim, 16 heads) from the `config.json` dimensions stored in `konbu.weights`:
+
+- **8-bit weights (`Q8_G64`)**: linear projection matrices (`c_attn`, `c_proj`, `mlp.c_fc`, `mlp.c_proj`) are stored as unsigned 8-bit group-64 affine quantized weights with FP16 per-group scales and biases (`genmai-310M` preserves its published `genmai-quantized-out-in` 8-bit weights; `genmai-90M` quantizes its published FP32 linear matrices locally during `konbu-model fetch`). Token/position embeddings, layer norms, and biases are stored in FP16. `open` maps `konbu.weights` read-only (`PROT_READ, MAP_PRIVATE`) and wraps the page-aligned weight arena with `newBufferWithBytesNoCopy` (`weights_zero_copy = true`, `open_cbs = 0`).
+- **Scoring, right context, and generation**: KKC prompt `EE02 left` `EE00 reading` `EE01` scores candidates over a shared token trie with prefix KV-cache reuse (stored as FP16/U16 per head). When lexical right context is present (`model.has_lexical_right_context`), a second Self-LM pass scores `left + candidate + right` (causal Bayes Self-LM) so right context disambiguates homophones cleanly. `generate` runs 5-beam autoregressive decoding over the same KV cache on both CPU and Metal.
+- **Backends & safety**: Metal (`model/gpt2/metal`) is the default backend on Apple Silicon, with CPU Accelerate (`cblas_sgemm` over tiled dequantized blocks) and Plain Odin (`#simd[2]f64` tiled reference) always linked as reference and fallback. `model/gpt2` shares only `model` and `model/bpe` and imports neither `model/zenz` nor `model/rwkv`.
+
+### 8.6 Metal, and how the backend is chosen
+
+Both adapters get a Metal path: shaders with fixed shapes, `simdgroup` matrix products, half floats, shared buffers over the
+`f16` sections of 4.3, prebuilt pipelines and unretained references. The implementer reads Apple's current Metal documentation before writing kernels.
+Whether a read-only file mapping can be wrapped by `newBufferWithBytesNoCopy` is tested first; if it cannot, the weights are read into page-aligned
+memory once and that copy is counted in the memory report.
+
+`mise run model:bench` measures **whole requests** from recorded typing: one request per key at 60, 120 and 200 ms spacing,
+prompts of 5 to 60 tokens, 16 candidates, for each backend. It reports cold (first after opening), warm and after 2 s and 10 s idle, with
+GPU keep-awake on and off, and the resource use per 1,000 keys: CPU energy from `ri_energy_nj` in
+`proc_pid_rusage`, and GPU time from `task_gpu_utilisation` in `TASK_POWER_INFO_V2`. GPU energy per process is
+not available without administrator rights, so GPU time stands for it, and the report says so.
+
+**Rule.** The default backend of an adapter is the one with the lower p95 over the 120 ms run, idle starts included. A difference under
+10 % goes to the one with less energy. The result, date, machine and load go into `design-docs/measurements.md`, and the
+choice is a constant in the adapter. **The CPU path is always linked**, because it is the reference and the fallback of R7, also when Metal wins. Only a
+losing Metal package is left out: if Metal loses for zenz, `model/zenz/metal` stays available to the benchmark but is not linked into the product, and
+`verify:packages` checks that. **Keep-awake** (an empty command buffer every 20 ms from the first key until 300 ms after the last)
+is written for the benchmark and shipped only if it lowers p95 by 20 % or more. No GPU work happens while the user is not typing.
+
+### 8.7 Libraries through FFI
+
+| Library | Reason | Licence | Size | Build cost |
+|---|---|---|---|---|
+| Accelerate (`cblas_sgemm`) | 4 to 20 times faster than the plain Odin loop (*measured*, research 4.2) | part of macOS | 0 | one `foreign import` |
+| `imk/client_call.m` (konbu's own, about 60 lines of Objective-C) | Client calls can raise exceptions, and Mozc guards them with `@try`; Odin cannot catch them, and an uncaught one ends the input method with the user's text. Each function sends one message inside `@try` and returns false on an exception. No logic | konbu's | about 3 KB | one `clang -c` before `odin build`; clang is already needed for linking |
+| Metal, Foundation, AppKit, InputMethodKit, Carbon | GPU, UI, input method | part of macOS | 0 | Odin's bindings, gekko, a few declarations |
+
+There is no third-party library. llama.cpp is a reference under `.raven` only.
+
+### 8.8 Parity
+
+`mise run model:parity` compares with a full-precision reference that runs outside the product. For zenz it is the pinned safetensors converted to GGUF by the
+converter in the pinned llama.cpp tree (`ZenzHCForCausalLM`). For nagamochi it is the published `modeling_rwkv7.py` with `tokenizer.json`, and for `genmai-90M` / `genmai-310M` (`gpt2` adapter) it is `scripts/gpt2_ref.py` (PyTorch/HuggingFace GPT-2 evaluating the published `model.safetensors` or dequantized `model-8bit.safetensors` in FP32 with `tokenizer.json`), run in the isolated Python environment under `.raven/tools/parity-venv` with pinned package hashes.
+The comparison uses 200 checked-in prompts and the whole vocabulary plus OOV characters: token ids equal;
+argmax equal wherever the reference's top two logits differ by more than the tolerance; logits within the tolerance; reused state against fresh; and Accelerate against Plain and Metal. The tolerance is
+the first run's maximum difference doubled, stored in `tests/model/tolerances.json`, and never raised. The cap is `0.05` in logits for models whose converted weights match the published precision (`zenz-v3.5-xsmall`, `nagamochi-v1-stage2`, `genmai-310M`). For a model whose published FP32 weights are locally quantized to 8-bit `Q8_G64` during `model:fetch` (`genmai-90M`), the reference-vs-engine cap is `0.35` to cover the deterministic 8-bit quantization delta in raw logits (with 0 argmax mismatches across all 200 prompts), while engine-to-engine and reuse tolerances (`accelerate_vs_plain`, `accelerate_vs_metal`, `fresh_vs_reused`, `metal_fresh_vs_reuse`) remain tightly bounded well under `0.05`. The Metal path has its own recorded tolerance under the same cap. If the zenz converter cannot run, the published Python model
+code of the same revision is the reference. If no reference runs, parity is reported as not run and the slice is not done. The command is not part of `mise run test`, because it needs downloads.
+
+Floating-point inference is **not** covered by Lean or Quint. Parity, conformance and quality measurements cover it.
+
+## 9. Threads and the request protocol
+
+Two threads: the main thread (InputMethodKit, AppKit, engine) and one worker (adapter). The worker is started with
+`thread.create_and_start_with_poly_data`, checked for nil and joined before its data is freed.
+
+### 9.1 `core/request`
+
+```odin
+Kind  :: enum u8 { None, Rank, Check }
+Model :: enum u8 { Off, Loading, Ready }
+Task  :: enum u8 { Wait, Open, Score, Stop }
+Slots :: struct {
+    waiting, running: u32, waiting_kind, running_kind: Kind, latest: u32, latest_invalidated, cancel, stopping: bool,
+    model: Model, want, have: u32,      // versions of the model configuration
+    fails: u8,
+}
+```
+
+A ticket is a process-wide counter; the job records which session, generation and round, or which check and batch, it belongs to, and the result records the model configuration version that scored it.
+Transitions: `publish(ticket, kind)`, `take() -> Task`, `finish(status)`, `reload`, `opened(version, ok)`, `invalidate(ticket)`, `deliver(ticket, model_version, initial, expired) -> Delivery`, `stop`. The struct is only touched under one
+mutex (and mirrored to a ref-counted delivery gate for main-queue callbacks), so every interleaving of the threads is a sequence of these transitions. That sequence is what Quint explores.
+
+- `publish` replaces a waiting request and marks a running one for cancellation. `Rank` replaces `Check`; typing wins. With the model `Off` it refuses.
+  While it is `Loading`, the latest request waits, and its deadline decides whether it is still useful.
+- `take` returns `Stop` if stopping, `Open` if `want != have`, `Score` if the model is `Ready` and a request waits, else `Wait`. `Score` moves waiting to running.
+  `finish` returns `Drop` for a superseded or invalidated request, `Status` for one that failed, was late or was cancelled by `reload`, and `Scores` otherwise. With `Status` the main thread learns
+  that the request is over, but gets no scores.
+- **Model change.** `reload` is called by the main thread when the settings changed. It only raises `want`, sets `Loading`, drops the waiting request, cancels the running one
+  and clears `fails`. The worker then gets `Open`, closes the old adapter **first**, so that two models are never in memory together, opens the wanted one and reports `opened`. If `want` has
+  moved on in the meantime, it gets `Open` again. A waiting request that `reload` drops is handled at once by the main thread as `Cancelled`: a held round 1 is applied (7.1) and a check is cut (10.3), so neither waits for a result that never comes. The model `none` is an `Open` that only closes. The main thread never joins, opens or closes anything while the process runs.
+- Three `Failed` in a row set the model `Off` until the next `reload`. The menu shows it. A failed `opened` does the same. An oversized request rejected by `adapter.fits` before scoring is reported to the caller as `Too_Long` and never counts as a model failure.
+
+| Invariant | Meaning |
+|---|---|
+| `one_running` | At most one request runs |
+| `latest_wins` | The scores of a request older than the latest ticket are never delivered |
+| `finish_once` | Each taken request finishes exactly once |
+| `cancel_reaches` | A running request that is not the latest has the cancel flag |
+| `stop_drains` | After `stop` nothing is taken, and the worker ends after the running request |
+| `off_after_three` | After three failures no request is taken until a `reload`, which clears the count |
+| `ready_is_wanted` | `Ready` implies `have = want`; no request starts while the model is `Loading` |
+| `reload_cancels` | After `reload` no scores of the old model are delivered |
+| `none_forgotten` | Every published request ends in exactly one of: superseded or invalidated, returned by `reload`, or a `finish` with `Status` or `Scores` |
+| `reload_lands` | Witness: a `reload` during opening leads to a second `Open` and then to `Ready` with the last version |
+
+### 9.2 Ownership and hand-off
+
+- The request data (strings, candidates) is copied into an owned `Job`. Main allocates it, the slot owns it, `take` moves it to the
+  worker, the result moves it back. Main frees it. A replaced job is freed by `publish`.
+- The worker hands the result to the main queue with `dispatch_async_f`. It contains a **session id, generation and model configuration version**, never a
+  controller pointer or worker pointer. Just before invoking the recipient callback on the main thread, a ref-counted delivery gate re-checks the queued result through `core/request.deliver`: superseded or invalidated tickets become `.Drop`/`.Stale`, obsolete model versions become `.Status`/`.Cancelled`, expired results become `.Status`/`.Deadline` (each with `score_count = 0`, preserving terminal notices so held round 1 resolves), and results draining after `stop`/`destroy` are freed without touching the worker or recipient. Main looks the session id up in the table of live sessions; a closed session means the result is freed.
+- Main checks the generation again in `compose.scores`.
+- **Deadlines** are absolute times set by the main thread. `Rank`: the key's time plus `rank_deadline_ms`, shared by both rounds. `Check`: 500 ms for each batch and 15 s for the
+  whole check (section 10.2). A result after its deadline has the status `Deadline`. It is still delivered, so that a held round 1 is applied.
+- The cancel flag that `score` reads is a separate atomic owned by the worker. The shell sets it, under the mutex, exactly when a transition sets `cancel`, and `take` clears it.
+- The mutex is held only for the transitions above. No inference, model loading, allocation or framework call happens under it. That is why a key never waits for the model.
+- **Start.** The worker starts at the first `activateServer:` of the process, not at login, and its first task is `Open`: map the weights and touch their pages, allocate buffers, build
+  the pipelines. `activateServer:` returns at once. The engine is thus normally ready before the first key, as R7 asks; a key that comes sooner gets the dictionary result. Opening
+  submits no GPU work, because the user is not typing yet.
+- Shutdown order: `stop`, wake, join, close the adapter, free the slots. A stop while a model opens waits for that opening to end; nothing else ever joins the worker. Tests run under the thread and address sanitizers.
+
+## 10. Range correction
+
+### 10.1 Reading recovery
+
+Input: the selected text, at most 2,000 characters, and 40 characters on both sides. `sentence_end` splits it. For each sentence a Viterbi
+over the surface uses "value → tokens" and the same costs. Runs without an entry are protected. The result is one reading per segment. It is
+a guess, so findings compare only surfaces with the **same** recovered reading.
+
+### 10.2 Findings
+
+For each unprotected segment the alternatives are the entries with the same reading whose dictionary cost, with the neighbours fixed, is at
+most 3,000 above the original; the best 4 are kept. A candidate for the model is the whole sentence with **one** segment replaced. The original is
+candidate 0 of every request; 15 replacements fit in each, and one request is a **batch**. The gain of a replacement is its mixed score minus that of the original in the
+same request. This gives an independent gain for each place, which whole-sentence N-best does not.
+
+- gain ≥ 2.0 nats: suggestion. gain ≥ 5.0 and dictionary cost at most 1,000 worse: also eligible for automatic correction.
+- At most 32 findings, highest gain first, shown in text order. Overlaps cannot occur, because segments partition the sentence.
+- **Batches.** The main thread builds the batches of one sentence at a time, so a selection of 2,000 characters does not block it. Usual text needs 1 to 3 batches per
+  sentence. Exactly one batch is in the request slot at a time, and the next one is published when its result arrives. The state machine of 10.3 counts them. The number of batches is known only for the current sentence, so progress and the end are counted in sentences ("parts"), with at most 32 batches each; further alternatives of a longer sentence are not checked and are counted. A typed key or a focus change ends the whole
+  check, so a `Rank` request that replaces a batch never leaves a check waiting. A batch that fails, is cancelled or misses its deadline is skipped and counted; parts with any failed, cancelled or late batch are tracked separately as partial or failed (never counted as checked), findings from completed batches stay, and the status says the check is incomplete. After 15 s, or when the model goes `Off` or is changed, the
+  check stops and shows what it has as incomplete with "n of m parts checked". The panel shows the progress, and Escape stops it.
+- Whether a sentence (including its normalized reading, compulsory prompt markers and all retained replacements) fits within the model's token limit is decided with the open model's exact tokenizer (`adapter.fits`); sentences that do not fit are skipped and counted as unchecked without counting as a model failure.
+- Without a model, the check says so and offers nothing. The dictionary cost alone cannot see context.
+
+The thresholds are tuned on the `tune` half. The false-alarm rate counts first.
+
+### 10.3 Flow `core/fix`
+
+```odin
+Phase :: enum u8 { Idle, Checking, Showing, Applying }
+Fix   :: struct {
+    phase: Phase, count, cursor, target: u8, eligible, applied, skipped: u32, session: u32,
+    batch: u16,                        // number of the batch whose result is awaited
+    part, parts, missed: u16,          // sentences done, sentences in total, batches without a result
+    in_part: u8,                       // batches of the current sentence, at most 32
+}
+```
+
+Transitions: `begin(parts)`, `batch_done(session, batch, ok, last_of_part) -> Next` (`Ignore`, `Publish`, `Finished`), `cut` (time over, model off or changed), `found(count, eligible)`, `move`, `apply_one`, `apply_all_eligible`, `verified(ok)`, `replaced(ok)`, `revert`, `end`.
+`apply_one` with a chosen alternative serves offer (c); `apply_all_eligible` is offer (b); the list itself is offer (a).
+
+| Invariant | Meaning |
+|---|---|
+| `batches_in_order` | A batch is published only after the result of the one before; a result of another check or batch is ignored |
+| `check_ends` | Every check reaches `Showing` or `Idle` after at most `32 × parts` results, a `cut` or an `end`; `missed` counts exactly the batches without a result |
+| `verify_first` | No replacement without a successful read-back of that range in the same step |
+| `applied_once` | A finding is applied at most once, and never both applied and skipped |
+| `only_eligible` | `apply_all_eligible` touches only eligible findings |
+| `edit_ends` | After any other key, focus change or selection change nothing more is replaced |
+| `progress` | Every apply run ends in `Showing` or `Idle` |
+
+After each replacement, `shift_range` moves the ranges behind it by the UTF-16 length difference (theorem `shift_range_disjoint`), so places can be
+applied in any order. `revert` restores all applied places the same way, with read-back, until the check ends.
+
+### 10.4 Text access and the replacement guard
+
+- Document access counts as supported when `supportsProperty:` accepts `kTSMDocumentSupportDocumentAccessPropertyTag` **and**
+  `selectedRange` has a location other than `NSNotFound`. Microsoft Word, Excel and PowerPoint are excluded by bundle identifier **before**
+  `selectedRange` is called, because Mozc avoids it there (`mozc_imk_input_controller.mm:154`).
+- Without support there is no replacement. `replacementRange` would be ignored and the text inserted at the cursor.
+- Before a replacement the target range, bounded unchanged neighbors on both sides (including end-of-document confirmation) and any disjoint selection snapshot are read and must match the expected original text. After it, the replaced range, the unchanged neighbors and selection boundaries (adjusted for the UTF-16 length difference), and post-write selection are verified. If any check fails (including an application that ignored `replacementRange`), the run stops and the panel says which place failed. It does not try to repair the document.
+- Every call goes through the guarded functions of `client_call.m`. An exception counts as "no text"; during a replacement it ends the run.
+- **Two rules for `actualRange`**, because the call has two purposes. It is preset to `NSNotFound`, so a client that does not write it is noticed.
+
+  | Purpose | Accepted |
+  |---|---|
+  | **Exact**: before and after a replacement, and for undo | Only `actualRange` equal to the requested range and a string of that UTF-16 length with the expected content. Anything else is "no text" |
+  | **Context**: up to 40 Unicode characters before and after the cursor (up to 80 UTF-16 units when supplementary characters are present), never used to write | The part strictly adjacent to the cursor. Right: `actualRange` starts at the requested start, or one unit later or earlier only when a split surrogate pair at the cursor boundary is demonstrated, and may be shorter (end of the document). Left: it ends at the cursor with the same surrogate-demonstrated tolerance and may be shorter. The string's length must match `actualRange`; a broken half pair at either end is cut off and any excess beyond 40 characters is trimmed from the far end. Otherwise that side is empty, and the other side is still used |
+
+  Near the end of a document a request for 40 characters after the cursor is thus answered with fewer, or raises an exception and gives an empty right side. `length` is still not called, because the header warns that it can be expensive.
+  An exception on one side does not affect the other side, nor later compositions.
+- The exclusion of Word, Excel and PowerPoint is inside the one procedure that calls `selectedRange`. It therefore also holds for context reads at the start of a composition and for undo.
+
+### 10.5 Applications without text access
+
+The menu opens **konbu-ui** with its check page: a gekko text field. The user pastes text there, sees the findings, applies them and copies the result.
+konbu sends no key events and does not read the pasteboard; pasting is the user's own action. The selected text is never passed on a command line.
+
+## 11. User interface on gekko
+
+### 11.1 In the input method process
+
+`[NSApp run]` belongs to konbu, and gekko's `window.run` refuses a running loop. The panel therefore does not use a gekko window session.
+General additions to gekko, in its working tree, each recorded in `design-docs/gekko-changes.md`:
+
+1. **`overlay`**: a borderless, non-activating `NSPanel` that never becomes key or main, joins all Spaces and shows premultiplied BGRA pixels.
+   ```odin
+   init    :: proc(o: ^Overlay, hooks: Hooks, allocator := context.allocator) -> Error   // hooks: pointer down, move, scroll
+   present :: proc(o: ^Overlay, image: Image, frame: Rect, level: i32) -> Error          // screen points, top-left origin; copies the pixels
+   hide    :: proc(o: ^Overlay)
+   destroy :: proc(o: ^Overlay)
+   screen_at :: proc(x, y: f64) -> (Screen, bool)                                        // frame, visible frame, scale
+   ```
+   Main thread only. It works with and without a running loop. Tests keep the panel hidden.
+   Coordinates are in one system: points with the origin at the top left of the primary screen, y downwards. Cocoa and InputMethodKit use the bottom left of the primary screen, y
+   upwards. `overlay.from_cocoa(rect, primary_height)` is `y = primary_height - (rect.y + rect.height)` and is its own inverse. The primary screen is `NSScreen.screens[0]`, not `mainScreen`.
+   Tests cover a second screen above, below and to the left of the primary one, where coordinates are negative.
+2. **`native_menu`**: builds an `NSMenu` from rows (title, tag, enabled, checked, separator) with a caller-given target and selector. IMK's `menu`
+   method must return one. IMK sends the chosen item to the controller through `doCommandBySelector:commandDictionary:`.
+3. **`popup.List` pages**: `Page_Up` and `Page_Down` moves.
+
+`panel` lays out up to 9 rows with number, text and annotation, uses `popup.place` with the caret rectangle and `popup.List` for the cursor,
+draws with `scene_paint.capture` and hands the pixels to `overlay`. The level is the client's `windowLevel` plus one. The first drawing costs about 30 ms
+once per process and happens when the list first opens. Drawing for live conversion never happens, because it has no panel.
+If drawing fails, digits, arrows and Return still work and the marked text shows the focused candidate.
+
+The same panel shows findings: original → proposal, gain as three levels, the text around it. Up and Down move, Left and Right change the
+alternative, Return applies, `a` applies all eligible, `z` reverts, Escape closes. The controller handles these keys, since the panel is never key.
+
+### 11.2 `konbu-ui`
+
+A second executable in the same bundle, using gekko's `window.run` and `text_field` as they are. Pages: **settings** (live or classic, model, context,
+download with progress and licence text) and **check** (10.5). The input method starts it with `posix_spawn` and never waits for it:
+a `DISPATCH_SOURCE_TYPE_PROC` source with `NOTE_EXIT` on the main queue calls `waitpid` with `WNOHANG`. While it runs, the menu command brings it to the front instead of starting another.
+On its check page the user can apply the proposal of a place, **choose another candidate for that place**, or apply all eligible ones: the same three offers of R5 as in the panel, with the same `core/fix`.
+It writes `settings.json` atomically (merging only the field changed by the user); the input method reads the file again when its modification time changed at `activateServer:`. If the model changed, it calls `reload` (9.1) and goes on.
+Both pages scroll vertically within the window viewport (with a `320×240` minimum content size enforced on the `NSWindow` through `gekko/window`) so every control, status message and model disclosure remains reachable at any window size. The model page reports `Installed` only when lightweight metadata inspection (header, section bounds, tensor layout and compiled tokenizer, without loading weights) agrees with the default adapter, uses distinct control identities for Download and Cancel, and cancels and joins any active download when the window closes or the application is asked to quit. Downloads bound stall time and file size, cache each verified source file immediately, hold `flock` on their staging directory so subsequent runs remove only stale leftovers, and terminate child transfers if the parent is signalled or exits abruptly.
+This separation is needed because one process cannot run both loops, and it keeps window memory out of the input method.
+
+## 12. InputMethodKit
+
+- `app/konbu` registers the class, creates the one `IMKServer` with `initWithName:controllerClass:delegateClass:`, and runs the application.
+- `KonbuInputController` has one ivar, the session id. Methods: `initWithServer:delegate:client:`, `handleEvent:client:`, `recognizedEvents:`, `activateServer:`,
+  `deactivateServer:`, `commitComposition:`, `setValue:forTag:client:`, `menu`, `menuAction:`, `hidePalettes`, `inputControllerWillClose`, `dealloc`.
+- **Life of a session.** `initWithServer:delegate:client:` calls `super` first with `objc_msgSendSuper`, returns nil if that is nil, then takes a new session id, stores it in the ivar and enters
+  it in the session table. This happens once per controller, while `activateServer:` comes with every focus change. `inputControllerWillClose` and `dealloc` both remove the entry, which is harmless the second time; `dealloc` then
+  calls `[super dealloc]`. Overridden methods of the superclass call `super` where it has an implementation with an effect (`activateServer:`, `deactivateServer:`, `hidePalettes`, `inputControllerWillClose`).
+- **Session table**, main thread only: id → controller (stored as an Objective-C weak reference via `objc_initWeak` / `objc_destroyWeak`, never strongly retained) and engine session. A model result on the main queue looks its id up, atomically loads the controller with `objc_loadWeakRetained`, and asks for `[controller client]` at that moment without storing it. If `dealloc` runs off the main thread, it dispatches only the session id (with table epoch) to the main queue for removal, and `objc_loadWeakRetained` returns nil immediately during the gap so a lookup never touches a freed controller. If there is no entry, the controller is gone, the client is nil or the session is not active, the result is freed.
+- **Reentrancy, active state, and mark tracking.** Only an active session processes ordinary keys, reads context, or mutates composition state; inactive or closed sessions pass keys through with zero client calls. Effects on one controller are serialized with an in-flight callback counter: nested `commitComposition:`, `deactivateServer:`, mode changes, and live toggles defer until the current client call returns, and closing or releasing a controller during a client call marks the entry closed immediately (aborting any further client calls) and defers freeing the entry until the outermost callback finishes. Each session tracks whether the client accepted its mark (`None` / `Active` / `Unknown`); a definitively refused initial mark discards the unbacked composition via `core/compose.abort_mark` so selected text is untouched, and a refused clear keeps internal and visible composition state aligned.
+- Every callback sets a context, opens an autorelease pool, checks the main thread and copies strings before use. An unknown session passes the key through.
+- `handleEvent:` translates the key into an engine action, applies the `Effect`, and returns whether the key was used. The order is fixed: insert, then marked text, then panel, then request.
+- UTF-8 to `NSRange` conversion goes only through `core/text`.
+- Surrounding text is read once at the start of a composition, never while marked text exists, by the context rule and with the exclusions of 10.4. Mozc's limit of 1,000 characters for the
+  document length is not copied, because `length` itself can be expensive; konbu asks only for the two short ranges.
+- `client` calls are behind a table of procedures (`Client`), so the same code runs against a **fake client**: a text buffer in Odin with switches for
+  "no document access", "ignores replacement ranges", "returns a shorter range", "raises an exception past the end", "leaves `actualRange` unwritten", "splits a surrogate pair" and "changes text between calls".
+  The fake client is this table and not an Objective-C object: the framework refuses unknown client objects (section 1), so the self-test creates its controllers with server and client `nil`.
+- `Info.plist` as in research 8, bundle identifier `dev.tacogips.inputmethod.konbu`, three input modes (`Japanese` romaji, `Kana` direct JIS kana, and `Roman`), `LSUIElement`.
+- `mise run bundle` builds `bin/Konbu.app` with `konbu`, `konbu-ui`, `konbu-model`, the dictionary, icon and notices, and signs it ad hoc.
+  `mise run bundle:check` verifies plist, signature, linked libraries (system only), notices, that the class answers all selectors, and
+  runs `konbu --self-test`, which drives a real controller object against the fake client in process. It creates no `IMKServer` and registers nothing.
+
+## 13. Privacy
+
+- Under secure input (`IsSecureEventInputEnabled`, main thread, checked before every key including Tab and function keys, before the menu, a mode change, and activation) konbu commits any open composition once, scrubs its transient buffers, passes keys through, makes no further marks, reads no context and makes no request.
+- Text stays in memory. No learning, no history, no network, no log of text. Diagnostics contain counts, times and error codes.
+- The last commit for undo and the surrounding context (including while a composition stays open) are cleared at focus change and after 60 s via a main-queue timer even without a further key; an older commit's timer generation never clears a newer commit or context.
+- The only network access is a model download started by the user. It sends no user data.
+
+## 14. Errors
+
+| Failure | Behaviour |
+|---|---|
+| Dictionary missing or bad header | Kana input works, everything commits as kana, the menu names the problem |
+| Model missing, wrong hash, wrong format | Dictionary only; the menu names it |
+| Score `Failed`, `Cancelled`, `Deadline`, stale | The display stays as it is, or shows the held round 1 (5.3); three `Failed` switch the model off |
+| Metal device or pipeline missing | CPU path of the same adapter |
+| A client call raises an exception | Caught in `client_call.m`; treated as "no text" (10.4). For insertions, guarded pre/post inspection classifies `.Failed` (pre-mutation, kept staged for same-client retry), `.Confirmed` (post-mutation verified by exact read-back), or `.Unknown` (never retried blindly, no undo); composition text is kept and nothing is written into another client or under secure input |
+| Model changed while a request runs | The request is cancelled, the display stays, the new model loads on the worker (9.1) |
+| Out of memory while building a lattice or job | No fixed buffer grows in the key path; a failed job allocation means no request |
+| Reading recovery finds nothing | "No findings", with the count of skipped characters |
+| Client call returns nothing | Treated as "not supported" for that session |
+| `path_ok` false | The reading is shown; a counter appears in the self-test and evaluation, where it must be 0 |
+
+## 15. Coverage of core logic: `mise run coverage`
+
+### 15.1 What is checked
+
+`python -B scripts/coverage.py` uses the Odin tool `tools/odin_scan`, which parses with `core:odin/parser`. **Scope**: every directory below `core/`,
+found by listing, and every procedure there, private ones included. Test files are excluded. File-scope `when` and nested procedures are errors, because they
+could hide code. `coverage/map.json` maps each procedure `package.name` to one or both of
+
+- `{"lean": ["Lattice.path_ok_sound"], "no_fault": {"theorem": "Lattice.path_ok_ok", "witness": "Lattice.path_ok_ok_witness"}, "proof": "proofs/LatticeProofs.lean"}`
+- `{"quint": ["do_erase"], "spec": "specs/compose_spec.qnt"}`
+
+or to `{"exempt": "reason", "test": "package.test_name"}`. `witness` is left out when the theorem has no preconditions. The command runs these steps and writes `.raven/coverage/report.json`:
+
+1. **Enumerate and compare.** `core/` is walked recursively: nested core packages, loose production files directly in `core/`, empty package directories and an empty procedure inventory all fail, and the inventoried core files are cross-checked against `odin_scan stats`. A procedure without an entry, or an entry without a procedure, fails. Adding a core procedure therefore fails until it is mapped.
+2. **Freshness.** `raven-ir check-lean` or `check-quint --fragment=advanced` on each core package; the checked-in text must be the current extraction.
+3. **Lean.** `raven-lean olean` compiles every proof file and its imports into an **empty** `.raven/coverage/olean`, with warnings as errors and the axiom audit (no `sorry`, no axiom, no
+   code-replacing attribute). Compiled `.olean` artifacts of a completed successful build are stored by content hash in `.raven/coverage/check_cache` (keyed on the proof file, all transitive local imports, options, and versions/hashes of `lean`, `raven-lean`, and the audit scripts) and reused only when every input matches and every stored blob passes SHA-256 verification. A generated Lean file then imports all modules on every run, audits every non-toolchain module and declaration for axioms, `sorry`, `unsafe`, and code-replacing attributes, checks that every proof module declares at least one theorem, checks each mapped theorem (existence, theorem kind, that its **statement**, not its proof, contains the extracted constant of that procedure, and that its elaborated statement is not definitionally reflexive or tautological when the extracted procedure is treated as opaque), and records declaration line ranges and per-procedure functional-theorem dependency cones.
+4. **Obligations.** A Lean-mapped procedure `P` needs a `no_fault` theorem if its extraction contains the definition `P_no_fault`. The list from `raven-ir obligations` must be a subset of these procedures, as a cross-check.
+   The same generated file checks each such theorem on its elaborated type, with the binders opened:
+   - the conclusion is `P_no_fault x1 ... xn`, and the arguments are **distinct bound variables**, so the theorem is not about special values;
+   - no hypothesis reaches, also through its own definitions, a constant that can fault and that `P` uses: `P` itself, its loops, its callees and the checked primitives. This rejects
+     `f x = .ok y → ...` and every hidden form of it. `path_ok` as a precondition of `path_cost` is allowed, since `path_cost` does not call it;
+   - if there are hypotheses, the type of `witness` equals the existential closure of exactly these hypotheses, so they are not contradictory.
+
+   The report prints the hypotheses of every no-fault theorem, because whether the shell establishes them is a question for the reviewer. The table in 5.4 gives the answer for each.
+5. **Quint.** Every spec is type-checked, its `safe` invariant (which includes `no_fault`) is verified by Apalache to the depth declared in the map, and each declared witness must be
+   violated. Completed successful Apalache checks (confirmed by `The outcome is: NoError` and `[ok] No violation found` with exit status 0) are stored atomically after each check in `.raven/coverage/check_cache` keyed on the spec and all transitive imported `.qnt` files, the extracted file, module, initial state, invariant, depth, CLI options, and versions/hashes of `quint`, Apalache, Java, and `raven-quint`; failures, timeouts, crashes, and partial runs are never stored, and damaged entries are ignored. **Fault probe**: for each mapped procedure the tool puts a certain overflow at its start in a copy, extracts it, and simulates with a fixed seed. The unchanged `safe` must be violated. A spec that forgot
+   to include faults, or never calls the procedure, fails here. This is what covers the obligations of Quint-mapped procedures. Witnesses and fault probes execute in a bounded worker pool after type-checking and Apalache, report results in a fixed order, and count only with positive evidence that the named invariant was violated (a tool crash, timeout or start failure fails the run).
+6. **Replay.** `raven-quint simulate` writes traces with fixed seeds. The command builds the runner in `replay/<name>` itself with `odin build` and the flags of `scripts/odin_flags.py`, except that the collection `konbu` points to
+   `.raven/coverage/src`, an instrumented copy: `odin_scan` adds a counter at each procedure and case and wraps each `if` and loop condition, so both outcomes are counted. The runner drives the compiled core package and compares every state field and result.
+   The typed trace decoders are generated by `raven-quint codegen`, and `check-codegen` verifies that they are current.
+7. **Mutants.** For each mapped procedure the tool makes up to 3 mutants, chosen by a hash of name and operator from: `<`/`<=`, `==`/`!=`, `+`/`-`, `&&`/`||`, a negated
+   condition, a constant ± 1, a dropped assignment, a changed enum value. A mutant counts only if it compiles and extracts. It is **killed** only with positive evidence: a genuine Lean proof error diagnostic in the unchanged proof files (with per-procedure credit requiring at least one mutant that breaks a declaration in the transitive dependency cone of that procedure's mapped functional theorems, not only an unrelated `no_fault` proof) or an identified invariant violation on the re-extracted Quint model (simulation or Apalache counterexample). Signals, timeouts, missing tools, infrastructure errors and diagnostic-free exits fail the run and are never cached. A replay difference does not count as a kill, because the model is
+   extracted from the same code and would differ for any change.
+
+Step 7 and step 3's elaborated reflexivity check ensure an empty mapping cannot pass even when a separate `no_fault` proof kills mutants. A no-fault theorem does not count as the mapping of a procedure: `lean` must name at least
+one theorem that is not listed under `no_fault`. Mutant results are stored in a schema-versioned cache (`schema_version = 2`) keyed by source, proof/spec, functional dependency cone and tool versions, and completed Lean proof compilations and Quint Apalache checks are reused from `.raven/coverage/check_cache` when their full content keys match; enumeration, extraction freshness, Lean axiom/sorry/theorem/obligation checks, Quint typechecking, witnesses, fault probes, and replay always run. The report records per-phase timings and, for each check, whether it ran or was reused and when it ran (`ran_at`). `--no-cache` disables all caches and repeats everything, and is used in the last slice (`mise run coverage:full`).
+
+**Tool settings**, all tested in the probes of section 1. The command runs in the checkout root and sets `RAVEN_SPEC_ROOT=vendor/raven/tests/parity_native` (Raven's default path does not exist here), `RAVEN_LEAN_SRC` to
+the root, `RAVEN_LEAN_OLEAN=.raven/coverage/olean`, and `LEAN_PATH` to the same directory for the generated checker, which runs with the pinned `lean`. Mutants and fault probes use their own copy of source and proofs with
+their own output directories. The command does not use `raven-quint test` or `replay`, since they build without collection flags, nor `raven-lean prove`, since it deletes its modules.
+The directory `lean-odin/` with its links into Raven, and the links `ir` and `quint-odin`, stay: Raven's commands need them, and `scripts/raven-setup.py` manages them. Only the sample `lean-odin/lean.odin` goes.
+
+### 15.2 Thresholds, in `coverage/thresholds.json`
+
+| Measure | Threshold | Why |
+|---|---:|---|
+| Core procedures with an entry | 100 % | The purpose of the command |
+| Core procedures mapped to a theorem or action (not exempt) | ≥ 90 % | Leaves room for a few trivial accessors, but not for a hard algorithm |
+| Mapped items that exist and passed in this run | 100 % | A failed proof is not coverage |
+| Mapped procedures with at least one killed mutant | 100 % | Rejects empty statements for each procedure |
+| Mutants killed, overall | ≥ 80 % | Some mutants are equivalent. A survivor may be listed as equivalent with a reason; at most 10 % of all mutants |
+| Procedures that can fault and are covered by step 4 (Lean) or the fault probe of step 5 (Quint) | ≥ 95 % | Overflow and index faults are the difference between checked model and compiled code. The report names every procedure in the remainder |
+| Model actions reached by replayed traces | 100 % | An action that never runs tests nothing |
+| Branch outcomes of Quint-mapped procedures reached by replay | ≥ 95 % | Defensive branches may be unreachable; each missed one is printed |
+
+The report also prints, without a threshold, the share of core lines in all product lines and the ten largest procedures outside `core/`. A high figure
+for a small core is thus visible, and reviewers can ask for logic to be moved. An exemption needs a reason of at least 40 characters and a named test that ran. Thresholds may rise, never fall; a change to that file is a review topic.
+
+`tests/coverage_negative.py`, part of `mise run test`, proves that the command fails for: an unmapped new procedure, a stale entry, a missing theorem, a theorem about another
+procedure, `f x = f x`, `sorry`, an edited extraction, an unreached action, an exemption without a test, a violated invariant, a procedure that can fault without a `no_fault` entry, a `no_fault` theorem that assumes success (`f x = .ok y → ...`),
+the same assumption hidden in a definition, a `no_fault` theorem with contradictory hypotheses, one about constant arguments, and a `safe` without `no_fault`. For the obligation cases the test sets the threshold to 100 %, because its package has only one or two
+procedures. Each case checks the message, not only the exit status.
+
+### 15.3 What it does not say
+
+Raven's translators, the Odin compiler, Lean, Quint and Apalache are trusted. So is the small checker of steps 3 and 4. Apalache covers the chosen inputs to a bounded depth. That the shell establishes the preconditions of the no-fault theorems is checked by `konbu-dict verify`, limits and tests, not by proof. Replay samples executions. The shell packages,
+inference, Objective-C calls and drawing are covered by ordinary tests: the fake client, conformance, parity, pixel tests and sanitizers.
+
+### 15.4 Tie between production and proof, by rule
+
+| Rule | Package | Proof or model | Tie |
+|---|---|---|---|
+| Reading preserved, best path, constraints | `core/lattice`, `core/segs`, `core/rank`, `core/verify` | Theorems of 5.4 | Extraction; `path_ok` and `verify_reading` also run in the product |
+| Dictionary lookup | `core/dict` | `Dict.*` | Extraction; `konbu-dict verify` checks the preconditions |
+| Romaji, JIS kana lookup, voicing | `core/kana` | `Kana.*` | Extraction; all 323 Mozc romaji rules exhaustively checked by `verify_romaji_table`; JIS table compared against `mac-kana.tsv` |
+| Offsets | `core/text` | `Text.*` | Extraction |
+| No text lost, live rules, undo | `core/compose` | `specs/compose_spec.qnt` | Extraction and native replay; the fake client checks the final document |
+| Latest request only | `core/request` | `specs/request_spec.qnt` | Extraction and native replay; thread sanitizer on `worker` |
+| Safe replacement | `core/fix`, `core/text` | `specs/fix_spec.qnt`, `Text.shift_range_disjoint` | Extraction and native replay; the fake client checks the final document |
+
+## 16. Evaluation
+
+`mise run eval` builds with `-o:speed` and runs two programs: `konbu-eval` for conversion quality, engine and model, and `konbu --self-test --bench` for everything that needs the controller and the
+fake client: key events, the blocked model and memory of the process. Each writes a part, and the task merges them into `.raven/eval/report.json` and a summary. `cmd/konbu-eval` therefore does not need `imk`. The sets are in `eval/`:
+
+| File | Content |
+|---|---|
+| `mozc.tsv` | The 307 `Conversion Expected` rows of Mozc's `evaluation.tsv`, BSD-3-Clause, with notice |
+| `context.tsv` | At least 200 cases written for konbu as **pairs**: the same reading in two contexts with two different answers. A converter that ignores context gets at most half. At least 40 cases need the right context |
+| `names.tsv`, `mixed.tsv`, `short.tsv` | Names; digits, Latin and symbols; particles and short input |
+| `correct.tsv`, `planted.tsv` | Correct sentences for false alarms; sentences with several planted homophone errors and their positions |
+| `typing.tsv` | Romaji sequences with expected final text, for live conversion |
+
+Every set is split into `tune` and `test` by a hash of the row; pairs stay together. Constants are tuned on `tune` only, and the report shows both. A Mozc baseline is optional: if the owner has a separately
+built converter, `--baseline FILE` compares its output. AJIMEE-Bench is used only after its licence is read.
+
+**Gate** fails the command. **Target** is reported as met or missed. Gates are values that existing measurements support; a missed target is reported, not hidden. Only the owner changes a target.
+
+| Measure | Gate | Target |
+|---|---:|---:|
+| Results whose reading differs from the input; changed protected spans; `path_ok` failures | 0 | 0 |
+| Mozc rows, dictionary only | ≥ 70 % | ≥ 73 % |
+| Mozc rows, default model | ≥ 79 % | ≥ 82 % |
+| Correct dictionary results broken by the default model | reported | ≤ 3 % |
+| Context pairs (`test`), default model | ≥ 60 % and ≥ 15 points above dictionary only | ≥ 70 % and ≥ 25 points |
+| Mozc rows, second model | ≥ 85 % | ≥ 87 % |
+| Live: displayed characters changed later, outside the last segment | ≤ 10 % | ≤ 5 % |
+| Check: false alarms per 1,000 correct characters | ≤ 2 | ≤ 1 |
+| Automatic corrections of correct text | 0 | 0 |
+| Planted errors suggested | ≥ 40 % | ≥ 60 % |
+| Engine per key, p50 / p99 | ≤ 0.5 ms / reported | ≤ 0.1 ms / ≤ 1 ms |
+| Key event in the fake client, p99 | ≤ 16 ms | ≤ 8 ms |
+| Default model request, p50 / p95 | ≤ 20 ms / reported | ≤ 8 ms / ≤ 25 ms |
+| Key event while a model request never returns (300 keys, against the same keys without a model, alternating runs) | p99 ≤ 16 ms, and p50 at most the larger of 1.25 times and 0.5 ms more than without a model | p99 ≤ 8 ms |
+| Keys finished while the adapter is blocked | all 300; the adapter is released only after the last key returned | same |
+| Requests finished before their deadline at 120 ms key spacing, each model | reported | ≥ 95 % |
+| Live and classic mode give the same first result on `context.tsv` when the model result is awaited | all rows | same |
+| Check of 2,000 characters, default model | reported | ≤ 5 s |
+| Dictionary file; open | ≤ 80 MB; reported | same; ≤ 5 ms |
+| Footprint without / with the default model | ≤ 60 MB / ≤ 160 MB | ≤ 40 MB / ≤ 110 MB |
+| Resident size (RSS) without / with the default model | reported | – |
+
+**Footprint** is `ri_phys_footprint` from `proc_pid_rusage`: private and compressed memory, the value macOS charges to a process. Unmodified pages of mapped files are not in it, but they are in the resident size
+(`ri_resident_size`), which can reach about 170 MB more for the dictionary (75 MB) and the weights (92 MB). Both are printed. They are read after 1,000 keys.
+
+The gates for the context pairs, live stability, the check and the footprint have no direct earlier measurement; they are the lowest values at which the feature would be worth shipping. If a gate
+turns out to be unreachable, the slice reports the measurement and the owner decides. The gate is not lowered to pass. Latency gates are p50 or generous because the machine is shared; the report records the load average, and targets
+are judged on a run with a load below 2.
+
+Evaluation evidence rules (enforced by `cmd/konbu-eval` and `engine`):
+
+- **Strict canonical corpora**: every TSV loader rejects malformed non-comment rows (missing/extra tabs or empty columns), empty sets, and canonical row-count mismatches (`mozc` 307, `names` 30, `mixed` 24, `short` 30, `typing` 50, `context` 230, `correct` 120, `planted` 100) with filename and line number before evaluating or writing a report. Small experimental runs require `--experimental`, which still rejects malformed or empty files and tags the report `"dataset_mode": "experimental"`.
+- **Top-1 optimality certificate**: every returned candidate retains its own lattice path. Full and incremental evaluations verify `verify_top1_certificate`: non-fallback, dual feasibility (`lattice.feasible`), path tiling (`lattice.path_ok`), exact surface reconstruction from path bytes, exact path cost via `lattice.path_cost`, equality with `cand.cost`, and equality with the forward lower bound (`last_best_cost`), explicitly distinguishing reading fallback from a certified optimum.
+- **Round-2 continuation diagnostics**: `convert_with_prefix` returns continuation `path_ok_failures` alongside candidates; `rank_two_round` and `session_score_sync` keep the safe first-round result and propagate each failed check once into the zero-failure gate (and prefix differential evaluation counts both `r_inc.path_ok_failures` and `r_ful.path_ok_failures`).
+- **Per-request and whole-ranking timing**: `Two_Round_Result` records each dispatched `adapter.score` call with round (`1`/`2`), wall-clock duration, and effective outcome status. Design 16 request limits apply to individual requests, whole-ranking operation latency is reported alongside with its own `<= 20 ms` gate, and dispatched round-2 deadlines (`round2_deadline`) and failures (`round2_failed`) are reported separately from pre-dispatch budget exhaustion (`round2_dropped_time`).
+- **Live/classic model equivalence**: a row of `context.tsv` counts as matched only when both live and classic sessions finish without key, Space, or scoring errors and the model successfully scores and `core/compose` accepts the final generation on both sides.
+
+## 17. Tests
+
+`mise run test` needs no download and no model: package checks (driven from one package list in `scripts/packages.json`, deriving core sibling bans from `core/` and rejecting unlisted packages), safety checks, unit tests of all packages built in groups with fatal bad memory and group-coverage enforcement, a small synthetic dictionary and tiny weights, conformance on them, the fake-client
+scenarios, worker tests under both sanitizers, the coordinate tests, and `tests/coverage_negative.py` (including tool-failure cases for witnesses and fault probes, with forced-uncached cases isolated to their own cache file). `eval:dict`, `eval:typing`, `eval:context` and `eval:check` share one atomic release build (`build:eval`). Raven's own suites (`stage2`, `stage3`, `negative`) test Raven and belong to the submodule; they go with the template samples.
+
+Commands that need local data, models or a bundle are slice checks: `data:fetch`, `dict:build`, `eval` with its parts `eval:dict`, `eval:typing`, `eval:context`, `eval:keys` (the controller part), `eval:check` and `eval:second`, `model:fetch`, `model:parity`, `model:conformance`, `model:bench`, `bundle`, `bundle:check`, `verify:gekko`, `verify:ui`, `soak` and `coverage:full`
+(coverage with `--no-cache`). `dict:build` runs `data:fetch` first. The model commands take a model name or `all`; the default is the default model.
+`verify:gekko` runs the checks of the changed gekko packages with konbu's toolchain and flags. gekko's own `mise run check` needs its nested Raven submodule and a trusted configuration, which this checkout does not
+have; the owner runs it before publishing gekko changes, and `gekko-changes.md` says so.
+
+## 18. Installation and removal
+
+Only the owner runs these commands. They are documented in `docs/install.md`. No task or test runs them.
+
+- **Install**: `mise run bundle`, then `mkdir -p ~/Library/Input\ Methods && cp -R bin/Konbu.app ~/Library/Input\ Methods/`, log out and in, add konbu in System Settings → Keyboard → Input Sources, then choose the
+  model download in konbu's settings.
+- **Update**: remove the old bundle, copy the new one, log out and in.
+- **Remove**: remove the input source in System Settings, log out and in, `rm -r ~/Library/Input\ Methods/Konbu.app`, and `rm -r ~/Library/Application\ Support/konbu` for settings and models.
+- **Manual test sheet**, `docs/manual-check.md`: TextEdit, Safari, Terminal, a password field, a full-screen window, a second display, Word if present. These points cannot be verified without installation and stay marked as unverified until the owner reports.
+
+Notices for Mozc, IPAdic, ICOT and the Okinawa dictionary are in `Resources/licenses/`. Model licences are shown before a download.
+
+## 19. Requirements and open points
+
+| Requirement | Sections | Slices |
+|---|---|---|
+| R1 | 4, 5, 12 | S02, S03, S04, S05, S13 |
+| R2 | 6, 8, 10.4, 16 | S07, S08, S12, S13 |
+| R3 | 6, 8, 16 | S08, S13 |
+| R4 | 7 | S04, S05, S06, S08, S13 |
+| R5 | 10 | S10, S11, S13 |
+| R6 | 2, 9, 16 | S02, S03, S04, S05, S08, S09, S13 |
+| R7 | 8 | S07, S08, S09, S11, S12, S13 |
+| R8 | 11 | S06, S10, S11, S13 |
+| R9 | 15 | S01, S02, S03, S04, S10, S13 (and every slice that adds core code) |
+| R10 | 16 | S03, S08, S10, S12, S13 |
+
+Open, and not hidden by this design:
+
+- Behaviour in real applications, including ad-hoc signing and the run-time class under a real `IMKServer`, is unverified until the owner installs the bundle from slice S05. Later slices do not depend on the answer, but early feedback is worth having.
+- The licence of the default model rests on a metadata tag. That is enough for a download by the user, not for bundling.
+- The model gain is modest in the data so far, and the context evidence is 18 cases. The pairs in `context.tsv` are the first real test of R3.
+- Recovered readings are guesses. That limits how many planted errors can be found.
+- `mitsume-v1` was not measured. It is a candidate for a third adapter and is not planned.
+
+## 20. Review findings and resolutions
+
+Review of 2026-12-27, [reviews/design-review.md](reviews/design-review.md). All eleven findings were checked and accepted.
+
+| Finding | Checked | Resolution |
+|---|---|---|
+| F1 `lean-odin/` deleted | `AUDIT` in `vendor/raven/cli/lean.odin`, the links in `scripts/raven-setup.py` | Only the sample `lean-odin/lean.odin` is removed. The directory and all links into Raven stay (15.1, S01) |
+| F2 obligation threshold not enforced | Prototype with one good and seven bad theorems | New step 4 with a check of the theorem's shape, `no_fault` and `witness` in the map, a fault probe for Quint, a table of no-fault theorems and six more negative tests (5.4, 15.1, 15.2, S01) |
+| F3 weight precision; unlinking | Parameter counts of research 4.1 against the file size | Separate `f16` and `f32` matrix sections, each mapped by one backend without a copy. The CPU path is always linked; only a losing Metal package is not (4.3, 8.6, S07, S09) |
+| F4 batches and second round | Transitions of 7.1, 9.1 and 10.3 traced by hand | Check: batches one at a time and progress by sentence in `core/fix`, with their own deadlines. Rank: round 1 is held, one display change, fallback to round 1 (5.3, 7.1, 9.2, 10.2, 10.3, S04, S08, S10) |
+| F5 `actualRange`, exceptions, exclusions | SDK header, Mozc source, exception probe | Exact rule and context rule; `client_call.m` catches exceptions; the exclusion list sits inside the only `selectedRange` call (8.7, 10.4, 12, S05, S08) |
+| F6 classic mode without the model | Transitions of 7.1 | Requests run in both modes; new mode `Convert`; the open list stays frozen (7.1, 7.3, S04, S08) |
+| F7 controller init, model change, start | Controller probe; the framework refuses fake client objects | `initWithServer:delegate:client:` and `dealloc` with `super`, session table, `reload` and `opened` in `core/request`, worker start at the first `activateServer:` (9.1, 9.2, 12, S01, S05, S08, S12) |
+| F8 Raven command details | The whole chain was run | Exact commands and settings (15.1, S01) |
+| F9 evaluation gates | – | Numeric gate and a deterministic check for the blocked model, bench mode in `app/konbu`, footprint defined as `ri_phys_footprint` (3, 16, S08, S13) |
+| F10 tokenizer files, converter | `api.json`, `conversion/rwkv.py` | `konbu-model` reads both formats and writes one compiled table; Python reference for nagamochi (8.4, 8.8, S07, S12) |
+| F11 loose ends | `single_kanji/README.md` was read | No Lean lemmas are planned for the Quint packages, so `ComposeProofs.lean` is gone; candidate choice in `konbu-ui`; reaping without waiting; coordinate conversion with tests (3, 11.1, 11.2, S04, S06, S11) |
+
+Found while checking, and not in the review: a common deadline of 60 ms would have dropped most results of the second model, so the deadline belongs to the adapter (8.2).

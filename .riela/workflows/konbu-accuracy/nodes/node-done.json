@@ -1,0 +1,11 @@
+{
+  "id": "done",
+  "nodeType": "command",
+  "variables": {},
+  "command": {
+    "executable": "/bin/echo",
+    "arguments": [
+      "{\"accepted\":true}"
+    ]
+  }
+}

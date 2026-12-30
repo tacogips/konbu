@@ -1,0 +1,18 @@
+{
+  "id": "self-review",
+  "description": "Neon reviews the round, above all for overfitting",
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "modelFreeze": true,
+  "effort": "high",
+  "agentSandbox": "danger-full-access",
+  "promptTemplateFile": "prompts/self-review.md",
+  "variables": {},
+  "output": {
+    "description": "Return the JSON object named at the end of the prompt.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  },
+  "workingDirectory": "../konbu-lanes/acc/konbu"
+}

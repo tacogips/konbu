@@ -1,0 +1,5 @@
+# Synthetic segmenter rules
+記号,(句点|読点) * true
+* 記号,(句点|読点) true
+名詞,一般 助詞,格助詞 false
+名詞,一般 名詞,一般 false

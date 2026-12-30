@@ -1,0 +1,12 @@
+{
+  "core_entries_pct": 100.0,
+  "core_mapped_pct": 90.0,
+  "mapped_passed_pct": 100.0,
+  "procs_with_killed_mutant_pct": 100.0,
+  "mutants_killed_pct": 80.0,
+  "max_equivalent_mutants_pct": 10.0,
+  "obligations_covered_pct": 100.0,
+  "model_actions_reached_pct": 100.0,
+  "quint_branches_reached_pct": 95.0,
+  "min_exemption_reason_chars": 40
+}

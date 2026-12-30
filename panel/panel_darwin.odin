@@ -1,0 +1,1130 @@
+#+build darwin
+package panel
+
+// Candidate and findings panel backed by gekko's scene_paint.capture and overlay.
+//
+// Ownership and lifetime:
+//   - `Panel` owns one heap-allocated `State` (at a stable address for overlay hooks),
+//     cloned row strings, a persistent `ui.Window`, a `scene_paint.Painter`, and a lazily
+//     initialized `overlay.Overlay`. Never shallow-copy a live `Panel`.
+//   - No Metal pipeline or native NSPanel is created during `init`; they initialize lazily
+//     on the first `render` / `show` call so live conversion pays zero UI cost.
+//   - Drawing or presentation failures return an Error and leave the list cursor, paging,
+//     and row selection state intact and usable.
+
+import "base:runtime"
+import "core:math"
+import "core:strings"
+import "core:unicode/utf8"
+import overlay "gekko:overlay"
+import popup "gekko:popup"
+import paint "gekko:scene_paint"
+import ui "gekko:ui"
+
+@(private = "file")
+MAX_SCENE_QUADS :: 64
+@(private = "file")
+MAX_SCENE_LABELS :: 32
+
+@(private = "file")
+DIGIT_LABELS := [MAX_VISIBLE_ROWS]string{"1", "2", "3", "4", "5", "6", "7", "8", "9"}
+
+Callbacks :: struct {
+	user:      rawptr,
+	on_click:  proc(user: rawptr, row_index: int),
+	on_hover:  proc(user: rawptr, row_index: int),
+	on_scroll: proc(user: rawptr, first_visible: int),
+}
+
+Config :: struct {
+	unattended: bool, // keep native overlay panel ordered out during present() (tests / self-test)
+	callbacks:  Callbacks,
+}
+
+Panel :: struct {
+	state: rawptr,
+}
+
+@(private)
+State :: struct {
+	allocator:        runtime.Allocator,
+	unattended:       bool,
+	callbacks:        Callbacks,
+	painter:          paint.Painter,
+	painter_ready:    bool,
+	scene:            ui.Window,
+	scene_ready:      bool,
+	overlay_handle:    overlay.Overlay,
+	overlay_ready:     bool,
+	overlay_presented: bool,
+	generation:       u64,
+	list:             popup.List,
+	scroll_accum:     f64,
+	rows:             [dynamic]Row,
+	disabled:         [dynamic]bool,
+	status:           string,
+	layout:           Layout,
+	last_frame:       overlay.Rect,
+	last_screen:      overlay.Screen,
+	last_anchor:      overlay.Rect,
+	last_placed_size: [2]f64,
+	has_anchor:       bool,
+	last_level:       i32,
+	visible:          bool,
+	has_pixels:       bool,
+	last_draw_err:    Error,
+	last_scene_err:   paint.Error,
+	last_overlay_err: overlay.Error,
+	page_buf:         [32]u8,
+	// Test-only fault injection seams (zero overhead in production).
+	fault_render:     Error,
+	fault_overlay:    Error,
+}
+
+@(private)
+state_of :: proc "contextless" (p: ^Panel) -> ^State {
+	if p == nil || p.state == nil {
+		return nil
+	}
+	return (^State)(p.state)
+}
+
+// Reserves CPU storage only; creates no Metal pipeline and no native NSPanel yet.
+init :: proc(p: ^Panel, cfg := Config{}, allocator := context.allocator) -> Error {
+	if p == nil {
+		return .Nil_Panel
+	}
+	if p.state != nil {
+		return .Already_Initialized
+	}
+	if allocator.procedure == nil {
+		return .Invalid_Argument
+	}
+	st, aerr := new(State, allocator)
+	if aerr != nil || st == nil {
+		return .Out_Of_Memory
+	}
+	published := false
+	defer if !published {
+		cleanup_state(st)
+	}
+
+	st.allocator = allocator
+	st.unattended = cfg.unattended
+	st.callbacks = cfg.callbacks
+	st.list = popup.List{count = 0, cursor = -1}
+	st.rows = make([dynamic]Row, 0, 0, allocator)
+	st.disabled = make([dynamic]bool, 0, 0, allocator)
+
+	if perr := paint.init(&st.painter, {max_quads = MAX_SCENE_QUADS, max_labels = MAX_SCENE_LABELS}, allocator); perr != .None {
+		st.last_scene_err = perr
+		if perr == .Allocation {
+			return .Out_Of_Memory
+		}
+		return .Render_Failed
+	}
+	st.painter_ready = true
+
+	ui.window_init(&st.scene, allocator)
+	st.scene_ready = true
+
+	p.state = rawptr(st)
+	published = true
+	return .None
+}
+
+@(private)
+free_rows :: proc(rows: ^[dynamic]Row, allocator: runtime.Allocator) {
+	for r in rows {
+		if len(r.text) > 0 {
+			delete(r.text, allocator)
+		}
+		if len(r.annotation) > 0 {
+			delete(r.annotation, allocator)
+		}
+	}
+	delete(rows^)
+	rows^ = {}
+}
+
+@(private)
+cleanup_state :: proc(st: ^State) {
+	if st == nil {
+		return
+	}
+	allocator := st.allocator
+	if st.overlay_ready {
+		overlay.destroy(&st.overlay_handle)
+		st.overlay_ready = false
+	}
+	if st.painter_ready {
+		paint.destroy(&st.painter)
+		st.painter_ready = false
+	}
+	if st.scene_ready {
+		ui.window_close(&st.scene)
+		st.scene_ready = false
+	}
+	free_rows(&st.rows, allocator)
+	delete(st.disabled)
+	if len(st.status) > 0 {
+		delete(st.status, allocator)
+		st.status = ""
+	}
+	free(st, allocator)
+}
+
+// Releases all native and CPU resources and clears `p`. Safe on nil, zero, or destroyed panels.
+destroy :: proc(p: ^Panel) {
+	if p == nil || p.state == nil {
+		return
+	}
+	st := state_of(p)
+	p.state = nil
+	cleanup_state(st)
+}
+
+@(private)
+is_hard_break :: proc "contextless" (r: rune) -> bool {
+	return r == '\n' || r == '\v' || r == '\f' || r == '\r' || r == 0x0085 || r == 0x2028 || r == 0x2029
+}
+
+// Clones one line of display text, replacing hard line breaks with single spaces so
+// single-line shaping never rejects multi-line context snippets. Invalid UTF-8 is preserved
+// verbatim so callers/tests that pass invalid UTF-8 still observe a render error.
+@(private)
+clone_single_line :: proc(src: string, allocator: runtime.Allocator) -> (out: string, ok: bool) {
+	if len(src) == 0 {
+		return "", true
+	}
+	has_break := false
+	i := 0
+	for i < len(src) {
+		r, w := utf8.decode_rune_in_string(src[i:])
+		if r == utf8.RUNE_ERROR && w <= 1 {
+			cloned, err := strings.clone(src, allocator)
+			return cloned, err == nil
+		}
+		if is_hard_break(r) {
+			has_break = true
+			break
+		}
+		i += w
+	}
+	if !has_break {
+		cloned, err := strings.clone(src, allocator)
+		return cloned, err == nil
+	}
+	buf, aerr := make([]u8, len(src), allocator)
+	if aerr != nil {
+		return "", false
+	}
+	out_n := 0
+	j := 0
+	for j < len(src) {
+		r, w := utf8.decode_rune_in_string(src[j:])
+		if is_hard_break(r) {
+			buf[out_n] = ' '
+			out_n += 1
+		} else {
+			copy(buf[out_n:out_n + w], src[j:j + w])
+			out_n += w
+		}
+		j += w
+	}
+	exact, cerr := strings.clone(string(buf[:out_n]), allocator)
+	delete(buf, allocator)
+	if cerr != nil {
+		return "", false
+	}
+	return exact, true
+}
+
+@(private)
+recompute_layout :: proc(st: ^State) {
+	sz := measure_size(st.rows[:], st.status)
+	st.layout = compute_layout(st.list, st.rows[:], sz.x, st.status)
+}
+
+@(private)
+first_enabled_index :: proc(disabled: []bool, count: int) -> int {
+	for i in 0 ..< count {
+		if !(i < len(disabled) && disabled[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// Replaces the panel rows and resets the list cursor and scroll. On allocation failure,
+// the previous rows and cursor remain unchanged.
+set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "") -> Error {
+	if p == nil {
+		return .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return .Not_Initialized
+	}
+
+	new_rows, rerr := make([dynamic]Row, 0, len(rows), st.allocator)
+	if rerr != nil {
+		return .Out_Of_Memory
+	}
+	new_disabled, derr := make([dynamic]bool, 0, len(rows), st.allocator)
+	if derr != nil {
+		delete(new_rows)
+		return .Out_Of_Memory
+	}
+	new_status := ""
+	committed := false
+	defer if !committed {
+		free_rows(&new_rows, st.allocator)
+		delete(new_disabled)
+		if len(new_status) > 0 {
+			delete(new_status, st.allocator)
+		}
+	}
+
+	for r in rows {
+		tc, ok1 := clone_single_line(r.text, st.allocator)
+		if !ok1 {
+			return .Out_Of_Memory
+		}
+		ac, ok2 := clone_single_line(r.annotation, st.allocator)
+		if !ok2 {
+			if len(tc) > 0 {
+				delete(tc, st.allocator)
+			}
+			return .Out_Of_Memory
+		}
+		if _, a1 := append(&new_rows, Row{text = tc, annotation = ac, disabled = r.disabled}); a1 != nil {
+			if len(tc) > 0 {
+				delete(tc, st.allocator)
+			}
+			if len(ac) > 0 {
+				delete(ac, st.allocator)
+			}
+			return .Out_Of_Memory
+		}
+		if _, a2 := append(&new_disabled, r.disabled); a2 != nil {
+			return .Out_Of_Memory
+		}
+	}
+	if len(status) > 0 {
+		sc, ok := clone_single_line(status, st.allocator)
+		if !ok {
+			return .Out_Of_Memory
+		}
+		new_status = sc
+	}
+
+	// Swap in the new data and release the old storage.
+	old_rows := st.rows
+	old_disabled := st.disabled
+	old_status := st.status
+	st.rows = new_rows
+	st.disabled = new_disabled
+	st.status = new_status
+	committed = true
+
+	free_rows(&old_rows, st.allocator)
+	delete(old_disabled)
+	if len(old_status) > 0 {
+		delete(old_status, st.allocator)
+	}
+
+	init_cursor := cursor
+	if len(st.rows) == 0 {
+		init_cursor = -1
+	} else {
+		init_cursor = clamp(cursor, 0, len(st.rows) - 1)
+		if st.disabled[init_cursor] {
+			init_cursor = first_enabled_index(st.disabled[:], len(st.rows))
+		}
+	}
+	popup.list_reset(&st.list, len(st.rows), init_cursor)
+	st.scroll_accum = 0
+	recompute_layout(st)
+	if init_cursor >= 0 {
+		// Ensure the initial cursor is scrolled into view when cursor >= MAX_VISIBLE_ROWS.
+		spec := list_spec()
+		interior := st.layout.list_box.h - 2 * spec.pad
+		row_top := f64(init_cursor) * spec.row_height
+		if row_top + spec.row_height > st.list.scroll + interior {
+			st.list.scroll = row_top + spec.row_height - interior
+		}
+		max_scroll := max(popup.list_height(spec, len(st.rows)) - st.layout.list_box.h, 0)
+		st.list.scroll = clamp(st.list.scroll, 0, max_scroll)
+		recompute_layout(st)
+	}
+	return .None
+}
+
+// ---- Cursor, paging, and hit testing (always usable, even after a drawing failure) ----
+
+move :: proc(p: ^Panel, m: Move) -> bool {
+	st := state_of(p)
+	if st == nil || len(st.rows) == 0 {
+		return false
+	}
+	changed := popup.list_move(&st.list, list_spec(), st.layout.list_box, st.disabled[:], m)
+	if changed {
+		st.scroll_accum = 0
+		recompute_layout(st)
+	}
+	return changed
+}
+
+select_index :: proc(p: ^Panel, index: int) -> bool {
+	st := state_of(p)
+	if st == nil || index < 0 || index >= len(st.rows) || st.disabled[index] {
+		return false
+	}
+	old := st.list
+	st.list.cursor = index
+	spec := list_spec()
+	interior := st.layout.list_box.h - 2 * spec.pad
+	row_top := f64(index) * spec.row_height
+	if row_top + spec.row_height > st.list.scroll + interior {
+		st.list.scroll = row_top + spec.row_height - interior
+	}
+	if row_top < st.list.scroll {
+		st.list.scroll = row_top
+	}
+	max_scroll := max(popup.list_height(spec, len(st.rows)) - st.layout.list_box.h, 0)
+	st.list.scroll = clamp(st.list.scroll, 0, max_scroll)
+	if st.list != old {
+		st.scroll_accum = 0
+		recompute_layout(st)
+		return true
+	}
+	return false
+}
+
+// Maps visible digit 1..=9 to the corresponding enabled row index.
+digit_row :: proc(p: ^Panel, digit: int) -> (row_index: int, ok: bool) {
+	st := state_of(p)
+	if st == nil || digit < 1 || digit > st.layout.visible_count {
+		return -1, false
+	}
+	idx := st.layout.row_indices[digit - 1]
+	if idx < 0 || idx >= len(st.rows) || st.disabled[idx] {
+		return -1, false
+	}
+	return idx, true
+}
+
+// Moves focus to visible digit 1..=9 and returns the selected row index.
+select_digit :: proc(p: ^Panel, digit: int) -> (row_index: int, ok: bool) {
+	idx, found := digit_row(p, digit)
+	if !found {
+		return -1, false
+	}
+	_ = select_index(p, idx)
+	return idx, true
+}
+
+focused :: proc(p: ^Panel) -> int {
+	st := state_of(p)
+	if st == nil {
+		return -1
+	}
+	return st.list.cursor
+}
+
+// Returns a borrowed copy of the focused row. Strings remain valid until the next set_rows or destroy.
+focused_row :: proc(p: ^Panel) -> (Row, bool) {
+	st := state_of(p)
+	if st == nil || st.list.cursor < 0 || st.list.cursor >= len(st.rows) {
+		return {}, false
+	}
+	return st.rows[st.list.cursor], true
+}
+
+// Returns a borrowed copy of the footer status string. Valid until the next set_rows or destroy.
+current_status :: proc(p: ^Panel) -> string {
+	st := state_of(p)
+	if st == nil {
+		return ""
+	}
+	return st.status
+}
+
+row_count :: proc(p: ^Panel) -> int {
+	st := state_of(p)
+	if st == nil {
+		return 0
+	}
+	return len(st.rows)
+}
+
+list_state :: proc(p: ^Panel) -> popup.List {
+	st := state_of(p)
+	if st == nil {
+		return popup.List{cursor = -1}
+	}
+	return st.list
+}
+
+current_layout :: proc(p: ^Panel) -> Layout {
+	st := state_of(p)
+	if st == nil {
+		return {}
+	}
+	return st.layout
+}
+
+current_page :: proc(p: ^Panel) -> Page_Info {
+	st := state_of(p)
+	if st == nil {
+		return Page_Info{cursor = -1}
+	}
+	return page_info(st.list, len(st.rows))
+}
+
+// Hit-tests a panel-local logical point. Returns the enabled row index, or -1.
+row_at :: proc(p: ^Panel, x, y: f64) -> int {
+	st := state_of(p)
+	if st == nil || len(st.rows) == 0 {
+		return -1
+	}
+	part := popup.list_part(st.list, list_spec(), st.layout.list_box, st.disabled[:], x, y)
+	if part == 0 {
+		return -1
+	}
+	return int(part) - 1
+}
+
+hover :: proc(p: ^Panel, x, y: f64) -> bool {
+	st := state_of(p)
+	if st == nil || len(st.rows) == 0 {
+		return false
+	}
+	changed := popup.list_hover(&st.list, list_spec(), st.layout.list_box, st.disabled[:], x, y)
+	if changed {
+		recompute_layout(st)
+	}
+	return changed
+}
+
+// Scrolls the list in whole-row steps, accumulating fractional wheel deltas so every
+// visible row remains whole and digits 1..9 match unambiguous rows.
+scroll :: proc(p: ^Panel, delta_down: f64) -> bool {
+	st := state_of(p)
+	if st == nil || len(st.rows) == 0 || math.is_nan(delta_down) || math.is_inf(delta_down) || delta_down == 0 {
+		return false
+	}
+	spec := list_spec()
+	max_scroll := max(popup.list_height(spec, len(st.rows)) - st.layout.list_box.h, 0)
+	if max_scroll <= 0 {
+		st.scroll_accum = 0
+		return false
+	}
+	if (delta_down < 0 && st.list.scroll <= 0) || (delta_down > 0 && st.list.scroll >= max_scroll) {
+		st.scroll_accum = 0
+		return false
+	}
+	if (delta_down > 0 && st.scroll_accum < 0) || (delta_down < 0 && st.scroll_accum > 0) {
+		st.scroll_accum = 0
+	}
+	bound := max_scroll + ROW_HEIGHT
+	st.scroll_accum = clamp(st.scroll_accum + delta_down, -bound, bound)
+	steps := int(math.trunc(st.scroll_accum / ROW_HEIGHT))
+	if steps == 0 {
+		return false
+	}
+	step_px := f64(steps) * ROW_HEIGHT
+	st.scroll_accum -= step_px
+	changed := popup.list_scroll(&st.list, spec, st.layout.list_box, step_px)
+	if !changed {
+		st.scroll_accum = 0
+		return false
+	}
+	if st.list.scroll <= 0 || st.list.scroll >= max_scroll {
+		st.scroll_accum = 0
+	}
+	recompute_layout(st)
+	if st.callbacks.on_scroll != nil {
+		pi := page_info(st.list, len(st.rows))
+		st.callbacks.on_scroll(st.callbacks.user, pi.first_visible)
+	}
+	return true
+}
+
+last_frame :: proc(p: ^Panel) -> overlay.Rect {
+	st := state_of(p)
+	if st == nil {
+		return {}
+	}
+	return st.last_frame
+}
+
+last_level :: proc(p: ^Panel) -> i32 {
+	st := state_of(p)
+	if st == nil {
+		return 0
+	}
+	return st.last_level
+}
+
+last_draw_error :: proc(p: ^Panel) -> Error {
+	st := state_of(p)
+	if st == nil {
+		return .Nil_Panel
+	}
+	return st.last_draw_err
+}
+
+is_open :: proc(p: ^Panel) -> bool {
+	st := state_of(p)
+	if st == nil {
+		return false
+	}
+	return st.visible
+}
+
+is_overlay_visible :: proc(p: ^Panel) -> bool {
+	st := state_of(p)
+	if st == nil || !st.overlay_ready {
+		return false
+	}
+	return overlay.is_visible(&st.overlay_handle)
+}
+
+// Reports whether the native overlay currently holds a presented frame (not hidden by hide or error).
+is_overlay_presented :: proc(p: ^Panel) -> bool {
+	st := state_of(p)
+	if st == nil {
+		return false
+	}
+	return st.overlay_presented
+}
+
+// ---- Scene building & offscreen rendering ---------------------------------------------
+
+@(private)
+build_scene :: proc(st: ^State) -> bool {
+	w := f32(st.layout.width)
+	h := f32(st.layout.height)
+	bw := f32(BORDER_WIDTH)
+
+	if ui.begin_frame(&st.scene, ui.Rect{0, 0, w, h}) != .None {
+		return false
+	}
+	ok := true
+	defer if !ok {
+		ui.abort_frame(&st.scene)
+	}
+
+	// Outer background fill.
+	if ui.add_decoration(&st.scene, ui.Rect{0, 0, w, h}, .Ordinary, COLOR_BG) != .None {
+		ok = false
+		return false
+	}
+	// Footer background and divider.
+	if len(st.rows) > 0 && st.layout.footer_rect.height > 0 {
+		if ui.add_decoration(&st.scene, st.layout.footer_rect, .Ordinary, COLOR_FOOTER_BG) != .None {
+			ok = false
+			return false
+		}
+		divider := ui.Rect{bw, st.layout.footer_rect.top, max(w - 2 * bw, 0), 1}
+		if ui.add_decoration(&st.scene, divider, .Ordinary, COLOR_DIVIDER) != .None {
+			ok = false
+			return false
+		}
+	}
+	// Focused row highlight.
+	for s in 0 ..< st.layout.visible_count {
+		if st.layout.row_indices[s] == st.list.cursor {
+			if ui.add_decoration(&st.scene, st.layout.focus_rects[s], .Ordinary, COLOR_FOCUS_BG) != .None {
+				ok = false
+				return false
+			}
+			break
+		}
+	}
+	// 1pt outer border on all four edges.
+	borders := [4]ui.Rect{
+		{0, 0, w, bw},
+		{0, max(h - bw, 0), w, bw},
+		{0, 0, bw, h},
+		{max(w - bw, 0), 0, bw, h},
+	}
+	for b in borders {
+		if ui.add_decoration(&st.scene, b, .Ordinary, COLOR_BORDER) != .None {
+			ok = false
+			return false
+		}
+	}
+
+	if _, cerr := ui.commit_frame(&st.scene); cerr != .None {
+		ok = false
+		return false
+	}
+	return true
+}
+
+// Renders the current panel state into owned premultiplied BGRA8 pixels at `scale`.
+// Caller releases the returned pixels with `scene_paint.release`.
+// On error, returns an Error and leaves cursor, rows, and paging unchanged.
+render :: proc(p: ^Panel, scale: f64) -> (pixels: paint.Pixels, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(scale >= 0.25 && scale <= 16.0) || math.is_nan(scale) || math.is_inf(scale) {
+		st.last_draw_err = .Invalid_Argument
+		return {}, .Invalid_Argument
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		st.last_draw_err = .Empty
+		return {}, .Empty
+	}
+	when ODIN_TEST {
+		if st.fault_render != .None {
+			ferr := st.fault_render
+			st.last_draw_err = ferr
+			st.has_pixels = false
+			return {}, ferr
+		}
+	}
+
+	if !build_scene(st) {
+		st.last_draw_err = .Render_Failed
+		st.has_pixels = false
+		return {}, .Render_Failed
+	}
+
+	labels: [MAX_SCENE_LABELS]paint.Label
+	n_labels := 0
+
+	for s in 0 ..< st.layout.visible_count {
+		idx := st.layout.row_indices[s]
+		row := st.rows[idx]
+		is_focused := idx == st.list.cursor
+		nr := st.layout.num_rects[s]
+		tr := st.layout.text_rects[s]
+		ar := st.layout.anno_rects[s]
+		row_y := f64(st.layout.row_tops[s])
+
+		num_tint := COLOR_FOCUS_NUM if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_NUM)
+		text_tint := COLOR_FOCUS_TEXT if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_TEXT)
+		anno_tint := COLOR_FOCUS_ANNO if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_ANNO)
+
+		if n_labels < MAX_SCENE_LABELS {
+			labels[n_labels] = paint.Label{
+				text     = DIGIT_LABELS[s],
+				size_pt  = NUM_FONT_PT,
+				tint     = num_tint,
+				baseline = {f64(nr.left) + 6.0, row_y + 18.5},
+				clip     = nr,
+			}
+			n_labels += 1
+		}
+		if len(row.text) > 0 && tr.width > 0 && n_labels < MAX_SCENE_LABELS {
+			labels[n_labels] = paint.Label{
+				text     = row.text,
+				size_pt  = TEXT_FONT_PT,
+				tint     = text_tint,
+				baseline = {f64(tr.left), row_y + 19.5},
+				clip     = tr,
+			}
+			n_labels += 1
+		}
+		if len(row.annotation) > 0 && ar.width > 0 && n_labels < MAX_SCENE_LABELS {
+			labels[n_labels] = paint.Label{
+				text     = row.annotation,
+				size_pt  = ANNO_FONT_PT,
+				tint     = anno_tint,
+				baseline = {f64(ar.left) + 2.0, row_y + 18.5},
+				clip     = ar,
+			}
+			n_labels += 1
+		}
+	}
+
+	// Footer status text (left) and page mark (right).
+	if len(st.status) > 0 && st.layout.status_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+		sr := st.layout.status_rect
+		labels[n_labels] = paint.Label{
+			text     = st.status,
+			size_pt  = FOOTER_FONT_PT,
+			tint     = COLOR_FOOTER_TEXT,
+			baseline = {f64(sr.left), f64(sr.top) + 15.0},
+			clip     = sr,
+		}
+		n_labels += 1
+	}
+
+	pm := format_page_mark(st.page_buf[:], page_info(st.list, len(st.rows)))
+	if len(pm) > 0 && st.layout.page_mark_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+		pr := st.layout.page_mark_rect
+		pm_w := estimate_text_width(pm, FOOTER_FONT_PT)
+		pm_x := max(f64(pr.left) + 2.0, f64(pr.left + pr.width) - pm_w - 2.0)
+		labels[n_labels] = paint.Label{
+			text     = pm,
+			size_pt  = FOOTER_FONT_PT,
+			tint     = COLOR_FOOTER_TEXT,
+			baseline = {pm_x, f64(pr.top) + 15.0},
+			clip     = pr,
+		}
+		n_labels += 1
+	}
+
+	st.generation += 1
+	scene := paint.Scene{
+		scene      = &st.scene,
+		generation = st.generation,
+		width      = st.layout.width,
+		height     = st.layout.height,
+		scale      = scale,
+		clear      = {0, 0, 0, 0},
+		labels     = labels[:n_labels],
+	}
+	px, serr := paint.capture(&st.painter, scene)
+	if serr != .None {
+		st.last_scene_err = serr
+		st.last_draw_err = .Render_Failed
+		st.has_pixels = false
+		return {}, .Render_Failed
+	}
+	st.last_scene_err = .None
+	st.last_draw_err = .None
+	st.has_pixels = true
+	return px, .None
+}
+
+// ---- Overlay presentation & pointer hooks ---------------------------------------------
+
+// Handles a click at panel-local logical point (x, y) — same path as overlay pointer_down.
+// Returns true iff an enabled row was hit and selected.
+click_at :: proc(p: ^Panel, x, y: f64) -> bool {
+	st := state_of(p)
+	if st == nil {
+		return false
+	}
+	idx := row_at(p, x, y)
+	if idx < 0 {
+		return false
+	}
+	_ = select_index(p, idx)
+	if st.callbacks.on_click != nil {
+		st.callbacks.on_click(st.callbacks.user, idx)
+	}
+	return true
+}
+
+// Handles a pointer hover at panel-local logical point (x, y) — same path as overlay pointer_move.
+// Returns true iff the focused row changed.
+hover_at :: proc(p: ^Panel, x, y: f64) -> bool {
+	st := state_of(p)
+	if st == nil {
+		return false
+	}
+	if !hover(p, x, y) {
+		return false
+	}
+	if st.callbacks.on_hover != nil {
+		st.callbacks.on_hover(st.callbacks.user, st.list.cursor)
+	}
+	return true
+}
+
+@(private)
+overlay_pointer_down :: proc(user: rawptr, x, y: f64) {
+	st := (^State)(user)
+	if st == nil {
+		return
+	}
+	p := Panel{state = rawptr(st)}
+	_ = click_at(&p, x, y)
+}
+
+@(private)
+overlay_pointer_move :: proc(user: rawptr, x, y: f64) {
+	st := (^State)(user)
+	if st == nil {
+		return
+	}
+	p := Panel{state = rawptr(st)}
+	_ = hover_at(&p, x, y)
+}
+
+@(private)
+overlay_scroll :: proc(user: rawptr, x, y, dx, dy: f64) {
+	_ = x
+	_ = y
+	_ = dx
+	st := (^State)(user)
+	if st == nil {
+		return
+	}
+	p := Panel{state = rawptr(st)}
+	if scroll(&p, -dy) {
+		_ = refresh(&p)
+	}
+}
+
+@(private)
+ensure_overlay :: proc(st: ^State) -> Error {
+	if st.overlay_ready {
+		return .None
+	}
+	hooks := overlay.Hooks{
+		user         = rawptr(st),
+		pointer_down = overlay_pointer_down,
+		pointer_move = overlay_pointer_move,
+		scroll       = overlay_scroll,
+	}
+	oerr := overlay.init(&st.overlay_handle, hooks, st.allocator)
+	if oerr != .None {
+		st.last_overlay_err = oerr
+		st.last_draw_err = .Overlay_Failed
+		return .Overlay_Failed
+	}
+	overlay.set_unattended(&st.overlay_handle, st.unattended)
+	st.overlay_ready = true
+	return .None
+}
+
+// Hides the native overlay window (if initialized) without closing logical panel state
+// (`is_open`, cursor, paging, and digit mapping stay usable). When `clear_placement` is true,
+// clears the saved placement so a later `refresh` cannot re-present at a stale segment's frame.
+hide_overlay :: proc(p: ^Panel, clear_placement := false) {
+	st := state_of(p)
+	if st == nil {
+		return
+	}
+	if st.overlay_ready {
+		overlay.hide(&st.overlay_handle)
+	}
+	st.overlay_presented = false
+	if clear_placement {
+		st.last_frame = {}
+		st.has_anchor = false
+	}
+}
+
+@(private)
+present_frame :: proc(p: ^Panel, st: ^State, frame: overlay.Rect, scale: f64, level: i32) -> Error {
+	px, rerr := render(p, scale)
+	if rerr != .None {
+		hide_overlay(p)
+		return rerr
+	}
+	defer paint.release(&px)
+
+	if err := ensure_overlay(st); err != .None {
+		hide_overlay(p)
+		return err
+	}
+	when ODIN_TEST {
+		if st.fault_overlay != .None {
+			ferr := st.fault_overlay
+			st.last_draw_err = ferr
+			hide_overlay(p)
+			return ferr
+		}
+	}
+	img := overlay.Image{
+		data   = px.data,
+		width  = px.width,
+		height = px.height,
+		stride = px.stride,
+	}
+	oerr := overlay.present(&st.overlay_handle, img, frame, level)
+	if oerr != .None {
+		st.last_overlay_err = oerr
+		st.last_draw_err = .Overlay_Failed
+		hide_overlay(p)
+		return .Overlay_Failed
+	}
+	st.last_overlay_err = .None
+	st.last_draw_err = .None
+	st.overlay_presented = true
+	return .None
+}
+
+// Places the panel on `screen`, renders at `screen.scale`, and hands pixels to the overlay at `level`.
+// Even if placement, rendering, or overlay presentation fails, `visible` becomes true and
+// cursor / paging operations remain usable.
+show_on_screen :: proc(p: ^Panel, anchor: overlay.Rect, screen: overlay.Screen, level: i32) -> (placed: Place_Result, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return {}, .Empty
+	}
+	st.visible = true
+	res, ok := place_on_screen(anchor, {st.layout.width, st.layout.height}, screen)
+	if !ok {
+		st.last_draw_err = .Placement_Failed
+		hide_overlay(p, clear_placement = true)
+		return {}, .Placement_Failed
+	}
+	st.last_frame = res.frame
+	st.last_screen = res.screen
+	st.last_anchor = anchor
+	st.last_placed_size = {st.layout.width, st.layout.height}
+	st.has_anchor = true
+	st.last_level = level
+	if perr := present_frame(p, st, res.frame, res.screen.scale, level); perr != .None {
+		return res, perr
+	}
+	return res, .None
+}
+
+// Chooses the display for `anchor` among `screens`, places, renders, and presents to the overlay.
+show_among_screens :: proc(p: ^Panel, anchor: overlay.Rect, screens: []overlay.Screen, level: i32) -> (placed: Place_Result, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return {}, .Empty
+	}
+	st.visible = true
+	res, ok := place_among_screens(anchor, {st.layout.width, st.layout.height}, screens)
+	if !ok {
+		st.last_draw_err = .Placement_Failed
+		hide_overlay(p, clear_placement = true)
+		return {}, .Placement_Failed
+	}
+	st.last_frame = res.frame
+	st.last_screen = res.screen
+	st.last_anchor = anchor
+	st.last_placed_size = {st.layout.width, st.layout.height}
+	st.has_anchor = true
+	st.last_level = level
+	if perr := present_frame(p, st, res.frame, res.screen.scale, level); perr != .None {
+		return res, perr
+	}
+	return res, .None
+}
+
+// Queries the active macOS display at `anchor`, places, renders, and presents at `level`
+// (typically client windowLevel + 1).
+show :: proc(p: ^Panel, anchor: overlay.Rect, level: i32) -> (placed: Place_Result, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return {}, .Empty
+	}
+	st.visible = true
+	px := anchor.x + anchor.w * 0.5
+	py := anchor.y + anchor.h * 0.5
+	screen, found := overlay.screen_at(px, py)
+	if !found {
+		st.last_draw_err = .Placement_Failed
+		hide_overlay(p, clear_placement = true)
+		return {}, .Placement_Failed
+	}
+	return show_on_screen(p, anchor, screen, level)
+}
+
+// Converts a Cocoa-coordinate caret rectangle (bottom-left of primary screen, y up)
+// into primary top-left coordinates using NSScreen.screens[0], then places, renders,
+// and presents at `level` (typically client windowLevel + 1).
+show_cocoa :: proc(p: ^Panel, cocoa_anchor: overlay.Rect, level: i32) -> (placed: Place_Result, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return {}, .Empty
+	}
+	st.visible = true
+	primary, found := overlay.screen_at(0, 0)
+	if !found || !(primary.frame.h > 0) {
+		st.last_draw_err = .Placement_Failed
+		hide_overlay(p, clear_placement = true)
+		return {}, .Placement_Failed
+	}
+	anchor := overlay.from_cocoa(cocoa_anchor, primary.frame.h)
+	return show(p, anchor, level)
+}
+
+// Re-renders and re-presents at the last placed frame, scale, and window level.
+// Re-places using the saved anchor and screen if layout dimensions changed since the last show.
+refresh :: proc(p: ^Panel) -> Error {
+	if p == nil {
+		return .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return .Empty
+	}
+	if !(st.last_frame.w > 0 && st.last_frame.h > 0) {
+		hide_overlay(p, clear_placement = true)
+		return .Placement_Failed
+	}
+	if st.last_placed_size.x != st.layout.width || st.last_placed_size.y != st.layout.height {
+		if !st.has_anchor {
+			st.last_draw_err = .Placement_Failed
+			hide_overlay(p, clear_placement = true)
+			return .Placement_Failed
+		}
+		res, ok := place_on_screen(st.last_anchor, {st.layout.width, st.layout.height}, st.last_screen)
+		if !ok {
+			st.last_draw_err = .Placement_Failed
+			hide_overlay(p, clear_placement = true)
+			return .Placement_Failed
+		}
+		st.last_frame = res.frame
+		st.last_screen = res.screen
+		st.last_placed_size = {st.layout.width, st.layout.height}
+	}
+	scale := st.last_screen.scale
+	if !(scale >= 0.25 && scale <= 16.0) || math.is_nan(scale) || math.is_inf(scale) {
+		scale = 1.0
+	}
+	return present_frame(p, st, st.last_frame, scale, st.last_level)
+}
+
+// Hides the native overlay panel (if initialized) and marks the panel closed.
+hide :: proc(p: ^Panel) {
+	st := state_of(p)
+	if st == nil {
+		return
+	}
+	hide_overlay(p)
+	st.scroll_accum = 0
+	st.visible = false
+}
+
+when ODIN_TEST {
+	@(private)
+	test_set_faults :: proc(p: ^Panel, render_err: Error, overlay_err: Error) {
+		if st := state_of(p); st != nil {
+			st.fault_render = render_err
+			st.fault_overlay = overlay_err
+		}
+	}
+}

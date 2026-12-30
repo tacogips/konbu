@@ -1,0 +1,18 @@
+{
+  "id": "impl-review-a",
+  "description": "Neon implementation and coverage review",
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "modelFreeze": true,
+  "effort": "high",
+  "agentSandbox": "workspace-write",
+  "promptTemplateFile": "prompts/impl-review.md",
+  "variables": {},
+  "output": {
+    "description": "Return the JSON object named at the end of the prompt.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  },
+  "workingDirectory": "../konbu-lanes/a/konbu"
+}

@@ -1,0 +1,14 @@
+{
+  "nodeType": "command",
+  "variables": {},
+  "command": {
+    "executable": "/usr/bin/env",
+    "arguments": [
+      "python3",
+      ".riela/workflows/konbu-ime/gate.py",
+      "verify",
+      "a"
+    ]
+  },
+  "id": "verify-a"
+}
