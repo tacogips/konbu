@@ -46,6 +46,7 @@ Key :: struct {
 	kind: Key_Kind,
 	r:    rune,
 	mods: Key_Mods,
+	latin: u8, // original ASCII letter before JIS translation, or zero
 	jis_kana: bool, // physical JIS key, including voicing and punctuation keys
 }
 
@@ -93,6 +94,8 @@ Step_Output :: struct {
 }
 
 Session :: struct {
+	english:             English_Word,
+	english_lookup:      proc(word: string) -> bool,
 	eng:                 ^Engine,
 	allocator:           runtime.Allocator,
 
@@ -606,6 +609,7 @@ session_destroy :: proc(s: ^Session) {
 }
 
 session_reset :: proc(s: ^Session) {
+	s.english = {}
 	live := s.comp.live
 	secure := s.comp.secure
 	next_g := s.comp.gen
@@ -661,6 +665,7 @@ session_scrub_buffers :: proc(s: ^Session) {
 	if s.comp.mode == .Empty && s.kana_state.pending_len == 0 {
 		strings.builder_reset(&s.out_marked)
 		strings.builder_reset(&s.out_pending)
+		s.english = {}
 		s.reading_buf = {}
 		s.reading_bytes = 0
 		s.rune_offs[0] = 0
@@ -1354,6 +1359,7 @@ populate_classic_cands :: proc(s: ^Session) {
 
 @(private = "package")
 clear_active_composition_buffers :: proc(s: ^Session) {
+	s.english = {}
 	s.reading_bytes = 0
 	s.rune_offs[0] = 0
 	clear_session_segs(&s.display_segs, s.allocator)

@@ -5911,3 +5911,87 @@ test_u5_undo_remarks_offset_clear_and_selection_composition :: proc(t: ^testing.
 		testing.expect_value(t, entry.undo_commit_range, UTF16_Range{2, 2})
 	}
 }
+
+@(test)
+test_live_english_both_input_modes :: proc(t: ^testing.T) {
+	mock := build_test_mock_dict()
+	defer test_mock_dict_destroy(&mock)
+	eng, eerr := engine.init(mock.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+
+	fc: Fake_Client
+	if !testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"})) do return
+	defer fake_client_destroy(&fc)
+	client := fake_client_table(&fc)
+
+	pool := NS.AutoreleasePool.alloc()->init()
+	defer pool->drain()
+	ctrl := create_controller_for_test()
+	if !testing.expect(t, ctrl != nil) do return
+	defer release_controller(ctrl)
+	id := controller_session_id(ctrl)
+	if !testing.expect(t, session_set_client_override(runtime_table(), id, &client)) do return
+	controller_activate(ctrl)
+
+	hello := proc(c: rawptr) -> bool {
+		word := "Hello"
+		codes := [?]u16{4, 14, 37, 37, 31}
+		for kc, i in codes {
+			if !controller_send_key_event(c, make_raw_char_event(word[i:i+1], kc)) do return false
+		}
+		return true
+	}
+	for mode in ([?]string{INPUT_MODE_KANA, INPUT_MODE_JAPANESE}) {
+		controller_set_mode(ctrl, mode)
+		testing.expect(t, hello(ctrl))
+		testing.expect(t, fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello"))
+	}
+	testing.expect_value(t, fake_client_text(&fc), "HelloHello")
+	controller_set_mode(ctrl, INPUT_MODE_KANA)
+	testing.expect(t, hello(ctrl))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりら")
+	testing.expect(t, fc.has_marked)
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	testing.expect(t, !fc.has_marked)
+	controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
+	testing.expect(t, send_ascii_string(ctrl, "test"))
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "test"))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりらtest")
+	testing.expect(t, send_ascii_string(ctrl, "hellox"))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace}))
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "hello"))
+	fc.config.throw_on_insert_count = 1
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりらtesthello")
+	testing.expect(t, !fc.has_marked)
+
+	testing.expect(t, send_ascii_string(ctrl, "keyboard"))
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "keyboard"))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+	testing.expect(t, fc.has_marked && !strings.has_suffix(fake_client_text(&fc), "keyboard"))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	entry, found := session_table_lookup(runtime_table(), id)
+	if !testing.expect(t, found) do return
+	testing.expect(t, entry.sess.english == engine.English_Word{})
+	testing.expect(t, send_ascii_string(ctrl, "kyou"))
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "今日"))
+}
+
+@(test)
+test_likely_english :: proc(t: ^testing.T) {
+	for w in ([?]string{"Hello", "OpenAI", "GitHub", "KEYBOARD", "test", "programming", "elephant", "computers"}) {
+		testing.expect(t, likely_english(w), w)
+	}
+	for w in ([?]string{"", "a", "ka", "kyou", "kikai", "nihongo", "sake", "kana", "sushi", "arigatou", "kanji", "hoge", "dddfgh", "こんにちは"}) {
+		testing.expect(t, !likely_english(w), w)
+	}
+}

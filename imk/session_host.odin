@@ -784,6 +784,7 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 			return 0, false
 		}
 		entry.sess = sess
+		entry.sess.english_lookup = likely_english
 		entry.sess.punctuation = st.punctuation_default
 		entry.has_sess = true
 	}

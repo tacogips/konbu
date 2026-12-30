@@ -1468,11 +1468,30 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		eff_kind = .Undo
 	}
 
+	// The first Space dismisses English without flushing pending romaji or
+	// advancing Japanese candidates. A subsequent Space works as usual.
+	if eff_kind == .Space && s.english.visible {
+		out, err := build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
+		if err == .None do s.english = {}
+		return out, err
+	}
+	if eff_kind != .Char && eff_kind != .Backspace && eff_kind != .Enter && eff_kind != .Commit {
+		s.english = {}
+	}
 	switch eff_kind {
-	case .Char:
-		return handle_char_key(s, key)
-	case .Backspace:
-		return handle_backspace_key(s)
+	case .Char, .Backspace:
+		fresh := s.comp.mode == .Empty && s.kana_state.pending_len == 0
+		out: Step_Output
+		err: Error
+		if eff_kind == .Char {
+			out, err = handle_char_key(s, key)
+		} else {
+			out, err = handle_backspace_key(s)
+		}
+		if err == .None && s.english_lookup != nil {
+			english_after_edit(s, key, fresh, &out)
+		}
+		return out, err
 	case .Enter:
 		if s.comp.mode == .Choose && s.comp.pending_insert == 0 {
 			if perr := preview_focused_candidate(s); perr != .None {
@@ -2114,6 +2133,7 @@ session_scores :: proc(
 
 session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
+	s.english = {}
 	eff := compose.set_live(&s.comp, on)
 	if eff.pass {
 		return build_step_output(s, eff, true)

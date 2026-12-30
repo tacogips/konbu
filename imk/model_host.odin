@@ -560,6 +560,10 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	if st.model_worker == nil {
 		return
 	}
+	if entry.sess.english.visible {
+		invalidate_entry_request(st, entry)
+		return
+	}
 
 	if out.effect.cancel || entry.sess.comp.mode == .Empty || entry.sess.comp.secure {
 		clear_entry_round2_cands(st, entry)
