@@ -15,6 +15,15 @@ See:
 
 ## Quick start
 
+For a fresh checkout, initialize the pinned Gekko dependency and apply the
+[UI extensions](design-docs/gekko-changes.md) once. Skip these two commands
+if the checkout already contains those extensions.
+
+```sh
+git submodule update --init -- vendor/gekko
+git -C vendor/gekko apply ../../patches/gekko.patch
+```
+
 Run from the repository root in a trusted `mise` checkout:
 
 ```sh
@@ -43,6 +52,16 @@ Konbu provides three localized input sources in System Settings and the macOS in
 - **Konbu Japanese (Romaji)** (`Konbu（ローマ字）`, `dev.tacogips.inputmethod.konbu.Japanese`) — romaji-to-kana typing with live conversion by default (classic Space conversion available)
 - **Konbu Japanese (Kana)** (`Konbu（かな）`, `dev.tacogips.inputmethod.konbu.Kana`) — direct JIS kana typing with dakuten/handakuten voicing (`゛`/`゜`) and ANSI-keyboard fallback keys
 - **Konbu Alphanumeric** (`Konbu（英数）`, `dev.tacogips.inputmethod.konbu.Roman`) — direct Latin typing
+
+### English preview
+
+With live conversion on, start a new composition and type an English word
+such as `Hello` or `keyboard` using the letter keys in either Japanese mode.
+A likely match appears as editable English with the original capitalization.
+Return commits it. Space restores Japanese and another Space uses the usual
+candidate list. The lookup covers one uninterrupted word of 3–48 ASCII
+letters. It uses a built-in list and the local macOS dictionary when available.
+Ambiguous words may stay Japanese. For arbitrary English text, use Roman mode.
 
 Language models are never bundled in `Konbu.app` and are downloaded explicitly by the user from Settings (`konbu-ui`) or `mise run model:fetch`:
 
