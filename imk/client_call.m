@@ -265,7 +265,31 @@ bool konbu_client_first_rect(
 	@autoreleasepool {
 		@try {
 			NSRange actual = NSMakeRange(NSNotFound, NSNotFound);
-			NSRect r = [(__bridge id<IMKTextInput>)client
+			id<IMKTextInput> input = (__bridge id<IMKTextInput>)client;
+			// IMK's candidate anchor uses a UTF-16 index relative to the
+			// inline session. Document selections still use absolute ranges.
+			if (len > 0) {
+				@try {
+					NSRange marked = [input markedRange];
+					if (marked.location != NSNotFound && loc >= marked.location &&
+					    loc - marked.location < marked.length) {
+						NSRect line = NSZeroRect;
+						[input attributesForCharacterIndex:loc - marked.location lineHeightRectangle:&line];
+						if (line.size.height > 0 && line.size.width >= 0) {
+							*out_actual_loc = loc;
+							*out_actual_len = 0;
+							*out_x = line.origin.x;
+							*out_y = line.origin.y;
+							*out_w = line.size.width;
+							*out_h = line.size.height;
+							return true;
+						}
+					}
+				} @catch (id exception) {
+					// Some clients only support firstRectForCharacterRange.
+				}
+			}
+			NSRect r = [input
 				firstRectForCharacterRange:NSMakeRange((NSUInteger)loc, (NSUInteger)len)
 				actualRange:&actual];
 			*out_actual_loc = (uint64_t)actual.location;

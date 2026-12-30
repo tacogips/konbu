@@ -26,7 +26,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>5</string>
 	<key>ComponentInputModeDict</key>
 	<dict>
 		<key>tsInputModeListKey</key>
@@ -35,6 +35,11 @@
 			<dict>
 				<key>TISIconIsTemplate</key>
 				<true/>
+				<key>TISIconLabels</key>
+				<dict>
+					<key>Primary</key>
+					<string>昆あ</string>
+				</dict>
 				<key>TISInputSourceID</key>
 				<string>dev.tacogips.inputmethod.konbu.Japanese</string>
 				<key>TISIntendedLanguage</key>
@@ -60,6 +65,11 @@
 			<dict>
 				<key>TISIconIsTemplate</key>
 				<true/>
+				<key>TISIconLabels</key>
+				<dict>
+					<key>Primary</key>
+					<string>昆か</string>
+				</dict>
 				<key>TISInputSourceID</key>
 				<string>dev.tacogips.inputmethod.konbu.Kana</string>
 				<key>TISIntendedLanguage</key>
@@ -83,6 +93,11 @@
 			<dict>
 				<key>TISIconIsTemplate</key>
 				<true/>
+				<key>TISIconLabels</key>
+				<dict>
+					<key>Primary</key>
+					<string>昆A</string>
+				</dict>
 				<key>TISInputSourceID</key>
 				<string>dev.tacogips.inputmethod.konbu.Roman</string>
 				<key>TISIntendedLanguage</key>
@@ -122,6 +137,11 @@
 	<string>NSApplication</string>
 	<key>TISIconIsTemplate</key>
 	<true/>
+	<key>TISIconLabels</key>
+	<dict>
+		<key>Primary</key>
+		<string>昆あ</string>
+	</dict>
 	<key>TISIntendedLanguage</key>
 	<string>ja</string>
 	<key>tsInputMethodCharacterRepertoireKey</key>

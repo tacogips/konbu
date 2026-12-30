@@ -1773,7 +1773,7 @@ ensure_session_panel :: proc(st: ^Session_Table) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "package")
 query_caret_cocoa_rect :: proc(entry: ^Session_Entry, client: ^Client) -> (rect: panel.Rect, level: i32, has_rect: bool) {
 	level = FALLBACK_WINDOW_LEVEL
 	if client_aborted(client) {
@@ -1802,8 +1802,10 @@ query_caret_cocoa_rect :: proc(entry: ^Session_Entry, client: ^Client) -> (rect:
 					}
 				}
 			}
-			if seg_u16 <= (NOT_FOUND - 1) - mr.location {
-				req = UTF16_Range{location = mr.location + seg_u16, length = 0}
+			// Ask for the first line of the marked suffix at the focused segment.
+			// A zero-length caret can have no line height in TextEdit.
+			if seg_u16 <= mr.length {
+				req = UTF16_Range{location = mr.location + seg_u16, length = mr.length - seg_u16}
 			}
 		}
 	}

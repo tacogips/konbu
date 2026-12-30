@@ -14,7 +14,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -41,45 +40,7 @@ EXPECTED_MODES = (
 EXPECTED_LOCALIZATIONS = ("en", "ja")
 
 
-def _png_chunk(tag: bytes, data: bytes) -> bytes:
-    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
-
-def _make_png_rgba(size: int) -> bytes:
-    """Generate a deterministic monochrome-accent Konbu icon PNG (RGBA8)."""
-    rows = bytearray()
-    cx = (size - 1) / 2.0
-    cy = (size - 1) / 2.0
-    r_outer = size * 0.44
-    r_inner = size * 0.24
-    for y in range(size):
-        rows.append(0)  # PNG filter type 0 (None)
-        for x in range(size):
-            dx = x - cx
-            dy = y - cy
-            dist = (dx * dx + dy * dy) ** 0.5
-            if dist <= r_outer:
-                # Deep kelp green badge with a crisp white vertical leaf motif.
-                in_stem = abs(dx) <= max(1.0, size * 0.06) and abs(dy) <= r_inner
-                in_bar = abs(dy + size * 0.04) <= max(1.0, size * 0.05) and abs(dx) <= r_inner
-                if in_stem or in_bar:
-                    rows.extend((248, 250, 248, 255))
-                else:
-                    rows.extend((32, 74, 58, 255))
-            else:
-                rows.extend((0, 0, 0, 0))
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-    idat = zlib.compress(bytes(rows), level=9)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", idat)
-        + _png_chunk(b"IEND", b"")
-    )
-
-
-def generate_icns(dest: Path) -> None:
+def generate_icns(dest: Path, glyph_dir: Path) -> None:
     """Write a valid Apple ICNS file containing PNG icon sizes (16..256 px)."""
     chunks = bytearray()
     for ostype, size in (
@@ -89,7 +50,7 @@ def generate_icns(dest: Path) -> None:
         (b"ic07", 128),
         (b"ic08", 256),
     ):
-        png = _make_png_rgba(size)
+        png = (glyph_dir / f"Japanese-{size}.png").read_bytes()
         chunks.extend(ostype)
         chunks.extend(struct.pack(">I", len(png) + 8))
         chunks.extend(png)
@@ -220,11 +181,12 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
 
     shutil.copy2(dict_path, res_dir / "konbu.dict")
     shutil.copy2(manifest_src, res_dir / "models.json")
-    generate_icns(res_dir / "konbu.icns")
     renderer = stage_root / "mode-icons"
     run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
          "scripts/mode_icons.m", "-o", str(renderer)])
-    run([str(renderer), str(res_dir)])
+    run([str(renderer), str(res_dir), str(stage_root)])
+    # A selector that falls back to the app icon still needs a legible mask.
+    generate_icns(res_dir / "konbu.icns", stage_root)
 
     for lang in EXPECTED_LOCALIZATIONS:
         src_strings = ROOT / "app" / "bundle" / f"{lang}.lproj" / "InfoPlist.strings"
@@ -292,6 +254,7 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
         ("TISIntendedLanguage", "ja"),
         ("tsInputMethodIconFileKey", "JapaneseTemplate.png"),
         ("TISIconIsTemplate", True),
+        ("TISIconLabels", {"Primary": "昆あ"}),
     ]
     for key, want in checks:
         got = pl.get(key)
@@ -318,7 +281,13 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
         if not isinstance(entry, dict) or entry.get("TISInputSourceID") != m:
             print(f"error: Info.plist missing valid input mode {m}", file=sys.stderr)
             return 1
-        name = m.rsplit(".", 1)[1] + "Template"
+        # Keep text labels distinct for clients that do not render the PNG.
+        mode = m.rsplit(".", 1)[1]
+        expected_label = "昆" + {"Japanese": "あ", "Kana": "か", "Roman": "A"}[mode]
+        if entry.get("TISIconLabels") != {"Primary": expected_label}:
+            print(f"error: wrong input switcher label for {m}", file=sys.stderr)
+            return 1
+        name = mode + "Template"
         for kind in ("Menu", "AlternateMenu", "Palette"):
             if entry.get(f"tsInputMode{kind}IconFileKey") != name + ".png":
                 print(f"error: wrong {kind} icon for {m}", file=sys.stderr)

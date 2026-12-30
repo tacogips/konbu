@@ -59,3 +59,36 @@ same document. This comparison does not establish why Konbu received
 no visible conversion. Foreground typing, candidate positioning and
 latency still require verification. ABC was restored and the new document
 was discarded without saving.
+
+### Foreground retest on 2026-12-30
+
+With TextEdit active, individual CGEvent key presses in an empty test
+document produced the following marked text before Space. Return preserved
+each result and ended the selection.
+
+| Romaji | Marked and committed |
+| --- | --- |
+| kyouhaiitenkidesu | 今日はいい天気です |
+| kaigishitsuwoyoyakushitekudasai | 会議室を予約してください |
+| atarashiikikainotsukaikatawooboeru | 新しい機械の使い方を覚える |
+
+The first Space after kikai showed 機会, 機械, 器械, 奇怪, キカイ, 喜界,
+鬼界, 棋界 and きかい. The next Space selected 機械. On this build the
+first Return left two selected characters and the second cleared the
+selection. Escape after nihongo changed 日本語 to にほんご. A second
+Escape cleared it.
+
+Konbu（かな） produced 今日はいい天気です and 日本語 from JIS keys,
+including shifted small ょ and dakuten. The は and handakuten keys produced
+ぱ. The candidate panel previously began at y=142 over a marked line
+spanning y=138..152. With the line-height anchor it began at y=156,
+aligned to x=2249 in the tested TextEdit window. Other clients and screen
+edges were not measured.
+
+Build 5 was installed with a backup. After relaunching the input menu
+agent, cursor UI service and TextEdit, Control-Space showed a plain あ
+and two distinct kelp blades beside あ and か. Neither Konbu entry was
+blank or a black circle. The menu read Konbu（ローマ字） and Konbu（かな）.
+The active TextEdit document again produced 日本語 from kana and
+今日はいい天気です from romaji. ABC was restored and the test documents
+were closed without saving, one before relaunch and one afterwards.

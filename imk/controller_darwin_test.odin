@@ -4992,3 +4992,21 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	}
 }
+
+@(test)
+test_candidate_anchor_measures_marked_line :: proc(t: ^testing.T) {
+	client := Client{
+		marked_range = proc(_: rawptr) -> (UTF16_Range, bool) {
+			return {7, 2}, true
+		},
+		first_rect = proc(_: rawptr, req: UTF16_Range) -> (Rect, UTF16_Range, bool) {
+			if req.location != 7 || req.length != 2 {
+				return {}, req, false
+			}
+			return {2249, 748, 24, 14}, req, true
+		},
+	}
+	rect, _, ok := query_caret_cocoa_rect(nil, &client)
+	testing.expect(t, ok)
+	testing.expect_value(t, rect.h, 14.0)
+}
