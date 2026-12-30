@@ -85,6 +85,7 @@ module compose_spec {
   var undo_available: bool
   var pending_enter: bool
   var pending_failed_once: bool
+  var pending_from_choose: bool
 
   // Provenance ghost state for reachability witnesses (LE10)
   var normal_start: bool
@@ -109,6 +110,9 @@ module compose_spec {
   var saw_generated_joined: bool
   var saw_generated_frozen_in_choose: bool
   var saw_replace_last: bool
+  var saw_choose_enter_commit: bool
+  var saw_choose_enter_failed: bool
+  var saw_choose_enter_unknown: bool
 
   action init_k(k: int): bool = {
     val z = init_compose(k)
@@ -131,6 +135,7 @@ module compose_spec {
       undo_available' = (k == 4),
       pending_enter' = false,
       pending_failed_once' = false,
+      pending_from_choose' = false,
       normal_start' = (k == 0 or k == 1),
       req_issued_gen' = 0,
       space_converted_gen' = 0,
@@ -151,6 +156,9 @@ module compose_spec {
       saw_generated_joined' = false,
       saw_generated_frozen_in_choose' = false,
       saw_replace_last' = false,
+      saw_choose_enter_commit' = false,
+      saw_choose_enter_failed' = false,
+      saw_choose_enter_unknown' = false,
     }
   }
 
@@ -182,6 +190,7 @@ module compose_spec {
       undo_available' = if (accepted) false else undo_available,
       pending_enter' = if (accepted) false else pending_enter,
       pending_failed_once' = if (accepted and r.ret.insert > 0) false else pending_failed_once,
+      pending_from_choose' = if (accepted and r.ret.insert > 0) false else pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and r.ret.request) r.st.gen else if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -202,6 +211,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -231,6 +243,7 @@ module compose_spec {
       undo_available' = if (did_erase) false else undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -251,6 +264,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -275,6 +291,7 @@ module compose_spec {
       undo_available' = if (staged) false else undo_available,
       pending_enter' = if (staged) true else pending_enter,
       pending_failed_once' = if (staged) false else pending_failed_once,
+      pending_from_choose' = if (staged) (st.mode == m::Mode_Choose) else pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -295,6 +312,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -320,6 +340,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (space_awaiting_result) r.st.gen else if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -340,6 +361,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -364,6 +388,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -384,6 +409,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -408,6 +436,7 @@ module compose_spec {
       undo_available' = if (cleared) false else undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -428,6 +457,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -452,6 +484,7 @@ module compose_spec {
       undo_available' = false,
       pending_enter' = false,
       pending_failed_once' = if (staged) false else pending_failed_once,
+      pending_from_choose' = if (staged) false else pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -472,6 +505,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -496,6 +532,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -516,6 +553,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -541,6 +581,7 @@ module compose_spec {
       undo_available' = if (trimmed) false else undo_available,
       pending_enter' = if (trimmed) false else pending_enter,
       pending_failed_once' = if (trimmed) false else pending_failed_once,
+      pending_from_choose' = if (trimmed) false else pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and r.ret.request) r.st.gen else if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -561,11 +602,13 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
-  action do_commit_done = {
-    nondet status = Set(m::Commit_Result_Confirmed, m::Commit_Result_Failed, m::Commit_Result_Unknown).oneOf()
+  action apply_commit_done(status: m::Commit_Result): bool = {
     val r = m::commit_done(st, status)
     val ok = not(r.fault)
     val active = ok and not(st.secure) and st.pending_insert > 0
@@ -589,6 +632,7 @@ module compose_spec {
       undo_available' = if (confirmed) pending_enter else if (unknown) false else undo_available,
       pending_enter' = if (confirmed or unknown) false else pending_enter,
       pending_failed_once' = if (confirmed or unknown) false else if (failed) true else pending_failed_once,
+      pending_from_choose' = if (confirmed or unknown) false else pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -609,7 +653,15 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = (saw_choose_enter_commit or (confirmed and pending_from_choose)),
+      saw_choose_enter_failed' = (saw_choose_enter_failed or (failed and pending_from_choose)),
+      saw_choose_enter_unknown' = (saw_choose_enter_unknown or (unknown and pending_from_choose)),
     }
+  }
+
+  action do_commit_done = {
+    nondet status = Set(m::Commit_Result_Confirmed, m::Commit_Result_Failed, m::Commit_Result_Unknown).oneOf()
+    apply_commit_done(status)
   }
 
   action apply_scores(g: int, ok_flag: bool, again_flag: bool): bool = {
@@ -636,6 +688,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (no_f and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (no_f and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen or r.st.refined == r.st.gen)) 0 else space_converted_gen,
@@ -656,6 +709,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -680,6 +736,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -700,6 +757,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -733,6 +793,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = req_issued_gen,
       space_converted_gen' = space_converted_gen,
@@ -753,6 +814,9 @@ module compose_spec {
       saw_generated_joined' = (saw_generated_joined or joined),
       saw_generated_frozen_in_choose' = (saw_generated_frozen_in_choose or frozen_rej),
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -783,6 +847,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -803,11 +868,13 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
-  action do_undo_done = {
-    nondet ok_flag = Set(true, false).oneOf()
+  action apply_undo_done(ok_flag: bool): bool = {
     val r = m::undo_done(st, ok_flag)
     val no_f = not(r.fault)
     val did_try = no_f and not(st.secure) and st.undoing and st.mode == m::Mode_Empty and st.undo > 0 and st.undo <= m::MAX_READING
@@ -829,6 +896,7 @@ module compose_spec {
       undo_available' = if (did_try) false else undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (no_f and r.ret.request) r.st.gen else if (no_f and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (no_f and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -849,11 +917,18 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
-  action do_set_secure = {
-    nondet on = Set(true, false).oneOf()
+  action do_undo_done = {
+    nondet ok_flag = Set(true, false).oneOf()
+    apply_undo_done(ok_flag)
+  }
+
+  action apply_set_secure(on: bool): bool = {
     val r = m::set_secure(st, on)
     val ok = not(r.fault)
     val drop_pending = ok and on and st.pending_insert > 0
@@ -874,6 +949,7 @@ module compose_spec {
       undo_available' = if (ok and on) false else undo_available,
       pending_enter' = if (ok and on) false else pending_enter,
       pending_failed_once' = if (ok and on) false else pending_failed_once,
+      pending_from_choose' = if (ok and on) false else pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -894,7 +970,15 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
+  }
+
+  action do_set_secure = {
+    nondet on = Set(true, false).oneOf()
+    apply_set_secure(on)
   }
 
   action do_set_live = {
@@ -919,6 +1003,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -939,6 +1024,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -964,6 +1052,7 @@ module compose_spec {
       undo_available' = if (active) false else undo_available,
       pending_enter' = if (active) false else pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -984,6 +1073,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -1008,6 +1100,7 @@ module compose_spec {
       undo_available' = undo_available,
       pending_enter' = pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -1028,6 +1121,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = saw_replace_last,
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -1052,6 +1148,7 @@ module compose_spec {
       undo_available' = if (accepted) false else undo_available,
       pending_enter' = if (accepted) false else pending_enter,
       pending_failed_once' = pending_failed_once,
+      pending_from_choose' = pending_from_choose,
       normal_start' = normal_start,
       req_issued_gen' = if (ok and r.ret.request) r.st.gen else if (ok and (r.st.gen != st.gen or r.st.mode == m::Mode_Empty or r.ret.cancel)) 0 else req_issued_gen,
       space_converted_gen' = if (ok and (r.st.mode != m::Mode_Convert or r.st.gen != st.gen)) 0 else space_converted_gen,
@@ -1072,6 +1169,9 @@ module compose_spec {
       saw_generated_joined' = saw_generated_joined,
       saw_generated_frozen_in_choose' = saw_generated_frozen_in_choose,
       saw_replace_last' = (saw_replace_last or accepted),
+      saw_choose_enter_commit' = saw_choose_enter_commit,
+      saw_choose_enter_failed' = saw_choose_enter_failed,
+      saw_choose_enter_unknown' = saw_choose_enter_unknown,
     }
   }
 
@@ -1232,6 +1332,35 @@ module compose_spec {
       | AddGenerated(_) => not(last_eff.apply) and not(last_eff.second)
       | _ => true
     }
+  }
+
+  // Return in the candidate list closes the list and commits the whole composition in one step
+  // (refusing only when a prior commit is still unconfirmed).
+  val choose_enter_commits = match last {
+    | Enter =>
+        (not(prev.secure) and prev.mode == m::Mode_Choose) implies (
+          if (prev.pending_insert > 0) {
+            st == prev and last_eff.insert == 0 and not(last_eff.close_list) and last_eff.keep == prev.reading
+          } else {
+            and {
+              st.mode == m::Mode_Empty,
+              st.reading == 0,
+              st.settled == 0,
+              st.pending_insert == prev.reading,
+              st.pending_undo,
+              st.refined == prev.gen,
+              not(st.held),
+              not(st.has_result),
+              not(st.escaped),
+              st.gen_cands == 0,
+              last_eff.insert == prev.reading,
+              last_eff.close_list,
+              last_eff.cancel,
+              not(last_eff.pass),
+            }
+          }
+        )
+    | _ => true
   }
 
   // Independent per-action transition contract (ensures every branch and output field is verified)
@@ -1807,6 +1936,7 @@ module compose_spec {
     undo_once,
     bounded,
     generated_list_safe,
+    choose_enter_commits,
   }
 
   val safe = and {
@@ -1834,6 +1964,9 @@ module compose_spec {
   val generated_joined_witness = not(saw_generated_joined)
   val generated_frozen_in_choose_witness = not(saw_generated_frozen_in_choose)
   val replace_last_witness = not(saw_replace_last)
+  val choose_enter_commit_witness = not(saw_choose_enter_commit)
+  val choose_enter_failed_witness = not(saw_choose_enter_failed)
+  val choose_enter_unknown_witness = not(saw_choose_enter_unknown)
 
   // Deterministic provenance traces (LE10): normal start -> TypeKana(request) -> Space / Round1 -> Scores.
   action init_normal(k: int): bool = {
@@ -1855,6 +1988,7 @@ module compose_spec {
       undo_available' = false,
       pending_enter' = false,
       pending_failed_once' = false,
+      pending_from_choose' = false,
       normal_start' = (k == 0 or k == 1),
       req_issued_gen' = 0,
       space_converted_gen' = 0,
@@ -1875,6 +2009,9 @@ module compose_spec {
       saw_generated_joined' = false,
       saw_generated_frozen_in_choose' = false,
       saw_replace_last' = false,
+      saw_choose_enter_commit' = false,
+      saw_choose_enter_failed' = false,
+      saw_choose_enter_unknown' = false,
     }
   }
 
@@ -1905,4 +2042,47 @@ module compose_spec {
       .then(apply_type_kana(2))
       .then(do_replace_last)
       .expect(safe and saw_replace_last)
+
+  run choose_enter_commit_and_undo_traceTest =
+    init_normal(0)
+      .then(apply_type_kana(2))
+      .then(do_space)
+      .then(do_enter)
+      .then(apply_commit_done(m::Commit_Result_Confirmed))
+      .then(do_undo_begin)
+      .then(apply_undo_done(true))
+      .expect(safe and saw_choose_enter_commit and saw_restored_commit)
+
+  run choose_enter_classic_traceTest =
+    init_normal(1)
+      .then(apply_type_kana(2))
+      .then(do_space)
+      .then(do_space)
+      .then(do_enter)
+      .then(apply_commit_done(m::Commit_Result_Confirmed))
+      .expect(safe and saw_choose_enter_commit)
+
+  run choose_enter_failed_late_score_and_focus_traceTest =
+    init_normal(0)
+      .then(apply_type_kana(2))
+      .then(do_space)
+      .then(do_enter)
+      .then(apply_scores(1, true, false))
+      .then(apply_commit_done(m::Commit_Result_Failed))
+      .then(do_finish)
+      .then(apply_commit_done(m::Commit_Result_Confirmed))
+      .expect(safe and saw_choose_enter_failed and saw_choose_enter_commit)
+
+  run choose_enter_unknown_and_secure_traceTest =
+    init_normal(0)
+      .then(apply_type_kana(2))
+      .then(do_space)
+      .then(do_enter)
+      .then(apply_commit_done(m::Commit_Result_Unknown))
+      .then(apply_type_kana(2))
+      .then(do_space)
+      .then(do_enter)
+      .then(apply_commit_done(m::Commit_Result_Failed))
+      .then(apply_set_secure(true))
+      .expect(safe and saw_choose_enter_unknown and saw_choose_enter_failed and st.secure and st.pending_insert == 0)
 }

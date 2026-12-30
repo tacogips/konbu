@@ -19,12 +19,15 @@ import "core:unicode/utf8"
 import overlay "gekko:overlay"
 import popup "gekko:popup"
 import paint "gekko:scene_paint"
+import gtext "gekko:text"
 import ui "gekko:ui"
 
-@(private = "file")
+@(private)
 MAX_SCENE_QUADS :: 64
+@(private)
+MAX_SCENE_LABELS :: 40
 @(private = "file")
-MAX_SCENE_LABELS :: 32
+ELLIPSIS :: "…"
 
 @(private = "file")
 DIGIT_LABELS := [MAX_VISIBLE_ROWS]string{"1", "2", "3", "4", "5", "6", "7", "8", "9"}
@@ -63,7 +66,14 @@ State :: struct {
 	rows:             [dynamic]Row,
 	disabled:         [dynamic]bool,
 	status:           string,
+	hint:             string,
 	layout:           Layout,
+	font_text:        gtext.Font,
+	font_anno:        gtext.Font,
+	font_footer:      gtext.Font,
+	font_hint:        gtext.Font,
+	fonts_ready:      bool,
+	trunc_strings:    [dynamic]string,
 	last_frame:       overlay.Rect,
 	last_screen:      overlay.Screen,
 	last_anchor:      overlay.Rect,
@@ -76,9 +86,10 @@ State :: struct {
 	last_scene_err:   paint.Error,
 	last_overlay_err: overlay.Error,
 	page_buf:         [32]u8,
-	// Test-only fault injection seams (zero overhead in production).
+	// Test-only fault injection and width override seams (zero overhead in production).
 	fault_render:     Error,
 	fault_overlay:    Error,
+	width_override:   f64,
 }
 
 @(private)
@@ -115,6 +126,7 @@ init :: proc(p: ^Panel, cfg := Config{}, allocator := context.allocator) -> Erro
 	st.list = popup.List{count = 0, cursor = -1}
 	st.rows = make([dynamic]Row, 0, 0, allocator)
 	st.disabled = make([dynamic]bool, 0, 0, allocator)
+	st.trunc_strings = make([dynamic]string, 0, 0, allocator)
 
 	if perr := paint.init(&st.painter, {max_quads = MAX_SCENE_QUADS, max_labels = MAX_SCENE_LABELS}, allocator); perr != .None {
 		st.last_scene_err = perr
@@ -148,6 +160,108 @@ free_rows :: proc(rows: ^[dynamic]Row, allocator: runtime.Allocator) {
 }
 
 @(private)
+clear_trunc_strings :: proc(st: ^State) {
+	if st == nil {
+		return
+	}
+	for s in st.trunc_strings {
+		delete(s, st.allocator)
+	}
+	clear(&st.trunc_strings)
+}
+
+@(private)
+destroy_fonts :: proc(st: ^State) {
+	if st == nil {
+		return
+	}
+	gtext.font_destroy(&st.font_text)
+	gtext.font_destroy(&st.font_anno)
+	gtext.font_destroy(&st.font_footer)
+	gtext.font_destroy(&st.font_hint)
+	st.fonts_ready = false
+}
+
+@(private)
+ensure_fonts :: proc(st: ^State) -> bool {
+	if st == nil {
+		return false
+	}
+	if st.fonts_ready {
+		return true
+	}
+	if gtext.font_init(&st.font_text, "", TEXT_FONT_PT, st.allocator) != .None ||
+	   gtext.font_init(&st.font_anno, "", ANNO_FONT_PT, st.allocator) != .None ||
+	   gtext.font_init(&st.font_footer, "", FOOTER_FONT_PT, st.allocator) != .None ||
+	   gtext.font_init(&st.font_hint, "", HINT_FONT_PT, st.allocator) != .None {
+		destroy_fonts(st)
+		return false
+	}
+	st.fonts_ready = true
+	return true
+}
+
+// Truncates `src` to fit strictly within `max_w` points in `font`, appending "…" if cut.
+// Preserves invalid UTF-8 verbatim so scene_paint still reports a render error.
+@(private)
+truncate_label_text :: proc(st: ^State, src: string, font: ^gtext.Font, max_w: f64) -> string {
+	if len(src) == 0 || font == nil || !font.ready || !(max_w > 0) {
+		return src
+	}
+	m, merr := gtext.font_measure(font, src)
+	if merr != .None {
+		return src
+	}
+	if m.advance <= max_w {
+		return src
+	}
+	em, eerr := gtext.font_measure(font, ELLIPSIS)
+	if eerr != .None {
+		return src
+	}
+	if em.advance > max_w {
+		return ""
+	}
+	avail := max_w - em.advance
+	cut := 0
+	if avail > 0 {
+		fres, ferr := gtext.fit(src, font, avail, st.allocator)
+		if ferr != .None {
+			return src
+		}
+		if !fres.over {
+			cut = fres.end
+		}
+	}
+	for {
+		cand_len := cut + len(ELLIPSIS)
+		buf, berr := make([]u8, cand_len, st.allocator)
+		if berr != .None {
+			return src
+		}
+		if cut > 0 {
+			copy(buf[:cut], src[:cut])
+		}
+		copy(buf[cut:], ELLIPSIS)
+		cand := string(buf)
+		cm, cmerr := gtext.font_measure(font, cand)
+		if cmerr == .None && cm.advance <= max_w {
+			if _, aerr := append(&st.trunc_strings, cand); aerr != nil {
+				delete(buf, st.allocator)
+				return src
+			}
+			return cand
+		}
+		delete(buf, st.allocator)
+		if cut <= 0 {
+			return ""
+		}
+		_, rw := utf8.decode_last_rune_in_string(src[:cut])
+		cut -= max(rw, 1)
+	}
+}
+
+@(private)
 cleanup_state :: proc(st: ^State) {
 	if st == nil {
 		return
@@ -165,11 +279,18 @@ cleanup_state :: proc(st: ^State) {
 		ui.window_close(&st.scene)
 		st.scene_ready = false
 	}
+	destroy_fonts(st)
+	clear_trunc_strings(st)
+	delete(st.trunc_strings)
 	free_rows(&st.rows, allocator)
 	delete(st.disabled)
 	if len(st.status) > 0 {
 		delete(st.status, allocator)
 		st.status = ""
+	}
+	if len(st.hint) > 0 {
+		delete(st.hint, allocator)
+		st.hint = ""
 	}
 	free(st, allocator)
 }
@@ -242,8 +363,14 @@ clone_single_line :: proc(src: string, allocator: runtime.Allocator) -> (out: st
 
 @(private)
 recompute_layout :: proc(st: ^State) {
-	sz := measure_size(st.rows[:], st.status)
-	st.layout = compute_layout(st.list, st.rows[:], sz.x, st.status)
+	sz := measure_size(st.rows[:], st.status, st.hint)
+	w := sz.x
+	when ODIN_TEST {
+		if st.width_override > 0 {
+			w = st.width_override
+		}
+	}
+	st.layout = compute_layout(st.list, st.rows[:], w, st.status, st.hint)
 }
 
 @(private)
@@ -258,7 +385,7 @@ first_enabled_index :: proc(disabled: []bool, count: int) -> int {
 
 // Replaces the panel rows and resets the list cursor and scroll. On allocation failure,
 // the previous rows and cursor remain unchanged.
-set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "") -> Error {
+set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "", hint: string = "") -> Error {
 	if p == nil {
 		return .Nil_Panel
 	}
@@ -277,12 +404,16 @@ set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "") -> Er
 		return .Out_Of_Memory
 	}
 	new_status := ""
+	new_hint := ""
 	committed := false
 	defer if !committed {
 		free_rows(&new_rows, st.allocator)
 		delete(new_disabled)
 		if len(new_status) > 0 {
 			delete(new_status, st.allocator)
+		}
+		if len(new_hint) > 0 {
+			delete(new_hint, st.allocator)
 		}
 	}
 
@@ -318,20 +449,32 @@ set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "") -> Er
 		}
 		new_status = sc
 	}
+	if len(hint) > 0 {
+		hc, ok := clone_single_line(hint, st.allocator)
+		if !ok {
+			return .Out_Of_Memory
+		}
+		new_hint = hc
+	}
 
 	// Swap in the new data and release the old storage.
 	old_rows := st.rows
 	old_disabled := st.disabled
 	old_status := st.status
+	old_hint := st.hint
 	st.rows = new_rows
 	st.disabled = new_disabled
 	st.status = new_status
+	st.hint = new_hint
 	committed = true
 
 	free_rows(&old_rows, st.allocator)
 	delete(old_disabled)
 	if len(old_status) > 0 {
 		delete(old_status, st.allocator)
+	}
+	if len(old_hint) > 0 {
+		delete(old_hint, st.allocator)
 	}
 
 	init_cursor := cursor
@@ -449,6 +592,15 @@ current_status :: proc(p: ^Panel) -> string {
 		return ""
 	}
 	return st.status
+}
+
+// Returns a borrowed copy of the optional key hint line. Valid until the next set_rows or destroy.
+current_hint :: proc(p: ^Panel) -> string {
+	st := state_of(p)
+	if st == nil {
+		return ""
+	}
+	return st.hint
 }
 
 row_count :: proc(p: ^Panel) -> int {
@@ -634,6 +786,18 @@ build_scene :: proc(st: ^State) -> bool {
 			return false
 		}
 	}
+	// Optional key-hint strip below footer.
+	if len(st.hint) > 0 && st.layout.hint_bg_rect.height > 0 {
+		if ui.add_decoration(&st.scene, st.layout.hint_bg_rect, .Ordinary, COLOR_FOOTER_BG) != .None {
+			ok = false
+			return false
+		}
+		hdiv := ui.Rect{bw, st.layout.hint_bg_rect.top, max(w - 2 * bw, 0), 1}
+		if ui.add_decoration(&st.scene, hdiv, .Ordinary, COLOR_DIVIDER) != .None {
+			ok = false
+			return false
+		}
+	}
 	// Focused row highlight.
 	for s in 0 ..< st.layout.visible_count {
 		if st.layout.row_indices[s] == st.list.cursor {
@@ -663,6 +827,122 @@ build_scene :: proc(st: ^State) -> bool {
 		return false
 	}
 	return true
+}
+
+@(private)
+build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) -> int {
+	clear_trunc_strings(st)
+	have_fonts := ensure_fonts(st)
+	n_labels := 0
+
+	for s in 0 ..< st.layout.visible_count {
+		idx := st.layout.row_indices[s]
+		row := st.rows[idx]
+		is_focused := idx == st.list.cursor
+		nr := st.layout.num_rects[s]
+		tr := st.layout.text_rects[s]
+		ar := st.layout.anno_rects[s]
+		row_y := f64(st.layout.row_tops[s])
+
+		num_tint := COLOR_FOCUS_NUM if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_NUM)
+		text_tint := COLOR_FOCUS_TEXT if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_TEXT)
+		anno_tint := COLOR_FOCUS_ANNO if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_ANNO)
+
+		if n_labels < MAX_SCENE_LABELS {
+			labels[n_labels] = paint.Label{
+				text     = DIGIT_LABELS[s],
+				size_pt  = NUM_FONT_PT,
+				tint     = num_tint,
+				baseline = {f64(nr.left) + 6.0, row_y + 18.5},
+				clip     = nr,
+			}
+			n_labels += 1
+		}
+		if len(row.text) > 0 && tr.width > 0 && n_labels < MAX_SCENE_LABELS {
+			shown_text := truncate_label_text(st, row.text, &st.font_text, f64(tr.width)) if have_fonts else row.text
+			if len(shown_text) > 0 {
+				labels[n_labels] = paint.Label{
+					text     = shown_text,
+					size_pt  = TEXT_FONT_PT,
+					tint     = text_tint,
+					baseline = {f64(tr.left), row_y + 19.5},
+					clip     = tr,
+				}
+				n_labels += 1
+			}
+		}
+		if len(row.annotation) > 0 && ar.width > 0 && n_labels < MAX_SCENE_LABELS {
+			avail_a := max(f64(ar.width) - 4.0, 0)
+			shown_anno := truncate_label_text(st, row.annotation, &st.font_anno, avail_a) if have_fonts else row.annotation
+			if len(shown_anno) > 0 {
+				labels[n_labels] = paint.Label{
+					text     = shown_anno,
+					size_pt  = ANNO_FONT_PT,
+					tint     = anno_tint,
+					baseline = {f64(ar.left) + 2.0, row_y + 18.5},
+					clip     = ar,
+				}
+				n_labels += 1
+			}
+		}
+	}
+
+	// Footer status text (left) and page mark (right).
+	if len(st.status) > 0 && st.layout.status_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+		sr := st.layout.status_rect
+		shown_status := truncate_label_text(st, st.status, &st.font_footer, f64(sr.width)) if have_fonts else st.status
+		if len(shown_status) > 0 {
+			labels[n_labels] = paint.Label{
+				text     = shown_status,
+				size_pt  = FOOTER_FONT_PT,
+				tint     = COLOR_FOOTER_TEXT,
+				baseline = {f64(sr.left), f64(sr.top) + 15.0},
+				clip     = sr,
+			}
+			n_labels += 1
+		}
+	}
+
+	pm := format_page_mark(st.page_buf[:], page_info(st.list, len(st.rows)))
+	if len(pm) > 0 && st.layout.page_mark_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+		pr := st.layout.page_mark_rect
+		avail_pm := max(f64(pr.width) - 4.0, 0)
+		shown_pm := truncate_label_text(st, pm, &st.font_footer, avail_pm) if have_fonts else pm
+		pm_w := estimate_text_width(shown_pm, FOOTER_FONT_PT)
+		if have_fonts {
+			if m, merr := gtext.font_measure(&st.font_footer, shown_pm); merr == .None {
+				pm_w = m.advance
+			}
+		}
+		pm_x := max(f64(pr.left) + 2.0, f64(pr.left + pr.width) - pm_w - 2.0)
+		if len(shown_pm) > 0 {
+			labels[n_labels] = paint.Label{
+				text     = shown_pm,
+				size_pt  = FOOTER_FONT_PT,
+				tint     = COLOR_FOOTER_TEXT,
+				baseline = {pm_x, f64(pr.top) + 15.0},
+				clip     = pr,
+			}
+			n_labels += 1
+		}
+	}
+
+	// Optional key-hint line (bottom strip).
+	if len(st.hint) > 0 && st.layout.hint_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+		hr := st.layout.hint_rect
+		shown_hint := truncate_label_text(st, st.hint, &st.font_hint, f64(hr.width)) if have_fonts else st.hint
+		if len(shown_hint) > 0 {
+			labels[n_labels] = paint.Label{
+				text     = shown_hint,
+				size_pt  = HINT_FONT_PT,
+				tint     = COLOR_HINT_TEXT,
+				baseline = {f64(hr.left), f64(hr.top) + 14.0},
+				clip     = hr,
+			}
+			n_labels += 1
+		}
+	}
+	return n_labels
 }
 
 // Renders the current panel state into owned premultiplied BGRA8 pixels at `scale`.
@@ -700,80 +980,7 @@ render :: proc(p: ^Panel, scale: f64) -> (pixels: paint.Pixels, err: Error) {
 	}
 
 	labels: [MAX_SCENE_LABELS]paint.Label
-	n_labels := 0
-
-	for s in 0 ..< st.layout.visible_count {
-		idx := st.layout.row_indices[s]
-		row := st.rows[idx]
-		is_focused := idx == st.list.cursor
-		nr := st.layout.num_rects[s]
-		tr := st.layout.text_rects[s]
-		ar := st.layout.anno_rects[s]
-		row_y := f64(st.layout.row_tops[s])
-
-		num_tint := COLOR_FOCUS_NUM if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_NUM)
-		text_tint := COLOR_FOCUS_TEXT if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_TEXT)
-		anno_tint := COLOR_FOCUS_ANNO if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_ANNO)
-
-		if n_labels < MAX_SCENE_LABELS {
-			labels[n_labels] = paint.Label{
-				text     = DIGIT_LABELS[s],
-				size_pt  = NUM_FONT_PT,
-				tint     = num_tint,
-				baseline = {f64(nr.left) + 6.0, row_y + 18.5},
-				clip     = nr,
-			}
-			n_labels += 1
-		}
-		if len(row.text) > 0 && tr.width > 0 && n_labels < MAX_SCENE_LABELS {
-			labels[n_labels] = paint.Label{
-				text     = row.text,
-				size_pt  = TEXT_FONT_PT,
-				tint     = text_tint,
-				baseline = {f64(tr.left), row_y + 19.5},
-				clip     = tr,
-			}
-			n_labels += 1
-		}
-		if len(row.annotation) > 0 && ar.width > 0 && n_labels < MAX_SCENE_LABELS {
-			labels[n_labels] = paint.Label{
-				text     = row.annotation,
-				size_pt  = ANNO_FONT_PT,
-				tint     = anno_tint,
-				baseline = {f64(ar.left) + 2.0, row_y + 18.5},
-				clip     = ar,
-			}
-			n_labels += 1
-		}
-	}
-
-	// Footer status text (left) and page mark (right).
-	if len(st.status) > 0 && st.layout.status_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
-		sr := st.layout.status_rect
-		labels[n_labels] = paint.Label{
-			text     = st.status,
-			size_pt  = FOOTER_FONT_PT,
-			tint     = COLOR_FOOTER_TEXT,
-			baseline = {f64(sr.left), f64(sr.top) + 15.0},
-			clip     = sr,
-		}
-		n_labels += 1
-	}
-
-	pm := format_page_mark(st.page_buf[:], page_info(st.list, len(st.rows)))
-	if len(pm) > 0 && st.layout.page_mark_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
-		pr := st.layout.page_mark_rect
-		pm_w := estimate_text_width(pm, FOOTER_FONT_PT)
-		pm_x := max(f64(pr.left) + 2.0, f64(pr.left + pr.width) - pm_w - 2.0)
-		labels[n_labels] = paint.Label{
-			text     = pm,
-			size_pt  = FOOTER_FONT_PT,
-			tint     = COLOR_FOOTER_TEXT,
-			baseline = {pm_x, f64(pr.top) + 15.0},
-			clip     = pr,
-		}
-		n_labels += 1
-	}
+	n_labels := build_render_labels(st, &labels)
 
 	st.generation += 1
 	scene := paint.Scene{
@@ -1126,5 +1333,21 @@ when ODIN_TEST {
 			st.fault_render = render_err
 			st.fault_overlay = overlay_err
 		}
+	}
+
+	@(private)
+	test_set_width_override :: proc(p: ^Panel, w: f64) {
+		if st := state_of(p); st != nil {
+			st.width_override = w
+			recompute_layout(st)
+		}
+	}
+
+	@(private)
+	test_build_labels :: proc(p: ^Panel, out: ^[MAX_SCENE_LABELS]paint.Label) -> int {
+		if st := state_of(p); st != nil {
+			return build_render_labels(st, out)
+		}
+		return 0
 	}
 }

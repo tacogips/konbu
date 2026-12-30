@@ -30,13 +30,13 @@ foreign libc {
 	getloadavg :: proc(loadavg: [^]f64, nelem: c.int) -> c.int ---
 }
 
-@(private = "file")
+@(private = "package")
 DECIMAL_MB_BYTES :: u64(1_000_000)
 @(private = "file")
 DICT_FOOTPRINT_GATE_BYTES :: u64(60) * DECIMAL_MB_BYTES
 @(private = "file")
 DICT_FOOTPRINT_TARGET_BYTES :: u64(40) * DECIMAL_MB_BYTES
-@(private = "file")
+@(private = "package")
 MODEL_FOOTPRINT_GATE_BYTES :: u64(160) * DECIMAL_MB_BYTES
 @(private = "file")
 MODEL_FOOTPRINT_TARGET_BYTES :: u64(110) * DECIMAL_MB_BYTES
@@ -324,7 +324,7 @@ run_300_keys_pass :: proc(
 	return cloned, finished_while_blocked, adapter_blocked_at_end, path_ok_fails, true
 }
 
-@(private = "file")
+@(private = "package")
 write_json_escaped_string :: proc(b: ^strings.Builder, s: string) {
 	strings.write_byte(b, '"')
 	for i := 0; i < len(s); i += 1 {
@@ -368,6 +368,14 @@ Real_Model_Bench :: struct {
 	pause_p50_ms:         f64,
 	pause_p95_ms:         f64,
 	pause_p99_ms:         f64,
+	app_live_reqs:        int,
+	app_live_p50_ms:      f64,
+	app_live_p95_ms:      f64,
+	app_live_p99_ms:      f64,
+	app_pause_reqs:       int,
+	app_pause_p50_ms:     f64,
+	app_pause_p95_ms:     f64,
+	app_pause_p99_ms:     f64,
 	metrics:              Proc_Metrics,
 	peak_phys_bytes:      u64,
 	peak_rss_bytes:       u64,
@@ -475,6 +483,62 @@ measure_footprint_with_real_model :: proc(
 		}
 	}
 
+	// 16 representative Japanese readings spanning short (10 kana), medium (20 kana),
+	// long (40 kana), and multi-chunk (~65-80 kana) inputs for typed-key vs pause timing.
+	readings := [16]string{
+		"きょうはいいてんき",
+		"はしをわたってえきへ",
+		"かみをみじかくきった",
+		"きかいがあればあいたい",
+		"ていねいにてがみをかくことがすきです",
+		"りょこうさきできねんしゃしんをとるよてい",
+		"たいおんけいでねつをはかってやすむことにした",
+		"しゅうまつにたかいやまへのぼるけいかくをたてる",
+		"あめがはげしくふってきたのでかさをさしてえきまであるいていくことにしました",
+		"かわがはんらんしてしゅうへんのどうろがかんすいしたためこうつうきせいがはじまった",
+		"ないかのいしがかんじゃをみるびょういんへいってけんさけっかをきいてくるよていです",
+		"かんきのためにまどをあけてくうきをいれかえてからかいぎをはじめることにしましょう",
+		"ながいぶんしょうをながれのままにゅうりょくしているととちゅうからかくていされていくしくみになっているのでそのままつづけてうてます",
+		"きょねんのなつにかぞくでほっかいどうへりょこうにいっておいしいらーめんやかいせんどんをたくさんたべたことがいまでもよいおもいでです",
+		"あたらしいぷろじぇくとのせつめいかいをらいしゅうのげつようびのぜんごにひらいてたんとうしゃどうしですけじゅーるをかくにんします",
+		"としょかんでかりたほんをきげんまでにかえしにいってからえきまえのしょてんでしんかんのしょうせつをかってかえるつもりです",
+	}
+
+	// Measure live and pause settlement latency directly through the real app path
+	// (`KonbuInputController` + `worker.Worker` thread + real `genmai-90M`) on the 12
+	// single-composition readings (10..40 kana) and live on all 16 readings before teardown.
+	if entry, eok := imk.session_table_lookup(imk.runtime_table(), id); eok {
+		app_live_ns := make([dynamic]i64, 0, 16)
+		defer delete(app_live_ns)
+		app_pause_ns := make([dynamic]i64, 0, 16)
+		defer delete(app_pause_ns)
+
+		for rd, ri in readings {
+			is_long := ri >= 12
+			ol := drive_app_row(imk.runtime_table(), ctrl, entry, id, "", "", rd, true, is_long)
+			delete(ol.surface)
+			append(&app_live_ns, ol.settle_ns)
+			if !is_long {
+				op := drive_app_row(imk.runtime_table(), ctrl, entry, id, "", "", rd, false, false)
+				delete(op.surface)
+				append(&app_pause_ns, op.settle_ns)
+			}
+			cur := read_proc_metrics()
+			if cur.ok {
+				if cur.phys_footprint_bytes > res.peak_phys_bytes {
+					res.peak_phys_bytes = cur.phys_footprint_bytes
+				}
+				if cur.rss_bytes > res.peak_rss_bytes {
+					res.peak_rss_bytes = cur.rss_bytes
+				}
+			}
+		}
+		res.app_live_reqs = len(app_live_ns)
+		res.app_live_p50_ms, res.app_live_p95_ms, res.app_live_p99_ms, _ = percentiles_ms(app_live_ns[:])
+		res.app_pause_reqs = len(app_pause_ns)
+		res.app_pause_p50_ms, res.app_pause_p95_ms, res.app_pause_p99_ms, _ = percentiles_ms(app_pause_ns[:])
+	}
+
 	// Shut down controller/worker before opening a standalone handle for clean whole-request
 	// typed-key (live=true) vs pause (live=false) timing (never holding two handles at once).
 	imk.controller_will_close(ctrl)
@@ -484,27 +548,6 @@ measure_footprint_with_real_model :: proc(
 	handle, herr := adp.open(model_dir, context.allocator)
 	if herr == .None && handle != nil {
 		defer adp.close(handle)
-
-		// 16 representative Japanese readings spanning short (10 kana), medium (20 kana),
-		// long (40 kana), and multi-chunk (~65-80 kana) inputs for typed-key vs pause timing.
-		readings := [16]string{
-			"きょうはいいてんき",
-			"はしをわたってえきへ",
-			"かみをみじかくきった",
-			"きかいがあればあいたい",
-			"ていねいにてがみをかくことがすきです",
-			"りょこうさきできねんしゃしんをとるよてい",
-			"たいおんけいでねつをはかってやすむことにした",
-			"しゅうまつにたかいやまへのぼるけいかくをたてる",
-			"あめがはげしくふってきたのでかさをさしてえきまであるいていくことにしました",
-			"かわがはんらんしてしゅうへんのどうろがかんすいしたためこうつうきせいがはじまった",
-			"ないかのいしがかんじゃをみるびょういんへいってけんさけっかをきいてくるよていです",
-			"かんきのためにまどをあけてくうきをいれかえてからかいぎをはじめることにしましょう",
-			"ながいぶんしょうをながれのままにゅうりょくしているととちゅうからかくていされていくしくみになっているのでそのままつづけてうてます",
-			"きょねんのなつにかぞくでほっかいどうへりょこうにいっておいしいらーめんやかいせんどんをたくさんたべたことがいまでもよいおもいでです",
-			"あたらしいぷろじぇくとのせつめいかいをらいしゅうのげつようびのぜんごにひらいてたんとうしゃどうしですけじゅーるをかくにんします",
-			"としょかんでかりたほんをきげんまでにかえしにいってからえきまえのしょてんでしんかんのしょうせつをかってかえるつもりです",
-		}
 
 		// Warmup one request so one-time shader setup is excluded.
 		engine.reset(eng)
@@ -609,7 +652,7 @@ measure_footprint_with_real_model :: proc(
 	return res
 }
 
-@(private = "file")
+@(private = "package")
 percentiles_ms :: proc(latencies_ns: []i64) -> (p50_ms, p95_ms, p99_ms, mean_ms: f64) {
 	if len(latencies_ns) == 0 {
 		return 0, 0, 0, 0
@@ -841,6 +884,20 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 		fmt.sbprintf(&jb, "    \"pause_p50_target_50ms\": \"%s\",\n", "met" if (rm_bench.pause_reqs > 0 && rm_bench.pause_p50_ms <= 50.0) else "missed")
 		fmt.sbprintf(&jb, "    \"pause_p95_target_150ms\": \"%s\"\n", "met" if (rm_bench.pause_reqs > 0 && rm_bench.pause_p95_ms <= 150.0) else "missed")
 		fmt.sbprintln(&jb, "  },")
+		fmt.sbprintln(&jb, "  \"app_path_requests\": {")
+		fmt.sbprintf(&jb, "    \"live_requests\": %d,\n", rm_bench.app_live_reqs)
+		fmt.sbprintf(&jb, "    \"live_p50_ms\": %.3f,\n", rm_bench.app_live_p50_ms)
+		fmt.sbprintf(&jb, "    \"live_p95_ms\": %.3f,\n", rm_bench.app_live_p95_ms)
+		fmt.sbprintf(&jb, "    \"live_p99_ms\": %.3f,\n", rm_bench.app_live_p99_ms)
+		fmt.sbprintf(&jb, "    \"live_p50_target_20ms\": \"%s\",\n", "met" if (rm_bench.app_live_reqs > 0 && rm_bench.app_live_p50_ms <= 20.0) else "missed")
+		fmt.sbprintf(&jb, "    \"live_p95_target_60ms\": \"%s\",\n", "met" if (rm_bench.app_live_reqs > 0 && rm_bench.app_live_p95_ms <= 60.0) else "missed")
+		fmt.sbprintf(&jb, "    \"pause_requests\": %d,\n", rm_bench.app_pause_reqs)
+		fmt.sbprintf(&jb, "    \"pause_p50_ms\": %.3f,\n", rm_bench.app_pause_p50_ms)
+		fmt.sbprintf(&jb, "    \"pause_p95_ms\": %.3f,\n", rm_bench.app_pause_p95_ms)
+		fmt.sbprintf(&jb, "    \"pause_p99_ms\": %.3f,\n", rm_bench.app_pause_p99_ms)
+		fmt.sbprintf(&jb, "    \"pause_p50_target_50ms\": \"%s\",\n", "met" if (rm_bench.app_pause_reqs > 0 && rm_bench.app_pause_p50_ms <= 50.0) else "missed")
+		fmt.sbprintf(&jb, "    \"pause_p95_target_150ms\": \"%s\"\n", "met" if (rm_bench.app_pause_reqs > 0 && rm_bench.app_pause_p95_ms <= 150.0) else "missed")
+		fmt.sbprintln(&jb, "  },")
 		fmt.sbprintln(&jb, "  \"load\": {")
 		fmt.sbprintf(&jb, "    \"load_avg_1m\": %.2f,\n", mem_no_model.load_1m)
 		fmt.sbprintf(&jb, "    \"load_avg_5m\": %.2f,\n", mem_no_model.load_5m)
@@ -872,7 +929,7 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 	}
 
 	fmt.printf(
-		"eval:keys %s: no_model(p50=%.4fms p99=%.4fms) blocked(p50=%.4fms<=%.4fms p99=%.4fms finished=%d/300 text_match=%v) path_ok_fail=%d footprint_no_model=%.2fMB(rss=%.2fMB) footprint_with_model=%.2fMB(peak=%.2fMB rss=%.2fMB) real_reqs(%s live=%.2f/%.2fms pause=%.2f/%.2fms) load=%.2f/%.2f/%.2f\n",
+		"eval:keys %s: no_model(p50=%.4fms p99=%.4fms) blocked(p50=%.4fms<=%.4fms p99=%.4fms finished=%d/300 text_match=%v) path_ok_fail=%d footprint_no_model=%.2fMB(rss=%.2fMB) footprint_with_model=%.2fMB(peak=%.2fMB rss=%.2fMB) real_reqs(%s live=%.2f/%.2fms pause=%.2f/%.2fms) app_reqs(live=%.2f/%.2fms pause=%.2f/%.2fms) load=%.2f/%.2f/%.2f\n",
 		"PASS" if all_passed else "FAIL",
 		no_p50, no_p99,
 		blk_p50, p50_limit, blk_p99,
@@ -886,6 +943,8 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 		rm_bench.model_name,
 		rm_bench.live_p50_ms, rm_bench.live_p95_ms,
 		rm_bench.pause_p50_ms, rm_bench.pause_p95_ms,
+		rm_bench.app_live_p50_ms, rm_bench.app_live_p95_ms,
+		rm_bench.app_pause_p50_ms, rm_bench.app_pause_p95_ms,
 		mem_no_model.load_1m, mem_no_model.load_5m, mem_no_model.load_15m,
 	)
 	return all_passed

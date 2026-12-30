@@ -5,10 +5,15 @@ package panel
 import "base:runtime"
 import "core:math"
 import "core:mem"
+import "core:strings"
+import CF "core:sys/darwin/CoreFoundation"
+import CG "core:sys/darwin/CoreGraphics"
+import CT "core:sys/darwin/CoreText"
 import "core:testing"
 import overlay "gekko:overlay"
 import popup "gekko:popup"
 import paint "gekko:scene_paint"
+import gtext "gekko:text"
 import ui "gekko:ui"
 
 @(private = "file")
@@ -206,15 +211,15 @@ verify_pixels_at_scale :: proc(t: ^testing.T, scale: f64) {
 	testing.expectf(t, region_diff_count(px0, px_alt, lay.text_rects[0], scale) > 0, "scale %v: changed text alters row 0 pixels", scale)
 	testing.expect_value(t, region_diff_count(px0, px_alt, lay.text_rects[1], scale), 0)
 
-	// Findings-style rows with status bar and all seven Unicode hard-break sanitizations
+	// Findings-style rows with status bar, hint line, and all seven Unicode hard-break sanitizations
 	// (LF, VT, FF, CR, NEL, LS, PS).
 	findings := [?]Row{
-		{text = "橋 → 箸\n文脈\x0b縦\x0c頁\r復帰", annotation = "高\u0085次"},
-		{text = "科学 → 化学\u2028行\u2029段", annotation = "中\x0b\x0c"},
+		{text = "橋 → 箸\n文脈\x0b縦\x0c頁\r復帰", annotation = "確度 高\u0085次"},
+		{text = "科学 → 化学\u2028行\u2029段", annotation = "確度 中\x0b\x0c"},
 	}
-	testing.expect_value(t, set_rows(&p, findings[:], 0, "2 of 5\x0bparts\x0cchecked"), Error.None)
+	testing.expect_value(t, set_rows(&p, findings[:], 0, "2件の候補\x0b（2/5\x0c区間を確認）", "Return:適用  a:自動適用  z:元に戻す  Esc:閉じる"), Error.None)
 	fr0, fr0_ok := focused_row(&p)
-	testing.expect(t, fr0_ok && fr0.text == "橋 → 箸 文脈 縦 頁 復帰" && fr0.annotation == "高 次")
+	testing.expect(t, fr0_ok && fr0.text == "橋 → 箸 文脈 縦 頁 復帰" && fr0.annotation == "確度 高 次")
 	px_find, err_find := render(&p, scale)
 	testing.expect_value(t, err_find, Error.None)
 	if err_find == .None {
@@ -222,8 +227,10 @@ verify_pixels_at_scale :: proc(t: ^testing.T, scale: f64) {
 		lay_f := current_layout(&p)
 		_, st_ink, _ := sample_region(px_find, lay_f.status_rect, scale, footer_bg, 45)
 		_, pm_f_ink, _ := sample_region(px_find, lay_f.page_mark_rect, scale, footer_bg, 45)
+		_, ht_ink, _ := sample_region(px_find, lay_f.hint_rect, scale, footer_bg, 45)
 		testing.expectf(t, st_ink > 0, "scale %v: footer status text inked", scale)
 		testing.expectf(t, pm_f_ink > 0, "scale %v: findings page mark inked", scale)
+		testing.expectf(t, ht_ink > 0, "scale %v: key hint line inked", scale)
 	}
 }
 
@@ -828,10 +835,11 @@ test_s10_findings_progress_and_status_panel :: proc(t: ^testing.T) {
 	}
 	anchor := overlay.Rect{200, 300, 10, 20}
 
-	// 1. Status-only progress / no-model panel renders cleanly and exposes current_status.
-	testing.expect_value(t, set_rows(&p, nil, -1, "Checking 2 of 10 parts..."), Error.None)
+	// 1. Status-only progress / no-model panel renders cleanly and exposes current_status & current_hint.
+	testing.expect_value(t, set_rows(&p, nil, -1, "確認中 2/10区間…", "Esc: 中止"), Error.None)
 	testing.expect_value(t, row_count(&p), 0)
-	testing.expect_value(t, current_status(&p), "Checking 2 of 10 parts...")
+	testing.expect_value(t, current_status(&p), "確認中 2/10区間…")
+	testing.expect_value(t, current_hint(&p), "Esc: 中止")
 	_, err_show := show_on_screen(&p, anchor, screen, 101)
 	testing.expect_value(t, err_show, Error.None)
 	testing.expect(t, is_open(&p))
@@ -840,14 +848,253 @@ test_s10_findings_progress_and_status_panel :: proc(t: ^testing.T) {
 
 	// 2. Transition from status-only progress to findings rows via set_rows + refresh resizes cleanly.
 	finding_rows := [2]Row{
-		{text = "厚い → 暑い  (日差しが…中)", annotation = "Med 1/4"},
-		{text = "講演 → 公園  (ぶって…の芝生)", annotation = "High 1/4"},
+		{text = "厚い → 暑い  （日差しが…・中）", annotation = "確度 中 1/4"},
+		{text = "講演 → 公園  （ぶって…・の芝生）", annotation = "確度 高 1/4"},
 	}
-	testing.expect_value(t, set_rows(&p, finding_rows[:], 0, "2 findings (2 of 2 parts checked)"), Error.None)
+	hint_str := "Return:適用  a:自動適用  z:元に戻す  Esc:閉じる"
+	testing.expect_value(t, set_rows(&p, finding_rows[:], 0, "2件の候補（2/2区間を確認）", hint_str), Error.None)
 	testing.expect_value(t, row_count(&p), 2)
 	testing.expect_value(t, focused(&p), 0)
-	testing.expect_value(t, current_status(&p), "2 findings (2 of 2 parts checked)")
+	testing.expect_value(t, current_status(&p), "2件の候補（2/2区間を確認）")
+	testing.expect_value(t, current_hint(&p), hint_str)
 	testing.expect_value(t, refresh(&p), Error.None)
 	testing.expect(t, last_frame(&p).h > 50.0)
 	testing.expect(t, !is_overlay_visible(&p))
+}
+
+@(private = "file")
+rects_overlap :: proc(a, b: ui.Rect) -> bool {
+	if a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0 {
+		return false
+	}
+	return a.left < b.left + b.width - 0.5 &&
+		b.left < a.left + a.width - 0.5 &&
+		a.top < b.top + b.height - 0.5 &&
+		b.top < a.top + a.height - 0.5
+}
+
+@(private = "file")
+verify_all_glyphs_present :: proc(t: ^testing.T, sample: string, size_pt: f64) {
+	if len(sample) == 0 {
+		return
+	}
+	line: gtext.Line
+	err := gtext.line_init(&line, sample, "", size_pt)
+	testing.expectf(t, err == .None, "gtext.line_init failed for %q: %v", sample, err)
+	if err != .None {
+		return
+	}
+	defer gtext.line_destroy(&line)
+	if line.ct_line == nil {
+		return
+	}
+	runs := CT.LineGetGlyphRuns(line.ct_line)
+	n_runs := CF.ArrayGetCount(runs)
+	testing.expectf(t, n_runs > 0, "no CT runs produced for %q", sample)
+	glyph_buf: [512]CG.Glyph
+	for ri in 0 ..< n_runs {
+		run := cast(CT.RunRef)CF.ArrayGetValueAtIndex(runs, ri)
+		gc := int(CT.RunGetGlyphCount(run))
+		testing.expectf(t, gc > 0 && gc <= len(glyph_buf), "unexpected glyph count %d for %q", gc, sample)
+		if gc <= 0 || gc > len(glyph_buf) {
+			continue
+		}
+		CT.RunGetGlyphs(run, CF.Range{0, CF.Index(gc)}, &glyph_buf[0])
+		for gi in 0 ..< gc {
+			testing.expectf(t, glyph_buf[gi] != 0, "missing glyph (.notdef) at run %d glyph %d for %q", ri, gi, sample)
+		}
+	}
+}
+
+// U1: Verify panel width, ellipsis truncation, zero overlap, 3-digit counts, and CoreText glyph
+// presence across every width the panel supports (MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH).
+@(test)
+test_u1_panel_widths_truncation_3digit_counts_and_glyphs :: proc(t: ^testing.T) {
+	p: Panel
+	testing.expect_value(t, init(&p, Config{unattended = true}), Error.None)
+	defer destroy(&p)
+
+	hint_str := "Return:適用  a:自動適用  z:元に戻す  Esc:閉じる"
+	long_statuses := [?]string{
+		"1件の候補（2/2区間を確認）",
+		"確認中 123/456区間…",
+		"未完了: 128件の候補（123/456区間を確認、100区間一部、234件失敗、111区間上限超過）",
+		"候補123の置換に失敗（置換範囲が反映されませんでした）",
+		"候補123の復元に失敗（文章が変更されたか読み取りに失敗）",
+		"確度の高い候補がないため自動適用しません",
+		"モデルがないため確認できません",
+	}
+
+	// Build 999 rows so 3-digit page numbers (111/111) and long Japanese rows are exercised together.
+	rows_big := make([]Row, 999)
+	defer delete(rows_big)
+	for i in 0 ..< len(rows_big) {
+		switch i % 4 {
+		case 0:
+			rows_big[i] = Row{
+				text       = "東京都千代田区丸の内一丁目 → 東京都千代田区大手町一丁目  （…駅前・付近…）",
+				annotation = "確度 高 12/12",
+			}
+		case 1:
+			rows_big[i] = Row{
+				text       = "科学技術 → 化学技術  （…研究・分野…）",
+				annotation = "確度 中 1/4",
+			}
+		case 2:
+			rows_big[i] = Row{
+				text       = "講演 → 公園  （…春の・芝生…）",
+				annotation = "適用済み",
+			}
+		case 3:
+			rows_big[i] = Row{
+				text       = "厚い → 暑い  （…夏の日差しが・中…）",
+				annotation = "スキップ",
+			}
+		}
+	}
+
+	widths := [?]f64{MIN_PANEL_WIDTH, 260.0, 300.0, 320.0, 360.0, 400.0, MAX_PANEL_WIDTH}
+
+	// Verify font measurement helper for each panel font size.
+	fonts: [5]gtext.Font
+	font_sizes := [5]f64{NUM_FONT_PT, TEXT_FONT_PT, ANNO_FONT_PT, FOOTER_FONT_PT, HINT_FONT_PT}
+	for sz, fi in font_sizes {
+		testing.expect_value(t, gtext.font_init(&fonts[fi], "", sz), gtext.Error.None)
+	}
+	defer {
+		for fi in 0 ..< len(fonts) {
+			gtext.font_destroy(&fonts[fi])
+		}
+	}
+	font_for_size :: proc(fonts: ^[5]gtext.Font, sizes: [5]f64, pt: f64) -> ^gtext.Font {
+		for s, i in sizes {
+			if abs(s - pt) < 0.01 {
+				return &fonts[i]
+			}
+		}
+		return &fonts[1]
+	}
+
+	// 1. Check 3-digit page mark "999/999" fits strictly inside PAGE_MARK_WIDTH at FOOTER_FONT_PT.
+	pm_buf: [32]u8
+	pm999 := format_page_mark(pm_buf[:], Page_Info{page = 999, total_pages = 999})
+	testing.expect_value(t, pm999, "999/999")
+	m999, m999_err := gtext.font_measure(&fonts[3], pm999)
+	testing.expect_value(t, m999_err, gtext.Error.None)
+	testing.expectf(t, m999.advance <= PAGE_MARK_WIDTH - 4.0, "999/999 advance %.1f exceeds PAGE_MARK_WIDTH-4 %.1f", m999.advance, PAGE_MARK_WIDTH - 4.0)
+
+	// 2. Check every supported width with long status + 3-digit page mark + hint line.
+	saw_ellipsis_at_min := false
+	for status_str in long_statuses {
+		testing.expect_value(t, set_rows(&p, rows_big, 998, status_str, hint_str), Error.None)
+		pi := current_page(&p)
+		testing.expect_value(t, pi.page, 111)
+		testing.expect_value(t, pi.total_pages, 111)
+
+		for w in widths {
+			test_set_width_override(&p, w)
+			labels: [MAX_SCENE_LABELS]paint.Label
+			n := test_build_labels(&p, &labels)
+			testing.expect(t, n > 0)
+
+			// (a) No two rendered label clips overlap.
+			for i in 0 ..< n {
+				for j in i + 1 ..< n {
+					testing.expectf(
+						t,
+						!rects_overlap(labels[i].clip, labels[j].clip),
+						"width %.0f: overlap between %q (%v) and %q (%v)",
+						w, labels[i].text, labels[i].clip, labels[j].text, labels[j].clip,
+					)
+				}
+			}
+
+			// (b) Every rendered label fits inside its clip width (never cut mid-glyph without ellipsis).
+			for i in 0 ..< n {
+				lbl := labels[i]
+				fnt := font_for_size(&fonts, font_sizes, lbl.size_pt)
+				m, merr := gtext.font_measure(fnt, lbl.text)
+				testing.expect_value(t, merr, gtext.Error.None)
+				right_edge := lbl.baseline.x + m.advance
+				clip_right := f64(lbl.clip.left + lbl.clip.width)
+				testing.expectf(
+					t,
+					right_edge <= clip_right + 0.5,
+					"width %.0f: label %q right edge %.1f > clip right %.1f",
+					w, lbl.text, right_edge, clip_right,
+				)
+				if w == MIN_PANEL_WIDTH && strings.has_suffix(lbl.text, "…") {
+					saw_ellipsis_at_min = true
+				}
+			}
+		}
+	}
+	testing.expect(t, saw_ellipsis_at_min, "long Japanese text truncated with ellipsis at MIN_PANEL_WIDTH")
+
+	// 3. Verify that at natural panel width (no override), hint line and status render cleanly at 1x & 2x.
+	test_set_width_override(&p, 0)
+	testing.expect_value(t, set_rows(&p, rows_big[:3], 0, "1件の候補（2/2区間を確認）", hint_str), Error.None)
+	for scale in ([2]f64{1.0, 2.0}) {
+		px, rerr := render(&p, scale)
+		testing.expect_value(t, rerr, Error.None)
+		if rerr == .None {
+			paint.release(&px)
+		}
+	}
+
+	// 4. Verify CoreText glyph presence (zero .notdef) for all Japanese panel, menu, and correction texts.
+	glyph_samples := [?]string{
+		hint_str,
+		"Esc: 中止",
+		"Esc: 閉じる",
+		"1件の候補（2/2区間を確認）",
+		"確認を中断（1/2区間を確認）",
+		"中断: 1件の候補（1/2区間を確認）",
+		"修正候補なし（0文字を除外）",
+		"未完了: 候補なし（1/2区間を確認、1区間一部、1件失敗、1区間上限超過）",
+		"未完了: 128件の候補（123/456区間を確認、100区間一部、234件失敗、111区間上限超過）",
+		"確度 高",
+		"確度 中",
+		"確度 低",
+		"適用済み",
+		"スキップ",
+		"確認中 12/34区間…",
+		"辞書がないため確認できません",
+		"このアプリでは文書を読み取れません",
+		"選択範囲を安全に読み取れませんでした",
+		"モデルがないため確認できません",
+		"選択範囲が2,000文字を超えています",
+		"確認を開始できませんでした",
+		"確度の高い候補がないため自動適用しません",
+		"未適用の自動適用候補はありません",
+		"候補123の置換に失敗（置換範囲が反映されませんでした）",
+		"候補123の復元に失敗（文章が変更されたか読み取りに失敗）",
+		"候補番号が無効 メモリ不足 位置の更新に失敗 完了 文書アクセス不可 範囲が無効 置換前の読み取りに失敗 元の文章が変更されました 挿入に失敗 置換後の確認に失敗 置換に失敗",
+		"Konbu",
+		"辞書を読み込めません（かな入力のみ）",
+		"設定ファイルが破損（既定値を使用）",
+		"設定の context_range が無効（40を使用）",
+		"日本語 – ローマ字",
+		"日本語 – かな",
+		"英数",
+		"ライブ変換",
+		"変換を確定",
+		"選択範囲をチェック",
+		"文章をチェック…",
+		"設定…",
+		"モデル: オフ（辞書のみ）",
+		"モデル: 未導入（辞書のみ）",
+		"モデル: 利用不可（辞書のみ）",
+		"モデル: 読み込み中…",
+		"モデル: 準備完了",
+		"モデル: genmai-90M 未導入（辞書のみ）",
+		"モデル: genmai-90M 利用不可（辞書のみ）",
+		"モデル: genmai-90M（読み込み中）",
+		"モデル: genmai-90M（準備完了）",
+		"ひらがな カタカナ 半角カナ 全角英数 半角英数 漢数字 記号 単漢字",
+	}
+	for s in glyph_samples {
+		verify_all_glyphs_present(t, s, TEXT_FONT_PT)
+		verify_all_glyphs_present(t, s, FOOTER_FONT_PT)
+	}
 }

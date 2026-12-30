@@ -26,6 +26,9 @@ def digest(path):
 
 
 def evidence_store(root):
+    override = os.environ.get("KONBU_EVIDENCE_DIR", "").strip()
+    if override:
+        return Path(override)
     local = raven_output(root) / "workflow"
     # Lanes share logs, signatures and two resource slots through the gate.
     pointer = local / "evidence-root"

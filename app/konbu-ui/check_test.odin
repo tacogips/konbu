@@ -568,7 +568,7 @@ test_s11_check_page_no_model_and_offscreen_capture :: proc(t: ^testing.T) {
 	testing.expect(t, app_click_control(&app, ID_CHECK_RUN))
 	testing.expect_value(t, len(app.check.findings), 0)
 	testing.expect(t, app.check.last_stats.no_model, "no_model recorded")
-	testing.expect(t, app_has_label_containing(&app, "No model available"), "no-model status shown")
+	testing.expect(t, app_has_label_containing(&app, "モデルが利用できない"), "no-model status shown")
 
 	painter: paint.Painter
 	testing.expect_value(t, paint.init(&painter, {max_quads = MAX_SCENE_QUADS, max_labels = MAX_SCENE_LABELS}), paint.Error.None)
@@ -632,7 +632,7 @@ test_s11a_l1_fast_download_without_barrier_updates_installed :: proc(t: ^testing
 		case 1:
 			if !app.dl_snap.active && app.dl_snap.stage == .Done {
 				testing.expect(s.t, app.models[0].installed, "L1: installed flag updated even without barrier")
-				testing.expect(s.t, app_has_label_containing(app, "Re-download"), "L1: Re-download button shown")
+				testing.expect(s.t, app_has_label_containing(app, TEXT_BTN_REDOWNLOAD), "L1: Re-download button shown")
 				window.request_close(w)
 				s.stage = 2
 			}
@@ -848,7 +848,7 @@ test_s11_check_page_discovers_installed_genmai_without_overrides :: proc(t: ^tes
 	testing.expect(t, snap.model_state == .Ready, "H2: worker model_state == .Ready")
 	testing.expect(t, app.check.last_stats.batches_done >= 1, "H2: real gpt2 adapter scored at least one batch")
 	testing.expect(t, !app.check.last_stats.no_model, "H2: stats.no_model remains false")
-	testing.expect(t, !app_has_label_containing(&app, "No model available"), "H2: no 'No model available' error shown")
+	testing.expect(t, !app_has_label_containing(&app, "モデルが利用できない"), "H2: no no-model error shown")
 }
 
 // M1 regression: offscreen capture of the Check page while findings are shown verifies
@@ -1073,7 +1073,7 @@ test_g4a_check_page_reports_old_dictionary_error_message :: proc(t: ^testing.T) 
 	testing.expect(t, app.check.status_is_error, "L2: old dictionary open failure sets error status")
 	testing.expect(
 		t,
-		strings.contains(app.check.status_msg, dictfile.error_message(.Old_Version)),
-		fmt.tprintf("L2: status should surface dictfile.error_message(.Old_Version), got: %q", app.check.status_msg),
+		strings.contains(app.check.status_msg, dict_error_label_ja(.Old_Version)),
+		fmt.tprintf("L2: status should surface Japanese old-version error, got: %q", app.check.status_msg),
 	)
 }

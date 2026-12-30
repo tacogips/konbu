@@ -8,6 +8,7 @@ import "core:unicode"
 import "core:unicode/utf8"
 import "konbu:core/lattice"
 import "konbu:core/rank"
+import "konbu:dictfile"
 import "konbu:model"
 
 // Design 5.3 / G2a constants exported directly from Lean-proved `core/rank`.
@@ -128,11 +129,11 @@ scores_have_exact_argmax :: proc(scores: []model.Score) -> bool {
 	return rank.any_exact_argmax(kkc[:n])
 }
 
-// Choose the best speculative decoding draft surface from Round 1 lattice candidates:
+// Choose the best speculative decoding draft surface from candidate surface strings:
 // prefers the candidate with highest valid KKC log-probability (closest to the KKC
 // generative distribution), falling back to `fallback` when raw KKC scores are absent.
-best_kkc_draft_surface :: proc(cands: []Candidate_Output, scores: []model.Score, fallback: string) -> string {
-	n := min(len(cands), len(scores))
+best_kkc_draft_surface_strings :: proc(cand_surfaces: []string, scores: []model.Score, fallback: string) -> string {
+	n := min(len(cand_surfaces), len(scores))
 	best_idx := -1
 	best_lp := f32(0)
 	for i in 0 ..< n {
@@ -146,9 +147,161 @@ best_kkc_draft_surface :: proc(cands: []Candidate_Output, scores: []model.Score,
 		}
 	}
 	if best_idx >= 0 {
-		return cands[best_idx].surface
+		return cand_surfaces[best_idx]
 	}
 	return fallback
+}
+
+// Choose the best speculative decoding draft surface from Round 1 lattice candidates:
+// delegates to `best_kkc_draft_surface_strings`.
+best_kkc_draft_surface :: proc(cands: []Candidate_Output, scores: []model.Score, fallback: string) -> string {
+	surf_buf: [model.MAX_CANDIDATES]string
+	n := min(len(cands), len(surf_buf))
+	for i in 0 ..< n {
+		surf_buf[i] = cands[i].surface
+	}
+	return best_kkc_draft_surface_strings(surf_buf[:n], scores, fallback)
+}
+
+// Shared Round 2 prefix-search decision (design 5.3, live/pause rule).
+Round2_Decision :: struct {
+	want:       bool,
+	has_budget: bool,
+	prefix:     string,
+}
+
+// Single shared implementation of the Round 2 live/pause gate:
+// runs only when `!live` (pause/classic/full mode), no Pass-1 candidate is an exact
+// greedy KKC argmax (`!scores_have_exact_argmax`), the winning candidate yields a valid
+// divergence prefix, and >= ROUND2_MIN_REMAINING_MS remain on `deadline`.
+decide_round2 :: proc(
+	live: bool,
+	scores1: []model.Score,
+	best_surface: string,
+	best_score: model.Score,
+	deadline: time.Tick,
+	pref_buf: []u8,
+) -> Round2_Decision {
+	if live || scores_have_exact_argmax(scores1) {
+		return {}
+	}
+	prefix, want := build_round2_prefix(best_surface, best_score, pref_buf)
+	if !want {
+		return {}
+	}
+	return Round2_Decision{
+		want       = true,
+		has_budget = has_round2_budget(deadline),
+		prefix     = prefix,
+	}
+}
+
+// Shared candidate-generation gate and speculative draft selection (`core/rank`).
+Generation_Decision :: struct {
+	run:           bool,
+	num_beams:     int,
+	draft_surface: string,
+}
+
+// Single shared implementation of the candidate-generation gate and draft selection:
+// - `live == true`: `core/rank.should_run_live_generation` with 1 beam.
+// - `live == false`: `core/rank.should_run_generation(false, ...)` with MAX_BEAMS (5).
+// Draft surface is chosen via `best_kkc_draft_surface_strings`.
+decide_generation :: proc(
+	live: bool,
+	has_generator: bool,
+	has_constraints: bool,
+	deadline: time.Tick,
+	cand_surfaces: []string,
+	scores1: []model.Score,
+	fallback_surface: string,
+) -> Generation_Decision {
+	kkc1: [model.MAX_CANDIDATES]rank.Kkc_Score
+	kn1 := quantize_kkc_scores(scores1, kkc1[:])
+	has_dl, rem_ms := deadline_remaining_ms(deadline)
+	run_gen := false
+	num_beams := model.MAX_BEAMS
+	if live {
+		run_gen = rank.should_run_live_generation(
+			has_generator,
+			has_constraints,
+			has_dl,
+			rem_ms,
+			kkc1[:kn1],
+		)
+		num_beams = 1
+	} else {
+		run_gen = rank.should_run_generation(
+			false,
+			has_generator,
+			has_constraints,
+			has_dl,
+			rem_ms,
+			kkc1[:kn1],
+			rank.DEFAULT_BEAM_MASS_THRESHOLD_PPM,
+		)
+		num_beams = model.MAX_BEAMS
+	}
+	if !run_gen {
+		return {}
+	}
+	return Generation_Decision{
+		run           = true,
+		num_beams     = num_beams,
+		draft_surface = best_kkc_draft_surface_strings(cand_surfaces, scores1, fallback_surface),
+	}
+}
+
+// Single shared post-generation filter: keeps only non-empty generated candidates that
+// are not duplicates of `existing_surfaces`, `extra_existing`, or earlier kept candidates,
+// AND pass Lean-proved `verify_reading(v, reading, surface)`.
+// Writes surviving indices into `gen_cands` into `out_indices` and returns the count.
+filter_verified_generated :: proc(
+	v: dictfile.View,
+	reading: string,
+	existing_surfaces: []string,
+	extra_existing: string,
+	gen_cands: []model.Generated_Candidate,
+	out_indices: []int,
+) -> int {
+	kept := 0
+	limit := min(len(out_indices), model.MAX_BEAMS)
+	for gi in 0 ..< len(gen_cands) {
+		if kept >= limit {
+			break
+		}
+		surf := gen_cands[gi].surface
+		if len(surf) == 0 {
+			continue
+		}
+		dup := false
+		for ex in existing_surfaces {
+			if ex == surf {
+				dup = true
+				break
+			}
+		}
+		if !dup && len(extra_existing) > 0 && extra_existing == surf {
+			dup = true
+		}
+		if !dup {
+			for ki in 0 ..< kept {
+				if gen_cands[out_indices[ki]].surface == surf {
+					dup = true
+					break
+				}
+			}
+		}
+		if dup {
+			continue
+		}
+		if !verify_reading(v, reading, surf) {
+			continue
+		}
+		out_indices[kept] = gi
+		kept += 1
+	}
+	return kept
 }
 
 // Quantize every model log-probability using `model.quantize` (design 6).
@@ -320,7 +473,6 @@ last_rune_of :: proc(s: string) -> (rune, bool) {
 	return r, true
 }
 
-@(private = "file")
 make_beam_candidate :: proc(
 	reading: string,
 	surface: string,
@@ -463,76 +615,72 @@ rank_two_round_with_deadline :: proc(
 	res.chosen_score = ch1.score
 	best1 := cands[ch1.idx]
 
-	kkc1: [model.MAX_CANDIDATES]rank.Kkc_Score
-	kn1 := quantize_kkc_scores(scores1[:n1], kkc1[:])
-
 	pref_buf: [lattice.MAX_CAND_BYTES]u8
-	if !live && !rank.any_exact_argmax(kkc1[:kn1]) {
-		if prefix, want_r2 := build_round2_prefix(best1.surface, scores1[ch1.idx], pref_buf[:]); want_r2 {
-			res.round2_wanted = true
-			if !has_round2_budget(deadline) {
-				res.round2_dropped_time = true
-			} else {
-				pref_res, cerr := convert_with_prefix(
-					eng,
-					prefix,
-					ROUND2_MAX_CANDS,
-					SECOND_ROUND_MAX_POPS,
-					constraints,
-					allocator,
-				)
-				if cerr != .None {
-					return Two_Round_Result{}, cerr
-				}
-				defer free_prefix_result(&pref_res, allocator)
-				res.round2_path_ok_failures += pref_res.path_ok_failures
+	r2_dec := decide_round2(live, scores1[:n1], best1.surface, scores1[ch1.idx], deadline, pref_buf[:])
+	if r2_dec.want {
+		res.round2_wanted = true
+		if !r2_dec.has_budget {
+			res.round2_dropped_time = true
+		} else {
+			pref_res, cerr := convert_with_prefix(
+				eng,
+				r2_dec.prefix,
+				ROUND2_MAX_CANDS,
+				SECOND_ROUND_MAX_POPS,
+				constraints,
+				allocator,
+			)
+			if cerr != .None {
+				return Two_Round_Result{}, cerr
+			}
+			defer free_prefix_result(&pref_res, allocator)
+			res.round2_path_ok_failures += pref_res.path_ok_failures
 
-				if pref_res.path_ok_failed || len(pref_res.candidates) == 0 {
-					res.round2_no_cands = true
-				} else {
-					extra_cands := pref_res.candidates
-					surf2: [model.MAX_CANDIDATES]string
-					req2, rok2 := build_request(left, right, reading, extra_cands, deadline, surf2[:], context_range, context_reserve_tokens)
-					if rok2 {
-						n2 := len(req2.candidates)
-						scores2: [model.MAX_CANDIDATES]model.Score
-						res.round2_ran = true
-						t_r2 := time.tick_now()
-						st2 := adapter.score(handle, req2, nil, scores2[:n2])
-						r2_dur := time.duration_nanoseconds(time.tick_since(t_r2))
-						if st2 == .Done && deadline_expired(deadline) {
-							st2 = .Deadline
-						}
-						res.requests[1] = Model_Request_Record{round = 2, duration_ns = r2_dur, status = st2}
-						res.request_count = 2
-						res.round2_status = st2
-						if st2 == .Done {
-							lp2: [model.MAX_CANDIDATES]i32
-							qn2, qok2 := quantize_scores(scores2[:n2], lp2[:])
-							if !qok2 {
-								res.round2_status = .Failed
-								res.requests[1].status = .Failed
-							} else {
-								ch2 := rerank_extra_candidates(
-									extra_cands[:n2],
-									lp2[:qn2],
-									reading,
-									&cands[0],
-									constraints,
-									eff_params.lm_weight,
-									eff_params.dict_weight,
-									eff_params.name_margin,
-								)
-								if ch2.found && int(ch2.idx) < n2 && ch2.score > ch1.score {
-									cloned2, clerr := clone_candidate_output(extra_cands[ch2.idx], allocator)
-									if clerr != .None {
-										return Two_Round_Result{}, .Out_Of_Memory
-									}
-									res.chosen = cloned2
-									res.has_chosen = true
-									res.chosen_score = ch2.score
-									res.round2_changed = (extra_cands[ch2.idx].surface != best1.surface)
+			if pref_res.path_ok_failed || len(pref_res.candidates) == 0 {
+				res.round2_no_cands = true
+			} else {
+				extra_cands := pref_res.candidates
+				surf2: [model.MAX_CANDIDATES]string
+				req2, rok2 := build_request(left, right, reading, extra_cands, deadline, surf2[:], context_range, context_reserve_tokens)
+				if rok2 {
+					n2 := len(req2.candidates)
+					scores2: [model.MAX_CANDIDATES]model.Score
+					res.round2_ran = true
+					t_r2 := time.tick_now()
+					st2 := adapter.score(handle, req2, nil, scores2[:n2])
+					r2_dur := time.duration_nanoseconds(time.tick_since(t_r2))
+					if st2 == .Done && deadline_expired(deadline) {
+						st2 = .Deadline
+					}
+					res.requests[1] = Model_Request_Record{round = 2, duration_ns = r2_dur, status = st2}
+					res.request_count = 2
+					res.round2_status = st2
+					if st2 == .Done {
+						lp2: [model.MAX_CANDIDATES]i32
+						qn2, qok2 := quantize_scores(scores2[:n2], lp2[:])
+						if !qok2 {
+							res.round2_status = .Failed
+							res.requests[1].status = .Failed
+						} else {
+							ch2 := rerank_extra_candidates(
+								extra_cands[:n2],
+								lp2[:qn2],
+								reading,
+								&cands[0],
+								constraints,
+								eff_params.lm_weight,
+								eff_params.dict_weight,
+								eff_params.name_margin,
+							)
+							if ch2.found && int(ch2.idx) < n2 && ch2.score > ch1.score {
+								cloned2, clerr := clone_candidate_output(extra_cands[ch2.idx], allocator)
+								if clerr != .None {
+									return Two_Round_Result{}, .Out_Of_Memory
 								}
+								res.chosen = cloned2
+								res.has_chosen = true
+								res.chosen_score = ch2.score
+								res.round2_changed = (extra_cands[ch2.idx].surface != best1.surface)
 							}
 						}
 					}
@@ -541,44 +689,28 @@ rank_two_round_with_deadline :: proc(
 		}
 	}
 
-	// Optional candidate generation gated exclusively by Lean-proved `core/rank`
-	// (`should_run_generation` in pause mode for 5-beam, `should_run_live_generation` in live
-	// mode for speculative 1-beam recovery), with every novel surface strictly verified by
-	// Lean-proved `core/verify.verify_reading`.
-	has_dl, rem_ms := deadline_remaining_ms(deadline)
-	run_gen := false
-	gen_beams := model.MAX_BEAMS
-	if live {
-		run_gen = rank.should_run_live_generation(
-			adapter.generate != nil,
-			len(constraints) > 0,
-			has_dl,
-			rem_ms,
-			kkc1[:kn1],
-		)
-		gen_beams = 1
-	} else {
-		run_gen = rank.should_run_generation(
-			false,
-			adapter.generate != nil,
-			len(constraints) > 0,
-			has_dl,
-			rem_ms,
-			kkc1[:kn1],
-			rank.DEFAULT_BEAM_MASS_THRESHOLD_PPM,
-		)
-		gen_beams = model.MAX_BEAMS
-	}
-	if run_gen {
+	// Optional candidate generation gated exclusively by Lean-proved `core/rank` via
+	// the single shared `decide_generation`, with every novel surface strictly verified by
+	// Lean-proved `core/verify.verify_reading` via `filter_verified_generated`.
+	gen_dec := decide_generation(
+		live,
+		adapter.generate != nil,
+		len(constraints) > 0,
+		deadline,
+		surf1[:n1],
+		scores1[:n1],
+		best1.surface,
+	)
+	if gen_dec.run {
 		res.beam_ran = true
 		gen_buf: [model.MAX_BEAMS]model.Generated_Candidate
 		gen_req := model.Generate_Request{
 			left                   = left,
 			right                  = right,
 			reading                = reading,
-			num_beams              = gen_beams,
+			num_beams              = gen_dec.num_beams,
 			deadline               = deadline,
-			draft_surface          = best_kkc_draft_surface(cands[:n1], scores1[:n1], best1.surface),
+			draft_surface          = gen_dec.draft_surface,
 			context_range          = context_range,
 			context_reserve_tokens = context_reserve_tokens,
 		}
@@ -595,6 +727,10 @@ rank_two_round_with_deadline :: proc(
 		res.beam_generated = u32(gen_n)
 
 		if gen_st == .Done && gen_n > 0 {
+			keep_idx: [model.MAX_BEAMS]int
+			extra_ex := res.chosen.surface if res.has_chosen else ""
+			kept_n := filter_verified_generated(eng.dict, reading, surf1[:n1], extra_ex, gen_buf[:gen_n], keep_idx[:])
+
 			novel: [model.MAX_BEAMS]Candidate_Output
 			novel_kkc: [model.MAX_BEAMS]f32
 			all_canonical_kkc := true
@@ -606,36 +742,9 @@ rank_two_round_with_deadline :: proc(
 				}
 			}
 
-			for gi in 0 ..< gen_n {
-				surf := gen_buf[gi].surface
-				if len(surf) == 0 {
-					continue
-				}
-				dup := false
-				for ci in 0 ..< n1 {
-					if cands[ci].surface == surf {
-						dup = true
-						break
-					}
-				}
-				if !dup && res.has_chosen && res.chosen.surface == surf {
-					dup = true
-				}
-				if !dup {
-					for ni in 0 ..< novel_n {
-						if novel[ni].surface == surf {
-							dup = true
-							break
-						}
-					}
-				}
-				if dup {
-					continue
-				}
-				if !verify_reading(eng.dict, reading, surf) {
-					continue
-				}
-				bc, berr := make_beam_candidate(reading, surf, &cands[0], eff_params.beam_dict_penalty, allocator)
+			for ki in 0 ..< kept_n {
+				gi := keep_idx[ki]
+				bc, berr := make_beam_candidate(reading, gen_buf[gi].surface, &cands[0], eff_params.beam_dict_penalty, allocator)
 				if berr != .None {
 					free_two_round_result(&res, allocator)
 					return Two_Round_Result{}, .Out_Of_Memory
@@ -858,32 +967,27 @@ session_score_sync :: proc(
 	info.chosen_score = ch1.score
 	best1_surf := cands[ch1.idx].surface
 
-	kkc1: [model.MAX_CANDIDATES]rank.Kkc_Score
-	kn1 := quantize_kkc_scores(scores1[:n1], kkc1[:])
-
-	// Optional reading-verified beam generation joining the candidate list via `core/compose.add_generated`.
-	// Interactive live sessions (`live == true`) keep `core/rank.should_run_generation` (which defers
-	// unsegmented beam blobs during live typing so `display_segs`/`prev_segs` boundaries stay intact
-	// and never flicker back to dictionary surfaces on the next keystroke).
-	has_dl, rem_ms := deadline_remaining_ms(deadline)
-	if rank.should_run_generation(
+	// Optional reading-verified beam generation joining the candidate list via `core/compose.add_generated`,
+	// using the single shared `decide_generation` and `filter_verified_generated` rules.
+	gen_dec := decide_generation(
 		live,
 		adapter.generate != nil,
 		len(s.constraints) > 0,
-		has_dl,
-		rem_ms,
-		kkc1[:kn1],
-		rank.DEFAULT_BEAM_MASS_THRESHOLD_PPM,
-	) {
+		deadline,
+		surf1[:n1],
+		scores1[:n1],
+		best1_surf,
+	)
+	if gen_dec.run {
 		info.beam_ran = true
 		gen_buf: [model.MAX_BEAMS]model.Generated_Candidate
 		gen_req := model.Generate_Request{
 			left                   = left,
 			right                  = right,
 			reading                = rd,
-			num_beams              = model.MAX_BEAMS,
+			num_beams              = gen_dec.num_beams,
 			deadline               = deadline,
-			draft_surface          = best_kkc_draft_surface(cands[:n1], scores1[:n1], best1_surf),
+			draft_surface          = gen_dec.draft_surface,
 			context_range          = context_range,
 			context_reserve_tokens = context_reserve_tokens,
 		}
@@ -899,6 +1003,9 @@ session_score_sync :: proc(
 		}
 		info.beam_generated = u32(gen_n)
 		if gen_st == .Done && gen_n > 0 {
+			keep_idx: [model.MAX_BEAMS]int
+			kept_n := filter_verified_generated(s.eng.dict, rd, surf1[:n1], "", gen_buf[:gen_n], keep_idx[:])
+
 			novel: [model.MAX_BEAMS]Candidate_Output
 			novel_kkc: [model.MAX_BEAMS]f32
 			all_canonical_kkc := true
@@ -906,28 +1013,9 @@ session_score_sync :: proc(
 			defer for ni in 0 ..< novel_n {
 				free_candidate_output(&novel[ni], s.allocator)
 			}
-			for gi in 0 ..< gen_n {
-				surf := gen_buf[gi].surface
-				if len(surf) == 0 do continue
-				dup := false
-				for ci in 0 ..< n1 {
-					if cands[ci].surface == surf {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					for ni in 0 ..< novel_n {
-						if novel[ni].surface == surf {
-							dup = true
-							break
-						}
-					}
-				}
-				if dup || !verify_reading(s.eng.dict, rd, surf) {
-					continue
-				}
-				bc, berr := make_beam_candidate(rd, surf, &cands[0], eff_params.beam_dict_penalty, s.allocator)
+			for ki in 0 ..< kept_n {
+				gi := keep_idx[ki]
+				bc, berr := make_beam_candidate(rd, gen_buf[gi].surface, &cands[0], eff_params.beam_dict_penalty, s.allocator)
 				if berr != .None {
 					return Step_Output{}, info, .Out_Of_Memory
 				}
@@ -965,99 +1053,98 @@ session_score_sync :: proc(
 	}
 
 	pref_buf: [lattice.MAX_CAND_BYTES]u8
-	if !live && !rank.any_exact_argmax(kkc1[:kn1]) {
-		if prefix, want_r2 := build_round2_prefix(best1_surf, scores1[ch1.idx], pref_buf[:]); want_r2 {
-			info.round2_wanted = true
-			if !has_round2_budget(deadline) {
-				info.round2_dropped_time = true
-			} else if !session_lattice_matches(s, rd) && !lattice_matches(s.eng, rd, s.bos_rid, s.constraints[:]) {
+	r2_dec := decide_round2(live, scores1[:n1], best1_surf, scores1[ch1.idx], deadline, pref_buf[:])
+	if r2_dec.want {
+		info.round2_wanted = true
+		if !r2_dec.has_budget {
+			info.round2_dropped_time = true
+		} else if !session_lattice_matches(s, rd) && !lattice_matches(s.eng, rd, s.bos_rid, s.constraints[:]) {
+			info.round2_no_cands = true
+		} else {
+			pref_res, cerr := convert_with_prefix(
+				s.eng,
+				r2_dec.prefix,
+				ROUND2_MAX_CANDS,
+				SECOND_ROUND_MAX_POPS,
+				s.constraints[:],
+				s.allocator,
+			)
+			if cerr != .None {
+				return Step_Output{}, info, cerr
+			}
+			defer free_prefix_result(&pref_res, s.allocator)
+			info.round2_path_ok_failures += pref_res.path_ok_failures
+
+			if pref_res.path_ok_failed || len(pref_res.candidates) == 0 {
 				info.round2_no_cands = true
 			} else {
-				pref_res, cerr := convert_with_prefix(
-					s.eng,
-					prefix,
-					ROUND2_MAX_CANDS,
-					SECOND_ROUND_MAX_POPS,
-					s.constraints[:],
-					s.allocator,
-				)
-				if cerr != .None {
-					return Step_Output{}, info, cerr
+				extra_cands := pref_res.candidates
+				hold_step, hold_err := session_scores(s, gen, true, true, lp1[:qn1], nil, params, left, right, context_range)
+				if hold_err != .None {
+					return Step_Output{}, info, hold_err
 				}
-				defer free_prefix_result(&pref_res, s.allocator)
-				info.round2_path_ok_failures += pref_res.path_ok_failures
-
-				if pref_res.path_ok_failed || len(pref_res.candidates) == 0 {
-					info.round2_no_cands = true
-				} else {
-					extra_cands := pref_res.candidates
-					hold_step, hold_err := session_scores(s, gen, true, true, lp1[:qn1], nil, params, left, right, context_range)
-					if hold_err != .None {
-						return Step_Output{}, info, hold_err
-					}
-					if hold_step.effect.second {
-						surf2: [model.MAX_CANDIDATES]string
-						req2, rok2 := build_request(left, right, rd, extra_cands, deadline, surf2[:], context_range, context_reserve_tokens)
-						r2_ok := false
-						lp2: [model.MAX_CANDIDATES]i32
-						qn2 := 0
-						if rok2 {
-							n2 := len(req2.candidates)
-							scores2: [model.MAX_CANDIDATES]model.Score
-							info.round2_ran = true
-							t_r2 := time.tick_now()
-							st2 := adapter.score(handle, req2, nil, scores2[:n2])
-							r2_dur := time.duration_nanoseconds(time.tick_since(t_r2))
-							if st2 == .Done && deadline_expired(deadline) {
-								st2 = .Deadline
-							}
-							info.requests[1] = Model_Request_Record{round = 2, duration_ns = r2_dur, status = st2}
-							info.request_count = 2
-							info.round2_status = st2
-							if st2 == .Done {
-								if qn, qok := quantize_scores(scores2[:n2], lp2[:]); !qok {
-									info.round2_status = .Failed
-									info.requests[1].status = .Failed
-								} else {
-									r2_ok = true
-									qn2 = qn
-									ch2 := rerank_extra_candidates(
-										extra_cands[:n2],
-										lp2[:qn2],
-										rd,
-										&cands[0],
-										s.constraints[:],
-										eff_params.lm_weight,
-										eff_params.dict_weight,
-										eff_params.name_margin,
-									)
-									if ch2.found && int(ch2.idx) < n2 && ch2.score > ch1.score {
-										info.chosen_score = ch2.score
-										info.round2_changed = (extra_cands[ch2.idx].surface != best1_surf)
-									}
+				if hold_step.effect.second {
+					surf2: [model.MAX_CANDIDATES]string
+					req2, rok2 := build_request(left, right, rd, extra_cands, deadline, surf2[:], context_range, context_reserve_tokens)
+					r2_ok := false
+					lp2: [model.MAX_CANDIDATES]i32
+					qn2 := 0
+					if rok2 {
+						n2 := len(req2.candidates)
+						scores2: [model.MAX_CANDIDATES]model.Score
+						info.round2_ran = true
+						t_r2 := time.tick_now()
+						st2 := adapter.score(handle, req2, nil, scores2[:n2])
+						r2_dur := time.duration_nanoseconds(time.tick_since(t_r2))
+						if st2 == .Done && deadline_expired(deadline) {
+							st2 = .Deadline
+						}
+						info.requests[1] = Model_Request_Record{round = 2, duration_ns = r2_dur, status = st2}
+						info.request_count = 2
+						info.round2_status = st2
+						if st2 == .Done {
+							if qn, qok := quantize_scores(scores2[:n2], lp2[:]); !qok {
+								info.round2_status = .Failed
+								info.requests[1].status = .Failed
+							} else {
+								r2_ok = true
+								qn2 = qn
+								ch2 := rerank_extra_candidates(
+									extra_cands[:n2],
+									lp2[:qn2],
+									rd,
+									&cands[0],
+									s.constraints[:],
+									eff_params.lm_weight,
+									eff_params.dict_weight,
+									eff_params.name_margin,
+								)
+								if ch2.found && int(ch2.idx) < n2 && ch2.score > ch1.score {
+									info.chosen_score = ch2.score
+									info.round2_changed = (extra_cands[ch2.idx].surface != best1_surf)
 								}
 							}
 						}
-						info.total_latency_ns = time.duration_nanoseconds(time.tick_since(t0))
-						step2, err2 := session_scores(
-							s,
-							gen,
-							r2_ok,
-							false,
-							lp2[:qn2] if r2_ok else nil,
-							extra_cands if r2_ok else nil,
-							params,
-							left,
-							right,
-							context_range,
-						)
-						step2.path_ok_failures += info.round2_path_ok_failures
-						return step2, info, err2
 					}
 					info.total_latency_ns = time.duration_nanoseconds(time.tick_since(t0))
-					hold_step.path_ok_failures += info.round2_path_ok_failures
-					return hold_step, info, nil
+					step2, err2 := session_scores(
+						s,
+						gen,
+						r2_ok,
+						false,
+						lp2[:qn2] if r2_ok else nil,
+						extra_cands if r2_ok else nil,
+						params,
+						left,
+						right,
+						context_range,
+					)
+					step2.path_ok_failures += info.round2_path_ok_failures
+					return step2, info, err2
 				}
+				info.total_latency_ns = time.duration_nanoseconds(time.tick_since(t0))
+				hold_step.path_ok_failures += info.round2_path_ok_failures
+				return hold_step, info, nil
 			}
 		}
 	}

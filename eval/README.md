@@ -1,12 +1,12 @@
 # Evaluation Datasets
 
-All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design 16).
+All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design 16); `mozc.tsv`, `context.tsv`, and `long.tsv` are also driven through the real `Konbu.app` path (`KonbuInputController` + worker + `genmai-90M`) by `konbu --self-test --eval-app` (`mise run eval:app`).
 
 ## Files
 
 | File | Rows | Source & Licence | Purpose |
 |---|---:|---|---|
-| `mozc.tsv` | 307 | Mozc `src/data/dictionary_oss/evaluation.tsv` (`Conversion Expected`, rev `83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb`), BSD-3-Clause (`licenses/mozc-LICENSE`) | Whole-sentence conversion accuracy (dictionary baseline and model ranking) |
+| `mozc.tsv` | 307 | Mozc `src/data/dictionary_oss/evaluation.tsv` (`Conversion Expected`, rev `83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb`), BSD-3-Clause (`licenses/MOZC.txt`) | Whole-sentence conversion accuracy (dictionary baseline and model ranking) |
 | `names.tsv` | 30 | Written for konbu | Proper nouns and personal/place names |
 | `mixed.tsv` | 24 | Written for konbu | Protected spans (digits, Latin, symbols) |
 | `short.tsv` | 30 | Written for konbu | Single-kana particles and short expressions |

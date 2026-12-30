@@ -104,7 +104,10 @@
         "abort_mark_witness",
         "generated_joined_witness",
         "generated_frozen_in_choose_witness",
-        "replace_last_witness"
+        "replace_last_witness",
+        "choose_enter_commit_witness",
+        "choose_enter_failed_witness",
+        "choose_enter_unknown_witness"
       ],
       "action_tags": {
         "do_type_kana": "TypeKana",

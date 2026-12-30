@@ -1927,3 +1927,249 @@ test_s08c_bounded_context_range_line_long_doc_and_rules :: proc(t: ^testing.T) {
 		testing.expect_value(t, fc.string_from_calls, 0)
 	}
 }
+
+@(test)
+test_u4_undo_imk_range_mode_document_proof_and_offset :: proc(t: ^testing.T) {
+	// 1. Measured macOS 27 NSTextView fact:
+	//    committed "機会" at {5,2}, cursor at 7 -> setMarkedText("きかい", {3,0}, {5,2})
+	//    Client's real text & mark are {5,3}, selectedRange {5,3}, length 8, stringFromRange({5,3})="きかい",
+	//    while IMK's markedRange returns {7,3} (offset +2).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde機会", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		// read_context must never call length (design 10.4).
+		ctx_pre := read_context(&c)
+		testing.expect(t, ctx_pre.supported)
+		testing.expect_value(t, fc.length_calls, 0)
+		destroy_context_result(&ctx_pre)
+
+		undo_ctx: Context_Result
+		ur := undo_commit(&c, "機会", "きかい", context.allocator, &undo_ctx, UTF16_Range{5, 2})
+		defer destroy_context_result(&undo_ctx)
+
+		testing.expect_value(t, ur.status, Undo_Status.Ok)
+		testing.expect(t, !ur.indeterminate)
+		testing.expect_value(t, ur.marked_range, UTF16_Range{5, 3})
+		testing.expect_value(t, ur.marked_loc_offset, i64(2))
+		testing.expect_value(t, fake_client_text(&fc), "abcdeきかい")
+		testing.expect(t, fc.has_marked)
+		testing.expect_value(t, fc.marked_start_u16, u32(5))
+		testing.expect_value(t, fc.marked_len_u16, u32(3))
+		testing.expect_value(t, undo_ctx.left, "abcde")
+		testing.expect_value(t, undo_ctx.right, "")
+
+		// Raw markedRange still reports {7,3}, while adjusted client_marked_range reports {5,3}.
+		raw_mr, raw_ok := c.marked_range(c.data)
+		testing.expect(t, raw_ok)
+		testing.expect_value(t, raw_mr, UTF16_Range{7, 3})
+		c.marked_loc_offset = ur.marked_loc_offset
+		adj_mr, adj_ok := client_marked_range(&c)
+		testing.expect(t, adj_ok)
+		testing.expect_value(t, adj_mr, UTF16_Range{5, 3})
+
+		// Subsequent setMarkedText keeps the +2 offset in IMK mode.
+		testing.expect(t, c.set_marked_text(c.data, "機械", UTF16_Range{2, 0}, NOT_FOUND_RANGE))
+		raw_mr2, _ := c.marked_range(c.data)
+		testing.expect_value(t, raw_mr2, UTF16_Range{7, 2})
+		adj_mr2, _ := client_marked_range(&c)
+		testing.expect_value(t, adj_mr2, UTF16_Range{5, 2})
+
+		// insert_text_checked uses corrected markedRange to confirm commit range {5,2} and ends the offset.
+		commit_r := NOT_FOUND_RANGE
+		ist := insert_text_checked(&c, "機械", context.allocator, &commit_r)
+		testing.expect_value(t, ist, Insert_Status.Confirmed)
+		testing.expect_value(t, commit_r, UTF16_Range{5, 2})
+		testing.expect_value(t, fake_client_text(&fc), "abcde機械")
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fc.imk_marked_offset, i64(0))
+	}
+
+	// 2. Equal texts and prefix texts (both directions) in IMK mode:
+	//    (a) honored replacementRange succeeds with exact offset;
+	//    (b) ignored replacementRange clears the stray mark and keeps exact original document.
+	Case_Pair :: struct {
+		prefix:    string,
+		committed: string,
+		restored:  string,
+		suffix:    string,
+	}
+	cases := [?]Case_Pair{
+		{"abcde", "きかい", "きかい", ""},         // equal texts
+		{"前", "おつ", "おつかれ", "後"},            // committed is prefix of restored
+		{"前", "かめら", "かめ", "後"},              // restored is prefix of committed
+		{"", "機会", "きかい", "末尾"},              // at start of document
+		{"😀前", "桜🌸", "さくら", "🎉後"},           // non-BMP before, inside, and after
+	}
+	for cp in cases {
+		// (a) Honored in IMK mode.
+		{
+			doc := strings.concatenate({cp.prefix, cp.committed, cp.suffix})
+			defer delete(doc)
+			want := strings.concatenate({cp.prefix, cp.restored, cp.suffix})
+			defer delete(want)
+
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{
+				bundle_id      = "com.apple.TextEdit",
+				imk_range_mode = true,
+			}))
+			defer fake_client_destroy(&fc)
+			pre_u16, _ := utf16_len_of_utf8(cp.prefix)
+			com_u16, _ := utf16_len_of_utf8(cp.committed)
+			res_u16, _ := utf16_len_of_utf8(cp.restored)
+			fake_client_set_cursor_u16(&fc, pre_u16 + com_u16)
+			c := fake_client_table(&fc)
+
+			ur := undo_commit(&c, cp.committed, cp.restored, context.allocator, nil, UTF16_Range{u64(pre_u16), u64(com_u16)})
+			testing.expect_value(t, ur.status, Undo_Status.Ok)
+			testing.expect(t, !ur.indeterminate)
+			testing.expect_value(t, ur.marked_range, UTF16_Range{u64(pre_u16), u64(res_u16)})
+			testing.expect_value(t, ur.marked_loc_offset, i64(com_u16))
+			testing.expect_value(t, fake_client_text(&fc), want)
+			testing.expect(t, fc.has_marked)
+		}
+		// (b) Ignored replacementRange in both old and IMK modes: original document preserved, no mark left.
+		for imk_mode in ([2]bool{false, true}) {
+			doc := strings.concatenate({cp.prefix, cp.committed, cp.suffix})
+			defer delete(doc)
+
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{
+				bundle_id                = "com.apple.TextEdit",
+				imk_range_mode           = imk_mode,
+				ignore_replacement_range = true,
+			}))
+			defer fake_client_destroy(&fc)
+			pre_u16, _ := utf16_len_of_utf8(cp.prefix)
+			com_u16, _ := utf16_len_of_utf8(cp.committed)
+			fake_client_set_cursor_u16(&fc, pre_u16 + com_u16)
+			c := fake_client_table(&fc)
+
+			ur := undo_commit(&c, cp.committed, cp.restored, context.allocator, nil, UTF16_Range{u64(pre_u16), u64(com_u16)})
+			testing.expect_value(t, ur.status, Undo_Status.Ignored_Replacement_Range)
+			testing.expect(t, !ur.indeterminate)
+			testing.expect_value(t, fake_client_text(&fc), doc)
+			testing.expect(t, !fc.has_marked)
+		}
+	}
+
+	// 3. Indeterminate when document cannot prove either outcome (e.g. length throws after shifted markedRange):
+	//    committed text is NEVER cleared; once length recovers, reconcile_indeterminate_undo confirms
+	//    restoration and returns the exact markedRange offset (+2).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde機会", Fake_Client_Config{
+			bundle_id       = "com.apple.TextEdit",
+			imk_range_mode  = true,
+			throw_on_length = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ur := undo_commit(&c, "機会", "きかい", context.allocator, nil, UTF16_Range{5, 2})
+		testing.expect_value(t, ur.status, Undo_Status.Post_Read_Failed)
+		testing.expect(t, ur.indeterminate)
+		testing.expect_value(t, fc.set_marked_calls, 1) // never cleared!
+		testing.expect_value(t, fake_client_text(&fc), "abcdeきかい")
+		testing.expect(t, fc.has_marked)
+
+		// While length is still unavailable, reconciliation stays Still_Unknown and never wipes text.
+		rec_off: i64 = 0
+		r1 := reconcile_indeterminate_undo(&c, "機会", "きかい", ur.target_range, ur.expected_marked, context.allocator, NOT_FOUND, &rec_off)
+		testing.expect_value(t, r1, Undo_Reconcile_Status.Still_Unknown)
+		testing.expect_value(t, fake_client_text(&fc), "abcdeきかい")
+
+		// Once length recovers (with len_before = 7), reconciliation proves restoration and returns offset +2.
+		fc.config.throw_on_length = false
+		r2 := reconcile_indeterminate_undo(&c, "機会", "きかい", ur.target_range, ur.expected_marked, context.allocator, 7, &rec_off)
+		testing.expect_value(t, r2, Undo_Reconcile_Status.Confirmed_Restored)
+		testing.expect_value(t, rec_off, i64(2))
+	}
+
+	// 4. Post-mutation insert_text exception with active marked_loc_offset still confirms exact commit range.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde機会", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ur := undo_commit(&c, "機会", "きかい", context.allocator, nil, UTF16_Range{5, 2})
+		testing.expect_value(t, ur.status, Undo_Status.Ok)
+		c.marked_loc_offset = ur.marked_loc_offset
+
+		// Pre-mutation insert failure returns .Failed.
+		fc.config.throw_on_insert_count = 1
+		commit_r := NOT_FOUND_RANGE
+		testing.expect_value(t, insert_text_checked(&c, "機会", context.allocator, &commit_r), Insert_Status.Failed)
+		testing.expect_value(t, commit_r, NOT_FOUND_RANGE)
+		testing.expect_value(t, fake_client_text(&fc), "abcdeきかい")
+
+		// Post-mutation insert exception returns .Confirmed with exact {5, 2}.
+		fc.config.throw_after_insert_count = 1
+		testing.expect_value(t, insert_text_checked(&c, "機会", context.allocator, &commit_r), Insert_Status.Confirmed)
+		testing.expect_value(t, commit_r, UTF16_Range{5, 2})
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+	}
+}
+
+@(test)
+test_u5_fake_client_imk_mode_normal_composition_over_selection :: proc(t: ^testing.T) {
+	// U4 low 2: in imk_range_mode, starting a normal composition (no replacementRange)
+	// over a non-empty selection must not set a spurious imk_marked_offset.
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "abcdef", Fake_Client_Config{
+		bundle_id      = "com.apple.TextEdit",
+		imk_range_mode = true,
+	}))
+	defer fake_client_destroy(&fc)
+	fake_client_set_selection_u16(&fc, 2, 2) // select "cd" (pre_cursor_u16 = 4, target_start = 2)
+	c := fake_client_table(&fc)
+
+	testing.expect(t, c.set_marked_text(c.data, "あ", UTF16_Range{1, 0}, NOT_FOUND_RANGE))
+	testing.expect_value(t, fc.imk_marked_offset, i64(0))
+	testing.expect_value(t, fake_client_text(&fc), "abあef")
+	mr1, mr1_ok := c.marked_range(c.data)
+	testing.expect(t, mr1_ok)
+	testing.expect_value(t, mr1, UTF16_Range{2, 1})
+	sel1, sel1_ok := c.selected_range(c.data)
+	testing.expect(t, sel1_ok)
+	testing.expect_value(t, sel1, UTF16_Range{3, 0})
+
+	// Subsequent normal update keeps offset 0.
+	testing.expect(t, c.set_marked_text(c.data, "あい", UTF16_Range{2, 0}, NOT_FOUND_RANGE))
+	testing.expect_value(t, fc.imk_marked_offset, i64(0))
+	mr2, mr2_ok := c.marked_range(c.data)
+	testing.expect(t, mr2_ok)
+	testing.expect_value(t, mr2, UTF16_Range{2, 2})
+	testing.expect_value(t, fake_client_text(&fc), "abあいef")
+
+	// Insert clears marked text cleanly, then starting over a selection at 0 also gives offset 0.
+	testing.expect(t, c.insert_text(c.data, "愛", NOT_FOUND_RANGE))
+	testing.expect_value(t, fake_client_text(&fc), "ab愛ef")
+	fake_client_set_selection_u16(&fc, 0, 2) // select "ab"
+	testing.expect(t, c.set_marked_text(c.data, "か", UTF16_Range{1, 0}, NOT_FOUND_RANGE))
+	testing.expect_value(t, fc.imk_marked_offset, i64(0))
+	mr3, mr3_ok := c.marked_range(c.data)
+	testing.expect(t, mr3_ok)
+	testing.expect_value(t, mr3, UTF16_Range{0, 1})
+	testing.expect_value(t, fake_client_text(&fc), "か愛ef")
+
+	// Giving a valid replacementRange still sets the InputMethodKit shift offset.
+	testing.expect(t, c.insert_text(c.data, "化", NOT_FOUND_RANGE))
+	testing.expect_value(t, fake_client_text(&fc), "化愛ef")
+	fake_client_set_cursor_u16(&fc, 2) // right after "化愛"
+	testing.expect(t, c.set_marked_text(c.data, "あい", UTF16_Range{2, 0}, UTF16_Range{1, 1}))
+	testing.expect_value(t, fc.imk_marked_offset, i64(1))
+	mr4, mr4_ok := c.marked_range(c.data)
+	testing.expect(t, mr4_ok)
+	testing.expect_value(t, mr4, UTF16_Range{2, 2})
+}

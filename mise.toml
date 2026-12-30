@@ -153,6 +153,22 @@ tmp.replace(rep_path)
 "
 '''
 
+[tasks."eval:app"]
+description = "Evaluate mozc, context, and long sets through the real app path (controller + worker + genmai-90M) vs engine.rank_two_round row by row"
+depends = ["dict:build", "model:fetch", "bundle"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+mkdir -p "$RAVEN_OUTPUT_DIR"/eval
+bin/Konbu.app/Contents/MacOS/konbu --self-test --eval-app \
+  --dict "$RAVEN_OUTPUT_DIR"/konbu.dict \
+  --eval-dir eval \
+  --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-90M \
+  --out "$RAVEN_OUTPUT_DIR"/eval/app.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/app.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
 [tasks."eval:check"]
 description = "Evaluate range correction false-alarm, auto-correction, planted recall, 2000-char timing, and special checks against real dict and default model (genmai-90M)"
 depends = ["dict:build", "model:fetch", "build:eval"]

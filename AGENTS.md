@@ -81,6 +81,20 @@ identical bounds and options, report differences as findings, and check
 engine support before enabling integration. A missing capability blocks
 that check. Do not substitute unsupported commands or claim a pass.
 
+Owner decision (2026-12-30): when Veil gives no verdict for a Quint invariant,
+`scripts/coverage.py` accepts a passing bounded Java (Apalache) record written
+beside the native evidence by `scripts/bounded_fallback.py` only when the
+native key for the current inputs, module, invariant, initializer, depth and
+options all match `coverage/map.json`, the native evidence says no verdict,
+both logs are intact, and the Java log parses as a complete `NoError`.
+Coverage never starts Java itself and Java is never the default; a violation
+from either engine always fails. Every report names the engine and bounded
+scope (`up to N steps`, never `all reachable states`), lists accepted bounded
+checks separately with `Veil: no verdict`, and does not call them Veil passes
+or cold results. A mutant not refuted by the simulator for which Veil gives no
+verdict is reported as not decided and counts as not killed; tool crashes stay
+errors.
+
 Integration owns the complete test and formal coverage. The explicit
 uncached release check `coverage:full` satisfies the full coverage requirement
 in that plan. Keep its cold-cache guarantee. Never stack a second cached pass

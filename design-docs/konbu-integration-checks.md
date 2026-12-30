@@ -35,6 +35,69 @@ through KonbuInputController with a fake client. See bundle-final.log.
 The installed macOS input source records returned distinct names and
 image URLs. See install.log.
 
+## Running the ten bounded checks for the final tree
+
+`scripts/coverage.py` always runs the native Veil check first and never starts
+Java itself. When Veil ends with **no verdict**, it checks for a passing
+bounded Apalache record (`<native_key>.bounded.json`) beside the native
+evidence (`<native_key>.json`) under `$RAVEN_OUTPUT_DIR/workflow/evidence/quint/`.
+If a record is missing, stale, damaged, or shorter than the depth in
+`coverage/map.json`, coverage fails and prints the exact
+`scripts/bounded_fallback.py` command to run.
+
+To produce or refresh the ten bounded records on the final tree:
+
+1. Bootstrap Raven and generate fresh native Veil evidence for the current
+   models (for example by running `mise run coverage` or `mise run coverage:full`;
+   each unresolved Veil check records `no verdict` under
+   `$RAVEN_OUTPUT_DIR/workflow/evidence/quint/<native_key>.json` and is not
+   retried at identical inputs and limits).
+2. Run each of the ten checks with `scripts/bounded_fallback.py` inside the same
+   `mise` environment as `mise run coverage:full` (for example via
+   `mise exec -- python3 -B scripts/bounded_fallback.py ...`), because
+   `quint_search.identity` hashes all `RAVEN_TOOL_*` environment variables
+   including `RAVEN_TOOL_LEAN` from `mise.toml`. Run at most two heavy checks
+   at once, per `AGENTS.md`, and use `--limit 600` with a written reason for
+   `compose_spec` invariants that exceeded 180 s in
+   [raven-baseline.md](raven-baseline.md) (117–323 s):
+
+```sh
+mise exec -- python3 -B scripts/bounded_fallback.py request request_spec safe \
+  --reason "Veil no verdict (maximum recursion depth)"
+mise exec -- python3 -B scripts/bounded_fallback.py compose compose_spec safe_text \
+  --limit 600 --reason "Veil no verdict (maximum recursion depth; baseline 268s)"
+mise exec -- python3 -B scripts/bounded_fallback.py compose compose_spec safe_state \
+  --limit 600 --reason "Veil no verdict (maximum recursion depth; baseline 323s)"
+mise exec -- python3 -B scripts/bounded_fallback.py compose compose_spec safe_scores \
+  --limit 600 --reason "Veil no verdict (maximum recursion depth; baseline 224s)"
+mise exec -- python3 -B scripts/bounded_fallback.py compose compose_spec safe_contract \
+  --limit 600 --reason "Veil no verdict (maximum recursion depth; baseline 118s)"
+mise exec -- python3 -B scripts/bounded_fallback.py fix fix_check_spec safe \
+  --reason "Veil no verdict (application type mismatch)"
+mise exec -- python3 -B scripts/bounded_fallback.py fix fix_reject_spec safe \
+  --reason "Veil no verdict (application type mismatch)"
+mise exec -- python3 -B scripts/bounded_fallback.py fix fix_apply_spec safe --init init_low \
+  --reason "Veil no verdict (application type mismatch)"
+mise exec -- python3 -B scripts/bounded_fallback.py fix fix_apply_spec safe --init init_high \
+  --reason "Veil no verdict (application type mismatch)"
+mise exec -- python3 -B scripts/bounded_fallback.py fix fix_apply_spec safe --init init_single \
+  --reason "Veil no verdict (application type mismatch)"
+```
+
+Each passing run writes `<native_key>.bounded.json` beside the native evidence
+with the native key, package, module, invariant, initializer, depth, options,
+result, UTC date, Apalache log path and SHA-256 hash. Any violation or failed
+check exits non-zero and leaves no passing record.
+
+3. Re-run `mise run coverage:full` for final integration. Coverage validates
+   each native evidence record and bounded record (exact native key, module,
+   invariant, initializer, depth, options, intact logs, and strict `NoError`
+   parsing), reports `engine=apalache` and `scope=up to N steps`, lists all
+   accepted bounded checks separately with `Veil: no verdict`, and records their
+   original dates (never marking them as Veil passes or cold results). If any
+   Quint spec or extracted model changes afterwards, its native key changes and
+   the affected fallback command(s) must be re-run before integration.
+
 ## TextEdit follow-up on 2026-12-30
 
 Computer Use reconnected. System Settings showed ABC, 日本語 – かな入力,

@@ -286,11 +286,11 @@ check_fake_client_scenarios :: proc() -> (passed: int, total: int, ok: bool) {
 		passed += 1
 	}
 
-	// 2. Ignored replacement range: undo removes stray marked text, no text lost/duplicated.
-	total += 1
-	{
+	// 2. Ignored replacement range (old + IMK range modes): undo removes stray marked text, no text lost/duplicated.
+	for imk_mode in ([2]bool{false, true}) {
+		total += 1
 		fc: imk.Fake_Client
-		if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit", ignore_replacement_range = true}) {
+		if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit", ignore_replacement_range = true, imk_range_mode = imk_mode}) {
 			return passed, total, false
 		}
 		defer imk.fake_client_destroy(&fc)
@@ -304,59 +304,132 @@ check_fake_client_scenarios :: proc() -> (passed: int, total: int, ok: bool) {
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
 		_ = send_key_event(ctrl, engine.Key{kind = .Undo})
 		if imk.fake_client_text(&fc) != "明日は雨です。" || fc.has_marked {
-			fmt.eprintln("self-test FAIL: scenario 2 (ignored replacement range)")
+			fmt.eprintf("self-test FAIL: scenario 2 (ignored replacement range, imk_mode=%v)\n", imk_mode)
 			return passed, total, false
 		}
 		passed += 1
 	}
 
-	// 3. Undo succeeds with document access & unchanged text, fails if text changed externally.
-	total += 1
-	{
+	// 3. Undo scenarios in BOTH old mode and IMK range mode (U4):
+	//    undo+Return, undo twice, undo+type+commit, undo+Escape twice, undo of choice in list,
+	//    undo in Kana mode with voiced kana, middle & start of text, equal texts, non-BMP,
+	//    candidate anchor after undo, and external change blocking undo.
+	for imk_mode in ([2]bool{false, true}) {
+		total += 1
 		fc: imk.Fake_Client
-		if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit"}) {
+		if !imk.fake_client_init(&fc, "abcde", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit", imk_range_mode = imk_mode}) {
 			return passed, total, false
 		}
 		defer imk.fake_client_destroy(&fc)
+		fc.first_rect = imk.Rect{x = 200, y = 400, w = 2, h = 18}
 		c := imk.fake_client_table(&fc)
 		ctrl := imk.create_controller_for_test()
 		defer imk.release_controller(ctrl)
 		_ = imk.session_set_client_override(imk.runtime_table(), imk.controller_session_id(ctrl), &c)
 		imk.controller_activate(ctrl)
 
+		// 3a. Undo then Return, and Undo twice.
 		_ = send_ascii_keys(ctrl, "kyouhaii")
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if imk.fake_client_text(&fc) != "今日はいい" {
-			fmt.eprintln("self-test FAIL: scenario 3a (commit before undo)")
+		if imk.fake_client_text(&fc) != "abcde今日はいい" {
+			fmt.eprintf("self-test FAIL: scenario 3a (commit before undo, imk_mode=%v)\n", imk_mode)
 			return passed, total, false
 		}
 		if !send_key_event(ctrl, engine.Key{kind = .Undo}) || !fc.has_marked {
-			fmt.eprintln("self-test FAIL: scenario 3b (undo did not restore marked text)")
+			fmt.eprintf("self-test FAIL: scenario 3b (undo did not restore marked text, imk_mode=%v)\n", imk_mode)
 			return passed, total, false
 		}
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if imk.fake_client_text(&fc) != "今日はいい" || fc.has_marked {
-			fmt.eprintln("self-test FAIL: scenario 3c (re-commit after undo)")
+		if imk.fake_client_text(&fc) != "abcde今日はいい" || fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c (re-commit after undo, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		// Second undo after re-commit.
+		if !send_key_event(ctrl, engine.Key{kind = .Undo}) || !fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c2 (second undo failed, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		// Undo then typing on and commit.
+		_ = send_ascii_keys(ctrl, "desu")
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if imk.fake_client_text(&fc) != "abcde今日はいいです" || fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c3 (undo+type+commit, imk_mode=%v got=%q)\n", imk_mode, imk.fake_client_text(&fc))
+			return passed, total, false
+		}
+		// Undo then Escape twice.
+		if !send_key_event(ctrl, engine.Key{kind = .Undo}) || !fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c4 (undo before escape twice, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		_ = send_key_event(ctrl, engine.Key{kind = .Escape})
+		_ = send_key_event(ctrl, engine.Key{kind = .Escape})
+		if imk.fake_client_text(&fc) != "abcde" || fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c5 (undo+escape twice, imk_mode=%v got=%q)\n", imk_mode, imk.fake_client_text(&fc))
+			return passed, total, false
+		}
+
+		// Equal text undo ("きかい" -> "きかい"), plus external change blocking undo.
+		_ = send_ascii_keys(ctrl, "kikai")
+		_ = send_key_event(ctrl, engine.Key{kind = .Escape}) // raw kana
+		if imk.fake_client_text(&fc) != "abcdeきかい" {
+			fmt.eprintf("self-test FAIL: scenario 3c7 (raw kana, imk_mode=%v got=%q)\n", imk_mode, imk.fake_client_text(&fc))
+			return passed, total, false
+		}
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if imk.fake_client_text(&fc) != "abcdeきかい" || fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c8 (equal text commit, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		// Equal text undo ("きかい" -> "きかい" restored to reading "きかい", then Escape -> Enter).
+		if !send_key_event(ctrl, engine.Key{kind = .Undo}) || !fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c9 (equal text undo, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		_ = send_key_event(ctrl, engine.Key{kind = .Escape}) // raw kana "きかい"
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if imk.fake_client_text(&fc) != "abcdeきかい" || fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3c10 (equal text re-commit, imk_mode=%v got=%q)\n", imk_mode, imk.fake_client_text(&fc))
 			return passed, total, false
 		}
 		// External change blocks undo.
-		_ = imk.fake_client_replace_external_bytes(&fc, 0, u32(len("今日")), "明日")
+		_ = imk.fake_client_replace_external_bytes(&fc, 5, u32(len("きかい")), "明日")
 		_ = send_key_event(ctrl, engine.Key{kind = .Undo})
-		if imk.fake_client_text(&fc) != "明日はいい" || fc.has_marked {
-			fmt.eprintln("self-test FAIL: scenario 3d (text changed before undo)")
+		if imk.fake_client_text(&fc) != "abcde明日" || fc.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3d (text changed before undo, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		// Undo in middle of non-BMP text ("😀前" + commit + "後🎉").
+		fc_bmp: imk.Fake_Client
+		if !imk.fake_client_init(&fc_bmp, "😀前後🎉", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit", imk_range_mode = imk_mode}) {
+			return passed, total, false
+		}
+		defer imk.fake_client_destroy(&fc_bmp)
+		imk.fake_client_set_cursor_u16(&fc_bmp, 3)
+		c_bmp := imk.fake_client_table(&fc_bmp)
+		_ = imk.session_set_client_override(imk.runtime_table(), imk.controller_session_id(ctrl), &c_bmp)
+		_ = send_ascii_keys(ctrl, "kikai")
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if !send_key_event(ctrl, engine.Key{kind = .Undo}) || !fc_bmp.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3d-bmp (non-BMP middle undo, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		_ = send_key_event(ctrl, engine.Key{kind = .Escape})
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if imk.fake_client_text(&fc_bmp) != "😀前きかい後🎉" || fc_bmp.has_marked {
+			fmt.eprintf("self-test FAIL: scenario 3d-bmp2 (non-BMP middle result, imk_mode=%v got=%q)\n", imk_mode, imk.fake_client_text(&fc_bmp))
 			return passed, total, false
 		}
 		passed += 1
 	}
 
-	// 3b. Text changed mid-call (between pre-read and set_marked_text during undo): no text lost or duplicated.
-	total += 1
-	{
+	// 3b. Text changed mid-call (between pre-read and set_marked_text during undo) in both modes: no text lost or duplicated.
+	for imk_mode in ([2]bool{false, true}) {
+		total += 1
 		mid_mutate :: proc(fc: ^imk.Fake_Client) {
 			_ = imk.fake_client_replace_external_bytes(fc, 0, 0, "挿入")
 		}
 		fc: imk.Fake_Client
-		if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit"}) {
+		if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit", imk_range_mode = imk_mode}) {
 			return passed, total, false
 		}
 		defer imk.fake_client_destroy(&fc)
@@ -376,7 +449,7 @@ check_fake_client_scenarios :: proc() -> (passed: int, total: int, ok: bool) {
 
 		_ = send_key_event(ctrl, engine.Key{kind = .Undo})
 		if imk.fake_client_text(&fc) != "挿入今日はいい" || fc.has_marked {
-			fmt.eprintln("self-test FAIL: scenario 3e (text changed mid-call during undo)")
+			fmt.eprintf("self-test FAIL: scenario 3e (text changed mid-call during undo, imk_mode=%v)\n", imk_mode)
 			return passed, total, false
 		}
 		passed += 1
@@ -871,14 +944,6 @@ check_live_sequences :: proc() -> bool {
 		}
 		defer delete(live)
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if keys == "kikai" {
-			// Return in Choose confirms the segment. The next Return commits.
-			fmt.printf("confirmed=%s marked=%v ", imk.fake_client_text(&fc), fc.has_marked)
-			if !fc.has_marked || panel.is_open(p) || imk.fake_client_text(&fc) != live {
-				return false
-			}
-			_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		}
 		fmt.printf("commit=%s\n", imk.fake_client_text(&fc))
 		if fc.has_marked || imk.fake_client_text(&fc) != live || panel.is_open(p) {
 			return false
@@ -1007,22 +1072,21 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 			return passed, total, false
 		}
 
-		// Space -> Down -> Return confirms candidate 1, Return commits exact text.
+		// Space -> Down -> single Return takes candidate 1, closes panel, and commits exact text.
 		_ = send_key_event(ctrl, engine.Key{kind = .Space})
 		_ = send_key_event(ctrl, engine.Key{kind = .Down})
-		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if panel.is_open(p) || entry.sess.display_segs[0].surface != cand1_surf {
-			fmt.eprintln("self-test FAIL: panel scenario 1n (Return confirm)")
-			return passed, total, false
-		}
 		expected_commit, err_ec := strings.clone(imk.fake_client_text(&fc))
 		if err_ec != .None {
 			return passed, total, false
 		}
 		defer delete(expected_commit)
+		if entry.sess.display_segs[0].surface != cand1_surf {
+			fmt.eprintln("self-test FAIL: panel scenario 1n (Down preview)")
+			return passed, total, false
+		}
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if fc.has_marked || imk.fake_client_text(&fc) != expected_commit {
-			fmt.eprintln("self-test FAIL: panel scenario 1o (Return commit)")
+		if panel.is_open(p) || fc.has_marked || imk.fake_client_text(&fc) != expected_commit {
+			fmt.eprintln("self-test FAIL: panel scenario 1o (one-Return commit from Choose)")
 			return passed, total, false
 		}
 		passed += 1
@@ -1204,9 +1268,68 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 		defer delete(want_f)
 		_ = send_key_event(ctrl, engine.Key{kind = .Down})
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
 		if fc.has_marked || imk.fake_client_text(&fc) != want_f || panel.is_overlay_visible(p) {
 			fmt.eprintln("self-test FAIL: panel scenario 3h (keyboard selection failed after draw error)")
+			return passed, total, false
+		}
+		passed += 1
+	}
+
+	// 4. U4: Undo of a candidate-list choice + candidate panel anchor after undo in both old and IMK modes.
+	for imk_mode in ([2]bool{false, true}) {
+		total += 1
+		fc: imk.Fake_Client
+		if !imk.fake_client_init(&fc, "abcde", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit", imk_range_mode = imk_mode}) {
+			return passed, total, false
+		}
+		defer imk.fake_client_destroy(&fc)
+		fc.first_rect = imk.Rect{x = 200, y = 400, w = 2, h = 18}
+		c := imk.fake_client_table(&fc)
+
+		ctrl := imk.create_controller_for_test()
+		if ctrl == nil {
+			return passed, total, false
+		}
+		defer imk.release_controller(ctrl)
+		id := imk.controller_session_id(ctrl)
+		_ = imk.session_set_client_override(st, id, &c)
+		imk.controller_activate(ctrl)
+
+		_ = send_ascii_keys(ctrl, "kikai")
+		_ = send_key_event(ctrl, engine.Key{kind = .Space})
+		_ = send_key_event(ctrl, engine.Key{kind = .Down})
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		chosen := strings.clone(imk.fake_client_text(&fc))
+		defer delete(chosen)
+		if fc.has_marked || len(chosen) <= len("abcde") {
+			fmt.eprintf("self-test FAIL: panel scenario 4a (list choice commit, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		if !send_key_event(ctrl, engine.Key{kind = .Undo}) || !fc.has_marked {
+			fmt.eprintf("self-test FAIL: panel scenario 4b (undo of list choice, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		fc.last_first_rect_req = imk.NOT_FOUND_RANGE
+		_ = send_key_event(ctrl, engine.Key{kind = .Space})
+		if fc.last_first_rect_req.location != 5 {
+			fmt.eprintf("self-test FAIL: panel scenario 4c (post-undo anchor loc=%d want 5, imk_mode=%v)\n", fc.last_first_rect_req.location, imk_mode)
+			return passed, total, false
+		}
+		entry4, _ := imk.session_table_lookup(st, id)
+		cands_u, _ := engine.session_seg_candidates(&entry4.sess)
+		if len(cands_u) < 2 {
+			fmt.eprintf("self-test FAIL: panel scenario 4c2 (too few candidates after undo, imk_mode=%v)\n", imk_mode)
+			return passed, total, false
+		}
+		want_u, err_wu := strings.concatenate({"abcde", cands_u[1].surface})
+		if err_wu != .None {
+			return passed, total, false
+		}
+		defer delete(want_u)
+		_ = send_key_event(ctrl, engine.Key{kind = .Down})
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if fc.has_marked || imk.fake_client_text(&fc) != want_u {
+			fmt.eprintf("self-test FAIL: panel scenario 4d (re-commit after undo, imk_mode=%v got=%q want=%q)\n", imk_mode, imk.fake_client_text(&fc), want_u)
 			return passed, total, false
 		}
 		passed += 1
@@ -1498,7 +1621,7 @@ check_range_correction :: proc(eng: ^engine.Engine) -> bool {
 			fmt.eprintln("self-test FAIL: S10 menu Check_Selection failed (no model)")
 			return false
 		}
-		if !strings.contains(panel.current_status(imk.runtime_panel()), "No model available") || panel.row_count(imk.runtime_panel()) != 0 {
+		if !strings.contains(panel.current_status(imk.runtime_panel()), imk.TEXT_FIX_NO_MODEL) || panel.row_count(imk.runtime_panel()) != 0 {
 			fmt.eprintf("self-test FAIL: S10 no-model panel status=%q\n", panel.current_status(imk.runtime_panel()))
 			return false
 		}
@@ -1833,12 +1956,38 @@ check_real_model_settling_and_reload :: proc(
 	defer imk.runtime_destroy()
 	st := imk.runtime_table()
 
-	// 1. Start with missing genmai-90M -> dictionary works and menu names the missing model.
+	// 1. Start with missing genmai-90M in a temporary models_dir using the production
+	//    `resolve_model_config` resolver and NO settings.json (High 1).
+	tmp_home, tmp_err := os.make_directory_temp("", "konbu-selftest-high1-*", context.allocator)
+	if tmp_err != nil {
+		fmt.eprintln("self-test FAIL: G3 temp dir creation failed")
+		return true, 0, 0, false
+	}
+	defer {
+		_ = os.remove_all(tmp_home)
+		delete(tmp_home)
+	}
+	tmp_models, _ := filepath.join({tmp_home, "models"}, context.allocator)
+	defer delete(tmp_models)
+	tmp_g90, _ := filepath.join({tmp_models, "genmai-90M"}, context.allocator)
+	defer delete(tmp_g90)
+	tmp_wpath, _ := filepath.join({tmp_g90, "konbu.weights"}, context.allocator)
+	defer delete(tmp_wpath)
+	tmp_set, _ := filepath.join({tmp_home, "settings.json"}, context.allocator)
+	defer delete(tmp_set)
+	abs_wpath, abs_err := os.get_absolute_path(wpath, context.allocator)
+	if abs_err != nil {
+		fmt.eprintln("self-test FAIL: G3 failed to resolve weights path")
+		return true, 0, 0, false
+	}
+	defer delete(abs_wpath)
+
 	if !imk.session_table_configure_model(st, imk.Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = gpt2_metal.adapter(), dir = "/nonexistent/konbu/genmai-90M"},
-		initial_model_name = "genmai-90M",
-		use_context        = true,
+		enabled       = true,
+		settings_path = tmp_set,
+		models_dir    = tmp_models,
+		resolver      = resolve_model_config,
+		use_context   = true,
 	}) {
 		return true, 0, 0, false
 	}
@@ -1884,7 +2033,7 @@ check_real_model_settling_and_reload :: proc(
 		title_obj := intrinsics.objc_send(rawptr, (^NS.Object)(ms_item), "title")
 		title_cs := intrinsics.objc_send(cstring, (^NS.Object)(title_obj), "UTF8String") if title_obj != nil else nil
 		title := string(title_cs) if title_cs != nil else ""
-		if !strings.contains(title, "genmai-90M") || !strings.contains(title, "not installed") {
+		if !strings.contains(title, "genmai-90M") || !strings.contains(title, "未導入") {
 			fmt.eprintf("self-test FAIL: G3 missing model menu title=%q\n", title)
 			return true, 0, 0, false
 		}
@@ -1898,23 +2047,45 @@ check_real_model_settling_and_reload :: proc(
 		return true, 0, 0, false
 	}
 
-	// 2. Reload after earlier failure -> real genmai-90M without blocking a key.
-	t_rel0 := time.tick_now()
-	if imk.session_table_reload_model(st, worker.Model_Config{adapter = gpt2_metal.adapter(), dir = model_dir}, "genmai-90M") != .None {
-		fmt.eprintln("self-test FAIL: G3 reload to genmai-90M failed")
+	// 2a. Put a half-written weights file in place (no settings.json change) -> activateServer:
+	//     tries opening and fails (.Bad_Format), never opening the half-written file for good.
+	if os.make_directory_all(tmp_g90) != nil || os.write_entire_file(tmp_wpath, transmute([]u8)string("HALF")) != nil {
+		fmt.eprintln("self-test FAIL: High 1 could not write half-written weights")
 		return true, 0, 0, false
 	}
-	// Type a key immediately while genmai-90M is opening to verify non-blocking reload.
+	imk.controller_activate(ctrl)
+	snap_half, rok_half := worker.wait_for_have(w, 2, 5 * time.Second)
+	if !rok_half || snap_half.model_state != request.Model.Off || snap_half.last_open_error != .Bad_Format {
+		fmt.eprintf("self-test FAIL: High 1 half-written weights state=%v err=%v\n", snap_half.model_state, snap_half.last_open_error)
+		return true, 0, 0, false
+	}
+
+	// 2b. Put real genmai-90M weights in place without touching settings.json and without a
+	//     direct reload call -> next activateServer: picks it up automatically without blocking keys!
+	_ = os.remove(tmp_wpath)
+	if os.symlink(abs_wpath, tmp_wpath) != nil {
+		fmt.eprintln("self-test FAIL: High 1 could not link real genmai-90M weights")
+		return true, 0, 0, false
+	}
+	t_rel0 := time.tick_now()
+	imk.controller_activate(ctrl)
+	// Type a key immediately while genmai-90M is opening to verify non-blocking activation reload.
 	_ = send_ascii_keys(ctrl, "a")
 	_ = send_key_event(ctrl, engine.Key{kind = .Backspace})
 	rel_ms := time.duration_milliseconds(time.tick_since(t_rel0))
 	if rel_ms > 200.0 {
-		fmt.eprintf("self-test FAIL: G3 reload+key blocked for %.2f ms\n", rel_ms)
+		fmt.eprintf("self-test FAIL: High 1 activate-reload+key blocked for %.2f ms\n", rel_ms)
 		return true, 0, 0, false
 	}
-	snap_90, rok_90 := worker.wait_for_have(w, 2, 20 * time.Second)
+	snap_90, rok_90 := worker.wait_for_have(w, 3, 20 * time.Second)
 	if !rok_90 || snap_90.model_state != request.Model.Ready {
-		fmt.eprintln("self-test FAIL: G3 genmai-90M did not reach Ready after reload")
+		fmt.eprintln("self-test FAIL: High 1 genmai-90M did not reach Ready via activateServer:")
+		return true, 0, 0, false
+	}
+	// Re-activating without changing the file must NOT reload the loaded model.
+	imk.controller_activate(ctrl)
+	if worker.snapshot(w).want != 3 {
+		fmt.eprintf("self-test FAIL: High 1 unchanged model reloaded unexpectedly (want=%d)\n", worker.snapshot(w).want)
 		return true, 0, 0, false
 	}
 
@@ -2111,7 +2282,7 @@ check_real_model_settling_and_reload :: proc(
 	defer delete(dir_310)
 	wpath_310, _ := filepath.join({dir_310, "konbu.weights"}, context.allocator)
 	defer delete(wpath_310)
-	next_have := u32(3)
+	next_have := u32(4)
 	if os.exists(wpath_310) {
 		if imk.session_table_reload_model(st, worker.Model_Config{adapter = gpt2_metal.adapter(), dir = dir_310}, "genmai-310M") != .None {
 			fmt.eprintln("self-test FAIL: G3 reload to genmai-310M failed")
@@ -2255,6 +2426,13 @@ run_self_test :: proc(dict_path: string, typing_path: string, model_dir: string 
 	// 6c. Range correction controller flow on real dictionary (S10).
 	scen_total += 1
 	if !check_range_correction(eng) {
+		return false
+	}
+	scen_passed += 1
+
+	// 6d. Soak mid-focus lost-second-half and exact reading detection (S13 low 2).
+	scen_total += 1
+	if !check_soak_lost_second_half_detection(eng) {
 		return false
 	}
 	scen_passed += 1

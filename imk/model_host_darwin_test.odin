@@ -523,10 +523,10 @@ test_s08_lazy_start_slow_open_and_reload :: proc(t: ^testing.T) {
 	sync.mutex_unlock(&ctrl1.mu)
 
 	// Menu shows Loading while open is in progress.
-	title_buf: [128]u8
+	title_buf: [256]u8
 	t_loading, tok_l := read_menu_item_title(ctl, .Model_Status, title_buf[:])
 	testing.expect(t, tok_l)
-	testing.expect(t, strings.contains(t_loading, "loading"))
+	testing.expect(t, strings.contains(t_loading, "読み込み中"))
 
 	// Keys typed while the model is still opening are answered immediately from the dictionary.
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
@@ -545,7 +545,7 @@ test_s08_lazy_start_slow_open_and_reload :: proc(t: ^testing.T) {
 
 	t_ready, tok_r := read_menu_item_title(ctl, .Model_Status, title_buf[:])
 	testing.expect(t, tok_r)
-	testing.expect(t, strings.contains(t_ready, "ready"))
+	testing.expect(t, strings.contains(t_ready, "準備完了"))
 
 	// Now gate a running score on ctrl1 and trigger reload to ctrl2 while scoring runs:
 	// reload must return immediately, close ctrl1 BEFORE opening ctrl2, and become Ready at have=2.
@@ -621,10 +621,10 @@ test_s08_context_start_only_short_right_and_settings_toggle :: proc(t: ^testing.
 	key, slot := host_mock_register(&ctrl)
 	defer host_mock_unregister(slot)
 
-	// Prepare a temporary settings.json under .raven so we also test settings hot-reload on activateServer:.
-	tmp_dir, _ := filepath.join({".raven", "imk_s08_settings_test"}, context.allocator)
+	// Prepare a temporary settings.json so we also test settings hot-reload on activateServer:.
+	tmp_dir, tmp_err := os.make_directory_temp("", "imk-s08-settings-test-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
 	defer delete(tmp_dir)
-	_ = os.make_directory_all(tmp_dir)
 	set_path, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
 	defer {
 		_ = os.remove(set_path)
@@ -781,7 +781,23 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
 	testing.expect(t, rok)
 
-	// (a) Round-2 FAILED applies held Round-1 (r1_best) and revises display ONCE!
+	// (a) Round-2 FAILED in classic (!live) mode applies held Round-1 (r1_best) on Space,
+	//     while live Edit mode skips Round 2 per the shared `engine.decide_round2` rule!
+	// First verify live Edit skips Round 2 even when Round 1 diverges.
+	{
+		res_live := st.model_results_received
+		r2_live := st.model_round2_published
+		testing.expect(t, send_ascii_string(ctl, "hashihashi"))
+		testing.expect(t, pump_until_results(st, res_live + 1, 2 * time.Second))
+		testing.expect_value(t, st.model_round2_published, r2_live)
+		testing.expect(t, !entry.sess.comp.held)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	}
+
+	// Switch to classic mode (`live = false`) so Round 2 runs per `engine.decide_round2`.
+	session_toggle_live(st, id, &c)
+	testing.expect(t, !entry.sess.comp.live)
+
 	// Gate scoring while typing "hashihashi" so only the final generation triggers round 1 & 2 cleanly.
 	sync.mutex_lock(&ctrl.mu)
 	ctrl.score_gate = true
@@ -798,9 +814,7 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	dict_best_a, _ := strings.clone(cands_a[0].surface)
 	defer delete(dict_best_a)
 	testing.expect(t, r1_best_a != dict_best_a)
-	testing.expect_value(t, host_marked_text(&fc), dict_best_a)
-	marks_after_typing := fc.set_marked_calls
-	revs_before := entry.model_revisions
+	testing.expect_value(t, host_marked_text(&fc), "はしはし")
 
 	// Reset score_calls to 0 for the final generation's round 1 -> round 2 sequence and release gate.
 	sync.mutex_lock(&ctrl.mu)
@@ -810,18 +824,19 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	sync.cond_broadcast(&ctrl.cond)
 	sync.mutex_unlock(&ctrl.mu)
 
-	// Wait until round 2 has been published and both rounds for the final gen have been received.
+	// Wait until round 2 has been published and resolved (classic_quiet keeps raw kana until Space).
 	dl_a := time.tick_add(time.tick_now(), 2 * time.Second)
-	for entry.model_revisions < revs_before + 1 && time.tick_diff(time.tick_now(), dl_a) > 0 {
+	for (st.model_round2_published < 1 || entry.sess.comp.refined != entry.sess.comp.gen || entry.sess.comp.held) && time.tick_diff(time.tick_now(), dl_a) > 0 {
 		pump_main_runloop(0.005)
 	}
-	testing.expect_value(t, host_marked_text(&fc), r1_best_a)
-	testing.expect_value(t, entry.model_revisions, revs_before + 1)
-	testing.expect_value(t, fc.set_marked_calls, marks_after_typing + 1)
 	testing.expect(t, st.model_round2_published >= 1)
+	testing.expect(t, !entry.sess.comp.held)
+	testing.expect_value(t, host_marked_text(&fc), "はしはし")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect_value(t, host_marked_text(&fc), r1_best_a)
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
-	// (b) Round-2 LATE (Deadline) also applies held Round-1 (r1_best_a) and revises display ONCE!
+	// (b) Round-2 LATE (Deadline) also resolves held Round-1 (r1_best_a)!
 	sync.mutex_lock(&ctrl.mu)
 	ctrl.mode = .Round2_Late
 	ctrl.score_gate = true
@@ -831,8 +846,6 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	sync.mutex_unlock(&ctrl.mu)
 
 	testing.expect(t, send_ascii_string(ctl, "hashihashi"))
-	marks_b := fc.set_marked_calls
-	revs_b := entry.model_revisions
 	r2_before_b := st.model_round2_published
 	sync.mutex_lock(&ctrl.mu)
 	ctrl.score_gate = false
@@ -842,16 +855,16 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	sync.mutex_unlock(&ctrl.mu)
 
 	dl_b := time.tick_add(time.tick_now(), 2 * time.Second)
-	for entry.model_revisions < revs_b + 1 && time.tick_diff(time.tick_now(), dl_b) > 0 {
+	for (st.model_round2_published < r2_before_b + 1 || entry.sess.comp.refined != entry.sess.comp.gen || entry.sess.comp.held) && time.tick_diff(time.tick_now(), dl_b) > 0 {
 		pump_main_runloop(0.005)
 	}
-	testing.expect_value(t, host_marked_text(&fc), r1_best_a)
-	testing.expect_value(t, entry.model_revisions, revs_b + 1)
-	testing.expect_value(t, fc.set_marked_calls, marks_b + 1)
 	testing.expect(t, st.model_round2_published >= r2_before_b + 1)
+	testing.expect(t, !entry.sess.comp.held)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect_value(t, host_marked_text(&fc), r1_best_a)
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
-	// (c) Round-2 SUCCEEDS applies Round-2's better candidate ("箸置...") in ONE revision!
+	// (c) Round-2 SUCCEEDS applies Round-2's better candidate ("箸置...")!
 	sync.mutex_lock(&ctrl.mu)
 	ctrl.mode = .Round2_Succeeds
 	ctrl.score_gate = true
@@ -861,8 +874,6 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	sync.mutex_unlock(&ctrl.mu)
 
 	testing.expect(t, send_ascii_string(ctl, "hashihashi"))
-	marks_c := fc.set_marked_calls
-	revs_c := entry.model_revisions
 	r2_before_c := st.model_round2_published
 	sync.mutex_lock(&ctrl.mu)
 	ctrl.score_gate = false
@@ -872,14 +883,18 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	sync.mutex_unlock(&ctrl.mu)
 
 	dl_c := time.tick_add(time.tick_now(), 2 * time.Second)
-	for entry.model_revisions < revs_c + 1 && time.tick_diff(time.tick_now(), dl_c) > 0 {
+	for (st.model_round2_published < r2_before_c + 1 || entry.sess.comp.refined != entry.sess.comp.gen || entry.sess.comp.held) && time.tick_diff(time.tick_now(), dl_c) > 0 {
 		pump_main_runloop(0.005)
 	}
-	testing.expect(t, strings.has_prefix(host_marked_text(&fc), "箸置"))
-	testing.expect_value(t, entry.model_revisions, revs_c + 1)
-	testing.expect_value(t, fc.set_marked_calls, marks_c + 1)
 	testing.expect(t, st.model_round2_published >= r2_before_c + 1)
+	testing.expect(t, !entry.sess.comp.held)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect(t, strings.has_prefix(host_marked_text(&fc), "箸置"))
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+	// Switch back to live mode for subtests (d)-(g).
+	session_toggle_live(st, id, &c)
+	testing.expect(t, entry.sess.comp.live)
 
 	// (d) Round-1 LATE (Deadline) changes nothing on screen.
 	sync.mutex_lock(&ctrl.mu)
@@ -996,10 +1011,10 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	testing.expect_value(t, snap_off.model_state, request.Model.Off)
 	testing.expect_value(t, snap_off.fails, u8(3))
 
-	title_buf: [128]u8
+	title_buf: [256]u8
 	t_off, tok_off := read_menu_item_title(ctl, .Model_Status, title_buf[:])
 	testing.expect(t, tok_off)
-	testing.expect_value(t, t_off, "Model: Off (dictionary only)")
+	testing.expect_value(t, t_off, TEXT_MODEL_OFF)
 	testing.expect_value(t, st.model_state, Model_Menu_State.Off)
 
 	// Reload recovers from 3-failure Off back to Ready.
@@ -1016,7 +1031,7 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	testing.expect_value(t, snap_rec.model_state, request.Model.Ready)
 	t_rec, tok_rec := read_menu_item_title(ctl, .Model_Status, title_buf[:])
 	testing.expect(t, tok_rec)
-	testing.expect(t, strings.contains(t_rec, "ready"))
+	testing.expect(t, strings.contains(t_rec, "準備完了"))
 
 	controller_will_close(ctl)
 }
@@ -1121,7 +1136,7 @@ test_s08_classic_mode_requests_and_space :: proc(t: ^testing.T) {
 	testing.expect(t, pump_until_results(st, res_c + 1, 2 * time.Second))
 	testing.expect_value(t, host_marked_text(&fc), "橋")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect(t, !fc.has_marked)
 
 	controller_will_close(ctl)
 }
@@ -1145,9 +1160,9 @@ test_s08_broken_settings_menu_note :: proc(t: ^testing.T) {
 	defer runtime_destroy()
 	st := runtime_table()
 
-	tmp_dir, _ := filepath.join({".raven", "imk_s08_broken_settings"}, context.allocator)
+	tmp_dir, tmp_err := os.make_directory_temp("", "imk-s08-broken-settings-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
 	defer delete(tmp_dir)
-	_ = os.make_directory_all(tmp_dir)
 	set_path, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
 	defer {
 		_ = os.remove(set_path)
@@ -1170,10 +1185,10 @@ test_s08_broken_settings_menu_note :: proc(t: ^testing.T) {
 	controller_activate(ctl)
 
 	testing.expect(t, st.settings_broken)
-	title_buf: [128]u8
+	title_buf: [256]u8
 	note, nok := read_menu_item_title(ctl, .Settings_Broken, title_buf[:])
 	testing.expect(t, nok)
-	testing.expect(t, strings.contains(note, "Settings file invalid"))
+	testing.expect_value(t, note, TEXT_MENU_SETTINGS_BROKEN)
 
 	// File must NOT have been overwritten.
 	after_bytes, rerr := os.read_entire_file(set_path, context.allocator)
@@ -1323,9 +1338,9 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	key, slot := host_mock_register(&ctrl)
 	defer host_mock_unregister(slot)
 
-	tmp_dir, _ := filepath.join({".raven", "imk_s08_multisession_settings"}, context.allocator)
+	tmp_dir, tmp_err := os.make_directory_temp("", "imk-s08-multisession-settings-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
 	defer delete(tmp_dir)
-	_ = os.make_directory_all(tmp_dir)
 	set_path, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
 	defer {
 		_ = os.remove(set_path)
@@ -1459,11 +1474,14 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	testing.expect(t, send_key(ctl_b, engine.Key{kind = .Escape}))
 	pump_main_runloop(0.02)
 
-	// (c) Activate ctl_a, hold round-1 and place round-2 into the worker's WAITING slot while
-	//     the worker thread is busy on a gated dummy job, then trigger `settings.json` model
-	//     reload via a second `activateServer:` on ctl_a. The synchronous `.Cancelled` callback
-	//     must NOT be dropped by `entry.in_flight > 0` and must apply held round-1 immediately.
+	// (c) Activate ctl_a in classic mode (where Round 2 runs), hold round-1 and place round-2
+	//     into the worker's WAITING slot while the worker thread is busy on a gated dummy job,
+	//     then trigger `settings.json` model reload via a second `activateServer:` on ctl_a.
+	//     The synchronous `.Cancelled` callback must NOT be dropped by `entry.in_flight > 0`
+	//     and must resolve held round-1 immediately.
 	controller_activate(ctl_a)
+	session_toggle_live(st, id_a, &c_a)
+	testing.expect(t, !entry_a.sess.comp.live)
 	sync.mutex_lock(&ctrl.mu)
 	ctrl.mode = .Round2_Succeeds
 	ctrl.score_gate = true
@@ -1483,7 +1501,7 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	r1_best_a, _ := strings.clone(cands_a[1].surface)
 	defer delete(r1_best_a)
 	testing.expect(t, r1_best_a != dict_best_a)
-	testing.expect_value(t, host_marked_text(&fc_a), dict_best_a)
+	testing.expect_value(t, host_marked_text(&fc_a), "はしはし")
 
 	// Release gate so final "はしはし" round-1 runs (call_num == 1), dispatches to main loop,
 	// and pauses the worker thread inside `test7_handoff` BEFORE returning to the worker loop.
@@ -1522,14 +1540,11 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	}
 	testing.expect_value(t, st.model_round2_published, r2_before + 1)
 	testing.expect(t, entry_a.sess.comp.held)
-	testing.expect_value(t, host_marked_text(&fc_a), dict_best_a)
-
-	marks_before_rel := fc_a.set_marked_calls
-	revs_before_rel := entry_a.model_revisions
+	testing.expect_value(t, host_marked_text(&fc_a), "はしはし")
 
 	// Change model in settings.json and re-activate ctl_a: `model_host_on_activate` runs after
 	// `entry_a.in_flight` drops to 0, so `worker.reload`'s synchronous `.Cancelled` delivery
-	// resolves held round-1 immediately!
+	// resolves held round-1 immediately (and Space shows r1_best_a)!
 	time.sleep(20 * time.Millisecond)
 	off_model_set := live_set
 	off_model_set.model = .None
@@ -1537,9 +1552,10 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 
 	controller_activate(ctl_a)
 	testing.expect(t, !entry_a.sess.comp.held)
+	testing.expect(t, entry_a.sess.comp.has_result)
+	testing.expect_value(t, entry_a.sess.comp.refined, entry_a.sess.comp.gen)
+	testing.expect(t, send_key(ctl_a, engine.Key{kind = .Space}))
 	testing.expect_value(t, host_marked_text(&fc_a), r1_best_a)
-	testing.expect_value(t, entry_a.model_revisions, revs_before_rel + 1)
-	testing.expect_value(t, fc_a.set_marked_calls, marks_before_rel + 1)
 
 	// Unpause the worker thread so it completes reload to Off cleanly before teardown.
 	sync.mutex_lock(&hgate.mu)
@@ -1635,10 +1651,10 @@ test_g3_missing_model_and_reload_after_failure_releases_old_adapter :: proc(t: ^
 	testing.expect_value(t, snap1.last_open_error, model.Error.Not_Found)
 
 	// Menu must name the missing model explicitly while dictionary conversion keeps working.
-	title_buf: [128]u8
+	title_buf: [256]u8
 	title, tok := read_menu_item_title(ctrl, .Model_Status, title_buf[:])
 	testing.expect(t, tok)
-	testing.expect_value(t, title, "Model: genmai-90M not installed (dictionary only)")
+	testing.expect_value(t, title, "モデル: genmai-90M 未導入（辞書のみ）")
 	testing.expect(t, send_ascii_string(ctrl, "kyou"))
 	testing.expect(t, controller_send_key_event(ctrl, make_key_event(engine.Key{kind = .Enter})))
 	testing.expect(t, strings.contains(fake_client_text(&fc), "今日"))
@@ -1696,4 +1712,644 @@ test_g3_missing_model_and_reload_after_failure_releases_old_adapter :: proc(t: ^
 	closed3 := ctrl_good.close_calls
 	sync.mutex_unlock(&ctrl_good.mu)
 	testing.expect_value(t, closed3, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Final-Fixes High 1: Model weights appearing, half-written, repaired, or
+// replaced on disk are picked up automatically on the next `activateServer:`
+// without restarting or touching `settings.json`. Never checks files in key
+// events, and never reloads an unchanged model.
+// ---------------------------------------------------------------------------
+
+@(test)
+test_final_fixes_high1_model_arrives_half_written_and_replaced_on_activate :: proc(t: ^testing.T) {
+	md, eng, ok := build_hashi_test_engine()
+	if !testing.expect(t, ok) do return
+	defer {
+		engine.destroy(&eng)
+		test_mock_dict_destroy(&md)
+	}
+
+	tmp_dir, derr := os.make_directory_temp("", "imk-high1-weights-*", context.allocator)
+	if !testing.expect_value(t, derr, nil) do return
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	models_dir, _ := filepath.join({tmp_dir, "models"}, context.allocator)
+	defer delete(models_dir)
+	g90_dir, _ := filepath.join({models_dir, "genmai-90M"}, context.allocator)
+	defer delete(g90_dir)
+	wpath, _ := filepath.join({g90_dir, "konbu.weights"}, context.allocator)
+	defer delete(wpath)
+	wtmp, _ := filepath.join({g90_dir, "konbu.weights.tmp"}, context.allocator)
+	defer delete(wtmp)
+	set_path, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(set_path)
+
+	// Disk-backed mock adapter: reads `konbu.weights` and accepts only valid tags:
+	//   "VALID-HASHI" -> picks "箸"
+	//   "VALID-END"   -> picks "端"
+	//   "VALID-FAIL"  -> opens Ready, then fails every score (to trigger 3 failures -> Off)
+	// Anything else (e.g. "HALF") returns `.Bad_Format`; missing returns `.Not_Found`.
+	Disk_Mock_State :: struct {
+		mu:         sync.Mutex,
+		open_calls: int,
+	}
+	Disk_Handle :: struct {
+		alloc: runtime.Allocator,
+		tag:   string,
+	}
+	@(static) g_dm: ^Disk_Mock_State
+	dm := Disk_Mock_State{}
+	g_dm = &dm
+	defer { g_dm = nil }
+
+	dm_open :: proc(dir: string, alloc: runtime.Allocator) -> (model.Handle, model.Error) {
+		sync.mutex_lock(&g_dm.mu)
+		g_dm.open_calls += 1
+		sync.mutex_unlock(&g_dm.mu)
+
+		p, jerr := filepath.join({dir, "konbu.weights"}, alloc)
+		if jerr != .None do return nil, .Memory
+		defer delete(p, alloc)
+		data, rerr := os.read_entire_file_from_path(p, alloc)
+		if rerr != nil {
+			return nil, .Not_Found
+		}
+		defer delete(data, alloc)
+		s := string(data)
+		if s != "VALID-HASHI" && s != "VALID-END" && s != "VALID-FAIL" {
+			return nil, .Bad_Format
+		}
+		h, aerr := new(Disk_Handle, alloc)
+		if aerr != .None do return nil, .Memory
+		tag, terr := strings.clone(s, alloc)
+		if terr != .None {
+			free(h, alloc)
+			return nil, .Memory
+		}
+		h.alloc = alloc
+		h.tag = tag
+		return model.Handle(h), .None
+	}
+	dm_close :: proc(h: model.Handle) {
+		if h == nil do return
+		dh := (^Disk_Handle)(h)
+		al := dh.alloc
+		delete(dh.tag, al)
+		free(dh, al)
+	}
+	dm_info :: proc(h: model.Handle) -> model.Info {
+		_ = h
+		return model.Info{name = "genmai-90M", max_tokens = 256, backend = "mock", rank_deadline_ms = 200}
+	}
+	dm_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+		_ = cancel
+		dh := (^Disk_Handle)(h)
+		if dh.tag == "VALID-FAIL" {
+			return .Failed
+		}
+		want := "箸" if dh.tag == "VALID-HASHI" else "端"
+		for cand, i in r.candidates {
+			lp: f32 = -0.1 if cand == want else -8.0
+			out[i] = model.Score{log_prob = lp, kkc_log_prob = lp, has_kkc_log_prob = true, diverge_at = -1}
+		}
+		return .Done
+	}
+	dm_resolver :: proc(user: rawptr, choice: settings.Model_Choice, mdir: string, buf: []u8) -> (worker.Model_Config, string) {
+		_ = user
+		if choice == .None {
+			return {}, ""
+		}
+		name := settings.model_name(choice)
+		s := fmt.bprintf(buf, "%s/%s", mdir, name)
+		return worker.Model_Config{
+			adapter = model.Adapter{
+				name             = "genmai-90M",
+				rank_deadline_ms = 200,
+				open             = dm_open,
+				close            = dm_close,
+				info             = dm_info,
+				score            = dm_score,
+			},
+			dir = s,
+		}, name
+	}
+
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	// Note: `settings.json` does NOT even exist yet; default model is `genmai-90M`.
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled       = true,
+		settings_path = set_path,
+		models_dir    = models_dir,
+		resolver      = dm_resolver,
+		use_context   = true,
+	}))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer {
+		controller_will_close(ctl)
+		release_controller(ctl)
+	}
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+
+	// 1. First activation with default genmai-90M missing -> .Missing, dictionary works.
+	controller_activate(ctl)
+	w := session_table_worker(st)
+	testing.expect(t, w != nil)
+	snap1, rok1 := worker.wait_for_have(w, 1, 2 * time.Second)
+	testing.expect(t, rok1)
+	testing.expect_value(t, snap1.model_state, request.Model.Off)
+	testing.expect_value(t, snap1.last_open_error, model.Error.Not_Found)
+	testing.expect_value(t, dm.open_calls, 1)
+
+	// Re-activate while still missing -> NO reload!
+	controller_activate(ctl)
+	testing.expect_value(t, worker.snapshot(w).want, u32(1))
+	testing.expect_value(t, dm.open_calls, 1)
+
+	// 2. Half-written weights appear (no settings.json change) -> typing a key MUST NOT trigger file check or load!
+	testing.expect(t, os.make_directory_all(g90_dir) == nil)
+	testing.expect(t, os.write_entire_file(wpath, transmute([]u8)string("HALF")) == nil)
+
+	testing.expect(t, send_ascii_string(ctl, "hashi"))
+	testing.expect_value(t, worker.snapshot(w).want, u32(1))
+	testing.expect_value(t, dm.open_calls, 1)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+	// 3. Next activation sees the half-written file -> tries open -> fails .Bad_Format (never opened for good).
+	controller_activate(ctl)
+	snap2, rok2 := worker.wait_for_have(w, 2, 2 * time.Second)
+	testing.expect(t, rok2)
+	testing.expect_value(t, snap2.model_state, request.Model.Off)
+	testing.expect_value(t, snap2.last_open_error, model.Error.Bad_Format)
+	testing.expect_value(t, dm.open_calls, 2)
+
+	// Re-activate with unchanged half-written file -> no spurious retry.
+	controller_activate(ctl)
+	testing.expect_value(t, worker.snapshot(w).want, u32(2))
+	testing.expect_value(t, dm.open_calls, 2)
+
+	// 4. Complete valid weights put in place (still NO settings.json!) -> next activation loads & ranks!
+	testing.expect(t, os.write_entire_file(wtmp, transmute([]u8)string("VALID-HASHI")) == nil)
+	testing.expect(t, os.rename(wtmp, wpath) == nil)
+	controller_activate(ctl)
+	snap3, rok3 := worker.wait_for_have(w, 3, 2 * time.Second)
+	testing.expect(t, rok3)
+	testing.expect_value(t, snap3.model_state, request.Model.Ready)
+	testing.expect_value(t, dm.open_calls, 3)
+
+	// Verify model actively ranks "hashi" -> "箸" (dictionary best is "橋").
+	res_b := st.model_results_received
+	testing.expect(t, send_ascii_string(ctl, "hashi"))
+	testing.expect(t, pump_until_results(st, res_b + 1, 2 * time.Second))
+	testing.expect_value(t, host_marked_text(&fc), "箸")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+	// 5. Re-activating without any file change does NOT reload the loaded model.
+	controller_activate(ctl)
+	testing.expect_value(t, worker.snapshot(w).want, u32(3))
+	testing.expect_value(t, dm.open_calls, 3)
+
+	// 6. Replacing weights with a new valid file (atomic rename, no settings.json change) reloads on activate.
+	testing.expect(t, os.write_entire_file(wtmp, transmute([]u8)string("VALID-END")) == nil)
+	testing.expect(t, os.rename(wtmp, wpath) == nil)
+	controller_activate(ctl)
+	snap4, rok4 := worker.wait_for_have(w, 4, 2 * time.Second)
+	testing.expect(t, rok4)
+	testing.expect_value(t, snap4.model_state, request.Model.Ready)
+	testing.expect_value(t, dm.open_calls, 4)
+
+	res_c := st.model_results_received
+	testing.expect(t, send_ascii_string(ctl, "hashi"))
+	testing.expect(t, pump_until_results(st, res_c + 1, 2 * time.Second))
+	testing.expect_value(t, host_marked_text(&fc), "端")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+	// 7. Recovery after 3 runtime failures: replace weights -> next activation reloads & recovers.
+	testing.expect(t, os.write_entire_file(wtmp, transmute([]u8)string("VALID-FAIL")) == nil)
+	testing.expect(t, os.rename(wtmp, wpath) == nil)
+	controller_activate(ctl)
+	snap5, rok5 := worker.wait_for_have(w, 5, 2 * time.Second)
+	testing.expect(t, rok5 && snap5.model_state == .Ready)
+	for _ in 0 ..< 3 {
+		rb := st.model_results_received
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_until_results(st, rb + 1, 2 * time.Second))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	}
+	testing.expect_value(t, worker.snapshot(w).model_state, request.Model.Off)
+	testing.expect_value(t, worker.snapshot(w).fails, u8(3))
+
+	testing.expect(t, os.write_entire_file(wtmp, transmute([]u8)string("VALID-HASHI")) == nil)
+	testing.expect(t, os.rename(wtmp, wpath) == nil)
+	controller_activate(ctl)
+	snap6, rok6 := worker.wait_for_have(w, 6, 2 * time.Second)
+	testing.expect(t, rok6)
+	testing.expect_value(t, snap6.model_state, request.Model.Ready)
+	testing.expect_value(t, snap6.fails, u8(0))
+}
+
+// ---------------------------------------------------------------------------
+// Final-Fixes Medium 2: Generation gate (`core/rank`), draft surface,
+// `core/request.begin_generate`, `engine.verify_reading`, novel-surface
+// scoring, and `core/compose.add_generated` run end-to-end through
+// `KonbuInputController` + `worker` for live conversion and the candidate list.
+// ---------------------------------------------------------------------------
+
+@(test)
+test_final_fixes_medium2_generation_live_list_cancel_and_frozen_choose :: proc(t: ^testing.T) {
+	// Build a dictionary where "はし" has top lattice candidates "橋", "箸" PLUS a valid
+	// dictionary surface "端" ("はし") that we keep OUT of Pass-1 candidates by setting high
+	// cost on "端" and filling 16 other low-cost entries — OR even simpler: use "はしはし"
+	// where "端箸" is a valid reading-verified combination ("端"+"箸") absent from top-16!
+	md, eng, ok := build_hashi_test_engine()
+	if !testing.expect(t, ok) do return
+	defer {
+		engine.destroy(&eng)
+		test_mock_dict_destroy(&md)
+	}
+
+	Gen_Host_Ctrl :: struct {
+		mu:                 sync.Mutex,
+		cond:               sync.Cond,
+		gen_calls:          int,
+		last_beams:         int,
+		last_draft_buf:     [64]u8,
+		last_draft_len:     int,
+		exact_argmax:       bool, // when true, Pass 1 reports exact argmax (should skip live generation)
+		emit_unverified:    bool, // when true, emit invalid-reading "山山" + valid "端箸"
+		gen_gate:           bool,
+		gen_entered:        bool,
+		gen_released:       bool,
+		gen_saw_cancel:     bool,
+		gen_deadline:       bool,
+	}
+	@(static) g_ghc: ^Gen_Host_Ctrl
+	ghc := Gen_Host_Ctrl{emit_unverified = true}
+	g_ghc = &ghc
+	defer { g_ghc = nil }
+
+	gh_open :: proc(dir: string, alloc: runtime.Allocator) -> (model.Handle, model.Error) {
+		_ = dir
+		_ = alloc
+		return model.Handle(rawptr(g_ghc)), .None
+	}
+	gh_close :: proc(h: model.Handle) { _ = h }
+	gh_info :: proc(h: model.Handle) -> model.Info {
+		_ = h
+		return model.Info{name = "gen-host", max_tokens = 256, backend = "mock", rank_deadline_ms = 2000}
+	}
+	gh_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+		_ = cancel
+		ctrl := (^Gen_Host_Ctrl)(h)
+		sync.mutex_lock(&ctrl.mu)
+		ex := ctrl.exact_argmax
+		sync.mutex_unlock(&ctrl.mu)
+		for cand, i in r.candidates {
+			if cand == "端端端" {
+				// Novel verified generated candidate (27th of 27 combos, absent from top-16) beats Pass 1!
+				out[i] = model.Score{log_prob = -0.05, kkc_log_prob = -0.05, has_kkc_log_prob = true, diverge_at = 0}
+			} else if cand == "山山山" {
+				// Would win if unverified surfaces were ever scored!
+				out[i] = model.Score{log_prob = -0.01, kkc_log_prob = -0.01, has_kkc_log_prob = true, diverge_at = 0}
+			} else {
+				// Pass 1: give candidates[1] highest kkc_log_prob so it is chosen as draft_surface,
+				// while staying > 3 nats below the verified novel candidate (-0.05) so the novel
+				// candidate overcomes `beam_dict_penalty = 1500` even with empty context (`dict_weight = 7`).
+				lp: f32 = -4.0 if i == 1 else -6.0
+				out[i] = model.Score{
+					log_prob         = lp,
+					kkc_log_prob     = lp,
+					has_kkc_log_prob = true,
+					diverge_at       = -1 if ex else 0,
+				}
+			}
+		}
+		return .Done
+	}
+	gh_gen :: proc(h: model.Handle, r: model.Generate_Request, cancel: ^u32, out: []model.Generated_Candidate, alloc: runtime.Allocator) -> (int, model.Status) {
+		ctrl := (^Gen_Host_Ctrl)(h)
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.gen_calls += 1
+		ctrl.last_beams = r.num_beams
+		n := min(len(r.draft_surface), len(ctrl.last_draft_buf))
+		ctrl.last_draft_len = n
+		if n > 0 {
+			copy(ctrl.last_draft_buf[:n], transmute([]u8)r.draft_surface[:n])
+		}
+		gated := ctrl.gen_gate
+		want_dl := ctrl.gen_deadline
+		emit_unv := ctrl.emit_unverified
+		if gated {
+			ctrl.gen_entered = true
+			sync.cond_broadcast(&ctrl.cond)
+		}
+		sync.mutex_unlock(&ctrl.mu)
+
+		if gated {
+			for i := 0; i < 4000; i += 1 {
+				if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+					sync.mutex_lock(&ctrl.mu)
+					ctrl.gen_saw_cancel = true
+					sync.mutex_unlock(&ctrl.mu)
+					return 0, .Cancelled
+				}
+				sync.mutex_lock(&ctrl.mu)
+				rel := ctrl.gen_released
+				sync.mutex_unlock(&ctrl.mu)
+				if rel do break
+				time.sleep(500 * time.Microsecond)
+			}
+		}
+		if want_dl {
+			return 0, .Deadline
+		}
+		if len(out) == 0 {
+			return 0, .Done
+		}
+		cnt := 0
+		if emit_unv && len(out) >= 2 {
+			// Emit unverified "山山山" (wrong reading for "はしはしはし") first, then verified "端端端".
+			s0, _ := strings.clone("山山山", alloc)
+			out[cnt] = model.Generated_Candidate{surface = s0, log_prob = -0.01, exact_canonical_kkc = true}
+			cnt += 1
+		}
+		s1, _ := strings.clone("端端端", alloc)
+		out[cnt] = model.Generated_Candidate{surface = s1, log_prob = -0.05, exact_canonical_kkc = true}
+		cnt += 1
+		return cnt, .Done
+	}
+
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	adp := model.Adapter{
+		name             = "gen-host",
+		rank_deadline_ms = 2000,
+		open             = gh_open,
+		close            = gh_close,
+		info             = gh_info,
+		score            = gh_score,
+		generate         = gh_gen,
+	}
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = adp, dir = "mock-gen"},
+		initial_model_name = "gen-host",
+		use_context        = true,
+	}))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer {
+		controller_will_close(ctl)
+		release_controller(ctl)
+	}
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	controller_activate(ctl)
+	entry, _ := session_table_lookup(st, id)
+
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+
+	// 1. Live mode (`live = true`): "hashihashihashi" has 27 combinations > 16, so "端端端" is
+	//    absent from Pass 1 top-16. Live generation runs 1-beam (`should_run_live_generation`),
+	//    passes `draft_surface = cands[1].surface`, verifies "端端端", joins via
+	//    `core/compose.add_generated`, wins live conversion, AND appears in the Space list!
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	cands_p1 := engine.session_candidates(&entry.sess)
+	testing.expect(t, len(cands_p1) == 16)
+	for pc in cands_p1 {
+		testing.expect(t, pc.surface != "端端端", "端端端 must be absent from Pass-1 top-16")
+	}
+	draft_want, _ := strings.clone(cands_p1[1].surface)
+	defer delete(draft_want)
+
+	dl1 := time.tick_add(time.tick_now(), 2 * time.Second)
+	for entry.sess.comp.refined != entry.sess.comp.gen && time.tick_diff(time.tick_now(), dl1) > 0 {
+		pump_main_runloop(0.005)
+	}
+	testing.expect_value(t, entry.sess.comp.refined, entry.sess.comp.gen)
+	testing.expect_value(t, entry.sess.comp.gen_cands, u8(1))
+	testing.expect(t, st.model_generations_delivered >= 1)
+	testing.expect_value(t, host_marked_text(&fc), "端端端")
+	testing.expect_value(t, ghc.last_beams, 1)
+	testing.expect_value(t, string(ghc.last_draft_buf[:ghc.last_draft_len]), draft_want)
+
+	// Open the candidate list with Space: verified generated candidate "端端端" joins the list
+	// (projected cleanly onto aligned segments, e.g. [0,2) "端" + [2,6) "端端" or [0,6) "端端端")
+	// and unverified "山山山" is absent.
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect(t, entry.sess.comp.mode == .Choose)
+	seg_cands, _ := engine.session_seg_candidates(&entry.sess)
+	testing.expect(t, len(seg_cands) >= 1 && (seg_cands[0].surface == "端端端" || seg_cands[0].surface == "端"))
+	for sc in seg_cands {
+		testing.expect(t, sc.surface != "山山山", "unverified surface must never enter list")
+	}
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc), "端端端")
+
+	// 2. Classic mode (`live = false`): 5-beam (`should_run_generation`) runs, rejects unverified
+	//    "山山山" (even with higher score -0.01!), accepts verified "端端端", wins on Space, and joins list.
+	session_toggle_live(st, id, &c)
+	testing.expect(t, !entry.sess.comp.live)
+	sync.mutex_lock(&ghc.mu)
+	ghc.gen_calls = 0
+	sync.mutex_unlock(&ghc.mu)
+
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	dl2 := time.tick_add(time.tick_now(), 2 * time.Second)
+	for entry.sess.comp.refined != entry.sess.comp.gen && time.tick_diff(time.tick_now(), dl2) > 0 {
+		pump_main_runloop(0.005)
+	}
+	testing.expect_value(t, entry.sess.comp.gen_cands, u8(1))
+	testing.expect_value(t, ghc.last_beams, model.MAX_BEAMS)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space})) // Edit -> Convert
+	testing.expect_value(t, host_marked_text(&fc), "端端端")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space})) // Convert -> Choose
+	seg_cands2, _ := engine.session_seg_candidates(&entry.sess)
+	testing.expect(t, len(seg_cands2) >= 1 && (seg_cands2[0].surface == "端端端" || seg_cands2[0].surface == "端"))
+	for sc in seg_cands2 {
+		testing.expect(t, sc.surface != "山山山")
+	}
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+	// 3. Exact argmax on Pass 1 in live mode skips generation (`should_run_live_generation == false`).
+	session_toggle_live(st, id, &c)
+	testing.expect(t, entry.sess.comp.live)
+	sync.mutex_lock(&ghc.mu)
+	ghc.exact_argmax = true
+	ghc.gen_calls = 0
+	sync.mutex_unlock(&ghc.mu)
+
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	dl3 := time.tick_add(time.tick_now(), 2 * time.Second)
+	for entry.sess.comp.refined != entry.sess.comp.gen && time.tick_diff(time.tick_now(), dl3) > 0 {
+		pump_main_runloop(0.005)
+	}
+	testing.expect_value(t, ghc.gen_calls, 0)
+	testing.expect_value(t, entry.sess.comp.gen_cands, u8(0))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// 4. Newer key cancels generation at once without delaying the key event; stale generated text is dropped.
+	sync.mutex_lock(&ghc.mu)
+	ghc.exact_argmax = false
+	ghc.gen_gate = true
+	ghc.gen_entered = false
+	ghc.gen_released = false
+	ghc.gen_saw_cancel = false
+	sync.mutex_unlock(&ghc.mu)
+
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	{
+		dl_g := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&ghc.mu)
+		for !ghc.gen_entered {
+			rem := time.tick_diff(time.tick_now(), dl_g)
+			if rem <= 0 do break
+			_ = sync.cond_wait_with_timeout(&ghc.cond, &ghc.mu, rem)
+		}
+		testing.expect(t, ghc.gen_entered)
+		sync.mutex_unlock(&ghc.mu)
+	}
+	// Type a new key while generation is blocked: must return immediately and cancel generation.
+	t_key0 := time.tick_now()
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = 'a'}))
+	key_ms := time.duration_milliseconds(time.tick_since(t_key0))
+	testing.expect(t, key_ms < 50.0)
+	{
+		dl_c := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), dl_c) > 0 {
+			sync.mutex_lock(&ghc.mu)
+			saw := ghc.gen_saw_cancel
+			sync.mutex_unlock(&ghc.mu)
+			if saw do break
+			time.sleep(2 * time.Millisecond)
+		}
+		sync.mutex_lock(&ghc.mu)
+		testing.expect(t, ghc.gen_saw_cancel)
+		ghc.gen_gate = false
+		ghc.gen_released = true
+		sync.cond_broadcast(&ghc.cond)
+		sync.mutex_unlock(&ghc.mu)
+	}
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	pump_main_runloop(0.02)
+
+	// 5. Open `Choose` list is NEVER mutated when generation finishes while the list is open.
+	sync.mutex_lock(&ghc.mu)
+	ghc.gen_gate = true
+	ghc.gen_entered = false
+	ghc.gen_released = false
+	ghc.gen_saw_cancel = false
+	sync.mutex_unlock(&ghc.mu)
+
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	{
+		dl_g := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&ghc.mu)
+		for !ghc.gen_entered {
+			rem := time.tick_diff(time.tick_now(), dl_g)
+			if rem <= 0 do break
+			_ = sync.cond_wait_with_timeout(&ghc.cond, &ghc.mu, rem)
+		}
+		testing.expect(t, ghc.gen_entered)
+		sync.mutex_unlock(&ghc.mu)
+	}
+	// Open the candidate list BEFORE releasing generation.
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect(t, entry.sess.comp.mode == .Choose)
+	chosen_before, _ := strings.clone(host_marked_text(&fc))
+	defer delete(chosen_before)
+	testing.expect(t, chosen_before != "端端端")
+
+	res_before_choose := st.model_results_received
+	sync.mutex_lock(&ghc.mu)
+	ghc.gen_gate = false
+	ghc.gen_released = true
+	sync.cond_broadcast(&ghc.cond)
+	sync.mutex_unlock(&ghc.mu)
+	testing.expect(t, pump_until_results(st, res_before_choose + 1, 2 * time.Second))
+	testing.expect(t, entry.sess.comp.mode == .Choose)
+	testing.expect_value(t, entry.sess.comp.gen_cands, u8(0))
+	testing.expect_value(t, host_marked_text(&fc), chosen_before)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// 5b. Chosen candidate is NEVER changed when generation finishes after user confirms a choice via digit.
+	sync.mutex_lock(&ghc.mu)
+	ghc.gen_gate = true
+	ghc.gen_entered = false
+	ghc.gen_released = false
+	ghc.gen_saw_cancel = false
+	sync.mutex_unlock(&ghc.mu)
+
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	{
+		dl_g := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&ghc.mu)
+		for !ghc.gen_entered {
+			rem := time.tick_diff(time.tick_now(), dl_g)
+			if rem <= 0 do break
+			_ = sync.cond_wait_with_timeout(&ghc.cond, &ghc.mu, rem)
+		}
+		testing.expect(t, ghc.gen_entered)
+		sync.mutex_unlock(&ghc.mu)
+	}
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect(t, entry.sess.comp.mode == .Choose)
+	// Confirm candidate #2 with digit '2': closes Choose, sets `refined = gen`, cancels worker!
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = '2'}))
+	testing.expect(t, entry.sess.comp.mode == .Edit)
+	testing.expect_value(t, entry.sess.comp.refined, entry.sess.comp.gen)
+	chosen_after_digit, _ := strings.clone(host_marked_text(&fc))
+	defer delete(chosen_after_digit)
+	testing.expect(t, chosen_after_digit != "端端端")
+
+	sync.mutex_lock(&ghc.mu)
+	ghc.gen_gate = false
+	ghc.gen_released = true
+	sync.cond_broadcast(&ghc.cond)
+	sync.mutex_unlock(&ghc.mu)
+	pump_main_runloop(0.03)
+	testing.expect_value(t, host_marked_text(&fc), chosen_after_digit)
+	testing.expect_value(t, entry.sess.comp.gen_cands, u8(0))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// 6. Late generation (.Deadline) is ignored and leaves display & fails untouched.
+	sync.mutex_lock(&ghc.mu)
+	ghc.gen_deadline = true
+	sync.mutex_unlock(&ghc.mu)
+	res_dl := st.model_results_received
+	testing.expect(t, send_ascii_string(ctl, "hashihashihashi"))
+	testing.expect(t, pump_until_results(st, res_dl + 1, 2 * time.Second))
+	testing.expect_value(t, entry.sess.comp.gen_cands, u8(0))
+	testing.expect(t, host_marked_text(&fc) != "端端端")
+	testing.expect_value(t, worker.snapshot(session_table_worker(st)).fails, u8(0))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 }

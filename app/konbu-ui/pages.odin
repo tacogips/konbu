@@ -9,6 +9,7 @@ import "core:strings"
 import "core:unicode/utf8"
 
 import paint "gekko:scene_paint"
+import gtext "gekko:text"
 import tf "gekko:text_field"
 import ui "gekko:ui"
 
@@ -67,6 +68,99 @@ sanitize_label_text :: proc(s: string, allocator: runtime.Allocator) -> (string,
 	return out, true
 }
 
+@(private = "file")
+UI_ELLIPSIS :: "…"
+
+@(private = "file")
+get_ui_font :: proc(app: ^App, size_pt: f64) -> ^gtext.Font {
+	if app == nil || !(size_pt > 0) {
+		return nil
+	}
+	for i in 0 ..< app.font_count {
+		if abs(app.fonts[i].size_pt - size_pt) < 0.01 {
+			return &app.fonts[i].font
+		}
+	}
+	if app.font_count >= MAX_UI_FONTS {
+		return nil
+	}
+	slot := &app.fonts[app.font_count]
+	if gtext.font_init(&slot.font, "", size_pt, app.allocator) != .None {
+		return nil
+	}
+	slot.size_pt = size_pt
+	app.font_count += 1
+	return &slot.font
+}
+
+@(private = "file")
+measure_ui_text_width :: proc(app: ^App, text: string, size_pt: f64) -> f64 {
+	if len(text) == 0 {
+		return 0
+	}
+	if fnt := get_ui_font(app, size_pt); fnt != nil {
+		if m, merr := gtext.font_measure(fnt, text); merr == .None {
+			return m.advance
+		}
+	}
+	return f64(utf8.rune_count_in_string(text)) * size_pt
+}
+
+@(private = "file")
+truncate_ui_single_line :: proc(app: ^App, owned: string, size_pt: f64, max_w: f64) -> string {
+	if len(owned) == 0 || !(max_w > 0) {
+		return owned
+	}
+	fnt := get_ui_font(app, size_pt)
+	if fnt == nil {
+		return owned
+	}
+	m, merr := gtext.font_measure(fnt, owned)
+	if merr != .None || m.advance <= max_w {
+		return owned
+	}
+	em, eerr := gtext.font_measure(fnt, UI_ELLIPSIS)
+	if eerr != .None || em.advance > max_w {
+		delete(owned, app.allocator)
+		return ""
+	}
+	avail := max_w - em.advance
+	cut := 0
+	if avail > 0 {
+		fres, ferr := gtext.fit(owned, fnt, avail, app.allocator)
+		if ferr != .None {
+			return owned
+		}
+		if !fres.over {
+			cut = fres.end
+		}
+	}
+	for {
+		cand_len := cut + len(UI_ELLIPSIS)
+		buf, berr := make([]u8, cand_len, app.allocator)
+		if berr != .None {
+			return owned
+		}
+		if cut > 0 {
+			copy(buf[:cut], owned[:cut])
+		}
+		copy(buf[cut:], UI_ELLIPSIS)
+		cand := string(buf)
+		cm, cmerr := gtext.font_measure(fnt, cand)
+		if cmerr == .None && cm.advance <= max_w {
+			delete(owned, app.allocator)
+			return cand
+		}
+		delete(buf, app.allocator)
+		if cut <= 0 {
+			delete(owned, app.allocator)
+			return ""
+		}
+		_, rw := utf8.decode_last_rune_in_string(owned[:cut])
+		cut -= max(rw, 1)
+	}
+}
+
 @(private)
 push_label_clipped :: proc(app: ^App, text: string, size_pt: f64, tint: ui.Color, x, y, max_w, max_h, clip_top, clip_bottom: f64) {
 	if len(app.labels) >= MAX_SCENE_LABELS || len(text) == 0 {
@@ -81,6 +175,11 @@ push_label_clipped :: proc(app: ^App, text: string, size_pt: f64, tint: ui.Color
 	if !ok {
 		return
 	}
+	eff_w := max(max_w, 1.0)
+	owned = truncate_ui_single_line(app, owned, size_pt, eff_w)
+	if len(owned) == 0 {
+		return
+	}
 	if _, err := append(&app.label_strings, owned); err != nil {
 		delete(owned, app.allocator)
 		return
@@ -91,7 +190,7 @@ push_label_clipped :: proc(app: ^App, text: string, size_pt: f64, tint: ui.Color
 		size_pt  = size_pt,
 		tint     = tint,
 		baseline = {x, y + size_pt * 0.85},
-		clip     = ui.Rect{f32(x), f32(top), f32(max(max_w, 1.0)), f32(bot - top)},
+		clip     = ui.Rect{f32(x), f32(top), f32(eff_w), f32(bot - top)},
 	}
 	_, _ = append(&app.labels, lbl)
 }
@@ -107,6 +206,11 @@ push_content_label :: proc(app: ^App, text: string, size_pt: f64, tint: ui.Color
 }
 
 @(private = "file")
+is_wrap_break_rune :: proc "contextless" (r: rune) -> bool {
+	return r == ' ' || r == '/' || r == '-' || r == ',' || r == '、' || r == '。' || r == '）' || r == '」'
+}
+
+@(private = "file")
 push_wrapped_content_text :: proc(
 	app: ^App,
 	text: string,
@@ -117,42 +221,68 @@ push_wrapped_content_text :: proc(
 	if len(text) == 0 {
 		return f32(line_h)
 	}
-	char_w := max(size_pt * 0.48, 5.0)
-	max_units := max(int(max_w / char_w), 16)
-
+	eff_w := max(max_w, 16.0)
+	fnt := get_ui_font(app, size_pt)
 	cur_y := y_content
 	rem := text
 	lines := 0
 	for len(rem) > 0 {
-		units := 0
 		split_at := 0
-		last_break := -1
-		pos := 0
-		for pos < len(rem) {
-			r, rw := utf8.decode_rune_in_string(rem[pos:])
-			if rw <= 0 {
-				rw = 1
-			}
-			u := 1 if r < 0x80 else 2
-			if units + u > max_units && pos > 0 {
-				break
-			}
-			units += u
-			pos += rw
-			split_at = pos
-			if r == ' ' || r == '/' || r == '-' || r == ',' {
-				last_break = pos
+		if fnt != nil {
+			fres, ferr := gtext.fit(rem, fnt, eff_w, app.allocator)
+			if ferr == .None && fres.end > 0 {
+				split_at = fres.end
+				if !fres.whole {
+					last_break := -1
+					pos := 0
+					for pos < split_at {
+						r, rw := utf8.decode_rune_in_string(rem[pos:split_at])
+						if rw <= 0 {
+							break
+						}
+						pos += rw
+						if is_wrap_break_rune(r) {
+							last_break = pos
+						}
+					}
+					if last_break > split_at / 2 {
+						split_at = last_break
+					}
+				}
 			}
 		}
-		if split_at == 0 {
-			_, rw := utf8.decode_rune_in_string(rem)
-			split_at = max(rw, 1)
-		} else if split_at < len(rem) && last_break > split_at / 2 {
-			split_at = last_break
+		if split_at <= 0 {
+			char_w := max(size_pt * 0.56, 5.5)
+			max_units := max(int(eff_w / char_w), 8)
+			units := 0
+			last_break := -1
+			pos := 0
+			for pos < len(rem) {
+				r, rw := utf8.decode_rune_in_string(rem[pos:])
+				if rw <= 0 {
+					rw = 1
+				}
+				u := 1 if r < 0x80 else 2
+				if units + u > max_units && pos > 0 {
+					break
+				}
+				units += u
+				pos += rw
+				split_at = pos
+				if is_wrap_break_rune(r) {
+					last_break = pos
+				}
+			}
+			if split_at == 0 {
+				_, rw := utf8.decode_rune_in_string(rem)
+				split_at = max(rw, 1)
+			} else if split_at < len(rem) && last_break > split_at / 2 {
+				split_at = last_break
+			}
 		}
 		chunk := strings.trim_right(rem[:split_at], " ")
 		if len(chunk) > 0 {
-			push_content_label(app, chunk, size_pt, tint, x, cur_y, max_w, line_h, scroll, view_h)
+			push_content_label(app, chunk, size_pt, tint, x, cur_y, eff_w, line_h, scroll, view_h)
 		}
 		rem = strings.trim_left(rem[split_at:], " ")
 		cur_y += line_h
@@ -199,9 +329,9 @@ draw_bar_button :: proc(app: ^App, id: ui.ID, r: ui.Rect, label: string, active:
 	_ = ui.add_decoration(&app.scene, ui.Rect{r.left - 1, r.top - 1, r.width + 2, r.height + 2}, .Ordinary, COLOR_BORDER)
 	_ = ui.add_target(&app.scene, id, r, .Ordinary, true, bg)
 	record_control(app, id, r)
-	pad_x := 10.0
+	pad_x := 10.0 if r.width >= 60.0 else 4.0
 	pad_y := max((f64(r.height) - 16.0) * 0.5, 2.0)
-	push_label(app, label, 12.5, fg, f64(r.left) + pad_x, f64(r.top) + pad_y, f64(r.width) - pad_x * 2, f64(r.height) - 4)
+	push_label(app, label, 12.5, fg, f64(r.left) + pad_x, f64(r.top) + pad_y, max(f64(r.width) - pad_x * 2, 4.0), f64(r.height) - 4)
 }
 
 @(private = "file")
@@ -246,12 +376,13 @@ draw_content_button :: proc(
 		_ = ui.add_target(&app.scene, id, clipped, .Ordinary, true, bg)
 		record_control(app, id, clipped)
 	}
-	pad_x := 10.0
+	pad_x := 10.0 if r_content.width >= 60.0 else 4.0
+	font_pt := 12.5 if r_content.width >= 48.0 else 11.5
 	pad_y := max((f64(r_content.height) - 16.0) * 0.5, 2.0)
 	push_label_clipped(
-		app, label, 12.5, fg,
+		app, label, font_pt, fg,
 		f64(shifted.left) + pad_x, f64(shifted.top) + pad_y,
-		f64(shifted.width) - pad_x * 2, f64(shifted.height) - 4,
+		max(f64(shifted.width) - pad_x * 2, 4.0), f64(shifted.height) - 4,
 		f64(clipped.top), f64(clipped.top + clipped.height),
 	)
 }
@@ -287,19 +418,14 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	h_f := f64(h)
 
 	if app.load_status == .Broken {
-		banner_text := "Settings file is broken: showing defaults (file not overwritten until changed)."
-		text_h := push_wrapped_content_text(app, banner_text, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
+		text_h := push_wrapped_content_text(app, TEXT_SETTINGS_BROKEN_BANNER, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
 		bh := max(text_h + 14, 34)
 		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
 		y += bh + 10
 	}
 	if app.load_status != .Broken && app.legacy_model != .None {
 		old_name := settings.legacy_model_name(app.legacy_model)
-		banner_text := fmt.aprintf(
-			"Previous model %s is retired: loaded as genmai-90M (file not overwritten until saved).",
-			old_name,
-			allocator = app.allocator,
-		)
+		banner_text := fmt.aprintf(TEXT_SETTINGS_LEGACY_FMT, old_name, allocator = app.allocator)
 		text_h := push_wrapped_content_text(app, banner_text, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
 		delete(banner_text, app.allocator)
 		bh := max(text_h + 14, 34)
@@ -307,8 +433,7 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		y += bh + 10
 	}
 	if app.load_status != .Broken && app.invalid_context_range {
-		banner_text := "Invalid context_range in settings.json: using default 40 (file not overwritten until saved)."
-		text_h := push_wrapped_content_text(app, banner_text, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
+		text_h := push_wrapped_content_text(app, TEXT_SETTINGS_BAD_CTX_BANNER, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
 		bh := max(text_h + 14, 34)
 		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
 		y += bh + 10
@@ -316,59 +441,59 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 
 	// Row 1: Live conversion
 	r1_text_w := max(f64(card_w) - 116, 48)
-	r1_sub_h := push_wrapped_content_text(app, "Convert hiragana automatically while typing (default: On)", 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r1_text_w, 18.0, scroll_f, h_f)
+	r1_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_LIVE_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r1_text_w, 18.0, scroll_f, h_f)
 	r1_h := max(38 + r1_sub_h + 12, f32(72))
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r1_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r1_h}, COLOR_CARD, scroll, h)
-	push_content_label(app, "Live conversion", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r1_text_w, 22, scroll_f, h_f)
+	push_content_label(app, TEXT_SETTINGS_LIVE_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r1_text_w, 22, scroll_f, h_f)
 	live_btn := ui.Rect{pad + card_w - 92, y + 20, 76, 32}
-	draw_content_button(app, ID_TOGGLE_LIVE, live_btn, "On" if app.cfg.live else "Off", app.cfg.live, scroll, h)
+	draw_content_button(app, ID_TOGGLE_LIVE, live_btn, TEXT_ON if app.cfg.live else TEXT_OFF, app.cfg.live, scroll, h)
 	y += r1_h + 12
 
 	// Row 2: Model
 	stacked_models := card_w < 460
 	r2_sub_h := push_wrapped_content_text(
 		app,
-		"genmai-90M (default); genmai-310M (more accurate, more memory); none",
+		TEXT_SETTINGS_MODEL_SUB,
 		11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, f64(card_w) - 32, 18.0, scroll_f, h_f,
 	)
 	btn_y := y + 36 + r2_sub_h + 6
 	r2_h := (btn_y - y) + f32(114 if stacked_models else 42)
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r2_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r2_h}, COLOR_CARD, scroll, h)
-	push_content_label(app, "Model", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
+	push_content_label(app, TEXT_SETTINGS_MODEL_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
 	if stacked_models {
 		bw := card_w - 32
 		draw_content_button(app, ID_MODEL_GENMAI_90M, ui.Rect{pad + 16, btn_y, bw, 30}, "genmai-90M", app.cfg.model == .Genmai_90M, scroll, h)
 		draw_content_button(app, ID_MODEL_GENMAI_310M, ui.Rect{pad + 16, btn_y + 36, bw, 30}, "genmai-310M", app.cfg.model == .Genmai_310M, scroll, h)
-		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 16, btn_y + 72, bw, 30}, "none", app.cfg.model == .None, scroll, h)
+		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 16, btn_y + 72, bw, 30}, TEXT_MODEL_NONE_BTN, app.cfg.model == .None, scroll, h)
 	} else {
 		bw := (card_w - 48) / 3
 		draw_content_button(app, ID_MODEL_GENMAI_90M, ui.Rect{pad + 16, btn_y, bw, 30}, "genmai-90M", app.cfg.model == .Genmai_90M, scroll, h)
 		draw_content_button(app, ID_MODEL_GENMAI_310M, ui.Rect{pad + 24 + bw, btn_y, bw, 30}, "genmai-310M", app.cfg.model == .Genmai_310M, scroll, h)
-		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 32 + bw * 2, btn_y, bw, 30}, "none", app.cfg.model == .None, scroll, h)
+		draw_content_button(app, ID_MODEL_NONE, ui.Rect{pad + 32 + bw * 2, btn_y, bw, 30}, TEXT_MODEL_NONE_BTN, app.cfg.model == .None, scroll, h)
 	}
 	y += r2_h + 12
 
 	// Row 3: Context
 	r3_text_w := max(f64(card_w) - 116, 48)
-	r3_sub_h := push_wrapped_content_text(app, "Use surrounding text before and after the cursor", 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r3_text_w, 18.0, scroll_f, h_f)
+	r3_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_CTX_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r3_text_w, 18.0, scroll_f, h_f)
 	r3_h := max(38 + r3_sub_h + 12, f32(72))
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r3_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r3_h}, COLOR_CARD, scroll, h)
-	push_content_label(app, "Context", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r3_text_w, 22, scroll_f, h_f)
+	push_content_label(app, TEXT_SETTINGS_CTX_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r3_text_w, 22, scroll_f, h_f)
 	ctx_btn := ui.Rect{pad + card_w - 92, y + 20, 76, 32}
-	draw_content_button(app, ID_TOGGLE_CONTEXT, ctx_btn, "On" if app.cfg.use_context else "Off", app.cfg.use_context, scroll, h)
+	draw_content_button(app, ID_TOGGLE_CONTEXT, ctx_btn, TEXT_ON if app.cfg.use_context else TEXT_OFF, app.cfg.use_context, scroll, h)
 	y += r3_h + 12
 
 	// Row 3b: Context range (1..=200 chars per side or Whole line)
 	cr := app.cfg.context_range
 	is_line := cr.kind == .Line
-	cr_val_buf: [48]u8
-	cr_val_str := "Whole line" if is_line else fmt.bprintf(cr_val_buf[:], "%d chars/side", cr.chars)
+	cr_val_buf: [64]u8
+	cr_val_str := TEXT_SETTINGS_CTX_RNG_LINE if is_line else fmt.bprintf(cr_val_buf[:], TEXT_SETTINGS_CTX_RNG_FMT, cr.chars)
 	r3b_sub_h := push_wrapped_content_text(
 		app,
-		"Characters per side (1-200, default 40) or Whole line. A number reads before the cursor in the paragraph and after to sentence end. Whole line reads to the line break on both sides, not where the window wraps.",
+		TEXT_SETTINGS_CTX_RNG_SUB,
 		11.0, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, f64(card_w) - 32, 17.0, scroll_f, h_f,
 	)
 	narrow_cr := card_w < 460
@@ -377,15 +502,16 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	r3b_h := (step_y - y) + 42
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r3b_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r3b_h}, COLOR_CARD, scroll, h)
-	push_content_label(app, "Context range", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, max(f64(card_w) - 160, 48), 22, scroll_f, h_f)
-	push_content_label(app, cr_val_str, 12.0, COLOR_ACCENT if app.cfg.use_context else COLOR_MUTED, f64(pad + card_w) - 132, f64(y) + 14, 116, 20, scroll_f, h_f)
+	val_w := f32(96)
+	push_content_label(app, TEXT_SETTINGS_CTX_RNG_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, max(f64(card_w) - f64(val_w) - 40, 48), 22, scroll_f, h_f)
+	push_content_label(app, cr_val_str, 11.5, COLOR_ACCENT if app.cfg.use_context else COLOR_MUTED, f64(pad + card_w - val_w - 12), f64(y) + 14, f64(val_w), 20, scroll_f, h_f)
 	if narrow_cr {
 		nw := (card_w - 56) / 4
 		draw_content_button(app, ID_CTX_RANGE_20, ui.Rect{pad + 16, preset_y, nw, 30}, "20", !is_line && cr.chars == 20, scroll, h)
 		draw_content_button(app, ID_CTX_RANGE_40, ui.Rect{pad + 24 + nw, preset_y, nw, 30}, "40", !is_line && cr.chars == 40, scroll, h)
 		draw_content_button(app, ID_CTX_RANGE_80, ui.Rect{pad + 32 + nw * 2, preset_y, nw, 30}, "80", !is_line && cr.chars == 80, scroll, h)
 		draw_content_button(app, ID_CTX_RANGE_200, ui.Rect{pad + 40 + nw * 3, preset_y, nw, 30}, "200", !is_line && cr.chars == 200, scroll, h)
-		draw_content_button(app, ID_CTX_RANGE_LINE, ui.Rect{pad + 16, preset_y + 36, card_w - 32, 30}, "Whole line", is_line, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_LINE, ui.Rect{pad + 16, preset_y + 36, card_w - 32, 30}, TEXT_SETTINGS_CTX_RNG_LINE, is_line, scroll, h)
 	} else {
 		line_w := f32(116)
 		nw := (card_w - 64 - line_w) / 4
@@ -393,14 +519,14 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		draw_content_button(app, ID_CTX_RANGE_40, ui.Rect{pad + 24 + nw, preset_y, nw, 30}, "40", !is_line && cr.chars == 40, scroll, h)
 		draw_content_button(app, ID_CTX_RANGE_80, ui.Rect{pad + 32 + nw * 2, preset_y, nw, 30}, "80", !is_line && cr.chars == 80, scroll, h)
 		draw_content_button(app, ID_CTX_RANGE_200, ui.Rect{pad + 40 + nw * 3, preset_y, nw, 30}, "200", !is_line && cr.chars == 200, scroll, h)
-		draw_content_button(app, ID_CTX_RANGE_LINE, ui.Rect{pad + 48 + nw * 4, preset_y, line_w, 30}, "Whole line", is_line, scroll, h)
+		draw_content_button(app, ID_CTX_RANGE_LINE, ui.Rect{pad + 48 + nw * 4, preset_y, line_w, 30}, TEXT_SETTINGS_CTX_RNG_LINE, is_line, scroll, h)
 	}
-	step_bw := min(f32(54), max((card_w - 136) / 4, 34))
+	step_bw := min(f32(52), max((card_w - 132) / 4, 34))
 	draw_content_button(app, ID_CTX_RANGE_DEC10, ui.Rect{pad + 16, step_y, step_bw, 28}, "-10", false, scroll, h)
 	draw_content_button(app, ID_CTX_RANGE_DEC1, ui.Rect{pad + 22 + step_bw, step_y, step_bw, 28}, "-1", false, scroll, h)
 	mid_x := pad + 28 + step_bw * 2
 	mid_w := max(card_w - 56 - step_bw * 4, 60)
-	push_content_label(app, cr_val_str, 12.0, COLOR_TEXT, f64(mid_x) + 6, f64(step_y) + 6, f64(mid_w) - 12, 20, scroll_f, h_f)
+	push_content_label(app, cr_val_str, 11.5, COLOR_TEXT, f64(mid_x) + 4, f64(step_y) + 6, f64(mid_w) - 8, 20, scroll_f, h_f)
 	draw_content_button(app, ID_CTX_RANGE_INC1, ui.Rect{mid_x + mid_w + 6, step_y, step_bw, 28}, "+1", false, scroll, h)
 	draw_content_button(app, ID_CTX_RANGE_INC10, ui.Rect{mid_x + mid_w + 12 + step_bw, step_y, step_bw, 28}, "+10", false, scroll, h)
 	y += r3b_h + 12
@@ -409,7 +535,7 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	r4_h := f32(86)
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r4_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r4_h}, COLOR_CARD, scroll, h)
-	push_content_label(app, "Punctuation", 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
+	push_content_label(app, TEXT_SETTINGS_PUNCT_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
 	pw := (card_w - 56) / 4
 	draw_content_button(app, ID_PUNCT_KUTEN_TOUTEN, ui.Rect{pad + 16, y + 42, pw, 30}, "、。", app.cfg.punctuation == .Kuten_Touten, scroll, h)
 	draw_content_button(app, ID_PUNCT_COMMA_PERIOD, ui.Rect{pad + 24 + pw, y + 42, pw, 30}, "，．", app.cfg.punctuation == .Comma_Period, scroll, h)
@@ -427,22 +553,6 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	return f64(y + 12) - TOP_BAR_HEIGHT
 }
 
-@(private = "file")
-stage_label :: proc "contextless" (st: model_fetch.Stage) -> string {
-	switch st {
-	case .Idle:        return "Idle"
-	case .Checking:    return "Checking"
-	case .Downloading: return "Downloading"
-	case .Verifying:   return "Verifying SHA-256"
-	case .Converting:  return "Converting weights"
-	case .Installing:  return "Installing"
-	case .Done:        return "Done"
-	case .Cancelled:   return "Cancelled"
-	case .Failed:      return "Failed"
-	}
-	return "Idle"
-}
-
 @(private)
 build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	y := f32(TOP_BAR_HEIGHT) + 16
@@ -453,11 +563,88 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	h_f := f64(h)
 
 	if app.manifest_error || app.model_count == 0 {
-		push_content_label(app, "Could not load models manifest.", 13.0, COLOR_ERR_TEXT, f64(pad), f64(y) + 12, f64(card_w), 24, scroll_f, h_f)
+		push_content_label(app, TEXT_MODELS_MANIFEST_ERR, 13.0, COLOR_ERR_TEXT, f64(pad), f64(y) + 12, f64(card_w), 24, scroll_f, h_f)
 		return 64.0
 	}
 
 	snap := &app.dl_snap
+
+	// Storage cleanup bar (S14-model-cleanup): one action that previews the exact
+	// `model_fetch.plan_clean` list and asks for explicit confirmation before deleting.
+	{
+		cy := y
+		text_w := f64(card_w) - 32
+		if app.clean_stage == .Preview && app.clean_has_plan {
+			push_content_label(app, TEXT_CLEAN_HEADER, 13.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 22, scroll_f, h_f)
+			cy += 22
+			tot_h := model_fetch.format_clean_bytes(app.clean_plan.total_bytes, app.allocator)
+			prompt := fmt.aprintf(
+				TEXT_CLEAN_CONFIRM_FMT,
+				len(app.clean_plan.items), tot_h,
+				allocator = app.allocator,
+			)
+			delete(tot_h, app.allocator)
+			cy += push_wrapped_content_text(app, prompt, 12.0, COLOR_WARN_TEXT, f64(pad) + 16, f64(cy), text_w, 19.0, scroll_f, h_f) + 4
+			delete(prompt, app.allocator)
+
+			max_show := min(len(app.clean_plan.items), 64)
+			for k in 0 ..< max_show {
+				it := app.clean_plan.items[k]
+				sz_h := model_fetch.format_clean_bytes(it.size, app.allocator)
+				line := fmt.aprintf(
+					"%s — %s（%s）",
+					it.rel_path, sz_h, clean_reason_label_ja(it.reason),
+					allocator = app.allocator,
+				)
+				delete(sz_h, app.allocator)
+				cy += push_wrapped_content_text(app, line, 11.0, COLOR_TEXT, f64(pad) + 22, f64(cy), max(text_w - 6, 40), 17.0, scroll_f, h_f) + 2
+				delete(line, app.allocator)
+			}
+			if len(app.clean_plan.items) > max_show {
+				more := fmt.aprintf(TEXT_CLEAN_MORE_FMT, len(app.clean_plan.items) - max_show, allocator = app.allocator)
+				cy += push_wrapped_content_text(app, more, 11.0, COLOR_MUTED, f64(pad) + 22, f64(cy), max(text_w - 6, 40), 17.0, scroll_f, h_f) + 2
+				delete(more, app.allocator)
+			}
+			for sk in app.clean_plan.skips {
+				sk_line := fmt.aprintf(TEXT_CLEAN_SKIP_FMT, sk.model_name, localize_clean_skip_reason(sk.reason), allocator = app.allocator)
+				cy += push_wrapped_content_text(app, sk_line, 11.0, COLOR_MUTED, f64(pad) + 22, f64(cy), max(text_w - 6, 40), 17.0, scroll_f, h_f) + 2
+				delete(sk_line, app.allocator)
+			}
+			cy += 6
+
+			confirm_w := min(f32(184), card_w - 32)
+			cancel_w := min(f32(104), card_w - 32)
+			if card_w < 328 {
+				draw_content_button(app, ID_MODEL_CLEAN_CONFIRM, ui.Rect{pad + 16, cy, confirm_w, 30}, TEXT_CLEAN_DELETE_BTN, false, scroll, h, danger = true, disabled = snap.active)
+				cy += 36
+				draw_content_button(app, ID_MODEL_CLEAN_CANCEL, ui.Rect{pad + 16, cy, cancel_w, 30}, TEXT_CANCEL_BTN, false, scroll, h)
+				cy += 36
+			} else {
+				draw_content_button(app, ID_MODEL_CLEAN_CONFIRM, ui.Rect{pad + 16, cy, confirm_w, 30}, TEXT_CLEAN_DELETE_BTN, false, scroll, h, danger = true, disabled = snap.active)
+				draw_content_button(app, ID_MODEL_CLEAN_CANCEL, ui.Rect{pad + 24 + confirm_w, cy, cancel_w, 30}, TEXT_CANCEL_BTN, false, scroll, h)
+				cy += 36
+			}
+		} else {
+			scan_w := min(f32(200), card_w - 32)
+			if card_w < 440 {
+				push_content_label(app, TEXT_CLEAN_HEADER, 13.0, COLOR_TEXT, f64(pad) + 16, f64(cy) + 2, text_w, 20, scroll_f, h_f)
+				cy += 24
+				draw_content_button(app, ID_MODEL_CLEAN_SCAN, ui.Rect{pad + 16, cy, scan_w, 28}, TEXT_CLEAN_SCAN_BTN, false, scroll, h, disabled = snap.active)
+				cy += 34
+			} else {
+				push_content_label(app, TEXT_CLEAN_HEADER, 13.0, COLOR_TEXT, f64(pad) + 16, f64(cy) + 5, max(f64(card_w) - f64(scan_w) - 48, 40), 20, scroll_f, h_f)
+				draw_content_button(app, ID_MODEL_CLEAN_SCAN, ui.Rect{pad + card_w - scan_w - 16, cy, scan_w, 28}, TEXT_CLEAN_SCAN_BTN, false, scroll, h, disabled = snap.active)
+				cy += 34
+			}
+			if len(app.clean_msg) > 0 {
+				tint := COLOR_ERR_TEXT if app.clean_is_error else COLOR_MUTED
+				cy += push_wrapped_content_text(app, app.clean_msg, 11.5, tint, f64(pad) + 16, f64(cy), text_w, 19.0, scroll_f, h_f) + 4
+			}
+		}
+		add_content_decoration(app, ui.Rect{pad, cy + 4, card_w, 1}, COLOR_BORDER, scroll, h)
+		y = cy + 12
+	}
+
 	for i in 0 ..< app.model_count {
 		mv := &app.models[i]
 		is_this_dl := snap.active && snap.model_index == i
@@ -471,26 +658,26 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 			switch mv.install_state {
 			case .Installed:
 				add_content_decoration(app, ui.Rect{pad + 16, cy, 84, 22}, COLOR_OK_BG, scroll, h)
-				push_content_label(app, "Installed", 11.5, COLOR_OK_TEXT, f64(pad) + 28, f64(cy) + 3, 70, 18, scroll_f, h_f)
+				push_content_label(app, TEXT_BADGE_INSTALLED, 11.5, COLOR_OK_TEXT, f64(pad) + 28, f64(cy) + 3, 64, 18, scroll_f, h_f)
 			case .Invalid:
-				add_content_decoration(app, ui.Rect{pad + 16, cy, 94, 22}, COLOR_WARN_BG, scroll, h)
-				push_content_label(app, "Invalid file", 11.5, COLOR_WARN_TEXT, f64(pad) + 24, f64(cy) + 3, 82, 18, scroll_f, h_f)
+				add_content_decoration(app, ui.Rect{pad + 16, cy, 102, 22}, COLOR_WARN_BG, scroll, h)
+				push_content_label(app, TEXT_BADGE_INVALID, 11.5, COLOR_WARN_TEXT, f64(pad) + 24, f64(cy) + 3, 86, 18, scroll_f, h_f)
 			case .Missing:
-				push_content_label(app, "Not installed", 11.5, COLOR_MUTED, f64(pad) + 16, f64(cy) + 3, 96, 18, scroll_f, h_f)
+				push_content_label(app, TEXT_BADGE_MISSING, 11.5, COLOR_MUTED, f64(pad) + 16, f64(cy) + 3, 96, 18, scroll_f, h_f)
 			}
 			cy += 28
 		} else {
-			push_content_label(app, mv.entry.name, 14.5, COLOR_TEXT, f64(pad) + 16, f64(cy), f64(card_w) - 140, 22, scroll_f, h_f)
-			badge_x := pad + card_w - 114
+			push_content_label(app, mv.entry.name, 14.5, COLOR_TEXT, f64(pad) + 16, f64(cy), f64(card_w) - 144, 22, scroll_f, h_f)
+			badge_x := pad + card_w - 118
 			switch mv.install_state {
 			case .Installed:
-				add_content_decoration(app, ui.Rect{badge_x, cy, 98, 24}, COLOR_OK_BG, scroll, h)
-				push_content_label(app, "Installed", 11.5, COLOR_OK_TEXT, f64(badge_x) + 14, f64(cy) + 4, 80, 18, scroll_f, h_f)
+				add_content_decoration(app, ui.Rect{badge_x, cy, 102, 24}, COLOR_OK_BG, scroll, h)
+				push_content_label(app, TEXT_BADGE_INSTALLED, 11.5, COLOR_OK_TEXT, f64(badge_x) + 18, f64(cy) + 4, 76, 18, scroll_f, h_f)
 			case .Invalid:
-				add_content_decoration(app, ui.Rect{badge_x, cy, 98, 24}, COLOR_WARN_BG, scroll, h)
-				push_content_label(app, "Invalid file", 11.5, COLOR_WARN_TEXT, f64(badge_x) + 10, f64(cy) + 4, 84, 18, scroll_f, h_f)
+				add_content_decoration(app, ui.Rect{badge_x, cy, 102, 24}, COLOR_WARN_BG, scroll, h)
+				push_content_label(app, TEXT_BADGE_INVALID, 11.5, COLOR_WARN_TEXT, f64(badge_x) + 10, f64(cy) + 4, 86, 18, scroll_f, h_f)
 			case .Missing:
-				push_content_label(app, "Not installed", 11.5, COLOR_MUTED, f64(badge_x) + 4, f64(cy) + 4, 94, 18, scroll_f, h_f)
+				push_content_label(app, TEXT_BADGE_MISSING, 11.5, COLOR_MUTED, f64(badge_x) + 16, f64(cy) + 4, 86, 18, scroll_f, h_f)
 			}
 			cy += 32
 		}
@@ -501,43 +688,43 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		size_line: string
 		if mv.entry.compiled_bytes > 0 {
 			comp_fmt := format_bytes(mv.entry.compiled_bytes, app.allocator)
-			size_line = fmt.aprintf("Size: %s download (%d files), %s installed", sz_fmt, len(mv.entry.files), comp_fmt, allocator = app.allocator)
+			size_line = fmt.aprintf(TEXT_MODEL_SIZE_COMP_FMT, sz_fmt, len(mv.entry.files), comp_fmt, allocator = app.allocator)
 			delete(comp_fmt, app.allocator)
 		} else {
-			size_line = fmt.aprintf("Size: %s (%d bytes, %d files)", sz_fmt, mv.size, len(mv.entry.files), allocator = app.allocator)
+			size_line = fmt.aprintf(TEXT_MODEL_SIZE_RAW_FMT, sz_fmt, mv.size, len(mv.entry.files), allocator = app.allocator)
 		}
 		delete(sz_fmt, app.allocator)
 		cy += push_wrapped_content_text(app, size_line, 11.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 20.0, scroll_f, h_f) + 2
 		delete(size_line, app.allocator)
 
 		if len(mv.entry.base_model) > 0 {
-			bm_line := fmt.aprintf("Base model: %s", mv.entry.base_model, allocator = app.allocator)
+			bm_line := fmt.aprintf(TEXT_MODEL_BASE_FMT, mv.entry.base_model, allocator = app.allocator)
 			cy += push_wrapped_content_text(app, bm_line, 11.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 20.0, scroll_f, h_f) + 2
 			delete(bm_line, app.allocator)
 		}
 
-		lic_line := fmt.aprintf("Licence: %s", mv.entry.licence, allocator = app.allocator)
+		lic_line := fmt.aprintf(TEXT_MODEL_LICENCE_FMT, mv.entry.licence, allocator = app.allocator)
 		cy += push_wrapped_content_text(app, lic_line, 11.5, COLOR_TEXT, f64(pad) + 16, f64(cy), text_w, 20.0, scroll_f, h_f) + 2
 		delete(lic_line, app.allocator)
 
-		src_line := fmt.aprintf("Source: %s", mv.url, allocator = app.allocator)
+		src_line := fmt.aprintf(TEXT_MODEL_SOURCE_FMT, mv.url, allocator = app.allocator)
 		cy += push_wrapped_content_text(app, src_line, 11.0, COLOR_MUTED, f64(pad) + 16, f64(cy), text_w, 19.0, scroll_f, h_f) + 2
 		delete(src_line, app.allocator)
 
-		rev_line := fmt.aprintf("Repository: %s @ %s", mv.entry.repository, mv.entry.revision, allocator = app.allocator)
+		rev_line := fmt.aprintf(TEXT_MODEL_REPO_FMT, mv.entry.repository, mv.entry.revision, allocator = app.allocator)
 		cy += push_wrapped_content_text(app, rev_line, 11.0, COLOR_MUTED, f64(pad) + 16, f64(cy), text_w, 19.0, scroll_f, h_f) + 6
 		delete(rev_line, app.allocator)
 
-		btn_w := min(f32(116), card_w - 32)
+		btn_w := min(f32(136), card_w - 32)
 		btn_rect := ui.Rect{pad + 16, cy, btn_w, 30}
 		dl_id := ui.ID(u64(ID_MODEL_ACTION_BASE) + u64(i))
 		cancel_id := ui.ID(u64(ID_MODEL_CANCEL_BASE) + u64(i))
 		if is_this_dl {
-			draw_content_button(app, cancel_id, btn_rect, "Cancel", false, scroll, h, danger = true)
+			draw_content_button(app, cancel_id, btn_rect, TEXT_CANCEL_BTN, false, scroll, h, danger = true)
 		} else if snap.active {
-			draw_content_button(app, dl_id, btn_rect, "Busy", false, scroll, h, disabled = true)
+			draw_content_button(app, dl_id, btn_rect, TEXT_BTN_BUSY, false, scroll, h, disabled = true)
 		} else {
-			draw_content_button(app, dl_id, btn_rect, "Re-download" if mv.installed else "Download", true, scroll, h)
+			draw_content_button(app, dl_id, btn_rect, TEXT_BTN_REDOWNLOAD if mv.installed else TEXT_BTN_DOWNLOAD, true, scroll, h)
 		}
 		cy += 38
 
@@ -563,16 +750,17 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 				msg = ""
 			case .Done:
 				tint = COLOR_OK_TEXT
-				msg = fmt.aprintf("Installed (%d bytes, %d tensors)", snap.stats.file_bytes, snap.stats.total_tensors, allocator = app.allocator)
+				msg = fmt.aprintf(TEXT_DL_DONE_FMT, snap.stats.file_bytes, snap.stats.total_tensors, allocator = app.allocator)
 				msg_owned = true
 			case .Failed:
 				tint = COLOR_ERR_TEXT
-				err_txt := snapshot_error(snap)
-				msg = fmt.aprintf("Error: %s", err_txt, allocator = app.allocator)
+				err_ja := localize_download_error(snapshot_error(snap), app.allocator)
+				msg = fmt.aprintf(TEXT_DL_ERROR_FMT, err_ja, allocator = app.allocator)
+				delete(err_ja, app.allocator)
 				msg_owned = true
 			case .Cancelled:
 				tint = COLOR_WARN_TEXT
-				msg = "Cancelled"
+				msg = TEXT_DL_CANCELLED
 			case .Checking, .Downloading, .Verifying, .Converting, .Installing:
 				pct := int(clamp(snap.fraction, 0.0, 1.0) * 100.0 + 0.5)
 				done_s := format_bytes(snap.bytes_done, app.allocator)
@@ -580,9 +768,9 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 				fname := snapshot_file_name(snap)
 				if len(fname) > 0 && snap.file_count > 0 {
 					idx_1 := min(snap.file_index + 1, snap.file_count)
-					msg = fmt.aprintf("%s %s (%d/%d) — %s / %s (%d%%)", stage_label(snap.stage), fname, idx_1, snap.file_count, done_s, tot_s, pct, allocator = app.allocator)
+					msg = fmt.aprintf("%s %s (%d/%d) — %s / %s (%d%%)", stage_label_ja(snap.stage), fname, idx_1, snap.file_count, done_s, tot_s, pct, allocator = app.allocator)
 				} else {
-					msg = fmt.aprintf("%s (%d%%)", stage_label(snap.stage), pct, allocator = app.allocator)
+					msg = fmt.aprintf("%s (%d%%)", stage_label_ja(snap.stage), pct, allocator = app.allocator)
 				}
 				msg_owned = true
 				delete(done_s, app.allocator)
@@ -599,16 +787,6 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	}
 
 	return f64(y + 8) - TOP_BAR_HEIGHT
-}
-
-@(private = "file")
-gain_level_text :: proc "contextless" (lvl: correct.Gain_Level) -> string {
-	switch lvl {
-	case .High:   return "High"
-	case .Medium: return "Medium"
-	case .Low:    return "Low"
-	}
-	return "Low"
 }
 
 @(private)
@@ -636,12 +814,12 @@ build_check_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		disabled: bool,
 	}
 	actions := [6]Action_Btn{
-		{ID_CHECK_PASTE, "Paste", 74, false, false, is_checking},
-		{ID_CHECK_CANCEL if is_checking else ID_CHECK_RUN, "Cancel" if is_checking else "Check", 84, !is_checking, is_checking, !is_checking && !has_text},
-		{ID_CHECK_APPLY_ALL, "Apply All Eligible", 142, false, false, !has_pending_eligible},
-		{ID_CHECK_REVERT, "Revert", 74, false, false, !has_applied},
-		{ID_CHECK_COPY, "Copy Result", 112, false, false, !has_text},
-		{ID_CHECK_CLEAR, "Clear", 68, false, false, !has_text && st.fix.phase == .Idle},
+		{ID_CHECK_PASTE, TEXT_CHECK_PASTE_BTN, 82, false, false, is_checking},
+		{ID_CHECK_CANCEL if is_checking else ID_CHECK_RUN, TEXT_CHECK_CANCEL_BTN if is_checking else TEXT_CHECK_RUN_BTN, 84, !is_checking, is_checking, !is_checking && !has_text},
+		{ID_CHECK_APPLY_ALL, TEXT_CHECK_APPLY_ALL_BTN, 84, false, false, !has_pending_eligible},
+		{ID_CHECK_REVERT, TEXT_CHECK_REVERT_BTN, 84, false, false, !has_applied},
+		{ID_CHECK_COPY, TEXT_CHECK_COPY_BTN, 112, false, false, !has_text},
+		{ID_CHECK_CLEAR, TEXT_CHECK_CLEAR_BTN, 72, false, false, !has_text && st.fix.phase == .Idle},
 	}
 	bx := pad
 	by := y
@@ -699,7 +877,7 @@ build_check_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 			}
 
 			if len(cur_text) == 0 {
-				push_label_clipped(app, "Paste or type Japanese text here, then click Check.", 12.5, COLOR_MUTED, inner_x, inner_y, inner_w, 20.0, clip_top, clip_bot)
+				_ = push_wrapped_content_text(app, TEXT_CHECK_PLACEHOLDER, 12.5, COLOR_MUTED, inner_x, inner_y + scroll_f, inner_w, 19.0, scroll_f, min(clip_bot, h_f))
 			} else {
 				for row in tf.rows(&app.check_field) {
 					if row.hi > row.lo && row.hi <= len(cur_text) {
@@ -736,17 +914,17 @@ build_check_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		cy := y + 10
 		text_w := f64(card_w) - 32
 		chosen := finding_selected_surface(&cf)
-		gl := gain_level_text(correct.gain_level(cf.finding.gain))
+		gl := gain_level_text_ja(correct.gain_level(cf.finding.gain))
 		nats := correct.gain_nats(cf.finding.gain)
-		badge := "Applied" if applied else ("Skipped" if skipped else ("Auto-eligible" if cf.finding.eligible else "Suggestion"))
+		badge := TEXT_CHECK_BADGE_APPLIED if applied else (TEXT_CHECK_BADGE_SKIPPED if skipped else (TEXT_CHECK_BADGE_AUTO if cf.finding.eligible else TEXT_CHECK_BADGE_SUGGEST))
 
-		hdr := fmt.aprintf("#%d  %s → %s  (%s, +%.2f nats, %s)", i + 1, cf.finding.original, chosen, gl, nats, badge, allocator = app.allocator)
+		hdr := fmt.aprintf(TEXT_CHECK_FINDING_HDR_FMT, i + 1, cf.finding.original, chosen, gl, nats, badge, allocator = app.allocator)
 		hdr_h := push_wrapped_content_text(app, hdr, 13.0, COLOR_OK_TEXT if applied else COLOR_TEXT, f64(pad) + 14, f64(cy), text_w, 20.0, scroll_f, h_f)
 		delete(hdr, app.allocator)
 		cy += hdr_h + 4
 
 		if len(cf.finding.reading) > 0 {
-			rd_line := fmt.aprintf("Reading: %s", cf.finding.reading, allocator = app.allocator)
+			rd_line := fmt.aprintf(TEXT_CHECK_READING_FMT, cf.finding.reading, allocator = app.allocator)
 			cy += push_wrapped_content_text(app, rd_line, 11.0, COLOR_MUTED, f64(pad) + 14, f64(cy), text_w, 17.0, scroll_f, h_f) + 6
 			delete(rd_line, app.allocator)
 		}
@@ -760,7 +938,8 @@ build_check_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		ay := cy
 		for k in 0 ..< n_alts {
 			alt := cf.finding.alternatives[k]
-			est_w := clamp(f32(len(alt.surface)) * 5.5 + 32.0, 64.0, max(card_w - 28.0, 64.0))
+			measured_w := f32(measure_ui_text_width(app, alt.surface, 12.5))
+			est_w := clamp(measured_w + 26.0, 64.0, max(card_w - 28.0, 64.0))
 			if ax > pad + 14 && ax + est_w > pad + card_w - 14 {
 				ax = pad + 14
 				ay += 34
@@ -789,7 +968,7 @@ build_check_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 
 		// Per-finding Apply button (offer (a)/(c)).
 		apply_id := check_apply_one_control_id(i)
-		apply_lbl := "Applied" if applied else ("Skipped" if skipped else "Apply")
+		apply_lbl := TEXT_CHECK_BADGE_APPLIED if applied else (TEXT_CHECK_BADGE_SKIPPED if skipped else TEXT_CHECK_APPLY_BTN)
 		draw_content_button(app, apply_id, apply_rect, apply_lbl, !applied && !skipped, scroll, h, disabled = applied || skipped || is_checking)
 
 		y = cy + 12

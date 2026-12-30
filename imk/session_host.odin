@@ -99,10 +99,12 @@ Session_Entry :: struct {
 	undo_commit_range:        UTF16_Range,
 	has_undo_range:           bool,
 
-	// Indeterminate undo state preserved for reconciliation before the next edit/commit (LP1).
+	// Indeterminate undo state preserved for reconciliation before the next edit/commit (LP1, U4).
 	undo_indeterminate:        bool,
 	undo_target_range:         UTF16_Range,
 	undo_expected_marked:      UTF16_Range,
+	undo_len_before:           u64,
+	undo_has_len_before:       bool,
 	undo_pending_ctx:          Context_Result,
 	undo_client_data:          rawptr,
 	undo_client_set_marked_fn: proc(data: rawptr, text: string, selection: UTF16_Range, replacement: UTF16_Range) -> (ok: bool),
@@ -111,6 +113,11 @@ Session_Entry :: struct {
 	mark_state:                Mark_State,
 	mark_client_data:          rawptr,
 	mark_client_set_marked_fn: proc(data: rawptr, text: string, selection: UTF16_Range, replacement: UTF16_Range) -> (ok: bool),
+
+	// Active InputMethodKit markedRange offset (raw_mr.location - real_mr.location) after undo (U4).
+	// Valid only for the active composition on `mark_client_*`; cleared on composition end, focus change, or new client.
+	marked_loc_offset:         i64,
+	has_marked_offset:         bool,
 
 	// Target client identity for an unconfirmed staged commit (never write into another client).
 	pending_client_data:      rawptr,
@@ -178,18 +185,21 @@ Session_Table :: struct {
 	ui_launcher:             ^UI_Launcher,
 
 	// Optional background worker and adapter resolver (design 9, 11.2, 12).
-	model_host:               Model_Host_Config,
-	model_worker:             ^worker.Worker,
-	worker_started:           bool,
-	worker_start_attempted:   bool,
-	pending_model_activate:   bool,
-	configured_model_name:    string,
-	rank_params:              engine.Rank_Params,
-	model_requests_published: u64,
-	model_round2_published:   u64,
-	model_results_received:   u64,
-	model_results_applied:    u64,
-	model_results_ignored:    u64,
+	model_host:                  Model_Host_Config,
+	model_worker:                ^worker.Worker,
+	worker_started:              bool,
+	worker_start_attempted:      bool,
+	pending_model_activate:      bool,
+	configured_model_name:       string,
+	active_model_cfg:            worker.Model_Config,
+	watched_weights_stamp:       settings.File_Stamp,
+	rank_params:                 engine.Rank_Params,
+	model_requests_published:    u64,
+	model_round2_published:      u64,
+	model_generations_delivered: u64,
+	model_results_received:      u64,
+	model_results_applied:       u64,
+	model_results_ignored:       u64,
 
 	// Range correction deadlines and counters (counts only; no text logged).
 	check_batch_deadline_ms:  u32,
@@ -321,61 +331,6 @@ session_table_set_model_status :: proc(st: ^Session_Table, state: Model_Menu_Sta
 }
 
 @(private = "package")
-format_model_status_label :: proc(st: ^Session_Table, buf: []u8) -> string {
-	append_bytes :: proc(dst: []u8, pos: ^int, src: string) {
-		n := min(len(src), len(dst) - pos^)
-		if n > 0 {
-			copy(dst[pos^:pos^ + n], transmute([]u8)src[:n])
-			pos^ += n
-		}
-	}
-	if st == nil {
-		return "Model: Off (dictionary only)"
-	}
-	switch st.model_state {
-	case .Off:
-		return "Model: Off (dictionary only)"
-	case .Missing:
-		if len(st.model_name) == 0 {
-			return "Model: Not installed (dictionary only)"
-		}
-		pos := 0
-		append_bytes(buf, &pos, "Model: ")
-		append_bytes(buf, &pos, st.model_name)
-		append_bytes(buf, &pos, " not installed (dictionary only)")
-		return string(buf[:pos])
-	case .Error:
-		if len(st.model_name) == 0 {
-			return "Model: Unavailable (dictionary only)"
-		}
-		pos := 0
-		append_bytes(buf, &pos, "Model: ")
-		append_bytes(buf, &pos, st.model_name)
-		append_bytes(buf, &pos, " unavailable (dictionary only)")
-		return string(buf[:pos])
-	case .Loading:
-		if len(st.model_name) == 0 {
-			return "Model: Loading..."
-		}
-		pos := 0
-		append_bytes(buf, &pos, "Model: ")
-		append_bytes(buf, &pos, st.model_name)
-		append_bytes(buf, &pos, " (loading)")
-		return string(buf[:pos])
-	case .Ready:
-		if len(st.model_name) == 0 {
-			return "Model: Ready"
-		}
-		pos := 0
-		append_bytes(buf, &pos, "Model: ")
-		append_bytes(buf, &pos, st.model_name)
-		append_bytes(buf, &pos, " (ready)")
-		return string(buf[:pos])
-	}
-	return "Model: Off (dictionary only)"
-}
-
-@(private = "package")
 clear_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if entry == nil {
 		return
@@ -422,6 +377,8 @@ clear_entry_indeterminate_undo :: proc(st: ^Session_Table, entry: ^Session_Entry
 	entry.undo_indeterminate = false
 	entry.undo_target_range = NOT_FOUND_RANGE
 	entry.undo_expected_marked = NOT_FOUND_RANGE
+	entry.undo_len_before = NOT_FOUND
+	entry.undo_has_len_before = false
 	entry.undo_client_data = nil
 	entry.undo_client_set_marked_fn = nil
 }
@@ -436,18 +393,45 @@ same_undo_client :: proc(entry: ^Session_Entry, client: ^Client) -> bool {
 }
 
 @(private = "file")
+clear_entry_marked_offset :: proc(entry: ^Session_Entry) {
+	if entry == nil {
+		return
+	}
+	entry.marked_loc_offset = 0
+	entry.has_marked_offset = false
+}
+
+@(private = "file")
+set_entry_marked_offset :: proc(entry: ^Session_Entry, offset: i64) {
+	if entry == nil {
+		return
+	}
+	if offset == 0 {
+		clear_entry_marked_offset(entry)
+		return
+	}
+	entry.marked_loc_offset = offset
+	entry.has_marked_offset = true
+}
+
+@(private = "file")
 set_entry_mark :: proc(entry: ^Session_Entry, client: ^Client, state: Mark_State) {
 	if entry == nil {
 		return
 	}
-	entry.mark_state = state
 	if state == .None || client == nil {
+		entry.mark_state = .None
 		entry.mark_client_data = nil
 		entry.mark_client_set_marked_fn = nil
-	} else {
-		entry.mark_client_data = client.data
-		entry.mark_client_set_marked_fn = client.set_marked_text
+		clear_entry_marked_offset(entry)
+		return
 	}
+	if !same_mark_client(entry, client) {
+		clear_entry_marked_offset(entry)
+	}
+	entry.mark_state = state
+	entry.mark_client_data = client.data
+	entry.mark_client_set_marked_fn = client.set_marked_text
 }
 
 @(private = "file")
@@ -488,14 +472,30 @@ entry_is_closed :: proc(ctx: rawptr) -> bool {
 	return entry == nil || entry.closed
 }
 
+@(private = "file")
+entry_marked_offset :: proc(ctx: rawptr) -> i64 {
+	entry := (^Session_Entry)(ctx)
+	if entry == nil || entry.closed || !entry.has_marked_offset {
+		return 0
+	}
+	return entry.marked_loc_offset
+}
+
 @(private = "package")
 guarded_client :: proc(entry: ^Session_Entry, client: ^Client, storage: ^Client) -> ^Client {
 	if client == nil {
 		return nil
 	}
+	if entry != nil && entry.has_marked_offset && !same_mark_client(entry, client) {
+		clear_entry_marked_offset(entry)
+	}
 	storage^ = client^
 	storage.abort_ctx = rawptr(entry)
 	storage.should_abort = entry_is_closed
+	if entry != nil {
+		storage.marked_offset_ctx = rawptr(entry)
+		storage.get_marked_offset = entry_marked_offset
+	}
 	return storage
 }
 
@@ -549,6 +549,7 @@ drain_deferred_callbacks :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 			}
 			if want_deactivate {
 				entry.active = false
+				clear_entry_marked_offset(entry)
 				clear_entry_privacy(st, entry)
 				if entry.has_sess {
 					engine.session_clear_field_context(&entry.sess)
@@ -760,6 +761,7 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 	entry.undo_commit_range = NOT_FOUND_RANGE
 	entry.undo_target_range = NOT_FOUND_RANGE
 	entry.undo_expected_marked = NOT_FOUND_RANGE
+	entry.undo_len_before = NOT_FOUND
 	if controller != nil {
 		entry.has_controller = true
 		if st.on_init_controller_ref != nil {
@@ -1013,6 +1015,7 @@ session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client
 		return
 	}
 	if !entry.active {
+		clear_entry_marked_offset(entry)
 		clear_entry_privacy(st, entry)
 		if entry.has_sess {
 			engine.session_clear_field_context(&entry.sess)
@@ -1065,6 +1068,7 @@ session_deactivate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) 
 	fix_end_session(st, entry)
 	invalidate_entry_request(st, entry)
 	entry.active = false
+	clear_entry_marked_offset(entry)
 	clear_entry_privacy(st, entry)
 	if entry.has_sess {
 		engine.session_clear_field_context(&entry.sess)
@@ -1164,6 +1168,7 @@ flush_pending_commit :: proc(
 		if is_retry {
 			_ = engine.session_commit_done(&entry.sess, .Unknown)
 			clear_pending_client(entry)
+			clear_entry_marked_offset(entry)
 			sync_entry_undo(st, entry)
 			return .Unknown
 		}
@@ -1199,6 +1204,7 @@ flush_pending_commit :: proc(
 	case .Unknown:
 		_ = engine.session_commit_done(&entry.sess, .Unknown)
 		clear_pending_client(entry)
+		clear_entry_marked_offset(entry)
 	}
 	sync_entry_undo(st, entry, status == .Confirmed, committed_range)
 	return status
@@ -1317,6 +1323,7 @@ reconcile_entry_undo :: proc(
 	}
 	defer delete(read_copy, st.allocator)
 
+	rec_offset: i64 = 0
 	rstat := reconcile_indeterminate_undo(
 		client,
 		surf_copy,
@@ -1324,6 +1331,8 @@ reconcile_entry_undo :: proc(
 		entry.undo_target_range,
 		entry.undo_expected_marked,
 		st.allocator,
+		entry.undo_len_before if entry.undo_has_len_before else NOT_FOUND,
+		&rec_offset,
 	)
 	if entry.closed {
 		return .Still_Unknown
@@ -1343,6 +1352,7 @@ reconcile_entry_undo :: proc(
 			return .Confirmed_Closed
 		}
 		set_entry_mark(entry, client, .Active)
+		set_entry_marked_offset(entry, rec_offset)
 		if st.use_context {
 			set_entry_context(st, entry, captured_ctx, current_time_ns(st))
 			entry.context_read_calls += 1
@@ -1404,7 +1414,7 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 	if entry.mark_state == .Unknown && entry.sess.comp.pending_insert == 0 &&
 		(entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0) {
 		if client != nil && client.marked_range != nil && !client_aborted(client) {
-			mr, mr_ok := client.marked_range(client.data)
+			mr, mr_ok := client_marked_range(client)
 			if entry.closed {
 				return
 			}
@@ -1446,6 +1456,9 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 	}
 	if entry.closed {
 		return
+	}
+	if entry.sess.comp.mode == .Empty && entry.sess.kana_state.pending_len == 0 && entry.sess.comp.pending_insert == 0 {
+		clear_entry_mark(entry)
 	}
 	session_hide_panel(st, entry.id)
 	invalidate_entry_request(st, entry)
@@ -1570,31 +1583,6 @@ session_toggle_live :: proc(st: ^Session_Table, id: Session_ID, client: ^Client)
 
 @(private = "file")
 FALLBACK_WINDOW_LEVEL :: i32(101)
-
-@(private = "file")
-seg_cand_annotation :: proc "contextless" (kind: engine.Seg_Candidate_Kind) -> string {
-	switch kind {
-	case .Homophone:
-		return ""
-	case .Hiragana:
-		return "ひらがな"
-	case .Fullwidth_Katakana:
-		return "カタカナ"
-	case .Halfwidth_Katakana:
-		return "半角カナ"
-	case .Fullwidth_Ascii:
-		return "全角英数"
-	case .Halfwidth_Ascii:
-		return "半角英数"
-	case .Kanji_Digits, .Kanji_Numeral:
-		return "漢数字"
-	case .Symbol:
-		return "記号"
-	case .Single_Kanji:
-		return "単漢字"
-	}
-	return ""
-}
 
 // Hide the shared candidate/findings panel when owned by `id` (or unconditionally when `id == 0`).
 session_hide_panel :: proc(st: ^Session_Table, id: Session_ID) {
@@ -1784,12 +1772,12 @@ query_caret_cocoa_rect :: proc(entry: ^Session_Entry, client: ^Client) -> (rect:
 			level = lvl + 1 if lvl < max(i32) else max(i32)
 		}
 	}
-	if client_aborted(client) || client.first_rect == nil {
+	if client_aborted(client) || (client.first_rect == nil && client.first_rect_inline == nil) {
 		return {}, level, false
 	}
 	req := UTF16_Range{location = 0, length = 0}
 	if client.marked_range != nil {
-		if mr, mr_ok := client.marked_range(client.data); !client_aborted(client) && mr_ok && range_valid(mr) {
+		if mr, mr_ok := client_marked_range(client); !client_aborted(client) && mr_ok && range_valid(mr) {
 			seg_u16: u64 = 0
 			if entry != nil && !entry.closed && entry.has_sess {
 				segs := engine.session_display_segs(&entry.sess)
@@ -1812,7 +1800,7 @@ query_caret_cocoa_rect :: proc(entry: ^Session_Entry, client: ^Client) -> (rect:
 	if client_aborted(client) {
 		return {}, level, false
 	}
-	r, _, r_ok := client.first_rect(client.data, req)
+	r, _, r_ok := client_first_rect(client, req)
 	if client_aborted(client) || !r_ok {
 		return {}, level, false
 	}
@@ -1967,6 +1955,8 @@ apply_step_to_client :: proc(
 		}
 		if insert_ok {
 			clear_entry_mark(entry)
+		} else {
+			clear_entry_marked_offset(entry)
 		}
 	}
 
@@ -2034,6 +2024,9 @@ apply_step_to_client :: proc(
 				set_entry_mark(entry, client, .Unknown)
 			}
 		}
+	}
+	if entry.sess.comp.mode == .Empty && entry.sess.kana_state.pending_len == 0 && entry.sess.comp.pending_insert == 0 {
+		clear_entry_marked_offset(entry)
 	}
 	if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
 		return
@@ -2114,6 +2107,8 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 			entry.undo_indeterminate = true
 			entry.undo_target_range = ur.target_range
 			entry.undo_expected_marked = ur.expected_marked
+			entry.undo_len_before = ur.len_before
+			entry.undo_has_len_before = ur.has_len_before
 			entry.undo_pending_ctx = undo_ctx
 			if client != nil {
 				entry.undo_client_data = client.data
@@ -2144,6 +2139,7 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 		return true
 	}
 	set_entry_mark(entry, client, .Active)
+	set_entry_marked_offset(entry, ur.marked_loc_offset)
 	if st.use_context {
 		set_entry_context(st, entry, undo_ctx, current_time_ns(st))
 		entry.context_read_calls += 1
@@ -2234,7 +2230,7 @@ session_handle_key :: proc(
 	if entry.mark_state == .Unknown && entry.sess.comp.pending_insert == 0 &&
 		(entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0) &&
 		gc != nil && gc.marked_range != nil && !client_aborted(gc) {
-		mr, mr_ok := gc.marked_range(gc.data)
+		mr, mr_ok := client_marked_range(gc)
 		if entry.closed {
 			return false
 		}
@@ -2292,6 +2288,9 @@ session_handle_key :: proc(
 
 	// If Return just resolved a pending commit with no active composition, consume Return.
 	if had_pending_for_client && is_empty && key.kind == .Enter {
+		if entry.sess.comp.pending_insert == 0 {
+			clear_entry_marked_offset(entry)
+		}
 		engine.session_scrub_buffers(&entry.sess)
 		return true
 	}
@@ -2417,6 +2416,9 @@ session_handle_key :: proc(
 	pass := out.pass
 	cleared_privacy := false
 	if entry.sess.comp.mode == .Empty && entry.sess.kana_state.pending_len == 0 {
+		if entry.sess.comp.pending_insert == 0 {
+			clear_entry_marked_offset(entry)
+		}
 		if entry.has_context {
 			cleared_privacy = true
 		}

@@ -13,12 +13,13 @@ MAX_VISIBLE_ROWS :: 9
 ROW_HEIGHT :: 28.0
 LIST_PAD_Y :: 4.0
 FOOTER_HEIGHT :: 22.0
+HINT_HEIGHT :: 20.0
 BORDER_WIDTH :: 1.0
 PAD_X :: 8.0
 NUM_COL_WIDTH :: 22.0
 NUM_GAP :: 6.0
 ANNO_GAP :: 10.0
-PAGE_MARK_WIDTH :: 56.0
+PAGE_MARK_WIDTH :: 64.0
 MIN_PANEL_WIDTH :: 220.0
 MAX_PANEL_WIDTH :: 440.0
 
@@ -26,6 +27,7 @@ NUM_FONT_PT :: 12.0
 TEXT_FONT_PT :: 15.0
 ANNO_FONT_PT :: 11.0
 FOOTER_FONT_PT :: 11.0
+HINT_FONT_PT :: 10.5
 
 PLACEMENT_GAP :: 4.0
 PLACEMENT_INSET :: 8.0
@@ -44,6 +46,7 @@ COLOR_ANNO :: ui.Color{0.38, 0.42, 0.48, 1.0}
 COLOR_FOCUS_ANNO :: ui.Color{0.88, 0.95, 1.00, 1.0}
 COLOR_FOOTER_BG :: ui.Color{0.92, 0.93, 0.96, 1.0}
 COLOR_FOOTER_TEXT :: ui.Color{0.28, 0.31, 0.37, 1.0}
+COLOR_HINT_TEXT :: ui.Color{0.34, 0.37, 0.43, 1.0}
 
 Move :: popup.Move
 Rect :: overlay.Rect
@@ -71,6 +74,8 @@ Layout :: struct {
 	footer_rect:    ui.Rect,
 	page_mark_rect: ui.Rect,
 	status_rect:    ui.Rect,
+	hint_bg_rect:   ui.Rect,
+	hint_rect:      ui.Rect,
 	row_rects:      [MAX_VISIBLE_ROWS]ui.Rect,
 	row_tops:       [MAX_VISIBLE_ROWS]f32,
 	focus_rects:    [MAX_VISIBLE_ROWS]ui.Rect,
@@ -147,8 +152,8 @@ is_wide_rune :: proc "contextless" (r: rune) -> bool {
 		(r >= 0x20000 && r <= 0x3FFFD)
 }
 
-measure_size :: proc "contextless" (rows: []Row, status: string = "") -> [2]f64 {
-	if len(rows) == 0 && len(status) == 0 {
+measure_size :: proc "contextless" (rows: []Row, status: string = "", hint: string = "") -> [2]f64 {
+	if len(rows) == 0 && len(status) == 0 && len(hint) == 0 {
 		return {0, 0}
 	}
 	need_w := MIN_PANEL_WIDTH
@@ -167,28 +172,38 @@ measure_size :: proc "contextless" (rows: []Row, status: string = "") -> [2]f64 
 			need_w = sw
 		}
 	}
+	if len(hint) > 0 {
+		hw := PAD_X + estimate_text_width(hint, HINT_FONT_PT) + PAD_X + 8.0
+		if hw > need_w {
+			need_w = hw
+		}
+	}
 	width := math.ceil(clamp(need_w, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH))
+	hint_h := HINT_HEIGHT if len(hint) > 0 else 0.0
 	if len(rows) == 0 {
-		return {width, FOOTER_HEIGHT + 2 * LIST_PAD_Y}
+		return {width, FOOTER_HEIGHT + 2 * LIST_PAD_Y + hint_h}
 	}
 	visible := min(len(rows), MAX_VISIBLE_ROWS)
-	height := popup.list_height(list_spec(), visible) + FOOTER_HEIGHT
+	height := popup.list_height(list_spec(), visible) + FOOTER_HEIGHT + hint_h
 	return {width, height}
 }
 
-compute_layout :: proc "contextless" (list: popup.List, rows: []Row, width: f64, status: string = "") -> Layout {
+compute_layout :: proc "contextless" (list: popup.List, rows: []Row, width: f64, status: string = "", hint: string = "") -> Layout {
 	lay: Layout
-	if (len(rows) == 0 && len(status) == 0) || !(width > 0) || math.is_nan(width) || math.is_inf(width) {
+	if (len(rows) == 0 && len(status) == 0 && len(hint) == 0) || !(width > 0) || math.is_nan(width) || math.is_inf(width) {
 		return lay
 	}
 	lay.width = width
+	has_hint := len(hint) > 0
+	hint_h := HINT_HEIGHT if has_hint else 0.0
 	if len(rows) == 0 {
-		lay.height = FOOTER_HEIGHT + 2 * LIST_PAD_Y
+		status_h := FOOTER_HEIGHT + 2 * LIST_PAD_Y
+		lay.height = status_h + hint_h
 		lay.footer_rect = ui.Rect{
 			left   = f32(BORDER_WIDTH),
 			top    = f32(BORDER_WIDTH),
 			width  = f32(max(width - 2 * BORDER_WIDTH, 0)),
-			height = f32(max(lay.height - 2 * BORDER_WIDTH, 0)),
+			height = f32(max(status_h - (BORDER_WIDTH if has_hint else 2 * BORDER_WIDTH), 0)),
 		}
 		lay.status_rect = ui.Rect{
 			left   = f32(PAD_X),
@@ -196,13 +211,27 @@ compute_layout :: proc "contextless" (list: popup.List, rows: []Row, width: f64,
 			width  = f32(max(width - 2 * PAD_X, 0)),
 			height = f32(FOOTER_HEIGHT),
 		}
+		if has_hint {
+			lay.hint_bg_rect = ui.Rect{
+				left   = f32(BORDER_WIDTH),
+				top    = f32(status_h),
+				width  = f32(max(width - 2 * BORDER_WIDTH, 0)),
+				height = f32(max(HINT_HEIGHT - BORDER_WIDTH, 0)),
+			}
+			lay.hint_rect = ui.Rect{
+				left   = f32(PAD_X),
+				top    = f32(status_h),
+				width  = f32(max(width - 2 * PAD_X, 0)),
+				height = f32(HINT_HEIGHT),
+			}
+		}
 		return lay
 	}
 
 	spec := list_spec()
 	visible_cap := min(len(rows), MAX_VISIBLE_ROWS)
 	list_h := popup.list_height(spec, visible_cap)
-	lay.height = list_h + FOOTER_HEIGHT
+	lay.height = list_h + FOOTER_HEIGHT + hint_h
 	lay.list_box = popup.Rect{0, 0, width, list_h}
 
 	count := min(list.count, len(rows))
@@ -263,7 +292,7 @@ compute_layout :: proc "contextless" (list: popup.List, rows: []Row, width: f64,
 		left   = f32(BORDER_WIDTH),
 		top    = f32(list_h),
 		width  = f32(max(width - 2.0 * BORDER_WIDTH, 0)),
-		height = f32(max(FOOTER_HEIGHT - BORDER_WIDTH, 0)),
+		height = f32(max(FOOTER_HEIGHT - (0.0 if has_hint else BORDER_WIDTH), 0)),
 	}
 	pm_w := min(PAGE_MARK_WIDTH, max(width - 2.0 * PAD_X, 0))
 	pm_x := max(PAD_X, width - PAD_X - pm_w)
@@ -279,6 +308,21 @@ compute_layout :: proc "contextless" (list: popup.List, rows: []Row, width: f64,
 		top    = f32(list_h),
 		width  = f32(status_w),
 		height = f32(FOOTER_HEIGHT),
+	}
+	if has_hint {
+		hint_top := list_h + FOOTER_HEIGHT
+		lay.hint_bg_rect = ui.Rect{
+			left   = f32(BORDER_WIDTH),
+			top    = f32(hint_top),
+			width  = f32(max(width - 2.0 * BORDER_WIDTH, 0)),
+			height = f32(max(HINT_HEIGHT - BORDER_WIDTH, 0)),
+		}
+		lay.hint_rect = ui.Rect{
+			left   = f32(PAD_X),
+			top    = f32(hint_top),
+			width  = f32(max(width - 2.0 * PAD_X, 0)),
+			height = f32(HINT_HEIGHT),
+		}
 	}
 	return lay
 }

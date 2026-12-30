@@ -118,6 +118,9 @@ build_test_mock_dict :: proc() -> Test_Mock_Dict {
 		{"はし", "箸置", 3, 3, 3100},
 		{"おつかれ", "おつ", 3, 3, 2000},
 		{"かめ", "かめら", 3, 3, 2000},
+		{"きかい", "機会", 3, 3, 2000},
+		{"きかい", "機械", 3, 3, 2500},
+		{"がっこう", "学校", 3, 3, 2000},
 	}
 	romaji := [?]Test_Romaji_Rule{
 		{".", "。", ""},
@@ -234,6 +237,33 @@ build_test_mock_dict :: proc() -> Test_Mock_Dict {
 
 	m.value_tok_offsets = make([]u32, int(val_count) + 1)
 	m.value_tok_indices = make([]u32, len(m.tokens))
+	{
+		val_counts := make([]u32, int(val_count))
+		defer delete(val_counts)
+		for tok_word in m.tokens {
+			tok := dict.unpack_token(tok_word)
+			if tok.value_idx < val_count {
+				val_counts[tok.value_idx] += 1
+			}
+		}
+		acc: u32 = 0
+		for vi in u32(0) ..< val_count {
+			m.value_tok_offsets[vi] = acc
+			acc += val_counts[vi]
+		}
+		m.value_tok_offsets[val_count] = acc
+		cursors := make([]u32, int(val_count))
+		defer delete(cursors)
+		copy(cursors, m.value_tok_offsets[:val_count])
+		for tok_word, ti in m.tokens {
+			tok := dict.unpack_token(tok_word)
+			if tok.value_idx < val_count {
+				pos := cursors[tok.value_idx]
+				m.value_tok_indices[pos] = u32(ti)
+				cursors[tok.value_idx] = pos + 1
+			}
+		}
+	}
 	m.connections = make([]i16, int(pos_count * pos_count))
 	m.segmenter_bits = make([]u8, (int(pos_count * pos_count) + 7) / 8)
 	for rid in u32(0) ..< pos_count {
@@ -413,10 +443,10 @@ test_controller_selectors_and_menu :: proc(t: ^testing.T) {
 	testing.expect_value(t, intrinsics.objc_send(NS.Integer, (^NS.Object)(jp_item), "state"), NS.Integer(1))
 	testing.expect_value(t, intrinsics.objc_send(NS.Integer, (^NS.Object)(rm_item), "state"), NS.Integer(0))
 	testing.expect(t, !intrinsics.objc_send(bool, (^NS.Object)(model_item), "isEnabled"))
-	m_title_buf: [128]u8
+	m_title_buf: [256]u8
 	m_title, m_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(model_item), "title"), m_title_buf[:])
 	testing.expect(t, m_ok)
-	testing.expect_value(t, m_title, "Model: genmai-90M (ready)")
+	testing.expect_value(t, m_title, "モデル: genmai-90M（準備完了）")
 	testing.expect(t, session_table_set_model_status(runtime_table(), .Missing, "genmai-90M"))
 	menu_missing := controller_menu(ctrl)
 	testing.expect(t, menu_missing != nil)
@@ -424,7 +454,20 @@ test_controller_selectors_and_menu :: proc(t: ^testing.T) {
 	testing.expect(t, ms_missing != nil)
 	mm_title, mm_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(ms_missing), "title"), m_title_buf[:])
 	testing.expect(t, mm_ok)
-	testing.expect_value(t, mm_title, "Model: genmai-90M not installed (dictionary only)")
+	testing.expect_value(t, mm_title, "モデル: genmai-90M 未導入（辞書のみ）")
+	// Check localized Japanese menu command titles as well.
+	jp_title, jp_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(jp_item), "title"), m_title_buf[:])
+	testing.expect(t, jp_ok)
+	testing.expect_value(t, jp_title, TEXT_MENU_MODE_ROMAJI)
+	rm_title, rm_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(rm_item), "title"), m_title_buf[:])
+	testing.expect(t, rm_ok)
+	testing.expect_value(t, rm_title, TEXT_MENU_MODE_ROMAN)
+	live_title, live_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(live_item), "title"), m_title_buf[:])
+	testing.expect(t, live_ok)
+	testing.expect_value(t, live_title, TEXT_MENU_LIVE_CONVERSION)
+	set_title, set_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(settings_item), "title"), m_title_buf[:])
+	testing.expect(t, set_ok)
+	testing.expect_value(t, set_title, TEXT_MENU_OPEN_SETTINGS)
 	testing.expect(t, !intrinsics.objc_send(bool, (^NS.Object)(commit_item), "isEnabled"))
 	testing.expect(t, intrinsics.objc_send(bool, (^NS.Object)(settings_item), "isEnabled"))
 
@@ -545,10 +588,10 @@ test_controller_dict_error_kana_fallback :: proc(t: ^testing.T) {
 	testing.expect_value(t, Menu_Tag(intrinsics.objc_send(NS.Integer, (^NS.Object)(status_item), "tag")), Menu_Tag.Dict_Status)
 	testing.expect(t, !intrinsics.objc_send(bool, (^NS.Object)(status_item), "isEnabled"))
 	title_ns := intrinsics.objc_send(rawptr, (^NS.Object)(status_item), "title")
-	title_buf: [128]u8
+	title_buf: [256]u8
 	title_str, title_ok := copy_nsstring_utf8(title_ns, title_buf[:])
 	testing.expect(t, title_ok)
-	testing.expect_value(t, title_str, "Dictionary unavailable (kana only)")
+	testing.expect_value(t, title_str, TEXT_MENU_DICT_UNAVAILABLE)
 
 	live_item := intrinsics.objc_send(rawptr, (^NS.Object)(menu_obj), "itemWithTag:", NS.Integer(Menu_Tag.Toggle_Live))
 	testing.expect(t, live_item != nil)
@@ -581,10 +624,7 @@ test_controller_dict_error_kana_fallback :: proc(t: ^testing.T) {
 	testing.expect(t, fc.has_marked)
 	testing.expect_value(t, fake_client_text(&fc), "きょうはいいてんきです。")
 
-	// In Choose mode, 1st Enter confirms the sole kana candidate (Convert), 2nd Enter commits.
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-	testing.expect(t, fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "きょうはいいてんきです。")
+	// In Choose mode, a single Enter closes the list and commits the composition in one step.
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect(t, !fc.has_marked)
 	testing.expect_value(t, fake_client_text(&fc), "きょうはいいてんきです。")
@@ -2025,8 +2065,7 @@ test_controller_candidate_panel_controls_and_draw_failure :: proc(t: ^testing.T)
 	want_fail_surf := strings.clone(seg_cands3[1].surface)
 	defer delete(want_fail_surf)
 
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // confirm candidate 1
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // commit
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // one-Return commit of candidate 1
 	testing.expect(t, !fc2.has_marked)
 	want_final := strings.concatenate({want_after_click, want_fail_surf})
 	defer delete(want_final)
@@ -2112,7 +2151,7 @@ test_controller_panel_hover_and_stale_overlay_guards :: proc(t: ^testing.T) {
 	testing.expect(t, !panel.is_open(p))
 	testing.expect_value(t, fake_client_text(&fc), want_c0)
 
-	// Re-open, hover slot 2, then press Return (confirm) + Return (commit): exact hovered text committed.
+	// Re-open, hover slot 2, then press single Return: closes panel and commits hovered text in one step.
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
 	testing.expect(t, panel.is_open(p))
 	lay2 := panel.current_layout(p)
@@ -2123,10 +2162,8 @@ test_controller_panel_hover_and_stale_overlay_guards :: proc(t: ^testing.T) {
 	testing.expect_value(t, entry.sess.focused_cand, 2)
 	testing.expect_value(t, fake_client_text(&fc), want_c2)
 
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // confirm hovered candidate 2
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // one-Return commit of hovered candidate 2
 	testing.expect(t, !panel.is_open(p))
-	testing.expect_value(t, fake_client_text(&fc), want_c2)
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // commit
 	testing.expect(t, !fc.has_marked)
 	testing.expect_value(t, fake_client_text(&fc), want_c2)
 
@@ -2170,11 +2207,10 @@ test_controller_panel_hover_and_stale_overlay_guards :: proc(t: ^testing.T) {
 	testing.expect(t, !panel.is_overlay_presented(p))
 	testing.expect(t, !panel.is_overlay_visible(p))
 
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // confirm seg 1 cand 1
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // one-Return commit of whole composition with seg 1 cand 1
 	testing.expect(t, !panel.is_open(p))
-	testing.expect_value(t, entry.sess.display_segs[entry.sess.focused_seg].surface, want_seg1_c1)
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // commit whole composition
 	testing.expect(t, !fc2.has_marked)
+	testing.expect(t, strings.contains(fake_client_text(&fc2), want_seg1_c1))
 
 	// Re-enabling firstRect allows future opens to present cleanly again.
 	fc2.config.throw_on_first_rect = false
@@ -2276,7 +2312,7 @@ test_controller_panel_hover_and_stale_overlay_guards :: proc(t: ^testing.T) {
 	testing.expect(t, !panel.is_overlay_presented(&local_st.cand_panel))
 }
 
-@(private = "file")
+@(private = "package")
 make_raw_char_event :: proc(chars: string, kc: u16 = 0, flags: NS.UInteger = 0) -> rawptr {
 	cls := (^NS.Object)(ObjC.objc_lookUpClass("NSEvent"))
 	if cls == nil {
@@ -3239,7 +3275,8 @@ test_l1_lp12_controller_live_toggle_and_lt12_cap_flush :: proc(t: ^testing.T) {
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
 		testing.expect_value(t, fake_client_text(&fc), "きょう")
 
-		// Toggle live back ON, type "kyou", open Choose via Space, toggle live OFF: list stays open, Enter confirms into Convert.
+		// Toggle live back ON, type "kyou", open Choose via Space, toggle live OFF: list stays open,
+		// Escape returns to Convert (without committing), live ON returns to Edit, Enter commits.
 		session_toggle_live(runtime_table(), id, &c)
 		testing.expect(t, send_ascii_string(ctrl, "kyou"))
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
@@ -3249,14 +3286,20 @@ test_l1_lp12_controller_live_toggle_and_lt12_cap_flush :: proc(t: ^testing.T) {
 		session_toggle_live(runtime_table(), id, &c)
 		testing.expect(t, entry.sess.comp.mode == .Choose)
 		testing.expect_value(t, fc.insert_text_calls, 1)
-		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
 		testing.expect(t, entry.sess.comp.mode == .Convert)
 		testing.expect_value(t, fc.insert_text_calls, 1)
 		// Toggle live ON from Convert -> live Edit, no insertion.
 		session_toggle_live(runtime_table(), id, &c)
 		testing.expect(t, entry.sess.comp.mode == .Edit)
 		testing.expect_value(t, fc.insert_text_calls, 1)
+		// Re-open Choose, toggle live OFF, and confirm a single Enter commits in one step.
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, entry.sess.comp.mode == .Choose)
+		session_toggle_live(runtime_table(), id, &c)
+		testing.expect(t, entry.sess.comp.mode == .Choose)
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, entry.sess.comp.mode == .Empty)
 		testing.expect_value(t, fc.insert_text_calls, 2)
 	}
 
@@ -5007,6 +5050,250 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
+	md := build_test_mock_dict()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer engine.destroy(&eng)
+
+	sec_flag := false
+	g_u2_sec := &sec_flag
+	@(static) s_u2_sec: ^bool
+	s_u2_sec = g_u2_sec
+	defer s_u2_sec = nil
+	is_sec :: proc() -> bool { return s_u2_sec != nil && s_u2_sec^ }
+
+	// 1. Live mode: Space -> Down -> single Return closes panel, commits chosen candidate,
+	//    and Control+Backspace restores the composition.
+	{
+		sec_flag = false
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		runtime_table().is_secure_input = is_sec
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		testing.expect(t, ctrl != nil)
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, ok := session_table_lookup(runtime_table(), id)
+		testing.expect(t, ok)
+
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, entry.sess.comp.mode == .Choose)
+		testing.expect(t, panel.is_open(runtime_panel()))
+		cands, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(cands) >= 2)
+		cand1, c1err := strings.clone(cands[1].surface)
+		testing.expect_value(t, c1err, runtime.Allocator_Error.None)
+		defer delete(cand1)
+
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
+		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !fc.has_marked)
+		testing.expect(t, !panel.is_open(runtime_panel()))
+		testing.expect(t, entry.sess.comp.mode == .Empty)
+		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect(t, entry.undo_available)
+
+		// Control+Backspace restores composition from the committed chosen candidate.
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, fc.has_marked)
+		testing.expect(t, entry.sess.comp.mode == .Edit)
+		testing.expect_value(t, entry.sess.comp.reading, u16(2))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !fc.has_marked)
+
+		// Digit '2' and panel click still return without committing.
+		before_doc, berr := strings.clone(fake_client_text(&fc))
+		testing.expect_value(t, berr, runtime.Allocator_Error.None)
+		defer delete(before_doc)
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Char, r = '2'}))
+		testing.expect(t, fc.has_marked)
+		testing.expect(t, !panel.is_open(runtime_panel()))
+		testing.expect(t, entry.sess.comp.mode == .Edit)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !fc.has_marked)
+		want_after_digit := strings.concatenate({before_doc, cand1})
+		defer delete(want_after_digit)
+		testing.expect_value(t, fake_client_text(&fc), want_after_digit)
+	}
+
+	// 2. Client refuses commit from Choose (.Failed), late model result arrives, then retry confirms
+	//    once without loss or duplication and enables undo.
+	{
+		sec_flag = false
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		runtime_table().is_secure_input = is_sec
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		testing.expect(t, ctrl != nil)
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		gen_before := entry.sess.comp.gen
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		cands, _ := engine.session_seg_candidates(&entry.sess)
+		cand1, c1err := strings.clone(cands[1].surface)
+		testing.expect_value(t, c1err, runtime.Allocator_Error.None)
+		defer delete(cand1)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
+
+		// Refuse insert_text on the one-Return commit from Choose.
+		fc.config.throw_on_insert = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !panel.is_open(runtime_panel()))
+		testing.expect(t, entry.sess.comp.mode == .Empty)
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(2))
+		testing.expect(t, !entry.undo_available)
+		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect(t, fc.has_marked)
+
+		// Late model result for the same generation must be ignored.
+		lp := [?]i32{-100, -50}
+		lout, lerr := engine.session_scores(&entry.sess, gen_before, true, false, lp[:])
+		testing.expect_value(t, lerr, engine.Error.None)
+		testing.expect(t, !lout.effect.accepted)
+		testing.expect(t, !lout.effect.apply)
+		testing.expect_value(t, fake_client_text(&fc), cand1)
+
+		// Allow insert_text again; pressing Return retries and confirms once without duplication.
+		fc.config.throw_on_insert = false
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
+		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect(t, entry.undo_available)
+	}
+
+	// 3. Indeterminate / partial commit from Choose (no document access + post-insert exception -> .Unknown):
+	//    panel closes, never retried blindly, no undo, no duplication on subsequent typing.
+	{
+		sec_flag = false
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		runtime_table().is_secure_input = is_sec
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id          = "com.apple.TextEdit",
+			no_document_access = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		testing.expect(t, ctrl != nil)
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		cands, _ := engine.session_seg_candidates(&entry.sess)
+		cand1, c1err := strings.clone(cands[1].surface)
+		testing.expect_value(t, c1err, runtime.Allocator_Error.None)
+		defer delete(cand1)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
+
+		// Mutate then throw on insert_text with no document access -> .Unknown.
+		fc.config.throw_after_insert = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !panel.is_open(runtime_panel()))
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
+		testing.expect(t, !entry.undo_available)
+
+		// Next key must not duplicate cand1.
+		fc.config.throw_after_insert = false
+		testing.expect(t, send_ascii_string(ctrl, "a"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		want_unk := strings.concatenate({cand1, "あ"})
+		defer delete(want_unk)
+		testing.expect_value(t, fake_client_text(&fc), want_unk)
+	}
+
+	// 4. Focus loss and secure input after a failed commit from Choose never lose or leak text.
+	{
+		sec_flag = false
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		runtime_table().is_secure_input = is_sec
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		testing.expect(t, ctrl != nil)
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		// Focus loss retries failed commit from Choose cleanly on same client.
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		cands, _ := engine.session_seg_candidates(&entry.sess)
+		cand1, c1err := strings.clone(cands[1].surface)
+		testing.expect_value(t, c1err, runtime.Allocator_Error.None)
+		defer delete(cand1)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
+		fc.config.throw_on_insert = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(2))
+
+		fc.config.throw_on_insert = false
+		controller_deactivate(ctrl)
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect(t, !entry.undo_available)
+
+		// Re-activate, fail commit from Choose, then enable secure input: must NOT write pending text to secure field.
+		controller_activate(ctrl)
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
+		fc.config.throw_on_insert = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(2))
+
+		fc.config.throw_on_insert = false
+		inserts_before_sec := fc.insert_text_calls
+		sec_flag = true
+		testing.expect(t, !send_key(ctrl, engine.Key{kind = .Char, r = 'x'}))
+		testing.expect_value(t, fc.insert_text_calls, inserts_before_sec)
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
+		testing.expect(t, entry.sess.comp.secure)
+	}
+}
+
+@(test)
 test_candidate_anchor_measures_marked_line :: proc(t: ^testing.T) {
 	client := Client{
 		marked_range = proc(_: rawptr) -> (UTF16_Range, bool) {
@@ -5022,4 +5309,605 @@ test_candidate_anchor_measures_marked_line :: proc(t: ^testing.T) {
 	rect, _, ok := query_caret_cocoa_rect(nil, &client)
 	testing.expect(t, ok)
 	testing.expect_value(t, rect.h, 14.0)
+}
+
+@(test)
+test_u4_undo_in_imk_range_mode_all_scenarios :: proc(t: ^testing.T) {
+	mock := build_test_mock_dict()
+	defer test_mock_dict_destroy(&mock)
+
+	eng, err := engine.init(mock.view)
+	testing.expect_value(t, err, runtime.Allocator_Error.None)
+	defer engine.destroy(&eng)
+
+	_, reg_ok := register_controller_class()
+	testing.expect(t, reg_ok)
+
+	// Helper: run all undo scenarios in both old mode (false) and IMK range mode (true).
+	for imk_mode in ([2]bool{false, true}) {
+		// 1. Undo then Return, and Undo twice (commit -> undo -> Return -> undo -> Return,
+		//    plus commit -> undo -> immediate second Control+Backspace).
+		{
+			testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+			defer runtime_destroy()
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+				bundle_id      = "com.apple.TextEdit",
+				imk_range_mode = imk_mode,
+			}))
+			defer fake_client_destroy(&fc)
+			fc.first_rect = Rect{x = 200, y = 400, w = 2, h = 18}
+			c := fake_client_table(&fc)
+
+			ctrl := create_controller_for_test()
+			defer release_controller(ctrl)
+			id := controller_session_id(ctrl)
+			testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+			controller_activate(ctrl)
+			entry, _ := session_table_lookup(runtime_table(), id)
+
+			testing.expect(t, send_ascii_string(ctrl, "kikai"))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+			testing.expect(t, !fc.has_marked)
+
+			// Undo #1 -> Return.
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+			if imk_mode {
+				testing.expect(t, entry.has_marked_offset)
+				testing.expect_value(t, entry.marked_loc_offset, i64(2))
+				raw_mr, _ := c.marked_range(c.data)
+				testing.expect_value(t, raw_mr, UTF16_Range{7, 2})
+			}
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+			testing.expect(t, !fc.has_marked)
+			testing.expect(t, !entry.has_marked_offset)
+			testing.expect_value(t, entry.undo_commit_range, UTF16_Range{5, 2})
+
+			// Undo #2 (proves commit range after first undo was corrected by marked_loc_offset!).
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+			testing.expect(t, !fc.has_marked)
+
+			// Immediate double Control+Backspace: first restores, second commits & passes through with no loss.
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			testing.expect(t, !send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+			testing.expect(t, !fc.has_marked)
+			testing.expect(t, !entry.has_marked_offset)
+		}
+
+		// 2. Undo then typing on and commit.
+		{
+			testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+			defer runtime_destroy()
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+				bundle_id      = "com.apple.TextEdit",
+				imk_range_mode = imk_mode,
+			}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			ctrl := create_controller_for_test()
+			defer release_controller(ctrl)
+			id := controller_session_id(ctrl)
+			testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+			controller_activate(ctrl)
+
+			testing.expect(t, send_ascii_string(ctrl, "kikai"))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			testing.expect(t, send_ascii_string(ctrl, "desu"))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会です")
+			testing.expect(t, !fc.has_marked)
+		}
+
+		// 3. Undo then Escape twice (clears marked text and resets offset cleanly).
+		{
+			testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+			defer runtime_destroy()
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+				bundle_id      = "com.apple.TextEdit",
+				imk_range_mode = imk_mode,
+			}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			ctrl := create_controller_for_test()
+			defer release_controller(ctrl)
+			id := controller_session_id(ctrl)
+			testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+			controller_activate(ctrl)
+			entry, _ := session_table_lookup(runtime_table(), id)
+
+			testing.expect(t, send_ascii_string(ctrl, "kikai"))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+			testing.expect_value(t, fake_client_text(&fc), "abcdeきかい")
+			testing.expect(t, fc.has_marked)
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde")
+			testing.expect(t, !fc.has_marked)
+			testing.expect(t, !entry.has_marked_offset)
+
+			// Subsequent composition works cleanly with zero offset.
+			testing.expect(t, send_ascii_string(ctrl, "tennki"))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde天気")
+			testing.expect(t, !fc.has_marked)
+		}
+
+		// 4. Undo of a choice made in the candidate list + candidate anchor below focused segment after undo.
+		{
+			testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+			defer runtime_destroy()
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+				bundle_id      = "com.apple.TextEdit",
+				imk_range_mode = imk_mode,
+			}))
+			defer fake_client_destroy(&fc)
+			fc.first_rect = Rect{x = 200, y = 400, w = 2, h = 18}
+			c := fake_client_table(&fc)
+			ctrl := create_controller_for_test()
+			defer release_controller(ctrl)
+			id := controller_session_id(ctrl)
+			testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+			controller_activate(ctrl)
+
+			testing.expect(t, send_ascii_string(ctrl, "kikai"))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // 機械
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // one-Return commit of 機械
+			testing.expect_value(t, fake_client_text(&fc), "abcde機械")
+			testing.expect(t, !fc.has_marked)
+
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			// Reopen candidate list after undo: anchor req must use true document location 5, never shifted 7.
+			fc.last_first_rect_req = NOT_FOUND_RANGE
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+			testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{5, 2})
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // 機械
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "abcde機械")
+			testing.expect(t, !fc.has_marked)
+		}
+
+		// 5. Undo in Kana mode with voiced kana (か + ゛ + っ + こ + う -> 学校).
+		{
+			testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+			defer runtime_destroy()
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "前", Fake_Client_Config{
+				bundle_id      = "com.apple.TextEdit",
+				imk_range_mode = imk_mode,
+			}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			pool := NS.AutoreleasePool.alloc()->init()
+			defer pool->drain()
+			ctrl := create_controller_for_test()
+			defer release_controller(ctrl)
+			id := controller_session_id(ctrl)
+			testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+			controller_activate(ctrl)
+			controller_set_mode(ctrl, INPUT_MODE_KANA)
+
+			testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("t", 0x11))) // か
+			testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("@", 0x21))) // ゛ -> が
+			testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("Z", 0x06, NSEVENT_MOD_SHIFT))) // っ
+			testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("b", 0x0B))) // こ
+			testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("4", 0x15))) // う -> 学校
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "前学校")
+			testing.expect(t, !fc.has_marked)
+
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+			testing.expect(t, fc.has_marked)
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape})) // show raw reading: precomposed がっこう
+			testing.expect_value(t, fake_client_text(&fc), "前がっこう")
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, fake_client_text(&fc), "前がっこう")
+			testing.expect(t, !fc.has_marked)
+		}
+
+		// 6. Undo in the middle of a longer text and at its start, plus non-BMP characters before & after.
+		{
+			Pos_Case :: struct {
+				initial:    string,
+				cursor_u16: u32,
+				want_mid:   string,
+				want_final: string,
+			}
+			pos_cases := [?]Pos_Case{
+				{"前置きです。後ろの文。", 6, "前置きです。機会後ろの文。", "前置きです。きかい後ろの文。"},
+				{"後ろの文。", 0, "機会後ろの文。", "きかい後ろの文。"},
+				{"😀前後🎉", 3, "😀前機会後🎉", "😀前きかい後🎉"},
+			}
+			for pc in pos_cases {
+				testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+				defer runtime_destroy()
+				fc: Fake_Client
+				testing.expect(t, fake_client_init(&fc, pc.initial, Fake_Client_Config{
+					bundle_id      = "com.apple.TextEdit",
+					imk_range_mode = imk_mode,
+				}))
+				defer fake_client_destroy(&fc)
+				fake_client_set_cursor_u16(&fc, pc.cursor_u16)
+				c := fake_client_table(&fc)
+				ctrl := create_controller_for_test()
+				defer release_controller(ctrl)
+				id := controller_session_id(ctrl)
+				testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+				controller_activate(ctrl)
+
+				testing.expect(t, send_ascii_string(ctrl, "kikai"))
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+				testing.expect_value(t, fake_client_text(&fc), pc.want_mid)
+
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+				testing.expect(t, fc.has_marked)
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+				testing.expect_value(t, fake_client_text(&fc), pc.want_final)
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+				testing.expect_value(t, fake_client_text(&fc), pc.want_final)
+				testing.expect(t, !fc.has_marked)
+			}
+		}
+
+		// 7. Equal texts ("いい" / "いい") and prefix texts in both directions ("おつ"/"おつかれ", "かめら"/"かめ").
+		{
+			Eq_Case :: struct {
+				romaji:    string,
+				committed: string,
+				raw_kana:  string,
+			}
+			eq_cases := [?]Eq_Case{
+				{"ii", "いい", "いい"},
+				{"otsukare", "おつ", "おつかれ"},
+				{"kame", "かめら", "かめ"},
+			}
+			for ec in eq_cases {
+				testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+				defer runtime_destroy()
+				fc: Fake_Client
+				testing.expect(t, fake_client_init(&fc, "前後", Fake_Client_Config{
+					bundle_id      = "com.apple.TextEdit",
+					imk_range_mode = imk_mode,
+				}))
+				defer fake_client_destroy(&fc)
+				fake_client_set_cursor_u16(&fc, 1)
+				c := fake_client_table(&fc)
+				ctrl := create_controller_for_test()
+				defer release_controller(ctrl)
+				id := controller_session_id(ctrl)
+				testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+				controller_activate(ctrl)
+
+				want_commit := strings.concatenate({"前", ec.committed, "後"})
+				defer delete(want_commit)
+				want_raw := strings.concatenate({"前", ec.raw_kana, "後"})
+				defer delete(want_raw)
+
+				testing.expect(t, send_ascii_string(ctrl, ec.romaji))
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+				testing.expect_value(t, fake_client_text(&fc), want_commit)
+
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+				testing.expect(t, fc.has_marked)
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+				testing.expect_value(t, fake_client_text(&fc), want_raw)
+				testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+				testing.expect_value(t, fake_client_text(&fc), want_raw)
+				testing.expect(t, !fc.has_marked)
+			}
+		}
+	}
+
+	// 8. Multi-segment candidate anchor after undo in IMK mode, plus offset clearing on focus change & new client.
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 200, y = 400, w = 2, h = 18}
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		// "きょうはてんき" -> "今日は天気" (5 UTF-16 units), at {5, 5}.
+		testing.expect(t, send_ascii_string(ctrl, "kyouhatennki"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "abcde今日は天気")
+
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, fc.has_marked)
+		testing.expect(t, entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(5))
+
+		// Open candidate list on segment 0 ("今日は", 3 units) -> anchor at {5, 5}, then move to segment 1 ("天気", 2 units) -> anchor at {8, 2}.
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{5, 5})
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Right}))
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{8, 2})
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape})) // close list, stay in composition with offset active
+		testing.expect(t, entry.has_marked_offset)
+
+		// Focus change commits cleanly and clears offset.
+		controller_deactivate(ctrl)
+		testing.expect_value(t, fake_client_text(&fc), "abcde今日は天気")
+		testing.expect(t, !fc.has_marked)
+		testing.expect(t, !entry.has_marked_offset)
+
+		// New client clears any active offset immediately.
+		controller_activate(ctrl)
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, entry.has_marked_offset)
+
+		fc2: Fake_Client
+		testing.expect(t, fake_client_init(&fc2, "other", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc2)
+		c2 := fake_client_table(&fc2)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c2))
+		_ = send_key(ctrl, engine.Key{kind = .Enter})
+		testing.expect(t, !entry.has_marked_offset)
+	}
+
+	// 9. Indeterminate undo reconciliation in IMK mode: transient length failure stays indeterminate
+	//    (never clearing text), then next key reconciles with offset +2 and commits cleanly.
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+
+		// Fail length only AFTER pre-read by throwing on length during undo -> indeterminate.
+		fc.config.throw_on_length = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, entry.undo_indeterminate)
+		testing.expect_value(t, fake_client_text(&fc), "abcdeきかい") // never wiped!
+
+		// Restore length and supply len_before (7) as captured on a client where only post-read failed.
+		fc.config.throw_on_length = false
+		entry.undo_len_before = 7
+		entry.undo_has_len_before = true
+
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !entry.undo_indeterminate)
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+		testing.expect_value(t, entry.undo_commit_range, UTF16_Range{5, 2})
+	}
+}
+
+@(test)
+test_u5_undo_remarks_offset_clear_and_selection_composition :: proc(t: ^testing.T) {
+	mock := build_test_mock_dict()
+	defer test_mock_dict_destroy(&mock)
+
+	eng, err := engine.init(mock.view)
+	testing.expect_value(t, err, runtime.Allocator_Error.None)
+	defer engine.destroy(&eng)
+
+	_, reg_ok := register_controller_class()
+	testing.expect(t, reg_ok)
+
+	// 1. U4 low 1: committing after undo with Insert_Status.Unknown clears marked_loc_offset
+	//    so the next composition on the same client starts without a stale offset (even at location 0).
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 200, y = 400, w = 2, h = 18}
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+
+		// Undo establishes marked_loc_offset = +2.
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(2))
+
+		// Commit throws after mutation while post-call markedRange also throws -> Insert_Status.Unknown.
+		fc.config.throw_after_insert_count = 1
+		fc.config.throw_on_marked_range = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, entry.sess.comp.mode == .Empty)
+		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(0))
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+
+		// Re-enable reads and move cursor to offset 0 (< prior stale offset +2) without a focus change.
+		// Starting a new composition must see offset 0, anchor at {0, 2}, and commit at {0, 2}.
+		fc.config.throw_on_marked_range = false
+		fake_client_set_cursor_u16(&fc, 0)
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(0))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{0, 2})
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, fake_client_text(&fc), "機会abcde機会")
+		testing.expect_value(t, entry.undo_commit_range, UTF16_Range{0, 2})
+	}
+
+	// 2. U4 low 1: commit-first rollover after undo whose insert resolves as .Unknown also clears
+	//    the stale offset before the rolled-over composition sets its new mark.
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 200, y = 400, w = 2, h = 18}
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(2))
+
+		// Open candidate list, then type 'a' so rollover commits "機会" as .Unknown and starts "あ".
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		fc.config.throw_after_insert_count = 1
+		fc.config.throw_on_marked_range = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Char, r = 'a'}))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(0))
+
+		fc.config.throw_on_marked_range = false
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会あ")
+		testing.expect_value(t, entry.undo_commit_range, UTF16_Range{7, 1})
+	}
+
+	// 3. U4 low 1: any path leaving the composition empty (with pending_insert == 0) clears the offset,
+	//    e.g. Backspace erasing all restored kana after undo or an empty session key step.
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcde", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace, mods = {.Control}}))
+		testing.expect(t, entry.has_marked_offset)
+
+		// Erase all 3 restored kana ("きかい") via Backspace -> empty composition, offset cleared.
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace}))
+		testing.expect(t, entry.sess.comp.mode == .Empty)
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, entry.marked_loc_offset, i64(0))
+		testing.expect_value(t, fake_client_text(&fc), "abcde")
+
+		// Next composition starts cleanly with zero offset.
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "abcde機会")
+		testing.expect_value(t, entry.undo_commit_range, UTF16_Range{5, 2})
+	}
+
+	// 4. U4 low 2: starting a normal composition over a non-empty selection in imk_range_mode
+	//    must keep offset 0, anchor the candidate list at the replaced selection start, and commit cleanly.
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abXYZef", Fake_Client_Config{
+			bundle_id      = "com.apple.TextEdit",
+			imk_range_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 200, y = 400, w = 2, h = 18}
+		fake_client_set_selection_u16(&fc, 2, 3) // select "XYZ"
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(runtime_table(), id, &c))
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(runtime_table(), id)
+
+		testing.expect(t, send_ascii_string(ctrl, "kikai"))
+		testing.expect_value(t, fc.imk_marked_offset, i64(0))
+		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, fake_client_text(&fc), "ab機会ef")
+		raw_mr, mr_ok := c.marked_range(c.data)
+		testing.expect(t, mr_ok)
+		testing.expect_value(t, raw_mr, UTF16_Range{2, 2})
+
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{2, 2})
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "ab機会ef")
+		testing.expect_value(t, entry.undo_commit_range, UTF16_Range{2, 2})
+	}
 }

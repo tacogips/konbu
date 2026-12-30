@@ -18,7 +18,7 @@ import "konbu:model/gpt2"
 import gpt2_metal "konbu:model/gpt2/metal"
 
 // Helper: build a tiny valid gpt2 weight directory offline for M1/M4 tests.
-@(private = "file")
+@(private)
 create_tiny_gpt2_model_dir :: proc(t: ^testing.T, root_dir, model_name: string) -> string {
 	repo_dir, _ := filepath.join({root_dir, "gpt2_repo"}, context.allocator)
 	manifest_path, _ := filepath.join({root_dir, "gpt2_manifest.json"}, context.allocator)

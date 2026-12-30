@@ -25,6 +25,34 @@ def identity(root, files, command, limit):
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest(), spec
 
 
+def native_record_path(store, key):
+    return store / "quint" / f"{key}.json"
+
+
+def bounded_record_path(store, key):
+    return store / "quint" / f"{key}.bounded.json"
+
+
+def write_bounded_record(store, key, record):
+    quint_dir = store / "quint"
+    quint_dir.mkdir(parents=True, exist_ok=True)
+    path = bounded_record_path(store, key)
+    with lock(native_record_path(store, key).with_suffix(".lock")):
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    return path
+
+
+def remove_bounded_record(store, key):
+    quint_dir = store / "quint"
+    if not quint_dir.is_dir():
+        return
+    path = bounded_record_path(store, key)
+    with lock(native_record_path(store, key).with_suffix(".lock")):
+        path.unlink(missing_ok=True)
+
+
 def search(root, files, command, limit, run, classify, *, cold=False):
     key, inputs = identity(root, files, command, limit)
     store = evidence_store(root) / "quint"
@@ -32,13 +60,28 @@ def search(root, files, command, limit, run, classify, *, cold=False):
     record = store / f"{key}.json"
     with lock(record.with_suffix(".lock")):
         if record.is_file():
-            prior = json.loads(record.read_text())
-            log = Path(prior["log"])
-            if prior["result"] == "no verdict" or (prior["result"] == "passed" and not cold):
-                if log.is_file() and digest(log) == prior["log_hash"]:
-                    return tuple(json.loads(log.read_text()))
-                if prior["result"] == "no verdict":
-                    return 3, "", f"no verdict, prior log missing or damaged: {log}", None, ""
+            try:
+                prior = json.loads(record.read_text())
+            except (OSError, json.JSONDecodeError):
+                prior = None
+            if (
+                isinstance(prior, dict)
+                and "result" in prior
+                and isinstance(prior.get("log"), str)
+                and bool(prior["log"])
+                and "log_hash" in prior
+            ):
+                log = Path(prior["log"])
+                if prior["result"] == "no verdict" or (prior["result"] == "passed" and not cold):
+                    if log.is_file() and digest(log) == prior["log_hash"]:
+                        try:
+                            payload = json.loads(log.read_text())
+                            if isinstance(payload, list) and len(payload) == 5:
+                                return tuple(payload)
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                    if prior["result"] == "no verdict":
+                        return 3, "", f"no verdict, prior log missing or damaged: {log}", None, ""
         start = time.monotonic()
         result = run()
         log = store / f"{key}-{time.time_ns()}.log"

@@ -481,11 +481,12 @@ imp_handle_event :: proc "c" (
 	if !current_found {
 		return false
 	}
-	// Preserve candidate number shortcuts in Choose and A/Z commands while Showing findings.
+	// Preserve candidate number shortcuts in Choose and A/Z commands while Showing findings or a notice.
 	use_kana := current.input_mode == .Kana
 	choose_digits := current.has_sess && current.sess.comp.mode == .Choose && !fix_is_open(current)
-	fix_showing := current.fix_state.sm.phase == .Showing
-	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_showing)
+	fix_keys := current.fix_state.sm.phase == .Showing ||
+		(current.fix_state.sm.phase == .Idle && current.fix_state.notice_open)
+	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys)
 	if !key_ok {
 		// Unhandled keyDown events (Tab, ForwardDelete, Home, End, JIS mode keys, function or
 		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3).
@@ -498,7 +499,7 @@ imp_handle_event :: proc "c" (
 	}
 	fb_key: engine.Key
 	fb_ptr: ^engine.Key = nil
-	if use_kana && fix_showing {
+	if use_kana && fix_keys {
 		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false); fk_ok {
 			fb_key = fk
 			fb_ptr = &fb_key
@@ -689,14 +690,14 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	}
 
 	sync_model_status_from_worker(&g_session_table)
-	model_buf: [128]u8
+	model_buf: [256]u8
 	model_label := format_model_status_label(&g_session_table, model_buf[:])
 
 	rows: [16]native_menu.Row
 	n := 0
 	if g_session_table.dict_error {
 		rows[n] = native_menu.Row{
-			title   = "Dictionary unavailable (kana only)",
+			title   = TEXT_MENU_DICT_UNAVAILABLE,
 			tag     = int(Menu_Tag.Dict_Status),
 			enabled = false,
 		}
@@ -706,7 +707,7 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	}
 	if g_session_table.settings_broken {
 		rows[n] = native_menu.Row{
-			title   = "Settings file invalid (using defaults)",
+			title   = TEXT_MENU_SETTINGS_BROKEN,
 			tag     = int(Menu_Tag.Settings_Broken),
 			enabled = false,
 		}
@@ -715,7 +716,7 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 		n += 1
 	} else if g_session_table.settings_invalid_context_range {
 		rows[n] = native_menu.Row{
-			title   = "Settings note: invalid context_range (using 40)",
+			title   = TEXT_MENU_SETTINGS_BAD_CTX_RNG,
 			tag     = int(Menu_Tag.Settings_Broken),
 			enabled = false,
 		}
@@ -724,21 +725,21 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 		n += 1
 	}
 	rows[n] = native_menu.Row{
-		title   = "Japanese – Romaji",
+		title   = TEXT_MENU_MODE_ROMAJI,
 		tag     = int(Menu_Tag.Mode_Japanese),
 		enabled = true,
 		checked = mode == .Romaji,
 	}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Japanese – Kana",
+		title   = TEXT_MENU_MODE_KANA,
 		tag     = int(Menu_Tag.Mode_Kana),
 		enabled = true,
 		checked = mode == .Kana,
 	}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Roman",
+		title   = TEXT_MENU_MODE_ROMAN,
 		tag     = int(Menu_Tag.Mode_Roman),
 		enabled = true,
 		checked = mode == .Roman,
@@ -755,38 +756,38 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	rows[n] = native_menu.Row{separator = true}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Live Conversion",
+		title   = TEXT_MENU_LIVE_CONVERSION,
 		tag     = int(Menu_Tag.Toggle_Live),
 		enabled = !g_session_table.dict_error,
 		checked = live_on,
 	}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Commit Composition",
+		title   = TEXT_MENU_COMMIT_COMPOSITION,
 		tag     = int(Menu_Tag.Commit_Composition),
 		enabled = is_composing,
 	}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Check Selection",
+		title   = TEXT_MENU_CHECK_SELECTION,
 		tag     = int(Menu_Tag.Check_Selection),
 		enabled = !g_session_table.dict_error && !is_composing,
 	}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Check Text...",
+		title   = TEXT_MENU_OPEN_CHECK,
 		tag     = int(Menu_Tag.Open_Check),
 		enabled = g_session_table.on_open_check != nil || ui_launcher_ready(g_session_table.ui_launcher),
 	}
 	n += 1
 	rows[n] = native_menu.Row{
-		title   = "Settings...",
+		title   = TEXT_MENU_OPEN_SETTINGS,
 		tag     = int(Menu_Tag.Open_Settings),
 		enabled = g_session_table.on_open_settings != nil || ui_launcher_ready(g_session_table.ui_launcher),
 	}
 	n += 1
 
-	m, merr := native_menu.build(rows[:n], self, "menuAction:", "Konbu")
+	m, merr := native_menu.build(rows[:n], self, "menuAction:", TEXT_MENU_TITLE)
 	if merr != .None {
 		return nil
 	}

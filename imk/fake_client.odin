@@ -36,7 +36,9 @@ Fake_Client_Config :: struct {
 	throw_on_set_marked:      bool,
 	throw_on_bundle_id:       bool,
 	throw_on_marked_range:    bool,
+	throw_on_length:          bool,
 	throw_on_first_rect:      bool,
+	imk_range_mode:           bool, // simulate macOS InputMethodKit markedRange/selectedRange reporting after replacing setMarkedText
 	unwritten_actual_range:   bool, // leave actualRange as NOT_FOUND_RANGE
 	unwritten_left_only:      bool, // leave actualRange unwritten only when req ends at or before selection start
 	unwritten_right_only:     bool, // leave actualRange unwritten only when req starts at or after selection end
@@ -56,14 +58,17 @@ Fake_Client :: struct {
 	has_marked:           bool,
 	marked_start_u16:     u32,
 	marked_len_u16:       u32,
+	imk_marked_offset:    i64,  // raw markedRange.location - marked_start_u16 in imk_range_mode
 	window_level:         i32,
 	first_rect:           Rect,
+	last_first_rect_req:  UTF16_Range,
 	config:               Fake_Client_Config,
 
 	supports_prop_calls:  int,
 	bundle_id_calls:      int,
 	selected_range_calls: int,
 	marked_range_calls:   int,
+	length_calls:         int,
 	string_from_calls:    int,
 	insert_text_calls:    int,
 	set_marked_calls:     int,
@@ -110,8 +115,10 @@ fake_client_destroy :: proc(fc: ^Fake_Client) {
 	fc.has_marked = false
 	fc.marked_start_u16 = 0
 	fc.marked_len_u16 = 0
+	fc.imk_marked_offset = 0
 	fc.sel_start_u16 = 0
 	fc.sel_len_u16 = 0
+	fc.last_first_rect_req = NOT_FOUND_RANGE
 }
 
 // Return a Client procedure table backed by `fc`. `fc` must outlive the returned table.
@@ -122,6 +129,7 @@ fake_client_table :: proc(fc: ^Fake_Client) -> Client {
 		bundle_identifier = fake_bundle_identifier,
 		selected_range    = fake_selected_range,
 		marked_range      = fake_marked_range,
+		length            = fake_length,
 		string_from_range = fake_string_from_range,
 		insert_text       = fake_insert_text,
 		set_marked_text   = fake_set_marked_text,
@@ -291,7 +299,30 @@ fake_marked_range :: proc(data: rawptr) -> (r: UTF16_Range, ok: bool) {
 	if !fc.has_marked {
 		return NOT_FOUND_RANGE, true
 	}
-	return UTF16_Range{location = u64(fc.marked_start_u16), length = u64(fc.marked_len_u16)}, true
+	loc := i64(fc.marked_start_u16)
+	if fc.config.imk_range_mode {
+		loc += fc.imk_marked_offset
+	}
+	if loc < 0 {
+		return NOT_FOUND_RANGE, true
+	}
+	return UTF16_Range{location = u64(loc), length = u64(fc.marked_len_u16)}, true
+}
+
+@(private = "file")
+fake_length :: proc(data: rawptr) -> (len_u16: u64, ok: bool) {
+	fc := (^Fake_Client)(data)
+	if fc == nil {
+		return NOT_FOUND, false
+	}
+	fc.length_calls += 1
+	if fc.config.throw_on_length {
+		return NOT_FOUND, false
+	}
+	if fc.config.no_document_access {
+		return NOT_FOUND, true
+	}
+	return u64(text.unit_count(fc.buf[:])), true
 }
 
 @(private = "file")
@@ -460,6 +491,7 @@ fake_insert_text :: proc(data: rawptr, s: string, replacement: UTF16_Range) -> (
 	fc.has_marked = false
 	fc.marked_start_u16 = 0
 	fc.marked_len_u16 = 0
+	fc.imk_marked_offset = 0
 	fc.sel_start_u16 = target_start + new_u16
 	fc.sel_len_u16 = 0
 	if fc.config.throw_after_insert {
@@ -494,6 +526,12 @@ fake_set_marked_text :: proc(
 		return false
 	}
 
+	pre_cursor_u16 := fc.sel_start_u16 + fc.sel_len_u16
+	had_marked_before := fc.has_marked
+	use_rep := !fc.config.ignore_replacement_range &&
+		!fc.config.no_document_access &&
+		range_valid(replacement)
+
 	target_start, target_end := fake_resolve_edit_range(fc, replacement)
 	b0 := text.byte_of_utf16(fc.buf[:], target_start)
 	b1 := text.byte_of_utf16(fc.buf[:], target_end)
@@ -505,16 +543,39 @@ fake_set_marked_text :: proc(
 		fc.has_marked = false
 		fc.marked_start_u16 = 0
 		fc.marked_len_u16 = 0
+		fc.imk_marked_offset = 0
 		fc.sel_start_u16 = target_start
 		fc.sel_len_u16 = 0
 	} else {
 		fc.has_marked = true
 		fc.marked_start_u16 = target_start
 		fc.marked_len_u16 = new_u16
-		sel_loc := min(selection.location, u64(new_u16))
-		sel_len := min(selection.length, u64(new_u16) - sel_loc)
-		fc.sel_start_u16 = target_start + u32(sel_loc)
-		fc.sel_len_u16 = u32(sel_len)
+		if fc.config.imk_range_mode {
+			// Real macOS InputMethodKit keeps the pre-call cursor as the reported markedRange
+			// origin only when setMarkedText uses a replacementRange, and retains that offset for
+			// every subsequent markedRange of the composition until insertText or an empty mark.
+			if use_rep {
+				fc.imk_marked_offset = i64(pre_cursor_u16) - i64(target_start)
+			} else if !had_marked_before {
+				fc.imk_marked_offset = 0
+			}
+			// NSTextView reports selectedRange == real marked range on replacing setMarkedText.
+			if use_rep {
+				fc.sel_start_u16 = target_start
+				fc.sel_len_u16 = new_u16
+			} else {
+				sel_loc := min(selection.location, u64(new_u16))
+				sel_len := min(selection.length, u64(new_u16) - sel_loc)
+				fc.sel_start_u16 = target_start + u32(sel_loc)
+				fc.sel_len_u16 = u32(sel_len)
+			}
+		} else {
+			fc.imk_marked_offset = 0
+			sel_loc := min(selection.location, u64(new_u16))
+			sel_len := min(selection.length, u64(new_u16) - sel_loc)
+			fc.sel_start_u16 = target_start + u32(sel_loc)
+			fc.sel_len_u16 = u32(sel_len)
+		}
 	}
 	return true
 }
@@ -534,6 +595,7 @@ fake_first_rect :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: 
 	if fc == nil || !range_valid(req) || fc.config.throw_on_first_rect {
 		return {}, NOT_FOUND_RANGE, false
 	}
+	fc.last_first_rect_req = req
 	return fc.first_rect, req, true
 }
 

@@ -605,30 +605,28 @@ run_real_dict_100k_fuzz :: proc(eng: ^engine.Engine) -> Fuzz_Stats {
 					fs.erased_kana += 1
 				}
 			case .Enter:
-				if prev_mode != .Choose {
-					if oracle_kana.pending_len > 0 {
-						fbuf: [32]u8
-						flen, fr, _ := engine.kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
-						if fr > 0 {
-							if prev_mode == .Convert || u16(fr) > compose.MAX_READING - prev_reading_len {
-								strings.write_string(&oracle_doc, strings.to_string(oracle_active))
-								fs.inserted_kana += i64(prev_reading_len)
-								strings.builder_reset(&oracle_active)
-								prev_reading_len = 0
-							}
-							strings.write_bytes(&oracle_active, fbuf[:flen])
-							fs.typed_kana += i64(fr)
-							prev_reading_len += u16(fr)
+				if oracle_kana.pending_len > 0 {
+					fbuf: [32]u8
+					flen, fr, _ := engine.kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+					if fr > 0 {
+						if prev_mode == .Convert || prev_mode == .Choose || u16(fr) > compose.MAX_READING - prev_reading_len {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							fs.inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+							prev_reading_len = 0
 						}
+						strings.write_bytes(&oracle_active, fbuf[:flen])
+						fs.typed_kana += i64(fr)
+						prev_reading_len += u16(fr)
 					}
-					if prev_reading_len > 0 {
-						act := strings.to_string(oracle_active)
-						strings.builder_reset(&oracle_last_commit)
-						strings.write_string(&oracle_last_commit, act)
-						strings.write_string(&oracle_doc, act)
-						fs.inserted_kana += i64(prev_reading_len)
-						strings.builder_reset(&oracle_active)
-					}
+				}
+				if prev_reading_len > 0 {
+					act := strings.to_string(oracle_active)
+					strings.builder_reset(&oracle_last_commit)
+					strings.write_string(&oracle_last_commit, act)
+					strings.write_string(&oracle_doc, act)
+					fs.inserted_kana += i64(prev_reading_len)
+					strings.builder_reset(&oracle_active)
 				}
 			case .Space:
 				if oracle_kana.pending_len > 0 {

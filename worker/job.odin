@@ -30,12 +30,14 @@ Result_Status :: enum u8 {
 // Job_Meta identifies the owner of a request strictly by session id and generation
 // (plus rank round or check batch), never by a controller pointer (design 9.2).
 Job_Meta :: struct {
-	session_id:     u64,
-	gen:            u32,
-	round:          u8,
-	batch:          u16,
-	allow_generate: bool,
-	num_beams:      u8,
+	session_id:      u64,
+	gen:             u32,
+	round:           u8,
+	batch:           u16,
+	allow_generate:  bool,
+	live:            bool,
+	has_constraints: bool,
+	num_beams:       u8,
 }
 
 // Job owns deep copies of all strings and candidate slices for one scoring request,
@@ -117,7 +119,9 @@ Result :: struct {
 	scores:           [model.MAX_CANDIDATES]model.Score,
 	score_count:      int,
 	generated:        [model.MAX_BEAMS]model.Generated_Candidate,
+	generated_scores: [model.MAX_BEAMS]model.Score,
 	generated_count:  int,
+	generated_scored: bool,
 	generated_status: model.Status,
 	job:              ^Job,
 	_allocator:      runtime.Allocator,
@@ -283,6 +287,15 @@ result_generated :: proc(res: ^Result) -> []model.Generated_Candidate {
 		return nil
 	}
 	return res.generated[:res.generated_count]
+}
+
+// result_generated_scores returns model scores 1-to-1 with `result_generated(res)` when
+// verified generated candidates were scored on the worker thread (empty otherwise).
+result_generated_scores :: proc(res: ^Result) -> []model.Score {
+	if res == nil || !res.generated_scored || res.generated_count <= 0 || res.generated_count > model.MAX_BEAMS {
+		return nil
+	}
+	return res.generated_scores[:res.generated_count]
 }
 
 // prepare_result populates the Result pre-reserved inside `job` and transfers ownership

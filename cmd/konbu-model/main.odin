@@ -764,9 +764,228 @@ cmd_tokenize :: proc(args: []string) -> int {
 	return run_tokenize_with_bindings(default_adapters(), model_name, dir, in_path, out_path)
 }
 
+run_clean :: proc(
+	opts: model_fetch.Clean_Options,
+	do_delete: bool,
+) -> int {
+	clean_opts := opts
+	if len(clean_opts.converters) == 0 {
+		clean_opts.converters = model_fetch.default_converters()
+	}
+
+	plan := model_fetch.plan_clean(clean_opts, context.allocator)
+	defer model_fetch.destroy_clean_plan(&plan)
+	if !plan.ok {
+		fmt.eprintf("konbu-model clean failed: %s\n", plan.err_msg)
+		return 1
+	}
+
+	for it in plan.items {
+		sz_h := model_fetch.format_clean_bytes(it.size, context.allocator)
+		fmt.printf(
+			"%s\t%d B (%s)\t%s\n",
+			it.rel_path,
+			it.size,
+			sz_h,
+			model_fetch.clean_reason_label(it.reason),
+		)
+		delete(sz_h)
+	}
+	for sk in plan.skips {
+		fmt.printf("Skipped %s: %s\n", sk.model_name, sk.reason)
+	}
+
+	if len(plan.items) == 0 {
+		fmt.printf("Nothing to clean in %s.\n", plan.models_dir)
+		return 0
+	}
+
+	tot_h := model_fetch.format_clean_bytes(plan.total_bytes, context.allocator)
+	defer delete(tot_h)
+
+	if !do_delete {
+		fmt.printf(
+			"Total: %d item(s), %d bytes (%s). Run with --delete to remove.\n",
+			len(plan.items), plan.total_bytes, tot_h,
+		)
+		return 0
+	}
+
+	res := model_fetch.execute_clean(&plan, context.allocator)
+	defer model_fetch.destroy_clean_delete_result(&res)
+
+	del_h := model_fetch.format_clean_bytes(res.deleted_bytes, context.allocator)
+	defer delete(del_h)
+	fmt.printf("Deleted %d item(s), %d bytes (%s).\n", res.deleted_count, res.deleted_bytes, del_h)
+	for fl in res.failures {
+		fmt.eprintf("Failed to delete %s: %s\n", fl.rel_path, fl.err_msg)
+	}
+	return 0 if res.ok else 1
+}
+
+@(private)
+resolve_clean_defaults :: proc(
+	dir_arg: string,
+	manifest_arg: string,
+	settings_arg: string,
+	allocator := context.allocator,
+) -> (models_dir: string, manifest_path: string, settings_path: string) {
+	// Resolve manifest path: explicit flag -> repo models/models.json -> bundled Resources/models.json.
+	if len(manifest_arg) > 0 {
+		manifest_path = strings.clone(manifest_arg, allocator)
+	} else if os.exists("models/models.json") {
+		manifest_path = strings.clone("models/models.json", allocator)
+	} else {
+		bundled := ""
+		if len(os.args) > 0 && len(os.args[0]) > 0 {
+			exe_dir := filepath.dir(os.args[0])
+			if cand, jerr := filepath.join({exe_dir, "..", "Resources", "models.json"}, allocator); jerr == nil {
+				if os.exists(cand) {
+					bundled = cand
+				} else {
+					delete(cand, allocator)
+				}
+			}
+		}
+		if len(bundled) > 0 {
+			manifest_path = bundled
+		} else {
+			manifest_path = strings.clone("models/models.json", allocator)
+		}
+	}
+
+	// Resolve models_dir and settings_path without ever touching ~/Library when inside the repo or under KONBU_HOME.
+	if len(dir_arg) > 0 {
+		models_dir = strings.clone(dir_arg, allocator)
+		if len(settings_arg) > 0 {
+			settings_path = strings.clone(settings_arg, allocator)
+		} else {
+			parent := filepath.dir(strings.trim_right(dir_arg, "/"))
+			if len(parent) > 0 && parent != "." {
+				if cand, jerr := filepath.join({parent, "settings.json"}, allocator); jerr == nil {
+					if os.exists(cand) {
+						settings_path = cand
+					} else {
+						delete(cand, allocator)
+					}
+				}
+			}
+		}
+		return
+	}
+
+	if kh, kh_ok := os.lookup_env("KONBU_HOME", allocator); kh_ok {
+		defer delete(kh, allocator)
+		trimmed := strings.trim_space(kh)
+		if len(trimmed) > 0 {
+			models_dir, _ = filepath.join({trimmed, "models"}, allocator)
+			if len(settings_arg) > 0 {
+				settings_path = strings.clone(settings_arg, allocator)
+			} else {
+				settings_path, _ = filepath.join({trimmed, "settings.json"}, allocator)
+			}
+			return
+		}
+	}
+
+	if os.exists(".raven/models") || os.exists("models/models.json") {
+		models_dir = strings.clone(".raven/models", allocator)
+		if len(settings_arg) > 0 {
+			settings_path = strings.clone(settings_arg, allocator)
+		}
+		return
+	}
+
+	if home, h_ok := os.lookup_env("HOME", allocator); h_ok {
+		defer delete(home, allocator)
+		trimmed := strings.trim_space(home)
+		if len(trimmed) > 0 {
+			models_dir, _ = filepath.join({trimmed, "Library", "Application Support", "konbu", "models"}, allocator)
+			if len(settings_arg) > 0 {
+				settings_path = strings.clone(settings_arg, allocator)
+			} else {
+				settings_path, _ = filepath.join({trimmed, "Library", "Application Support", "konbu", "settings.json"}, allocator)
+			}
+			return
+		}
+	}
+
+	models_dir = strings.clone(".raven/models", allocator)
+	if len(settings_arg) > 0 {
+		settings_path = strings.clone(settings_arg, allocator)
+	}
+	return
+}
+
+@(private = "file")
+cmd_clean :: proc(args: []string) -> int {
+	dir_arg := ""
+	manifest_arg := ""
+	settings_arg := ""
+	named_model := ""
+	do_delete := false
+
+	for i := 0; i < len(args); i += 1 {
+		switch args[i] {
+		case "--dir":
+			if i + 1 >= len(args) { fmt.eprintln("missing value for --dir"); return 2 }
+			i += 1
+			dir_arg = args[i]
+		case "--manifest":
+			if i + 1 >= len(args) { fmt.eprintln("missing value for --manifest"); return 2 }
+			i += 1
+			manifest_arg = args[i]
+		case "--settings":
+			if i + 1 >= len(args) { fmt.eprintln("missing value for --settings"); return 2 }
+			i += 1
+			settings_arg = args[i]
+		case "--model":
+			if i + 1 >= len(args) { fmt.eprintln("missing value for --model"); return 2 }
+			i += 1
+			if len(named_model) > 0 {
+				fmt.eprintln("at most one model name may be specified")
+				return 2
+			}
+			named_model = args[i]
+		case "--delete":
+			do_delete = true
+		case "-h", "--help":
+			fmt.eprintln("usage: konbu-model clean [NAME] [--dir DIR] [--manifest PATH] [--settings PATH] [--delete]")
+			return 0
+		case:
+			if strings.has_prefix(args[i], "-") {
+				fmt.eprintf("unknown flag: %s\n", args[i])
+				return 2
+			}
+			if len(named_model) > 0 {
+				fmt.eprintf("unexpected extra argument: %s\n", args[i])
+				return 2
+			}
+			named_model = args[i]
+		}
+	}
+
+	models_dir, manifest_path, settings_path := resolve_clean_defaults(dir_arg, manifest_arg, settings_arg)
+	defer {
+		delete(models_dir)
+		delete(manifest_path)
+		delete(settings_path)
+	}
+
+	chosen := model_fetch.read_chosen_model_from_settings(settings_path)
+	defer delete(chosen)
+
+	return run_clean(model_fetch.Clean_Options{
+		models_dir    = models_dir,
+		manifest_path = manifest_path,
+		chosen_model  = chosen,
+		named_model   = named_model,
+	}, do_delete)
+}
+
 main :: proc() {
 	if len(os.args) < 2 {
-		fmt.eprintln("usage: konbu-model <list|fetch|conformance|parity-eval|tokenize|bench> ...")
+		fmt.eprintln("usage: konbu-model <list|fetch|clean|conformance|parity-eval|tokenize|bench> ...")
 		os.exit(2)
 	}
 	cmd := os.args[1]
@@ -777,6 +996,8 @@ main :: proc() {
 		code = cmd_list(rest)
 	case "fetch":
 		code = cmd_fetch(rest)
+	case "clean":
+		code = cmd_clean(rest)
 	case "conformance":
 		code = cmd_conformance(rest)
 	case "parity-eval":

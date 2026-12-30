@@ -9,8 +9,12 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import CF "core:sys/darwin/CoreFoundation"
+import CG "core:sys/darwin/CoreGraphics"
+import CT "core:sys/darwin/CoreText"
 import NS "core:sys/darwin/Foundation"
 import ObjC "core:sys/darwin/ObjectiveC"
+import gtext "gekko:text"
 import "konbu:core/dict"
 import "konbu:core/fix"
 import "konbu:core/request"
@@ -566,12 +570,13 @@ test_s10_menu_and_shortcut_apply_choose_all_and_revert :: proc(t: ^testing.T) {
 	testing.expect_value(t, st.panel_mode, Panel_Mode.Fix)
 	testing.expect_value(t, panel.row_count(runtime_panel()), 3)
 
-	// Row 0 shows "厚い → 暑い" with surrounding context and non-High gain level.
+	// Row 0 shows "厚い → 暑い" with surrounding context, Japanese gain level, and key hint line.
 	row0, has0 := panel.focused_row(runtime_panel())
 	testing.expect(t, has0)
 	testing.expect(t, strings.contains(row0.text, "厚い → 暑い"))
 	testing.expect(t, strings.contains(row0.text, "夏は"))
-	testing.expect(t, strings.contains(row0.annotation, "Med") || strings.contains(row0.annotation, "Low"))
+	testing.expect(t, strings.contains(row0.annotation, TEXT_FIX_GAIN_MEDIUM) || strings.contains(row0.annotation, TEXT_FIX_GAIN_LOW))
+	testing.expect_value(t, panel.current_hint(runtime_panel()), TEXT_FIX_KEY_HINT)
 
 	// Offer (c): Press Right to choose 2nd alternative ("熱い") for finding 0, then Return to apply it!
 	testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Right}))
@@ -727,8 +732,8 @@ test_s10_2000_chars_batches_progress_and_p99_under_16ms :: proc(t: ^testing.T) {
 	append(&step_ms, time.duration_milliseconds(time.tick_diff(t0, time.tick_now())))
 	testing.expect_value(t, entry.fix_state.sm.phase, fix.Phase.Checking)
 
-	saw_progress_text := strings.contains(panel.current_status(runtime_panel()), "Checking ") &&
-		strings.contains(panel.current_status(runtime_panel()), " parts...")
+	saw_progress_text := strings.contains(panel.current_status(runtime_panel()), TEXT_FIX_CHECKING_PREFIX) &&
+		strings.contains(panel.current_status(runtime_panel()), TEXT_FIX_CHECKING_SUFFIX)
 	saw_mid_progress := false
 
 	// Drain every batch callback one at a time on the main thread and measure each step.
@@ -753,7 +758,7 @@ test_s10_2000_chars_batches_progress_and_p99_under_16ms :: proc(t: ^testing.T) {
 
 		if entry.fix_state.sm.phase == .Checking {
 			st_str := panel.current_status(runtime_panel())
-			if strings.contains(st_str, "Checking ") && !strings.has_prefix(st_str, "Checking 0 of ") {
+			if strings.contains(st_str, TEXT_FIX_CHECKING_PREFIX) && !strings.has_prefix(st_str, "確認中 0/") {
 				saw_mid_progress = true
 			}
 		}
@@ -834,8 +839,8 @@ test_s10_failed_late_budget_model_change_and_typed_key :: proc(t: ^testing.T) {
 		testing.expect_value(t, entry.fix_state.sm.missed, u16(1))
 		testing.expect(t, entry.fix_state.sm.count >= 2) // findings from sentences 2 & 3 preserved
 		status := panel.current_status(runtime_panel())
-		testing.expect(t, strings.contains(status, "Check incomplete"))
-		testing.expect(t, strings.contains(status, "2 of 3 parts checked"))
+		testing.expect(t, strings.contains(status, "未完了"))
+		testing.expect(t, strings.contains(status, "2/3区間を確認"))
 		controller_will_close(ctrl)
 	}
 
@@ -875,12 +880,12 @@ test_s10_failed_late_budget_model_change_and_typed_key :: proc(t: ^testing.T) {
 		testing.expect_value(t, entry.fix_state.sm.missed, u16(1))
 		testing.expect(t, entry.fix_state.sm.count >= 2)
 		status := panel.current_status(runtime_panel())
-		testing.expect(t, strings.contains(status, "Check incomplete"))
-		testing.expect(t, strings.contains(status, "2 of 3 parts checked"))
+		testing.expect(t, strings.contains(status, "未完了"))
+		testing.expect(t, strings.contains(status, "2/3区間を確認"))
 		controller_will_close(ctrl)
 	}
 
-	// 3c. End of 15 s time budget after part 0 -> stops early, panel shows "1 of 3 parts checked".
+	// 3c. End of 15 s time budget after part 0 -> stops early, panel shows "1/3区間を確認".
 	{
 		testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 		defer runtime_destroy()
@@ -921,12 +926,12 @@ test_s10_failed_late_budget_model_change_and_typed_key :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.check_batches_published, u64(1)) // stopped after part 0!
 		testing.expect_value(t, int(entry.fix_state.sm.count), 1)   // finding from part 0 kept
 		status := panel.current_status(runtime_panel())
-		testing.expect(t, strings.contains(status, "stopped early"))
-		testing.expect(t, strings.contains(status, "1 of 3 parts checked"))
+		testing.expect(t, strings.contains(status, "中断"))
+		testing.expect(t, strings.contains(status, "1/3区間を確認"))
 		controller_will_close(ctrl)
 	}
 
-	// 3d. Model change during check -> stops early and reports "1 of 3 parts checked".
+	// 3d. Model change during check -> stops early and reports "1/3区間を確認".
 	{
 		testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 		defer runtime_destroy()
@@ -980,8 +985,8 @@ test_s10_failed_late_budget_model_change_and_typed_key :: proc(t: ^testing.T) {
 
 		testing.expect_value(t, entry.fix_state.sm.phase, fix.Phase.Showing)
 		status := panel.current_status(runtime_panel())
-		testing.expect(t, strings.contains(status, "stopped early"))
-		testing.expect(t, strings.contains(status, "1 of 3 parts checked"))
+		testing.expect(t, strings.contains(status, "中断"))
+		testing.expect(t, strings.contains(status, "1/3区間を確認"))
 		controller_will_close(ctrl)
 	}
 
@@ -1087,13 +1092,98 @@ test_s10_focus_change_new_selection_no_model_and_secure_input :: proc(t: ^testin
 		testing.expect_value(t, entry.fix_state.sm.phase, fix.Phase.Idle)
 		testing.expect(t, entry.fix_state.notice_open)
 		testing.expect_value(t, panel.row_count(runtime_panel()), 0)
-		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "No model available"))
+		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), TEXT_FIX_NO_MODEL))
 		testing.expect_value(t, fc.insert_text_calls, 0)
 
 		// Escape closes the notice cleanly.
 		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
 		testing.expect(t, !entry.fix_state.notice_open)
 		testing.expect(t, !panel.is_open(runtime_panel()))
+		controller_will_close(ctrl)
+	}
+
+	// 4a2. U4: On a notice-only check panel (no model, no findings, too long, no doc access),
+	//      unmodified a, z, Return, and Escape close the notice and are consumed so selected
+	//      text is not replaced (in both Romaji and Kana modes); modified/other keys close
+	//      and pass on as before; the hint line stays TEXT_FIX_KEY_HINT_NOTICE.
+	{
+		testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+		defer runtime_destroy()
+		st := runtime_table()
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{200, 400, 10, 20}
+		fake_client_set_selection_bytes(&fc, 0, u32(len(doc)))
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		defer release_controller(ctrl)
+		id := controller_session_id(ctrl)
+		_ = session_set_client_override(st, id, &c)
+		controller_activate(ctrl)
+		entry, _ := session_table_lookup(st, id)
+
+		// Unmodified a, z, Return, Escape close and are consumed in Romaji mode.
+		consumed_keys := [?]engine.Key{
+			{kind = .Char, r = 'a'},
+			{kind = .Char, r = 'z'},
+			{kind = .Enter},
+			{kind = .Escape},
+		}
+		for k in consumed_keys {
+			testing.expect(t, trigger_fix_menu_tag(ctrl, .Check_Selection))
+			testing.expect(t, entry.fix_state.notice_open)
+			testing.expect_value(t, panel.current_hint(runtime_panel()), TEXT_FIX_KEY_HINT_NOTICE)
+			testing.expect(t, send_ctrl_key(ctrl, k))
+			testing.expect(t, !entry.fix_state.notice_open)
+			testing.expect(t, !panel.is_open(runtime_panel()))
+			testing.expect_value(t, fake_client_text(&fc), doc)
+			testing.expect(t, !fc.has_marked)
+		}
+
+		// Kana mode: physical unshifted a (0x00), z (0x06), and Return close and are consumed
+		// instead of typing ち / つ / newline over the selection.
+		controller_set_mode(ctrl, INPUT_MODE_KANA)
+		kana_consumed := [?]struct{ chars: string, kc: u16 }{
+			{"a", KEYCODE_A},
+			{"z", KEYCODE_Z},
+			{"\r", KEYCODE_RETURN},
+		}
+		for ev_spec in kana_consumed {
+			testing.expect(t, trigger_fix_menu_tag(ctrl, .Check_Selection))
+			testing.expect(t, entry.fix_state.notice_open)
+			testing.expect_value(t, panel.current_hint(runtime_panel()), TEXT_FIX_KEY_HINT_NOTICE)
+			ev := make_raw_char_event(ev_spec.chars, ev_spec.kc, 0)
+			testing.expect(t, controller_send_key_event(ctrl, ev))
+			testing.expect(t, !entry.fix_state.notice_open)
+			testing.expect(t, !panel.is_open(runtime_panel()))
+			testing.expect_value(t, fake_client_text(&fc), doc)
+			testing.expect(t, !fc.has_marked)
+		}
+		controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
+
+		// Modified a/z/Return (Command+a, Control+z, Shift+Return) close the notice and pass on.
+		passed_mod_keys := [?]engine.Key{
+			{kind = .Pass_Mod, r = 'a', mods = {.Command}},
+			{kind = .Pass_Mod, r = 'z', mods = {.Control}},
+			{kind = .Enter, mods = {.Shift}},
+		}
+		for mk in passed_mod_keys {
+			testing.expect(t, trigger_fix_menu_tag(ctrl, .Check_Selection))
+			testing.expect(t, entry.fix_state.notice_open)
+			testing.expect(t, !send_ctrl_key(ctrl, mk))
+			testing.expect(t, !entry.fix_state.notice_open)
+			testing.expect_value(t, fake_client_text(&fc), doc)
+		}
+
+		// Another letter key (e.g. 'k') closes the notice and begins normal typing (not swallowed).
+		testing.expect(t, trigger_fix_menu_tag(ctrl, .Check_Selection))
+		testing.expect(t, entry.fix_state.notice_open)
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Char, r = 'k'}))
+		testing.expect(t, !entry.fix_state.notice_open)
+		testing.expect(t, fc.has_marked)
 		controller_will_close(ctrl)
 	}
 
@@ -1276,7 +1366,7 @@ test_s10_untrusted_clients_and_non_bmp_emoji :: proc(t: ^testing.T) {
 		testing.expect_value(t, fc.insert_text_calls, 1)
 		testing.expect(t, fix_has_bit(entry.fix_state.sm.skipped, 0))
 		testing.expect(t, !fix_has_bit(entry.fix_state.sm.applied, 1))
-		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "finding 1"))
+		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "候補1の置換に失敗"))
 		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
 	}
 
@@ -1311,7 +1401,7 @@ test_s10_untrusted_clients_and_non_bmp_emoji :: proc(t: ^testing.T) {
 		testing.expect_value(t, fake_client_text(&fc), "白い帽子と広場の芝生を歩いた。")
 		testing.expect(t, fix_has_bit(entry.fix_state.sm.applied, 0))
 		testing.expect(t, fix_has_bit(entry.fix_state.sm.skipped, 1))
-		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "finding 2"))
+		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "候補2の置換に失敗"))
 
 		// Now mutate finding 0 ("帽子" -> "頭巾") keeping cursor intact, then press 'z' (revert):
 		// pre-read catches the mismatch and refuses to overwrite "頭巾"!
@@ -1325,7 +1415,7 @@ test_s10_untrusted_clients_and_non_bmp_emoji :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Char, r = 'z'}))
 		testing.expect_value(t, fake_client_text(&fc), "白い頭巾と広場の芝生を歩いた。")
-		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "revert finding 1"))
+		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "候補1の復元に失敗"))
 		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
 	}
 
@@ -1856,7 +1946,7 @@ test_s10_m2_worker_adapter_fits_and_too_long :: proc(t: ^testing.T) {
 		testing.expect_value(t, int(entry.fix_state.stats.parts_skipped_tokens), 3)
 		testing.expect_value(t, mock.fits_calls, 3)
 		testing.expect_value(t, mock.score_calls, 0)
-		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "0 of 3 parts checked"))
+		testing.expect(t, strings.contains(panel.current_status(runtime_panel()), "0/3区間を確認"))
 
 		sync_model_status_from_worker(st)
 		snap_after := worker.snapshot(session_table_worker(st))
@@ -2059,13 +2149,219 @@ test_s10_l1_high_origin_shift_and_l2_applied_surface_display :: proc(t: ^testing
 		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Char, r = 'a'}))
 		testing.expect_value(t, fake_client_text(&fc), "白い帽子と公園の芝生を歩いた。")
 
-		// Focused row 1 must display the actually applied surface ("講演 → 公園") + "Applied".
+		// Focused row 1 must display the actually applied surface ("講演 → 公園") + "適用済み".
 		row1_post, ok_post := panel.focused_row(runtime_panel())
 		testing.expect(t, ok_post)
 		testing.expect(t, strings.contains(row1_post.text, "講演 → 公園"))
-		testing.expect(t, strings.contains(row1_post.annotation, "Applied"))
+		testing.expect(t, strings.contains(row1_post.annotation, TEXT_FIX_APPLIED))
 
 		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
 		controller_will_close(ctrl)
+	}
+}
+
+// U1: Verify correction panel key hint line and 'a' notice when no finding is eligible.
+@(test)
+test_u1_fix_panel_key_hints_and_no_eligible_notice :: proc(t: ^testing.T) {
+	md := build_fix_test_dict()
+	defer test_mock_dict_destroy(&md)
+
+	eng, eerr := engine.init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	mock := Fix_Mock_Ctrl{}
+	key, slot := fix_mock_register(&mock)
+	defer fix_mock_unregister(slot)
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled       = true,
+		initial_model = worker.Model_Config{adapter = make_fix_mock_adapter(), dir = key},
+	}))
+
+	// Only "厚い" has a non-eligible suggestion (+4.5 nats < 6.0 nats auto threshold).
+	doc := "夏は厚い。"
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{200, 400, 10, 20}
+	fake_client_set_selection_bytes(&fc, 0, u32(len(doc)))
+	c := fake_client_table(&fc)
+
+	ctrl := create_controller_for_test()
+	testing.expect(t, ctrl != nil)
+	defer release_controller(ctrl)
+	id := controller_session_id(ctrl)
+	_ = session_set_client_override(st, id, &c)
+	controller_activate(ctrl)
+	entry, _ := session_table_lookup(st, id)
+	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, wok)
+
+	testing.expect(t, send_ctrl_key(ctrl, CHECK_SHORTCUT_KEY))
+	testing.expect(t, pump_until_fix_not_checking(entry))
+	testing.expect_value(t, entry.fix_state.sm.phase, fix.Phase.Showing)
+	testing.expect_value(t, int(entry.fix_state.sm.count), 1)
+	testing.expect_value(t, entry.fix_state.sm.eligible, u32(0))
+
+	// Status matches owner's example format and key hint names Return, a, z, Esc.
+	testing.expect_value(t, panel.current_status(runtime_panel()), "1件の候補（1/1区間を確認）")
+	hint := panel.current_hint(runtime_panel())
+	testing.expect_value(t, hint, TEXT_FIX_KEY_HINT)
+	testing.expect(t, strings.contains(hint, "Return") && strings.contains(hint, "a:") && strings.contains(hint, "z:") && strings.contains(hint, "Esc"))
+
+	// Pressing 'a' when no finding is sure enough must keep the document unchanged and inform the user.
+	testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Char, r = 'a'}))
+	testing.expect_value(t, fake_client_text(&fc), doc)
+	testing.expect_value(t, fc.insert_text_calls, 0)
+	testing.expect_value(t, panel.current_status(runtime_panel()), TEXT_FIX_NO_ELIGIBLE)
+	testing.expect_value(t, panel.current_hint(runtime_panel()), TEXT_FIX_KEY_HINT)
+
+	testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
+	controller_will_close(ctrl)
+}
+
+// U3 (U1 low 2): Verify CoreText glyph presence (zero .notdef) directly across EVERY constant
+// and formatter output in `imk/texts.odin` and `correct/texts.odin` via konbu's `gekko:text` font path.
+@(test)
+test_u3_all_imk_and_correct_ui_texts_glyphs_present :: proc(t: ^testing.T) {
+	check_glyphs :: proc(t: ^testing.T, sample: string, size_pt: f64) {
+		if len(sample) == 0 {
+			return
+		}
+		line: gtext.Line
+		err := gtext.line_init(&line, sample, "", size_pt)
+		testing.expectf(t, err == .None, "gtext.line_init failed for %q: %v", sample, err)
+		if err != .None {
+			return
+		}
+		defer gtext.line_destroy(&line)
+		if line.ct_line == nil {
+			return
+		}
+		runs := CT.LineGetGlyphRuns(line.ct_line)
+		n_runs := CF.ArrayGetCount(runs)
+		testing.expectf(t, n_runs > 0, "no CT runs produced for %q", sample)
+		glyph_buf: [512]CG.Glyph
+		for ri in 0 ..< n_runs {
+			run := cast(CT.RunRef)CF.ArrayGetValueAtIndex(runs, ri)
+			gc := int(CT.RunGetGlyphCount(run))
+			testing.expectf(t, gc > 0 && gc <= len(glyph_buf), "unexpected glyph count %d for %q", gc, sample)
+			if gc <= 0 || gc > len(glyph_buf) {
+				continue
+			}
+			CT.RunGetGlyphs(run, CF.Range{0, CF.Index(gc)}, &glyph_buf[0])
+			for gi in 0 ..< gc {
+				testing.expectf(t, glyph_buf[gi] != 0, "missing glyph (.notdef) at run %d glyph %d for %q", ri, gi, sample)
+			}
+		}
+	}
+
+	imk_constants := [?]string{
+		TEXT_MENU_TITLE,
+		TEXT_MENU_DICT_UNAVAILABLE,
+		TEXT_MENU_SETTINGS_BROKEN,
+		TEXT_MENU_SETTINGS_BAD_CTX_RNG,
+		TEXT_MENU_MODE_ROMAJI,
+		TEXT_MENU_MODE_KANA,
+		TEXT_MENU_MODE_ROMAN,
+		TEXT_MENU_LIVE_CONVERSION,
+		TEXT_MENU_COMMIT_COMPOSITION,
+		TEXT_MENU_CHECK_SELECTION,
+		TEXT_MENU_OPEN_CHECK,
+		TEXT_MENU_OPEN_SETTINGS,
+		TEXT_MODEL_OFF,
+		TEXT_MODEL_MISSING_UNNAMED,
+		TEXT_MODEL_ERROR_UNNAMED,
+		TEXT_MODEL_LOADING_UNNAMED,
+		TEXT_MODEL_READY_UNNAMED,
+		TEXT_MODEL_PREFIX,
+		TEXT_MODEL_MISSING_SUFFIX,
+		TEXT_MODEL_ERROR_SUFFIX,
+		TEXT_MODEL_LOADING_SUFFIX,
+		TEXT_MODEL_READY_SUFFIX,
+		TEXT_FIX_KEY_HINT,
+		TEXT_FIX_KEY_HINT_CHECKING,
+		TEXT_FIX_KEY_HINT_NOTICE,
+		TEXT_FIX_GAIN_HIGH,
+		TEXT_FIX_GAIN_MEDIUM,
+		TEXT_FIX_GAIN_LOW,
+		TEXT_FIX_APPLIED,
+		TEXT_FIX_SKIPPED,
+		TEXT_FIX_CHECKING_PREFIX,
+		TEXT_FIX_CHECKING_SUFFIX,
+		TEXT_FIX_NO_DICT,
+		TEXT_FIX_NO_DOC_ACCESS,
+		TEXT_FIX_READ_FAILED,
+		TEXT_FIX_NO_MODEL,
+		TEXT_FIX_TOO_LONG,
+		TEXT_FIX_START_FAILED,
+		TEXT_FIX_NO_FINDINGS_FALLBACK,
+		TEXT_FIX_NO_ELIGIBLE,
+		TEXT_FIX_ALL_ELIGIBLE_DONE,
+		TEXT_FIX_FAIL_REPLACE_PREFIX,
+		TEXT_FIX_FAIL_REPLACE_MID,
+		TEXT_FIX_FAIL_REVERT_MID,
+		TEXT_FIX_FAIL_SUFFIX,
+		TEXT_FIX_REASON_INVALID_INDEX,
+		TEXT_FIX_REASON_READBACK,
+		TEXT_FIX_REASON_OOM,
+		TEXT_FIX_REASON_RANGE_SHIFT,
+	}
+	for s in imk_constants {
+		check_glyphs(t, s, panel.TEXT_FONT_PT)
+		check_glyphs(t, s, panel.FOOTER_FONT_PT)
+	}
+	for k in engine.Seg_Candidate_Kind {
+		check_glyphs(t, seg_cand_annotation(k), panel.ANNO_FONT_PT)
+	}
+	for gl in correct.Gain_Level {
+		check_glyphs(t, gain_level_label(gl), panel.ANNO_FONT_PT)
+	}
+	for rs in Replace_Status {
+		check_glyphs(t, replace_status_reason(rs), panel.FOOTER_FONT_PT)
+	}
+	for ms in Model_Menu_State {
+		st_tmp := Session_Table{model_state = ms, model_name = "genmai-90M"}
+		buf: [256]u8
+		check_glyphs(t, format_model_status_label(&st_tmp, buf[:]), panel.TEXT_FONT_PT)
+	}
+
+	correct_constants := [?]string{
+		correct.TEXT_UI_NO_MODEL,
+		correct.TEXT_UI_CUT_NO_FINDINGS,
+		correct.TEXT_UI_CUT_WITH_FINDINGS,
+		correct.TEXT_UI_INCOMPLETE_PREFIX,
+		correct.TEXT_UI_INCOMPLETE_NONE,
+		correct.TEXT_UI_NO_FINDINGS_HEAD,
+		correct.TEXT_UI_NO_FINDINGS_TAIL,
+		correct.TEXT_UI_FINDINGS_SUFFIX,
+		correct.TEXT_UI_PARTS_CHECKED,
+		correct.TEXT_UI_DETAIL_PARTIAL,
+		correct.TEXT_UI_DETAIL_FAILED,
+		correct.TEXT_UI_DETAIL_OVER_LIMIT,
+	}
+	for s in correct_constants {
+		check_glyphs(t, s, panel.FOOTER_FONT_PT)
+	}
+	stats_cases := [?]struct { stats: correct.Check_Stats, count: int }{
+		{correct.Check_Stats{no_model = true}, 0},
+		{correct.Check_Stats{cut = true, parts_checked = 1, parts_total = 3}, 0},
+		{correct.Check_Stats{cut = true, parts_checked = 1, parts_total = 3, parts_partial = 1}, 2},
+		{correct.Check_Stats{parts_checked = 1, parts_total = 3, batches_failed = 1, parts_skipped_tokens = 1}, 0},
+		{correct.Check_Stats{parts_checked = 2, parts_total = 3, parts_partial = 1, batches_failed = 1, parts_skipped_tokens = 1}, 4},
+		{correct.Check_Stats{parts_checked = 2, parts_total = 2, skipped_chars = 12}, 0},
+		{correct.Check_Stats{parts_checked = 2, parts_total = 2}, 1},
+	}
+	for sc in stats_cases {
+		msg, err := correct.ui_status_message(sc.stats, sc.count)
+		testing.expect_value(t, err, runtime.Allocator_Error.None)
+		if err == .None {
+			check_glyphs(t, msg, panel.FOOTER_FONT_PT)
+			delete(msg)
+		}
 	}
 }

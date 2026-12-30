@@ -20,13 +20,48 @@ Model_Config :: struct {
 	rank_deadline_ms: u16,
 }
 
+// Generate_Gate_Decision is returned by `Generate_Gate_Proc` after Pass-1 scoring
+// to decide whether candidate generation runs, how many beams to decode, and which
+// speculative draft surface to hint (delegating to `core/rank` via the host).
+Generate_Gate_Decision :: struct {
+	run:           bool,
+	num_beams:     int,
+	draft_surface: string, // borrowed from `candidates` or empty
+}
+
+// Generate_Gate_Proc decides whether a completed Pass-1 Rank job should proceed to
+// `core/request.begin_generate` + `adapter.generate`. Must be pure / thread-safe.
+Generate_Gate_Proc :: proc(
+	user: rawptr,
+	meta: Job_Meta,
+	candidates: []string,
+	scores: []model.Score,
+	deadline: time.Tick,
+	has_generator: bool,
+) -> Generate_Gate_Decision
+
+// Verify_Generated_Proc filters generated candidates (deduplicating against Pass-1
+// candidates and verifying readings via `engine.verify_reading`), writing surviving
+// indices into `out_indices` and returning the kept count. Must be thread-safe.
+Verify_Generated_Proc :: proc(
+	user: rawptr,
+	reading: string,
+	existing_surfaces: []string,
+	gen_cands: []model.Generated_Candidate,
+	out_indices: []int,
+) -> int
+
 // Options configures a Worker created by `start`.
 Options :: struct {
-	initial:   Model_Config,
-	on_result: Result_Proc,
-	sink_ctx:  rawptr, // worker-lifetime handler context (never a controller pointer)
-	handoff:   Handoff_Proc,
-	allocator: runtime.Allocator,
+	initial:              Model_Config,
+	on_result:            Result_Proc,
+	sink_ctx:             rawptr, // worker-lifetime handler context (never a controller pointer)
+	handoff:              Handoff_Proc,
+	generate_gate:        Generate_Gate_Proc,
+	generate_gate_ctx:    rawptr,
+	verify_generated:     Verify_Generated_Proc,
+	verify_generated_ctx: rawptr,
+	allocator:            runtime.Allocator,
 }
 
 // Snapshot is a race-free value copy of the worker's protocol state and loaded model info.
@@ -126,11 +161,15 @@ Thread_Spawner :: proc(w: ^Worker) -> ^thread.Thread
 // Always heap-allocated via `start` so its address never moves while the worker thread runs.
 Worker :: struct {
 	// Immutable after start; read-only until destroy after thread join.
-	allocator: runtime.Allocator,
-	on_result: Result_Proc,
-	sink_ctx:  rawptr,
-	handoff:   Handoff_Proc,
-	gate:      ^Delivery_Gate,
+	allocator:            runtime.Allocator,
+	on_result:            Result_Proc,
+	sink_ctx:             rawptr,
+	handoff:              Handoff_Proc,
+	generate_gate:        Generate_Gate_Proc,
+	generate_gate_ctx:    rawptr,
+	verify_generated:     Verify_Generated_Proc,
+	verify_generated_ctx: rawptr,
+	gate:                 ^Delivery_Gate,
 
 	// Main-thread owned handle; joined and cleared in `stop`.
 	th: ^thread.Thread,
@@ -199,6 +238,10 @@ start_with_spawner :: proc(opts: Options, spawner: Thread_Spawner) -> (w: ^Worke
 	building.on_result = opts.on_result
 	building.sink_ctx = opts.sink_ctx
 	building.handoff = opts.handoff if opts.handoff != nil else dispatch_to_main_queue
+	building.generate_gate = opts.generate_gate
+	building.generate_gate_ctx = opts.generate_gate_ctx
+	building.verify_generated = opts.verify_generated
+	building.verify_generated_ctx = opts.verify_generated_ctx
 
 	published := false
 	defer if !published {
@@ -622,6 +665,7 @@ gated_on_result :: proc(res: ^Result, sink_ctx: rawptr) {
 				model.free_generated_candidates(res.generated[:n], res._allocator)
 				res.generated_count = 0
 			}
+			res.generated_scored = false
 		case .Status:
 			res.delivery = .Status
 			res.score_count = 0
@@ -630,6 +674,7 @@ gated_on_result :: proc(res: ^Result, sink_ctx: rawptr) {
 				model.free_generated_candidates(res.generated[:n], res._allocator)
 				res.generated_count = 0
 			}
+			res.generated_scored = false
 			obsolete_model := (slots.model != .Ready || slots.have != slots.want || res.model_version != slots.want)
 			if res.status == .Scores {
 				res.status = .Cancelled if obsolete_model else .Deadline
@@ -735,7 +780,9 @@ handle_open :: proc(w: ^Worker, open_ver: u32, spec: ^Open_Spec) {
 handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 	raw_scores: [model.MAX_CANDIDATES]model.Score
 	gen_buf: [model.MAX_BEAMS]model.Generated_Candidate
+	gen_scores: [model.MAX_BEAMS]model.Score
 	gen_count := 0
+	gen_scored := false
 	gen_status: model.Status = .Invalid
 	gen_owned := true
 	defer if gen_owned && gen_count > 0 {
@@ -796,61 +843,182 @@ handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 		}
 	}
 
-	// Optional score-then-generate phase on the same running Rank ticket (guarded by core/request.begin_generate).
+	// Optional score-then-generate phase on the same running Rank ticket (guarded by
+	// the host's `core/rank` gate and `core/request.begin_generate`).
 	if mstatus == .Done && run_job != nil && run_job.kind == .Rank && run_job.meta.allow_generate && w.active_adapter.generate != nil {
-		sync.mutex_lock(&w.mu)
-		can_gen := request.begin_generate(&w.slots)
-		sync_gate_locked(w)
-		sync.mutex_unlock(&w.mu)
-
-		if can_gen {
-			if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
-				gen_status = .Cancelled
-				mstatus = .Cancelled
-			} else if deadline_passed(run_job.deadline) {
-				gen_status = .Deadline
-				mstatus = .Deadline
-			} else {
-				nbeams := int(run_job.meta.num_beams)
-				if nbeams <= 0 || nbeams > model.MAX_BEAMS {
-					nbeams = model.MAX_BEAMS
-				}
-				greq := model.Generate_Request{
-					left                   = run_job.left,
-					right                  = run_job.right,
-					reading                = run_job.reading,
-					num_beams              = nbeams,
-					deadline               = run_job.deadline,
-					context_range          = run_job.context_range,
-					context_reserve_tokens = run_job.context_reserve_tokens,
-				}
-				gn, gst := w.active_adapter.generate(
-					w.active_handle,
-					greq,
-					&w.cancel,
-					gen_buf[:nbeams],
-					w.allocator,
-				)
-				if gn < 0 {
-					gn = 0
-				} else if gn > nbeams {
-					gn = nbeams
-				}
-				gen_count = gn
-				if gst == .Done && deadline_passed(run_job.deadline) {
-					gst = .Deadline
-				}
-				gen_status = gst
-				if gst != .Done {
-					if gen_count > 0 {
-						model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
-						gen_count = 0
-					}
-					mstatus = .Failed if gst == .Invalid else gst
-				}
+		gdec: Generate_Gate_Decision
+		if w.generate_gate != nil {
+			gdec = w.generate_gate(
+				w.generate_gate_ctx,
+				run_job.meta,
+				run_job.candidates,
+				raw_scores[:n_cands],
+				run_job.deadline,
+				w.active_adapter.generate != nil,
+			)
+		} else {
+			nbeams := int(run_job.meta.num_beams)
+			if nbeams <= 0 || nbeams > model.MAX_BEAMS {
+				nbeams = model.MAX_BEAMS
 			}
-		} else if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
-			mstatus = .Cancelled
+			gdec = Generate_Gate_Decision{run = true, num_beams = nbeams}
+		}
+
+		if gdec.run {
+			sync.mutex_lock(&w.mu)
+			can_gen := request.begin_generate(&w.slots)
+			sync_gate_locked(w)
+			sync.mutex_unlock(&w.mu)
+
+			if can_gen {
+				if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
+					gen_status = .Cancelled
+					mstatus = .Cancelled
+				} else if deadline_passed(run_job.deadline) {
+					gen_status = .Deadline
+					mstatus = .Deadline
+				} else {
+					nbeams := gdec.num_beams
+					if nbeams <= 0 || nbeams > model.MAX_BEAMS {
+						nbeams = model.MAX_BEAMS
+					}
+					greq := model.Generate_Request{
+						left                   = run_job.left,
+						right                  = run_job.right,
+						reading                = run_job.reading,
+						num_beams              = nbeams,
+						deadline               = run_job.deadline,
+						draft_surface          = gdec.draft_surface,
+						context_range          = run_job.context_range,
+						context_reserve_tokens = run_job.context_reserve_tokens,
+					}
+					gn, gst := w.active_adapter.generate(
+						w.active_handle,
+						greq,
+						&w.cancel,
+						gen_buf[:nbeams],
+						w.allocator,
+					)
+					if gn < 0 {
+						gn = 0
+					} else if gn > nbeams {
+						gn = nbeams
+					}
+					gen_count = gn
+					if gst == .Done && deadline_passed(run_job.deadline) {
+						gst = .Deadline
+					}
+					gen_status = gst
+					if gst != .Done {
+						if gen_count > 0 {
+							model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+							gen_count = 0
+						}
+						mstatus = .Failed if gst == .Invalid else gst
+					} else if gen_count > 0 && w.verify_generated != nil {
+						if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
+							model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+							gen_count = 0
+							gen_status = .Cancelled
+							mstatus = .Cancelled
+						} else if deadline_passed(run_job.deadline) {
+							model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+							gen_count = 0
+							gen_status = .Deadline
+							mstatus = .Deadline
+						} else {
+							keep_idx: [model.MAX_BEAMS]int
+							kept_n := w.verify_generated(
+								w.verify_generated_ctx,
+								run_job.reading,
+								run_job.candidates,
+								gen_buf[:gen_count],
+								keep_idx[:],
+							)
+							kept_buf: [model.MAX_BEAMS]model.Generated_Candidate
+							novel_surfs: [model.MAX_BEAMS]string
+							novel_kkc: [model.MAX_BEAMS]f32
+							all_canonical_kkc := true
+							novel_n := 0
+							for ki in 0 ..< min(kept_n, model.MAX_BEAMS) {
+								gi := keep_idx[ki]
+								if gi < 0 || gi >= gen_count || len(gen_buf[gi].surface) == 0 {
+									continue
+								}
+								kept_buf[novel_n] = gen_buf[gi]
+								gen_buf[gi] = {}
+								novel_surfs[novel_n] = kept_buf[novel_n].surface
+								novel_kkc[novel_n] = kept_buf[novel_n].log_prob
+								if !kept_buf[novel_n].exact_canonical_kkc {
+									all_canonical_kkc = false
+								}
+								novel_n += 1
+							}
+							// Free any dropped/unverified generated surfaces immediately.
+							model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+							for ni in 0 ..< novel_n {
+								gen_buf[ni] = kept_buf[ni]
+							}
+							gen_count = novel_n
+
+							if novel_n > 0 {
+								if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
+									model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+									gen_count = 0
+									gen_status = .Cancelled
+									mstatus = .Cancelled
+								} else if deadline_passed(run_job.deadline) {
+									model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+									gen_count = 0
+									gen_status = .Deadline
+									mstatus = .Deadline
+								} else {
+									req_b := model.Request{
+										left                   = run_job.left,
+										right                  = run_job.right,
+										reading                = run_job.reading,
+										candidates             = novel_surfs[:novel_n],
+										deadline               = run_job.deadline,
+										known_kkc_log_probs    = novel_kkc[:novel_n] if all_canonical_kkc else nil,
+										context_range          = run_job.context_range,
+										context_reserve_tokens = run_job.context_reserve_tokens,
+									}
+									st_b := w.active_adapter.score(
+										w.active_handle,
+										req_b,
+										&w.cancel,
+										gen_scores[:novel_n],
+									)
+									if st_b == .Invalid {
+										st_b = .Failed
+									} else if st_b == .Done {
+										if deadline_passed(run_job.deadline) {
+											st_b = .Deadline
+										} else {
+											for bi in 0 ..< novel_n {
+												if _, ok := model.quantize(gen_scores[bi].log_prob); !ok {
+													st_b = .Failed
+													break
+												}
+											}
+										}
+									}
+									gen_status = st_b
+									if st_b == .Done {
+										gen_scored = true
+									} else {
+										model.free_generated_candidates(gen_buf[:gen_count], w.allocator)
+										gen_count = 0
+										mstatus = st_b
+									}
+								}
+							}
+						}
+					}
+				}
+			} else if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
+				mstatus = .Cancelled
+			}
 		}
 	}
 
@@ -922,8 +1090,12 @@ handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 			for gi in 0 ..< gen_count {
 				res.generated[gi] = gen_buf[gi]
 				gen_buf[gi] = {}
+				if gen_scored {
+					res.generated_scores[gi] = gen_scores[gi]
+				}
 			}
 			res.generated_count = gen_count
+			res.generated_scored = gen_scored
 			gen_owned = false
 		}
 		deliver_result(w, res)

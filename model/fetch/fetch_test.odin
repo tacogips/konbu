@@ -18,10 +18,10 @@ import "konbu:model"
 import "konbu:model/bpe"
 import "konbu:model/gpt2"
 
-@(private = "file")
+@(private)
 TINY_GPT2_CFG_JSON :: `{"vocab_size":11,"n_embd":64,"n_inner":128,"n_layer":1,"n_head":2,"n_positions":32,"layer_norm_epsilon":1e-5}`
 
-@(private = "file")
+@(private)
 TINY_GPT2_TOK_JSON :: `{"version":"1.0","added_tokens":[{"id":0,"content":"[UNK]","special":true},{"id":1,"content":"[PAD]","special":true},{"id":2,"content":"<s>","special":true},{"id":3,"content":"</s>","special":true}],"model":{"type":"BPE","vocab":{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"x":4,"y":5,"ã":6,"ģ":7,"Ĥ":8,"ãģ":9,"ãģĤ":10},"merges":[["ã","ģ"],["ãģ","Ĥ"]]}}`
 
 @(private = "file")
@@ -80,7 +80,7 @@ write_mini_gpt2_safetensors :: proc(path: string, allocator := context.allocator
 	return os.write_entire_file(path, sf_buf) == nil
 }
 
-@(private = "file")
+@(private)
 Tiny_Gpt2_Repo :: struct {
 	sf_path:  string,
 	cfg_path: string,
@@ -91,7 +91,7 @@ Tiny_Gpt2_Repo :: struct {
 	tok_sha:  string,
 }
 
-@(private = "file")
+@(private)
 setup_tiny_gpt2_repo :: proc(t: ^testing.T, repo_dir: string) -> Tiny_Gpt2_Repo {
 	r: Tiny_Gpt2_Repo
 	r.sf_path, _ = filepath.join({repo_dir, "model.safetensors"}, context.allocator)
@@ -111,7 +111,7 @@ setup_tiny_gpt2_repo :: proc(t: ^testing.T, repo_dir: string) -> Tiny_Gpt2_Repo 
 	return r
 }
 
-@(private = "file")
+@(private)
 destroy_tiny_gpt2_repo :: proc(r: ^Tiny_Gpt2_Repo) {
 	delete(r.sf_path)
 	delete(r.cfg_path)
@@ -122,7 +122,7 @@ destroy_tiny_gpt2_repo :: proc(r: ^Tiny_Gpt2_Repo) {
 	r^ = {}
 }
 
-@(private = "file")
+@(private)
 write_tiny_gpt2_manifest :: proc(path, model_name: string, r: Tiny_Gpt2_Repo, tok_sha_override := "") -> bool {
 	tok_sha := tok_sha_override if len(tok_sha_override) > 0 else r.tok_sha
 	manifest := fmt.aprintf(

@@ -64,6 +64,7 @@ def main(argv: list[str]) -> int:
     second_json = eval_out / "second.json"
     long_json = eval_out / "long.json"
     keys_json = eval_out / "keys.json"
+    app_json = eval_out / "app.json"
 
     default_model_dir = args.models_dir / "genmai-90M"
     second_model_dir = args.models_dir / "genmai-310M"
@@ -172,6 +173,20 @@ def main(argv: list[str]) -> int:
         ],
     )
 
+    # 8. App-path row-by-row parity & accuracy check (`konbu --self-test --eval-app`).
+    run_step(
+        "app-path parity & accuracy (mozc, context, long via controller + worker + genmai-90M)",
+        [
+            str(args.konbu_bin),
+            "--self-test",
+            "--eval-app",
+            "--dict", str(args.dict_path),
+            "--eval-dir", str(args.eval_dir),
+            "--model-dir", str(default_model_dir),
+            "--out", str(app_json),
+        ],
+    )
+
     d_rep = read_json(dict_json)
     t_rep = read_json(typing_json)
     c_rep = read_json(context_json)
@@ -179,6 +194,7 @@ def main(argv: list[str]) -> int:
     s_rep = read_json(second_json)
     l_rep = read_json(long_json)
     keys_rep = read_json(keys_json)
+    app_rep = read_json(app_json)
 
     dict_size_bytes = args.dict_path.stat().st_size
     dict_size_mb = dict_size_bytes / DECIMAL_MB
@@ -265,7 +281,7 @@ def main(argv: list[str]) -> int:
         "footprint_with_default_model_le_160mb": bool(keys_rep["gates"]["footprint_with_model_le_160mb"]) and bool(c_rep["gates"]["footprint_le_160mb"]),
         "sub_reports_all_passed": all(
             bool(r["gates"]["all_passed"])
-            for r in (d_rep, t_rep, c_rep, k_rep, s_rep, l_rep, keys_rep)
+            for r in (d_rep, t_rep, c_rep, k_rep, s_rep, l_rep, keys_rep, app_rep)
         ),
     }
     all_passed = all(design_16_gates.values())
@@ -338,6 +354,7 @@ def main(argv: list[str]) -> int:
         "second_model": s_rep,
         "long": l_rep,
         "keys": keys_rep,
+        "app_path": app_rep,
     }
 
     tmp = args.out.with_suffix(".json.tmp")

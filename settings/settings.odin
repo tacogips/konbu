@@ -324,6 +324,57 @@ file_mtime :: proc(path: string) -> (time.Time, bool) {
 	return mt, true
 }
 
+// File_Stamp captures filesystem identity and modification metadata for a regular file
+// without reading its contents (used to detect model weights appearance, replacement,
+// repair, or removal across activations).
+File_Stamp :: struct {
+	exists:     bool,
+	size:       i64,
+	mtime_sec:  i64,
+	mtime_nsec: i64,
+	dev:        u64,
+	ino:        u64,
+}
+
+file_stamp :: proc(path: string) -> File_Stamp {
+	if len(path) == 0 || strings.index_byte(path, 0) >= 0 {
+		return {}
+	}
+	stack_buf: [1024]u8
+	cpath: cstring
+	heap_cpath: cstring
+	defer if heap_cpath != nil {
+		delete(heap_cpath, context.allocator)
+	}
+	if len(path) < len(stack_buf) {
+		copy(stack_buf[:len(path)], transmute([]u8)path)
+		stack_buf[len(path)] = 0
+		cpath = cstring(&stack_buf[0])
+	} else {
+		var_c, cerr := strings.clone_to_cstring(path, context.allocator)
+		if cerr != nil {
+			return {}
+		}
+		heap_cpath = var_c
+		cpath = var_c
+	}
+	st: posix.stat_t
+	if posix.stat(cpath, &st) != .OK {
+		return {}
+	}
+	if !posix.S_ISREG(st.st_mode) {
+		return {}
+	}
+	return File_Stamp{
+		exists     = true,
+		size       = i64(st.st_size),
+		mtime_sec  = i64(st.st_mtim.tv_sec),
+		mtime_nsec = i64(st.st_mtim.tv_nsec),
+		dev        = u64(st.st_dev),
+		ino        = u64(st.st_ino),
+	}
+}
+
 @(private = "file")
 parse_context_range_raw :: proc(raw: string, allocator: runtime.Allocator) -> (Context_Range, bool) {
 	if len(raw) == 0 {

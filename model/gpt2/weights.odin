@@ -1,6 +1,7 @@
 package gpt2
 
 import "base:runtime"
+import "core:c"
 import "core:mem"
 import "core:path/filepath"
 import "core:strings"
@@ -8,6 +9,22 @@ import "core:sys/posix"
 
 import "konbu:model"
 import "konbu:model/bpe"
+
+when ODIN_OS == .Darwin {
+	foreign import libc "system:System"
+} else {
+	foreign import libc "system:c"
+}
+
+@(private = "file", default_calling_convention = "c")
+foreign libc {
+	flock :: proc(fd: posix.FD, operation: c.int) -> c.int ---
+}
+
+@(private = "file")
+LOCK_SH :: c.int(0x01)
+@(private = "file")
+LOCK_NB :: c.int(0x04)
 
 WEIGHTS_MAGIC :: [8]u8{'K', 'N', 'B', 'W', 'G', 'H', 'T', '1'}
 WEIGHTS_VERSION :: u32(1)
@@ -165,6 +182,8 @@ Mapped_Weights :: struct {
 
 	matrices_f16_map: Mapped_Region,
 	tokenizer_map:    Mapped_Region,
+	lock_fd:          posix.FD,
+	has_lock_fd:      bool,
 
 	tok:              bpe.Table,
 	wte_mat:          Matrix_Weight, // [V, C] (F16, Q8_G64, or Q6_G64)
@@ -405,6 +424,11 @@ close_weights :: proc(w: ^Mapped_Weights) {
 	}
 	unmap_region(&w.matrices_f16_map)
 	unmap_region(&w.tokenizer_map)
+	if w.has_lock_fd {
+		_ = posix.close(w.lock_fd)
+		w.lock_fd = -1
+		w.has_lock_fd = false
+	}
 	w^ = Mapped_Weights{}
 }
 
@@ -422,14 +446,20 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 	}
 	defer delete(cpath, allocator)
 
-	fd := posix.open(cpath, {})
+	fd := posix.open(cpath, {.CLOEXEC})
 	if fd < 0 {
 		if posix.errno() == .ENOENT {
 			return Mapped_Weights{}, .Not_Found
 		}
 		return Mapped_Weights{}, .Bad_Format
 	}
-	defer _ = posix.close(fd)
+	fd_owned := false
+	defer if !fd_owned {
+		_ = posix.close(fd)
+	}
+	// Best-effort advisory shared lock while weights remain open so cleanup tools
+	// detect active readers across processes (and within the same process on BSD/macOS).
+	_ = flock(fd, LOCK_SH | LOCK_NB)
 
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK || posix.S_ISDIR(st.st_mode) || u64(st.st_size) < PAGE_SIZE {
@@ -473,7 +503,10 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 		allocator        = allocator,
 		config           = hdr.config,
 		total_file_bytes = i64(file_size),
+		lock_fd          = fd,
+		has_lock_fd      = true,
 	}
+	fd_owned = true
 	nm := cstr_slice(hdr.model_name[:])
 	copy(out.model_name_buf[:len(nm)], nm)
 	out.model_name_len = len(nm)

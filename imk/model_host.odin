@@ -67,6 +67,103 @@ free_model_host_config :: proc(st: ^Session_Table) {
 		delete(st.configured_model_name, st.allocator)
 		st.configured_model_name = ""
 	}
+	if len(st.active_model_cfg.dir) > 0 {
+		delete(st.active_model_cfg.dir, st.allocator)
+	}
+	st.active_model_cfg = {}
+	st.watched_weights_stamp = {}
+}
+
+// Compute the filesystem stamp of `<model_dir>/konbu.weights` using a stack path buffer.
+// Called ONLY on `activateServer:` / reload — never in a key event.
+@(private = "file")
+weights_file_stamp :: proc(model_dir: string) -> settings.File_Stamp {
+	trimmed := strings.trim_right(model_dir, "/")
+	if len(trimmed) == 0 {
+		return {}
+	}
+	suffix :: "/konbu.weights"
+	if len(trimmed) + len(suffix) >= 1024 {
+		return {}
+	}
+	buf: [1024]u8
+	copy(buf[:len(trimmed)], transmute([]u8)trimmed)
+	copy(buf[len(trimmed):len(trimmed) + len(suffix)], transmute([]u8)string(suffix))
+	return settings.file_stamp(string(buf[:len(trimmed) + len(suffix)]))
+}
+
+// Store the active model config on `st` (handling self-aliasing safely) and snapshot
+// the current `konbu.weights` file stamp.
+@(private = "file")
+set_active_model_cfg :: proc(st: ^Session_Table, cfg: worker.Model_Config) {
+	if st == nil {
+		return
+	}
+	next_dir := ""
+	if len(cfg.dir) > 0 {
+		if cloned, cerr := strings.clone(cfg.dir, st.allocator); cerr == .None {
+			next_dir = cloned
+		} else {
+			return
+		}
+	}
+	if len(st.active_model_cfg.dir) > 0 {
+		delete(st.active_model_cfg.dir, st.allocator)
+	}
+	st.active_model_cfg = worker.Model_Config{
+		adapter          = cfg.adapter,
+		dir              = next_dir,
+		rank_deadline_ms = cfg.rank_deadline_ms,
+	}
+	st.watched_weights_stamp = weights_file_stamp(next_dir) if cfg.adapter.open != nil else settings.File_Stamp{}
+}
+
+// Worker-thread hook delegating Pass-1 generation gating and speculative draft selection
+// directly to the single shared `engine.decide_generation` (`core/rank`).
+@(private = "file")
+imk_generate_gate :: proc(
+	user: rawptr,
+	meta: worker.Job_Meta,
+	candidates: []string,
+	scores: []model.Score,
+	deadline: time.Tick,
+	has_generator: bool,
+) -> worker.Generate_Gate_Decision {
+	_ = user
+	fallback := candidates[0] if len(candidates) > 0 else ""
+	dec := engine.decide_generation(
+		meta.live,
+		has_generator,
+		meta.has_constraints,
+		deadline,
+		candidates,
+		scores,
+		fallback,
+	)
+	return worker.Generate_Gate_Decision{
+		run           = dec.run,
+		num_beams     = dec.num_beams,
+		draft_surface = dec.draft_surface,
+	}
+}
+
+// Worker-thread hook delegating generated-candidate deduplication and reading verification
+// directly to the single shared `engine.filter_verified_generated` (`core/verify`).
+// Reads only immutable `eng.dict` (outlives the worker because `session_table_destroy` joins
+// the worker thread before tearing down the table).
+@(private = "file")
+imk_verify_generated :: proc(
+	user: rawptr,
+	reading: string,
+	existing_surfaces: []string,
+	gen_cands: []model.Generated_Candidate,
+	out_indices: []int,
+) -> int {
+	eng := (^engine.Engine)(user)
+	if eng == nil {
+		return 0
+	}
+	return engine.filter_verified_generated(eng.dict, reading, existing_surfaces, "", gen_cands, out_indices)
 }
 
 @(private = "package")
@@ -290,7 +387,8 @@ session_table_reload_model :: proc(st: ^Session_Table, cfg: worker.Model_Config,
 		return .Invalid_Arg
 	}
 	set_configured_model_name(st, display_name)
-	err := worker.reload(st.model_worker, cfg)
+	set_active_model_cfg(st, cfg)
+	err := worker.reload(st.model_worker, st.active_model_cfg)
 	if err == .None {
 		sync_model_status_from_worker(st)
 		fix_host_on_model_change(st)
@@ -307,7 +405,7 @@ session_table_worker :: proc(st: ^Session_Table) -> ^worker.Worker {
 }
 
 @(private = "file")
-apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_reload: bool) {
+apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_reload: bool) -> (reloaded_model: bool) {
 	prev := st.settings_cur
 	st.settings_cur = lr.settings
 	st.settings_mtime = lr.mod_time
@@ -342,15 +440,22 @@ apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_r
 		}
 	}
 
-	if is_reload && lr.settings.model != prev.model && st.model_worker != nil && st.model_host.resolver != nil {
-		dir_buf: [1024]u8
-		mcfg, mname := st.model_host.resolver(st.model_host.resolver_user, lr.settings.model, st.model_host.models_dir, dir_buf[:])
-		_ = session_table_reload_model(st, mcfg, mname)
+	if is_reload && st.model_worker != nil && st.model_host.resolver != nil {
+		model_changed := lr.settings.model != prev.model
+		retry_unready := lr.settings.model != .None && st.model_state != .Ready && st.model_state != .Loading
+		if model_changed || retry_unready {
+			dir_buf: [1024]u8
+			mcfg, mname := st.model_host.resolver(st.model_host.resolver_user, lr.settings.model, st.model_host.models_dir, dir_buf[:])
+			_ = session_table_reload_model(st, mcfg, mname)
+			reloaded_model = true
+		}
 	}
+	return reloaded_model
 }
 
-// Lazily start the resident worker at the first `activateServer:` (design 9.2) and
-// hot-reload `settings.json` on subsequent activations when its mtime changed (design 11.2).
+// Lazily start the resident worker at the first `activateServer:` (design 9.2),
+// hot-reload `settings.json` when its mtime changed (design 11.2), and detect
+// weights file appearance, replacement, repair, or removal without restarting.
 // Called from `finish_entry_callback` once `entry.in_flight` drops to 0 so any synchronous
 // `.Cancelled` delivery from `worker.reload` is never dropped.
 @(private = "package")
@@ -362,13 +467,13 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 		if len(st.model_host.settings_path) > 0 {
 			if !st.settings_loaded {
 				lr := settings.load(st.model_host.settings_path, st.allocator)
-				apply_loaded_settings(st, lr, is_reload = false)
+				_ = apply_loaded_settings(st, lr, is_reload = false)
 			} else {
 				mt, has_mt := settings.file_mtime(st.model_host.settings_path)
 				changed := (has_mt != st.settings_has_mtime) || (has_mt && mt._nsec != st.settings_mtime._nsec)
 				if changed {
 					lr := settings.load(st.model_host.settings_path, st.allocator)
-					apply_loaded_settings(st, lr, is_reload = true)
+					_ = apply_loaded_settings(st, lr, is_reload = true)
 				}
 			}
 		}
@@ -383,7 +488,7 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 
 		if len(st.model_host.settings_path) > 0 {
 			lr := settings.load(st.model_host.settings_path, st.allocator)
-			apply_loaded_settings(st, lr, is_reload = false)
+			_ = apply_loaded_settings(st, lr, is_reload = false)
 		}
 
 		dir_buf: [1024]u8
@@ -402,13 +507,17 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 			init_name = st.model_host.initial_model_name
 		}
 		set_configured_model_name(st, init_name)
+		set_active_model_cfg(st, init_cfg)
 
 		w, werr := worker.start(worker.Options{
-			initial   = init_cfg,
-			on_result = model_host_on_result,
-			sink_ctx  = rawptr(st),
-			handoff   = st.model_host.handoff,
-			allocator = st.allocator,
+			initial              = st.active_model_cfg,
+			on_result            = model_host_on_result,
+			sink_ctx             = rawptr(st),
+			handoff              = st.model_host.handoff,
+			generate_gate        = imk_generate_gate,
+			verify_generated     = imk_verify_generated,
+			verify_generated_ctx = rawptr(st.eng),
+			allocator            = st.allocator,
 		})
 		if werr == .None && w != nil {
 			st.model_worker = w
@@ -421,12 +530,22 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 	}
 
 	sync_model_status_from_worker(st)
+	reloaded_model := false
 	if len(st.model_host.settings_path) > 0 {
 		mt, has_mt := settings.file_mtime(st.model_host.settings_path)
 		changed := (has_mt != st.settings_has_mtime) || (has_mt && mt._nsec != st.settings_mtime._nsec)
 		if changed {
 			lr := settings.load(st.model_host.settings_path, st.allocator)
-			apply_loaded_settings(st, lr, is_reload = true)
+			reloaded_model = apply_loaded_settings(st, lr, is_reload = true)
+		}
+	}
+
+	// Detect appearance, replacement, repair, or removal of the active model's
+	// `konbu.weights` file without requiring a restart or a settings.json change.
+	if !reloaded_model && st.active_model_cfg.adapter.open != nil && len(st.active_model_cfg.dir) > 0 {
+		cur_stamp := weights_file_stamp(st.active_model_cfg.dir)
+		if cur_stamp != st.watched_weights_stamp {
+			_ = session_table_reload_model(st, st.active_model_cfg, st.configured_model_name)
 		}
 	}
 }
@@ -496,10 +615,14 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	req.allow_self_lm_skip = true
 
 	clear_entry_round2_cands(st, entry)
+	is_live := entry.sess.comp.live && entry.sess.comp.mode == .Edit
 	meta := worker.Job_Meta{
-		session_id = u64(entry.id),
-		gen        = entry.sess.comp.gen,
-		round      = 1,
+		session_id      = u64(entry.id),
+		gen             = entry.sess.comp.gen,
+		round           = 1,
+		allow_generate  = true,
+		live            = is_live,
+		has_constraints = len(entry.sess.constraints) > 0,
 	}
 	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
 	if pok {
@@ -717,21 +840,60 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		return
 	}
 
-	// Check design 5.3 second-search trigger: model diverged on the winning candidate AND >= 25 ms
-	// remain on the shared absolute deadline AND the worker is ready/loading for round 2.
+	cands := engine.session_candidates(&entry.sess)
+	rd := res.job.reading if res.job != nil else ""
+
+	// Deliver any reading-verified, scored generated candidates through `core/compose.add_generated`
+	// BEFORE `session_scores` finalizes (or holds) the generation, matching `engine/model_rank.odin`.
+	gen_cands := worker.result_generated(res)
+	gen_scores := worker.result_generated_scores(res)
+	if len(gen_cands) > 0 && len(gen_scores) == len(gen_cands) && len(rd) > 0 {
+		lp_g: [model.MAX_BEAMS]i32
+		qn_g, qok_g := engine.quantize_scores(gen_scores, lp_g[:])
+		if qok_g && qn_g > 0 {
+			beam_cands: [model.MAX_BEAMS]engine.Candidate_Output
+			beam_n := 0
+			defer for bi in 0 ..< beam_n {
+				engine.free_candidate_output(&beam_cands[bi], st.allocator)
+			}
+			base_cand: ^engine.Candidate_Output = &cands[0] if len(cands) > 0 else nil
+			for gi in 0 ..< min(qn_g, len(beam_cands)) {
+				bc, berr := engine.make_beam_candidate(rd, gen_cands[gi].surface, base_cand, eff_params.beam_dict_penalty, st.allocator)
+				if berr != .None {
+					break
+				}
+				beam_cands[beam_n] = bc
+				beam_n += 1
+			}
+			if beam_n > 0 {
+				g_out, g_err := engine.session_add_generated(
+					&entry.sess,
+					res.meta.gen,
+					beam_cands[:beam_n],
+					lp_g[:beam_n],
+					params,
+					req_left,
+					req_right,
+					req_ctx_range,
+				)
+				if g_err == .None && g_out.effect.accepted {
+					st.model_generations_delivered += u64(beam_n)
+				}
+			}
+		}
+	}
+
+	// Shared Round 2 decision rule (`engine.decide_round2`): runs only when `!live`
+	// (pause/classic/full mode), no exact greedy KKC argmax, valid prefix, and >= 25 ms remaining.
 	can_round2 := st.model_worker != nil &&
 		model_is_active(st) &&
-		!engine.scores_have_exact_argmax(scores) &&
 		entry.sess.comp.mode != .Empty &&
 		entry.sess.comp.mode != .Choose &&
 		entry.sess.comp.refined != res.meta.gen &&
 		!entry.sess.comp.held &&
-		entry.rank_gen == res.meta.gen &&
-		time.tick_diff(time.tick_now(), entry.rank_deadline) >= time.Duration(engine.ROUND2_MIN_REMAINING_MS) * time.Millisecond
+		entry.rank_gen == res.meta.gen
 
 	if can_round2 {
-		cands := engine.session_candidates(&entry.sess)
-		rd := res.job.reading if res.job != nil else ""
 		n1 := min(len(cands), qn1)
 		if n1 > 0 && len(rd) > 0 {
 			ch1 := engine.rerank_candidates(
@@ -745,10 +907,18 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 			)
 			if ch1.found && int(ch1.idx) < n1 {
 				pref_buf: [engine.MAX_PREFIX_BYTES]u8
-				if prefix, want_r2 := engine.build_round2_prefix(cands[ch1.idx].surface, scores[ch1.idx], pref_buf[:]); want_r2 && engine.session_lattice_matches(&entry.sess, rd) {
+				r2_dec := engine.decide_round2(
+					res.meta.live,
+					scores,
+					cands[ch1.idx].surface,
+					scores[ch1.idx],
+					entry.rank_deadline,
+					pref_buf[:],
+				)
+				if r2_dec.want && r2_dec.has_budget && engine.session_lattice_matches(&entry.sess, rd) {
 					pref_res, cerr := engine.convert_with_prefix(
 						st.eng,
-						prefix,
+						r2_dec.prefix,
 						engine.ROUND2_MAX_CANDS,
 						engine.SECOND_ROUND_MAX_POPS,
 						entry.sess.constraints[:],
@@ -765,9 +935,12 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 							req2, rok2 := engine.build_request(left, right, rd, pref_res.candidates, entry.rank_deadline, surf2[:], req_ctx_range, model.COMPOSITION_RESERVE_TOKENS)
 							if rok2 {
 								meta2 := worker.Job_Meta{
-									session_id = u64(entry.id),
-									gen        = res.meta.gen,
-									round      = 2,
+									session_id      = u64(entry.id),
+									gen             = res.meta.gen,
+									round           = 2,
+									allow_generate  = false,
+									live            = res.meta.live,
+									has_constraints = res.meta.has_constraints,
 								}
 								ticket2, pok2 := worker.publish(st.model_worker, .Rank, meta2, req2)
 								if pok2 {

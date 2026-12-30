@@ -47,10 +47,12 @@ main :: proc() {
 	self_test := false
 	bench_mode := false
 	soak_mode := false
+	eval_app_mode := false
 	soak_keys := 200_000
 	server_check := false
 	dict_arg := ""
 	typing_arg := "eval/typing.tsv"
+	eval_dir_arg := "eval"
 	model_dir_arg := ".raven/models/genmai-90M"
 	out_arg := ".raven/eval/keys.json"
 
@@ -69,6 +71,9 @@ main :: proc() {
 		} else if a == "--soak" {
 			soak_mode = true
 			i += 1
+		} else if a == "--eval-app" {
+			eval_app_mode = true
+			i += 1
 		} else if a == "--soak-keys" && i + 1 < len(args) {
 			if v, ok := strconv.parse_int(args[i + 1]); ok && v > 0 {
 				soak_keys = v
@@ -79,6 +84,9 @@ main :: proc() {
 			i += 2
 		} else if a == "--typing" && i + 1 < len(args) {
 			typing_arg = args[i + 1]
+			i += 2
+		} else if a == "--eval-dir" && i + 1 < len(args) {
+			eval_dir_arg = args[i + 1]
 			i += 2
 		} else if a == "--model-dir" && i + 1 < len(args) {
 			model_dir_arg = args[i + 1]
@@ -98,7 +106,13 @@ main :: proc() {
 
 	if self_test {
 		ok: bool
-		if soak_mode {
+		if eval_app_mode {
+			app_out := out_arg
+			if app_out == ".raven/eval/keys.json" {
+				app_out = ".raven/eval/app.json"
+			}
+			ok = run_app_path_eval(dict_path, eval_dir_arg, model_dir_arg, app_out)
+		} else if soak_mode {
 			soak_out := out_arg
 			if soak_out == ".raven/eval/keys.json" {
 				soak_out = ".raven/eval/soak.json"

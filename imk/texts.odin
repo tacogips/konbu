@@ -1,0 +1,223 @@
+package imk
+
+// All user-facing Japanese UI texts for package `imk`:
+// input method menu items, model status labels, candidate annotations,
+// and range-correction panel notices, key hints, progress, and failure reasons.
+
+import "core:strings"
+import "konbu:correct"
+import "konbu:engine"
+
+// ---- Input method menu ----------------------------------------------------------------
+
+TEXT_MENU_TITLE                :: "Konbu"
+TEXT_MENU_DICT_UNAVAILABLE     :: "辞書を読み込めません（かな入力のみ）"
+TEXT_MENU_SETTINGS_BROKEN      :: "設定ファイルが破損（既定値を使用）"
+TEXT_MENU_SETTINGS_BAD_CTX_RNG :: "設定の context_range が無効（40を使用）"
+TEXT_MENU_MODE_ROMAJI          :: "日本語 – ローマ字"
+TEXT_MENU_MODE_KANA            :: "日本語 – かな"
+TEXT_MENU_MODE_ROMAN           :: "英数"
+TEXT_MENU_LIVE_CONVERSION      :: "ライブ変換"
+TEXT_MENU_COMMIT_COMPOSITION   :: "変換を確定"
+TEXT_MENU_CHECK_SELECTION      :: "選択範囲をチェック"
+TEXT_MENU_OPEN_CHECK           :: "文章をチェック…"
+TEXT_MENU_OPEN_SETTINGS        :: "設定…"
+
+TEXT_MODEL_OFF                 :: "モデル: オフ（辞書のみ）"
+TEXT_MODEL_MISSING_UNNAMED     :: "モデル: 未導入（辞書のみ）"
+TEXT_MODEL_ERROR_UNNAMED       :: "モデル: 利用不可（辞書のみ）"
+TEXT_MODEL_LOADING_UNNAMED     :: "モデル: 読み込み中…"
+TEXT_MODEL_READY_UNNAMED       :: "モデル: 準備完了"
+TEXT_MODEL_PREFIX              :: "モデル: "
+TEXT_MODEL_MISSING_SUFFIX      :: " 未導入（辞書のみ）"
+TEXT_MODEL_ERROR_SUFFIX        :: " 利用不可（辞書のみ）"
+TEXT_MODEL_LOADING_SUFFIX      :: "（読み込み中）"
+TEXT_MODEL_READY_SUFFIX        :: "（準備完了）"
+
+// ---- Correction panel -----------------------------------------------------------------
+
+TEXT_FIX_KEY_HINT              :: "Return:適用  a:自動適用  z:元に戻す  Esc:閉じる"
+TEXT_FIX_KEY_HINT_CHECKING     :: "Esc: 中止"
+TEXT_FIX_KEY_HINT_NOTICE       :: "Esc: 閉じる"
+
+TEXT_FIX_GAIN_HIGH             :: "確度 高"
+TEXT_FIX_GAIN_MEDIUM           :: "確度 中"
+TEXT_FIX_GAIN_LOW              :: "確度 低"
+TEXT_FIX_APPLIED               :: "適用済み"
+TEXT_FIX_SKIPPED               :: "スキップ"
+
+TEXT_FIX_CHECKING_PREFIX       :: "確認中 "
+TEXT_FIX_CHECKING_SUFFIX       :: "区間…"
+
+TEXT_FIX_NO_DICT               :: "辞書がないため確認できません"
+TEXT_FIX_NO_DOC_ACCESS         :: "このアプリでは文書を読み取れません"
+TEXT_FIX_READ_FAILED           :: "選択範囲を安全に読み取れませんでした"
+TEXT_FIX_NO_MODEL              :: "モデルがないため確認できません"
+TEXT_FIX_TOO_LONG              :: "選択範囲が2,000文字を超えています"
+TEXT_FIX_START_FAILED          :: "確認を開始できませんでした"
+TEXT_FIX_NO_FINDINGS_FALLBACK  :: "修正候補なし（0文字を除外）"
+TEXT_FIX_NO_ELIGIBLE           :: "確度の高い候補がないため自動適用しません"
+TEXT_FIX_ALL_ELIGIBLE_DONE     :: "未適用の自動適用候補はありません"
+
+TEXT_FIX_FAIL_REPLACE_PREFIX   :: "候補"
+TEXT_FIX_FAIL_REPLACE_MID      :: "の置換に失敗（"
+TEXT_FIX_FAIL_REVERT_MID       :: "の復元に失敗（"
+TEXT_FIX_FAIL_SUFFIX           :: "）"
+
+TEXT_FIX_REASON_INVALID_INDEX  :: "候補番号が無効"
+TEXT_FIX_REASON_READBACK       :: "文章が変更されたか読み取りに失敗"
+TEXT_FIX_REASON_OOM            :: "メモリ不足"
+TEXT_FIX_REASON_RANGE_SHIFT    :: "位置の更新に失敗"
+
+@(private = "package")
+seg_cand_annotation :: proc "contextless" (kind: engine.Seg_Candidate_Kind) -> string {
+	switch kind {
+	case .Homophone:
+		return ""
+	case .Hiragana:
+		return "ひらがな"
+	case .Fullwidth_Katakana:
+		return "カタカナ"
+	case .Halfwidth_Katakana:
+		return "半角カナ"
+	case .Fullwidth_Ascii:
+		return "全角英数"
+	case .Halfwidth_Ascii:
+		return "半角英数"
+	case .Kanji_Digits, .Kanji_Numeral:
+		return "漢数字"
+	case .Symbol:
+		return "記号"
+	case .Single_Kanji:
+		return "単漢字"
+	}
+	return ""
+}
+
+@(private = "package")
+gain_level_label :: proc "contextless" (lvl: correct.Gain_Level) -> string {
+	switch lvl {
+	case .High:
+		return TEXT_FIX_GAIN_HIGH
+	case .Medium:
+		return TEXT_FIX_GAIN_MEDIUM
+	case .Low:
+		return TEXT_FIX_GAIN_LOW
+	}
+	return TEXT_FIX_GAIN_LOW
+}
+
+@(private = "package")
+replace_status_reason :: proc "contextless" (s: Replace_Status) -> string {
+	switch s {
+	case .Ok:
+		return "完了"
+	case .No_Document_Access:
+		return "文書アクセス不可"
+	case .Invalid_Range:
+		return "範囲が無効"
+	case .Pre_Read_Failed:
+		return "置換前の読み取りに失敗"
+	case .Pre_Text_Mismatch:
+		return "元の文章が変更されました"
+	case .Insert_Failed:
+		return "挿入に失敗"
+	case .Post_Read_Failed:
+		return "置換後の確認に失敗"
+	case .Post_Text_Mismatch:
+		return "置換範囲が反映されませんでした"
+	}
+	return "置換に失敗"
+}
+
+@(private = "package")
+format_model_status_label :: proc(st: ^Session_Table, buf: []u8) -> string {
+	append_bytes :: proc(dst: []u8, pos: ^int, src: string) {
+		n := min(len(src), len(dst) - pos^)
+		if n > 0 {
+			copy(dst[pos^:pos^ + n], transmute([]u8)src[:n])
+			pos^ += n
+		}
+	}
+	if st == nil {
+		return TEXT_MODEL_OFF
+	}
+	switch st.model_state {
+	case .Off:
+		return TEXT_MODEL_OFF
+	case .Missing:
+		if len(st.model_name) == 0 {
+			return TEXT_MODEL_MISSING_UNNAMED
+		}
+		pos := 0
+		append_bytes(buf, &pos, TEXT_MODEL_PREFIX)
+		append_bytes(buf, &pos, st.model_name)
+		append_bytes(buf, &pos, TEXT_MODEL_MISSING_SUFFIX)
+		return string(buf[:pos])
+	case .Error:
+		if len(st.model_name) == 0 {
+			return TEXT_MODEL_ERROR_UNNAMED
+		}
+		pos := 0
+		append_bytes(buf, &pos, TEXT_MODEL_PREFIX)
+		append_bytes(buf, &pos, st.model_name)
+		append_bytes(buf, &pos, TEXT_MODEL_ERROR_SUFFIX)
+		return string(buf[:pos])
+	case .Loading:
+		if len(st.model_name) == 0 {
+			return TEXT_MODEL_LOADING_UNNAMED
+		}
+		pos := 0
+		append_bytes(buf, &pos, TEXT_MODEL_PREFIX)
+		append_bytes(buf, &pos, st.model_name)
+		append_bytes(buf, &pos, TEXT_MODEL_LOADING_SUFFIX)
+		return string(buf[:pos])
+	case .Ready:
+		if len(st.model_name) == 0 {
+			return TEXT_MODEL_READY_UNNAMED
+		}
+		pos := 0
+		append_bytes(buf, &pos, TEXT_MODEL_PREFIX)
+		append_bytes(buf, &pos, st.model_name)
+		append_bytes(buf, &pos, TEXT_MODEL_READY_SUFFIX)
+		return string(buf[:pos])
+	}
+	return TEXT_MODEL_OFF
+}
+
+@(private = "package")
+write_fix_progress_text :: proc(b: ^strings.Builder, done_parts, total_parts: u64) {
+	strings.write_string(b, TEXT_FIX_CHECKING_PREFIX)
+	write_u64_dec_text(b, done_parts)
+	strings.write_byte(b, '/')
+	write_u64_dec_text(b, total_parts)
+	strings.write_string(b, TEXT_FIX_CHECKING_SUFFIX)
+}
+
+@(private = "package")
+write_fix_failure_text :: proc(b: ^strings.Builder, idx: int, is_revert: bool, reason: string) {
+	strings.write_string(b, TEXT_FIX_FAIL_REPLACE_PREFIX)
+	write_u64_dec_text(b, u64(idx + 1))
+	strings.write_string(b, TEXT_FIX_FAIL_REVERT_MID if is_revert else TEXT_FIX_FAIL_REPLACE_MID)
+	strings.write_string(b, reason)
+	strings.write_string(b, TEXT_FIX_FAIL_SUFFIX)
+}
+
+@(private = "file")
+write_u64_dec_text :: proc(b: ^strings.Builder, v: u64) {
+	if v == 0 {
+		strings.write_byte(b, '0')
+		return
+	}
+	buf: [24]u8
+	n := v
+	i := 0
+	for n > 0 && i < len(buf) {
+		buf[i] = u8('0' + (n % 10))
+		n /= 10
+		i += 1
+	}
+	for j := i - 1; j >= 0; j -= 1 {
+		strings.write_byte(b, buf[j])
+	}
+}

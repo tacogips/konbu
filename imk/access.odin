@@ -53,11 +53,14 @@ Undo_Status :: enum u8 {
 }
 
 Undo_Result :: struct {
-	status:          Undo_Status,
-	marked_range:    UTF16_Range,
-	target_range:    UTF16_Range,
-	expected_marked: UTF16_Range,
-	indeterminate:   bool,
+	status:            Undo_Status,
+	marked_range:      UTF16_Range,
+	target_range:      UTF16_Range,
+	expected_marked:   UTF16_Range,
+	marked_loc_offset: i64, // raw_mr.location - real_mr.location when proven replaced
+	len_before:        u64,
+	has_len_before:    bool,
+	indeterminate:     bool,
 }
 
 Undo_Reconcile_Status :: enum u8 {
@@ -234,7 +237,7 @@ read_context :: proc(
 	if client_aborted(c) || !supported || c.string_from_range == nil || c.marked_range == nil {
 		return Context_Result{supported = false}
 	}
-	mr, mr_ok := c.marked_range(c.data)
+	mr, mr_ok := client_marked_range(c)
 	if client_aborted(c) || !mr_ok || (range_valid(mr) && mr.length > 0) {
 		return Context_Result{supported = false}
 	}
@@ -698,12 +701,38 @@ replace_exact :: proc(
 	return Replace_Result{status = .Ok, new_range = after}
 }
 
+@(private = "file")
+client_doc_length :: proc(c: ^Client) -> (len_u16: u64, ok: bool) {
+	if client_aborted(c) || c.length == nil {
+		return NOT_FOUND, false
+	}
+	n, lok := c.length(c.data)
+	if client_aborted(c) || !lok || n >= NOT_FOUND {
+		return NOT_FOUND, false
+	}
+	return n, true
+}
+
+@(private = "file")
+sel_matches_marked :: proc(sel: UTF16_Range, has_sel: bool, r: UTF16_Range) -> bool {
+	if !has_sel || !range_valid(r) {
+		return false
+	}
+	if sel == r {
+		return true
+	}
+	r_end := r.location + r.length
+	return sel.length == 0 && sel.location == r_end
+}
+
 // Undo the last commit (design 7.3 & 10.4): requires document access, collapsed selection, no active
 // marked text, and exact match of `committed_text` immediately before the cursor. When `expected_range`
 // is valid (LP4), also requires the committed span to match `expected_range` exactly so moving the cursor
-// to an earlier identical surface never reopens it. Sets marked text over that range and reads back
-// `markedRange`; if the outcome cannot be confirmed (LP1), marks `indeterminate = true` and preserves
-// `target_range`, `expected_marked` and optional `out_ctx` for reconciliation before the next edit.
+// to an earlier identical surface never reopens it. Sets marked text over that range and decides the
+// outcome from the document (target text, selection, and document length before & after) so shifted
+// InputMethodKit markedRange locations succeed and record their offset (U4); if the outcome cannot be
+// proven (LP1), marks `indeterminate = true` without clearing committed text and preserves `target_range`,
+// `expected_marked`, `len_before`, and optional `out_ctx` for reconciliation before the next edit.
 undo_commit :: proc(
 	c: ^Client,
 	committed_text: string,
@@ -717,30 +746,30 @@ undo_commit :: proc(
 		out_ctx^ = Context_Result{}
 	}
 	if client_aborted(c) || c.set_marked_text == nil || c.marked_range == nil || c.string_from_range == nil {
-		return Undo_Result{status = .No_Document_Access, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .No_Document_Access, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 	sel, supported := document_selection(c, allocator)
 	if client_aborted(c) || !supported {
-		return Undo_Result{status = .No_Document_Access, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .No_Document_Access, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 	if sel.length != 0 {
-		return Undo_Result{status = .Selection_Not_Empty, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Selection_Not_Empty, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
-	existing_mr, existing_ok := c.marked_range(c.data)
+	existing_mr, existing_ok := client_marked_range(c)
 	if client_aborted(c) || !existing_ok {
-		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 	if range_valid(existing_mr) && existing_mr.length > 0 {
-		return Undo_Result{status = .Marked_Text_Active, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Marked_Text_Active, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 
 	committed_u16, c_ok := utf16_len_of_utf8(committed_text)
 	marked_u16, m_ok := utf16_len_of_utf8(restored_marked_text)
 	if !c_ok || !m_ok || committed_u16 == 0 || marked_u16 == 0 {
-		return Undo_Result{status = .Invalid_Input, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Invalid_Input, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 	if sel.location < u64(committed_u16) {
-		return Undo_Result{status = .Pre_Text_Mismatch, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Pre_Text_Mismatch, marked_range = NOT_FOUND_RANGE, target_range = NOT_FOUND_RANGE, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 
 	target := UTF16_Range{
@@ -748,26 +777,35 @@ undo_commit :: proc(
 		length   = u64(committed_u16),
 	}
 	if range_valid(expected_range) && target != expected_range {
-		return Undo_Result{status = .Pre_Text_Mismatch, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Pre_Text_Mismatch, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 	expected_marked := UTF16_Range{
 		location = target.location,
 		length   = u64(marked_u16),
 	}
 	if !range_valid(expected_marked) {
-		return Undo_Result{status = .Invalid_Input, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = NOT_FOUND_RANGE}
+		return Undo_Result{status = .Invalid_Input, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = NOT_FOUND_RANGE, len_before = NOT_FOUND}
 	}
 
 	pre := verify_exact(c, target, committed_text, allocator)
 	if client_aborted(c) {
-		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = NOT_FOUND}
 	}
 	switch pre {
 	case .Ok:
 	case .Text_Mismatch:
-		return Undo_Result{status = .Pre_Text_Mismatch, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+		return Undo_Result{status = .Pre_Text_Mismatch, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = NOT_FOUND}
 	case .Invalid_Range, .Read_Failed, .Range_Mismatch, .Invalid_UTF16:
-		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = NOT_FOUND}
+	}
+
+	len_before, has_len_before := client_doc_length(c)
+	if client_aborted(c) {
+		return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = NOT_FOUND}
+	}
+	if has_len_before && len_before < sel.location {
+		len_before = NOT_FOUND
+		has_len_before = false
 	}
 
 	// Read surrounding context around `target` BEFORE set_marked_text so no document read happens while marked (LP10).
@@ -780,18 +818,18 @@ undo_commit :: proc(
 		captured_ctx = read_context_around(c, target.location, target.location + target.length, allocator, context_range)
 		if client_aborted(c) {
 			destroy_context_result(&captured_ctx, allocator)
-			return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+			return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
 		}
 		has_captured_ctx = true
 	}
 
 	if client_aborted(c) {
-		return Undo_Result{status = .Set_Marked_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+		return Undo_Result{status = .Set_Marked_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
 	}
 	sel_in_marked := UTF16_Range{location = u64(marked_u16), length = 0}
 	if !c.set_marked_text(c.data, restored_marked_text, sel_in_marked, target) {
 		if client_aborted(c) {
-			return Undo_Result{status = .Set_Marked_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+			return Undo_Result{status = .Set_Marked_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
 		}
 		mr_fail, mr_fail_ok := c.marked_range(c.data)
 		indet := !mr_fail_ok || (range_valid(mr_fail) && mr_fail.length > 0)
@@ -804,27 +842,48 @@ undo_commit :: proc(
 			marked_range    = NOT_FOUND_RANGE,
 			target_range    = target,
 			expected_marked = expected_marked,
+			len_before      = len_before,
+			has_len_before  = has_len_before,
 			indeterminate   = indet,
 		}
 	}
 	if client_aborted(c) {
-		return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+		return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
 	}
 
+	// Read raw markedRange (before offset adjustment) to measure any IMK location shift.
 	mr, mr_ok := c.marked_range(c.data)
 	if client_aborted(c) {
-		return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
+		return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
 	}
-	if mr_ok && range_valid(mr) && mr == expected_marked {
+
+	len_after, has_len_after := client_doc_length(c)
+	if client_aborted(c) {
+		return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
+	}
+	has_len_pair := has_len_before && has_len_after
+	len_matches_replaced := false
+	if has_len_pair && len_before >= target.length && (len_before - target.length) <= (NOT_FOUND - 1) - expected_marked.length {
+		len_matches_replaced = (len_after == (len_before - target.length) + expected_marked.length)
+	}
+	len_matches_ignored := false
+	if has_len_pair && len_before <= (NOT_FOUND - 1) - expected_marked.length {
+		len_matches_ignored = (len_after == len_before + expected_marked.length)
+	}
+
+	if mr_ok && range_valid(mr) && mr == expected_marked && (!has_len_pair || len_matches_replaced) {
 		if out_ctx != nil && has_captured_ctx {
 			out_ctx^ = captured_ctx
 			has_captured_ctx = false
 		}
 		return Undo_Result{
-			status          = .Ok,
-			marked_range    = mr,
-			target_range    = target,
-			expected_marked = expected_marked,
+			status            = .Ok,
+			marked_range      = expected_marked,
+			target_range      = target,
+			expected_marked   = expected_marked,
+			marked_loc_offset = 0,
+			len_before        = len_before,
+			has_len_before    = has_len_before,
 		}
 	}
 
@@ -833,19 +892,95 @@ undo_commit :: proc(
 
 	if mr_ok && range_valid(mr) {
 		if mr.location != target.location {
-			// Client placed marked text elsewhere (e.g. ignored replacementRange or document
-			// changed externally). Remove marked text immediately and leave composition closed.
-			cleared := !client_aborted(c) && c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE)
-			if !cleared && out_ctx != nil && has_captured_ctx {
+			// Decide by the document (text at target, selection, and document length before & after),
+			// not by the reported markedRange location alone (U4).
+			sel_after, has_sel_after := document_selection(c, allocator)
+			if client_aborted(c) {
+				return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
+			}
+			sel_replaced := sel_matches_marked(sel_after, has_sel_after, expected_marked)
+			target_restored := verify_exact(c, expected_marked, restored_marked_text, allocator) == .Ok
+			if client_aborted(c) {
+				return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
+			}
+
+			// 1. Document proves replacement at expected_marked despite shifted markedRange.
+			if mr.length == expected_marked.length && target_restored && sel_replaced && len_matches_replaced {
+				offset := i64(mr.location) - i64(expected_marked.location)
+				if out_ctx != nil && has_captured_ctx {
+					out_ctx^ = captured_ctx
+					has_captured_ctx = false
+				}
+				return Undo_Result{
+					status            = .Ok,
+					marked_range      = expected_marked,
+					target_range      = target,
+					expected_marked   = expected_marked,
+					marked_loc_offset = offset,
+					len_before        = len_before,
+					has_len_before    = has_len_before,
+				}
+			}
+
+			// 2. Document proves replacementRange was ignored (or a disjoint stray mark was placed at mr):
+			//    only clear when mr is disjoint from target, holds restored_marked_text, selection
+			//    confirms mr (not expected_marked), and document length does not match a replacement.
+			mr_disjoint := (mr.location + mr.length <= target.location) ||
+				(mr.location >= target.location + target.length)
+			sel_at_mr := sel_matches_marked(sel_after, has_sel_after, mr)
+			mr_has_restored := mr.length == expected_marked.length &&
+				verify_exact(c, mr, restored_marked_text, allocator) == .Ok
+			if client_aborted(c) {
+				return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
+			}
+
+			cursor_loc := target.location + target.length
+			ignored_at_cursor := mr.location == cursor_loc &&
+				mr_has_restored &&
+				sel_at_mr &&
+				!sel_replaced &&
+				len_matches_ignored &&
+				verify_exact(c, target, committed_text, allocator) == .Ok
+			if client_aborted(c) {
+				return Undo_Result{status = .Post_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
+			}
+
+			stray_disjoint := mr_disjoint &&
+				mr_has_restored &&
+				sel_at_mr &&
+				!sel_replaced &&
+				(!has_len_pair || !len_matches_replaced)
+
+			if ignored_at_cursor || stray_disjoint {
+				cleared := !client_aborted(c) && c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE)
+				if !cleared && out_ctx != nil && has_captured_ctx {
+					out_ctx^ = captured_ctx
+					has_captured_ctx = false
+				}
+				return Undo_Result{
+					status          = .Ignored_Replacement_Range,
+					marked_range    = NOT_FOUND_RANGE,
+					target_range    = target,
+					expected_marked = expected_marked,
+					len_before      = len_before,
+					has_len_before  = has_len_before,
+					indeterminate   = !cleared,
+				}
+			}
+
+			// 3. Document cannot prove either outcome: never clear committed text; stay indeterminate.
+			if out_ctx != nil && has_captured_ctx {
 				out_ctx^ = captured_ctx
 				has_captured_ctx = false
 			}
 			return Undo_Result{
-				status          = .Ignored_Replacement_Range,
+				status          = .Post_Read_Failed,
 				marked_range    = NOT_FOUND_RANGE,
 				target_range    = target,
 				expected_marked = expected_marked,
-				indeterminate   = !cleared,
+				len_before      = len_before,
+				has_len_before  = has_len_before,
+				indeterminate   = true,
 			}
 		}
 		// mr.location == target.location with mismatched length: committed_text was overwritten.
@@ -870,6 +1005,8 @@ undo_commit :: proc(
 			marked_range    = NOT_FOUND_RANGE,
 			target_range    = target,
 			expected_marked = expected_marked,
+			len_before      = len_before,
+			has_len_before  = has_len_before,
 			indeterminate   = !recovered,
 		}
 	}
@@ -898,13 +1035,16 @@ undo_commit :: proc(
 		marked_range    = NOT_FOUND_RANGE,
 		target_range    = target,
 		expected_marked = expected_marked,
+		len_before      = len_before,
+		has_len_before  = has_len_before,
 		indeterminate   = !recovered,
 	}
 }
 
-// Reconcile an earlier indeterminate undo before another edit, Return, or focus loss (LP1).
-// Confirms whether the client actually holds the restored mark, confirms the original commit is intact
-// with no mark, or leaves the state unresolved so a new mark never overwrites an unresolved one.
+// Reconcile an earlier indeterminate undo before another edit, Return, or focus loss (LP1, U4).
+// Confirms whether the client actually holds the restored mark (including shifted IMK markedRange
+// proven by target text, selection, and document length), confirms the original commit is intact
+// with no mark, or leaves the state unresolved so committed text is never cleared or overwritten.
 reconcile_indeterminate_undo :: proc(
 	c: ^Client,
 	committed_text: string,
@@ -912,7 +1052,12 @@ reconcile_indeterminate_undo :: proc(
 	target_range: UTF16_Range,
 	expected_marked: UTF16_Range,
 	allocator := context.allocator,
+	len_before: u64 = NOT_FOUND,
+	out_offset: ^i64 = nil,
 ) -> Undo_Reconcile_Status {
+	if out_offset != nil {
+		out_offset^ = 0
+	}
 	if client_aborted(c) {
 		return .Still_Unknown
 	}
@@ -943,9 +1088,46 @@ reconcile_indeterminate_undo :: proc(
 				return .Confirmed_Restored
 			}
 			if mr.location != target_range.location {
-				if c.set_marked_text != nil && !client_aborted(c) &&
-					c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE) {
-					return .Confirmed_Closed
+				sel_after, has_sel_after := document_selection(c, allocator)
+				if client_aborted(c) {
+					return .Still_Unknown
+				}
+				len_after, has_len_after := client_doc_length(c)
+				if client_aborted(c) {
+					return .Still_Unknown
+				}
+				has_len_pair := len_before < NOT_FOUND && has_len_after && range_valid(target_range) && range_valid(expected_marked)
+				len_matches_replaced := false
+				if has_len_pair && len_before >= target_range.length && (len_before - target_range.length) <= (NOT_FOUND - 1) - expected_marked.length {
+					len_matches_replaced = (len_after == (len_before - target_range.length) + expected_marked.length)
+				}
+				sel_replaced := sel_matches_marked(sel_after, has_sel_after, expected_marked)
+				if mr.length == expected_marked.length &&
+					sel_replaced &&
+					len_matches_replaced &&
+					verify_exact(c, expected_marked, restored_marked_text, allocator) == .Ok {
+					if out_offset != nil {
+						out_offset^ = i64(mr.location) - i64(expected_marked.location)
+					}
+					return .Confirmed_Restored
+				}
+				if client_aborted(c) {
+					return .Still_Unknown
+				}
+				mr_disjoint := range_valid(target_range) &&
+					((mr.location + mr.length <= target_range.location) ||
+					(mr.location >= target_range.location + target_range.length))
+				sel_at_mr := sel_matches_marked(sel_after, has_sel_after, mr)
+				if mr_disjoint &&
+					mr.length == expected_marked.length &&
+					sel_at_mr &&
+					!sel_replaced &&
+					(!has_len_pair || !len_matches_replaced) &&
+					verify_exact(c, mr, restored_marked_text, allocator) == .Ok {
+					if c.set_marked_text != nil && !client_aborted(c) &&
+						c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE) {
+						return .Confirmed_Closed
+					}
 				}
 				return .Still_Unknown
 			}
@@ -991,7 +1173,7 @@ set_marked_text_checked :: proc(
 	if client_aborted(c) || c.marked_range == nil {
 		return .Unknown
 	}
-	mr, mr_ok := c.marked_range(c.data)
+	mr, mr_ok := client_marked_range(c)
 	if client_aborted(c) || !mr_ok {
 		return .Unknown
 	}
@@ -1010,7 +1192,7 @@ clear_marked_text_checked :: proc(c: ^Client, mark_known_active: bool) -> Mark_O
 		if c.marked_range == nil {
 			return .Unknown
 		}
-		mr, mr_ok := c.marked_range(c.data)
+		mr, mr_ok := client_marked_range(c)
 		if client_aborted(c) || !mr_ok {
 			return .Unknown
 		}
@@ -1024,7 +1206,7 @@ clear_marked_text_checked :: proc(c: ^Client, mark_known_active: bool) -> Mark_O
 	if client_aborted(c) || c.marked_range == nil {
 		return .Unknown
 	}
-	mr2, mr2_ok := c.marked_range(c.data)
+	mr2, mr2_ok := client_marked_range(c)
 	if client_aborted(c) || !mr2_ok {
 		return .Unknown
 	}
@@ -1063,7 +1245,7 @@ insert_text_checked :: proc(
 	mr_before := NOT_FOUND_RANGE
 	mr_before_ok := false
 	if c.marked_range != nil {
-		mr_before, mr_before_ok = c.marked_range(c.data)
+		mr_before, mr_before_ok = client_marked_range(c)
 	}
 	if client_aborted(c) {
 		return .Unknown
@@ -1103,7 +1285,7 @@ insert_text_checked :: proc(
 	mr_after := NOT_FOUND_RANGE
 	mr_after_ok := false
 	if c.marked_range != nil {
-		mr_after, mr_after_ok = c.marked_range(c.data)
+		mr_after, mr_after_ok = client_marked_range(c)
 	}
 	if client_aborted(c) {
 		return .Unknown

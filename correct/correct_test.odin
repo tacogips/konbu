@@ -1187,3 +1187,54 @@ test_s08c_correct_context_range_numeric_and_line :: proc(t: ^testing.T) {
 		testing.expect_value(t, req.right, "前の文です。次の文に続く。")
 	}
 }
+
+@(test)
+test_u1_ui_status_message_japanese :: proc(t: ^testing.T) {
+	// No model
+	m_no, e0 := ui_status_message(Check_Stats{no_model = true}, 0)
+	defer delete(m_no)
+	testing.expect_value(t, e0, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_no, "モデルがないため確認できません")
+
+	// Complete with findings (exact owner example)
+	m_ok, e1 := ui_status_message(Check_Stats{parts_total = 2, parts_checked = 2}, 1)
+	defer delete(m_ok)
+	testing.expect_value(t, e1, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_ok, "1件の候補（2/2区間を確認）")
+
+	// Complete with 0 findings
+	m_zero, e2 := ui_status_message(Check_Stats{parts_total = 2, parts_checked = 2, skipped_chars = 12}, 0)
+	defer delete(m_zero)
+	testing.expect_value(t, e2, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_zero, "修正候補なし（12文字を除外）")
+
+	// Cut early with findings & partial/failed details
+	m_cut, e3 := ui_status_message(Check_Stats{cut = true, parts_total = 3, parts_checked = 1, parts_partial = 1}, 2)
+	defer delete(m_cut)
+	testing.expect_value(t, e3, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_cut, "中断: 2件の候補（1/3区間を確認、1区間一部）")
+
+	// Cut early with 0 findings
+	m_cut0, e4 := ui_status_message(Check_Stats{cut = true, parts_total = 3, parts_checked = 1}, 0)
+	defer delete(m_cut0)
+	testing.expect_value(t, e4, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_cut0, "確認を中断（1/3区間を確認）")
+
+	// Incomplete (failed batch + over token limit) with 3-digit counts
+	m_inc, e5 := ui_status_message(Check_Stats{
+		parts_total          = 456,
+		parts_checked        = 123,
+		parts_partial        = 100,
+		batches_failed       = 234,
+		parts_skipped_tokens = 111,
+	}, 128)
+	defer delete(m_inc)
+	testing.expect_value(t, e5, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_inc, "未完了: 128件の候補（123/456区間を確認、100区間一部、234件失敗、111区間上限超過）")
+
+	// Incomplete with 0 findings
+	m_inc0, e6 := ui_status_message(Check_Stats{parts_total = 3, parts_checked = 0, batches_failed = 1}, 0)
+	defer delete(m_inc0)
+	testing.expect_value(t, e6, runtime.Allocator_Error.None)
+	testing.expect_value(t, m_inc0, "未完了: 候補なし（0/3区間を確認、1件失敗）")
+}

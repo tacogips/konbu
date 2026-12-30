@@ -2883,6 +2883,533 @@
           "verify:safety"
         ]
       ]
+    },
+    {
+      "id": "V1-bounded-verdicts",
+      "title": "Accept the recorded bounded Java verdict where Veil gave none",
+      "goal": "The owner decided on 2026-12-30: when Veil gives no verdict for an invariant, the recorded pass of the bounded Java check (Apalache) of the same model, invariant, initializer, depth and options counts for integration, and every report says so. Read AGENTS.md, scripts/bounded_fallback.py, scripts/quint_search.py, scripts/coverage.py and design-docs/konbu-integration-checks.md first.",
+      "requirements": [
+        "R10"
+      ],
+      "needs": [
+        "S14-model-cleanup"
+      ],
+      "files": [
+        "scripts/coverage.py",
+        "scripts/bounded_fallback.py",
+        "scripts/quint_search.py",
+        "tests/",
+        "AGENTS.md",
+        "design-docs/"
+      ],
+      "acceptance": [
+        "scripts/bounded_fallback.py leaves a record beside the native evidence for a passed bounded check: native key, package, module, invariant, initializer, depth, options, result, date, log path and log hash.",
+        "scripts/coverage.py runs the native Veil check first, as now. Only if that ends without a verdict does it look for such a record. It accepts the record only if the native key for the current inputs, module, invariant, initializer, depth and options are all the same as in coverage/map.json, the native evidence says no verdict, both logs are intact, and the Java log parses as a complete NoError by the existing strict parser. A violation found by either engine always fails. A missing, stale, damaged or shorter record fails with a message that names the exact bounded_fallback.py command to run.",
+        "Coverage never starts Java itself, and Java is never the default. A cold run (--no-cache) repeats the native check under the existing rules and uses the record as evidence with its own date; the report does not call it a cold result.",
+        "report.json and the printed summary give for each invariant the engine and the scope (all reachable states, or up to N steps) and list the accepted bounded checks separately with 'Veil: no verdict'. Nothing says that Veil passed, and `scope` is not 'all reachable states' for them.",
+        "A mutant that the simulator does not refute and for which Veil gives no verdict is reported as not decided. It counts as not killed, never as killed, and the existing mutant threshold in coverage/thresholds.json decides. A crash of a tool stays an error.",
+        "tests/coverage_negative.py gets cases for: accepted record; no record; other invariant; other initializer; smaller depth; changed model; damaged Java log; damaged native log; a Java log with a violation; a native violation with a passing record. The tests use fixtures or stubs and start no long search.",
+        "AGENTS.md states the owner's decision and its limits in a few sentences. design-docs/konbu-integration-checks.md explains how to run the ten checks for the final tree. No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened beyond what this slice names, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/coverage_negative.py"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/test_verification.py"
+        ]
+      ]
+    },
+    {
+      "id": "U1-japanese-texts",
+      "title": "Japanese texts in the panel, the menu and the windows",
+      "goal": "The owner tried the installed input method and wants its texts in Japanese. Today the correction panel says '1 finding (2 of 2 parts checked)' and 'High', and the menu and the konbu-ui windows are in English.",
+      "requirements": [
+        "R4",
+        "R5",
+        "R8"
+      ],
+      "needs": [
+        "S14-model-cleanup"
+      ],
+      "files": [
+        "imk/",
+        "panel/",
+        "correct/",
+        "app/",
+        "settings/",
+        "docs/",
+        "tests/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Every text that the owner can see in the candidate panel, the correction panel with its notices and failure reasons, the input method menu, and the settings, models and check windows of konbu-ui is short, natural Japanese. Example: '1件の候補（2/2区間を確認）', '確度 高'. Text that is only for a terminal, a log or a test stays English. Product names, model identifiers, licence names, units and file paths stay as they are.",
+        "The texts are in one place per package or in one shared small package, without a translation framework, and package rules still hold.",
+        "The correction panel names its keys in one short line (Return: apply this one, a: apply the sure ones, z: undo, Esc: close), so that a user who does not know them can use the panel. When 'a' applies nothing because no finding is sure enough, the panel says so.",
+        "Panel width and truncation are checked for the longest Japanese text at every width the panel supports, at 320 px for konbu-ui, and with text of 3-digit counts. Nothing overlaps or is cut without an ellipsis. Glyphs are all present in the font path that konbu uses.",
+        "Existing tests check the new texts instead of the old ones and lose no case. docs/ and docs/manual-check.md quote the new texts. No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened beyond what this slice names, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/test_imk_client.py"
+        ]
+      ]
+    },
+    {
+      "id": "U2-one-return",
+      "title": "One Return commits after choosing a candidate",
+      "goal": "The owner wants one Return instead of two after choosing a candidate with Space or the arrows. Today the first Return only closes the list and the second commits.",
+      "requirements": [
+        "R3",
+        "R5",
+        "R10"
+      ],
+      "needs": [
+        "S14-model-cleanup"
+      ],
+      "files": [
+        "core/compose/",
+        "specs/",
+        "replay/compose/",
+        "coverage/map.json",
+        "engine/",
+        "imk/",
+        "cmd/konbu-eval/",
+        "app/konbu/",
+        "tests/",
+        "eval/",
+        "docs/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Design first: change the Quint model of core/compose and state the new invariant before the Odin code, as AGENTS.md says. Return in the list takes the focused candidate, closes the list and commits the whole composition in one step.",
+        "Everything else keeps its meaning: digits and a click choose a candidate and go back to the conversion without a commit; Escape in the list goes back without a commit; Return without a list commits as before; Control+Backspace after the commit restores the composition with the chosen candidate as today; a letter typed in the list commits first as today.",
+        "No text is lost or inserted twice when the client refuses or only partly accepts the commit from the list, when a late model result arrives in the same moment, when focus changes, and in secure input. The model covers these cases, and the replay runs them against the real Odin code.",
+        "New witnesses reach the one-step commit from the list, also with a failed and an unknown commit result. New branches are covered, and new procedures have fault probes and mutants as for the others.",
+        "Extraction is fresh, simulation and witnesses pass, replay passes with the existing counts, and the four compose invariants are checked at the existing depth by the rules of AGENTS.md: Veil first, then scripts/bounded_fallback.py for each one without a verdict.",
+        "typing scenarios, the self-test and the documents describe one Return. No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened beyond what this slice names, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/test_imk_client.py"
+        ]
+      ]
+    },
+    {
+      "id": "U3-review-remarks",
+      "title": "Close the remaining low review findings",
+      "goal": "Close the low findings that the reviews of G4, S13, S14, U1, V1 and U2 left open. Small, exact changes only.",
+      "requirements": [
+        "R7",
+        "R8",
+        "R9"
+      ],
+      "needs": [
+        "U1-japanese-texts",
+        "V1-bounded-verdicts",
+        "U2-one-return"
+      ],
+      "files": [
+        "model/fetch/",
+        "app/konbu/",
+        "app/konbu-ui/",
+        "cmd/konbu-eval/",
+        "scripts/",
+        "tests/",
+        "design-docs/",
+        "docs/"
+      ],
+      "acceptance": [
+        "S14 low 1 and 2: the cleanup checks every folder between the model directory and the file again right before each deletion, and it checks again that a model is not open before it deletes any of its files. Tests replace a folder by a link, and open a model, between the list and the deletion.",
+        "S13 low 2: the soak test compares with the text right after the change of focus, and checks the exact committed reading. A test shows that it notices a lost second half.",
+        "S13 low 1: konbu-eval context --second-model prints the gates and targets of the second model.",
+        "G4 low 1: sections 3, 4.3 and 8.5 of design-docs/design.md agree with section 8.8 and with core/rank.",
+        "The long-text evaluation reports the 2,000-character times with the 120 ms budget that the product uses as well as without a limit, with both named, so that the figures of G2 and G4 in design-docs/measurements.md can be compared.",
+        "U1 low 1 and 2 (design-docs/reviews/U1-japanese-texts.md): the remaining errors that model/fetch formats are shown in Japanese in konbu-ui with paths and system codes kept, and the glyph test takes its samples from all texts. Low findings in the reviews of V1 and U2 are closed as well.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened beyond what this slice names, and the coverage figures do not fall."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "model:fetch",
+          "all"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:ui"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:long"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "soak"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ]
+      ]
+    },
+    {
+      "id": "U4-undo-in-real-clients",
+      "title": "Control+Backspace keeps the text in real applications",
+      "goal": "A trial with the real IMKServer and an NSTextView showed that Control+Backspace after a commit deletes the committed text and leaves nothing. The tests missed it because the fake client reports ranges that InputMethodKit does not.",
+      "requirements": [
+        "R3",
+        "R4",
+        "R5",
+        "R10"
+      ],
+      "needs": [
+        "U3-review-remarks"
+      ],
+      "files": [
+        "imk/",
+        "engine/",
+        "app/konbu/",
+        "tests/",
+        "docs/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "Measured facts, macOS 27, NSTextView, committed text at {5,2} and cursor at 7: undo_commit calls setMarkedText(\"きかい\", replacementRange {5,2}). The client does the right thing: its text and its own markedRange are {5,3}. But [client markedRange] read through InputMethodKit returns {7,3}, that is the cursor before the call plus the new length. selectedRange {5,3}, length 8 and stringFromRange({5,3}) = きかい are right. undo_commit takes the wrong location for an ignored replacementRange and clears the marked text, so the committed text is lost. The offset stays in every later markedRange of that composition, until insertText or an empty mark ends it.",
+        "insertText(\"\", replacementRange) is no way out: InputMethodKit drops the call and the text stays. Keep one setMarkedText call with the replacement range.",
+        "After the replacing call the outcome is decided by the document, not by the reported location alone: the text at the target, the selection and the document length before and after tell a replaced range from an ignored one, also when the committed and the restored text are equal or one starts with the other. When the document proves the replacement, the undo is a success whatever location is reported, and later marked ranges of the composition are corrected by the same offset for commit ranges, reconciliation, the candidate anchor and context reading. The offset ends with the composition, a focus change or a new client.",
+        "When the document cannot prove either outcome, committed text is never cleared: the state stays indeterminate as in the existing design. An ignored replacement still ends with the original document.",
+        "The fake client gets a mode that reports ranges like InputMethodKit does. In this mode, each with the exact document text checked: undo then Return, undo twice, undo then typing on and commit, undo then Escape twice, undo of a choice made in the list, undo in Kana mode with voiced kana, undo in the middle of a longer text and at its start, equal texts, prefix texts, characters outside the BMP. All existing client tests also pass in the old mode, and the undo scenarios of the self-test run in both.",
+        "While the check panel shows only a notice (nothing found, no model, too long and so on), the keys a, z and Return without modifiers close the notice and are consumed, so that the selected text is not replaced by a letter or a line break. Escape closes as before, all other keys close the notice and pass on as before. The hint line stays right.",
+        "imk/client_call.m konbu_client_first_rect compares with the raw markedRange of InputMethodKit; the candidate panel stands below the focused segment also after an undo.",
+        "No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened, core/ and specs/ stay unchanged. If the model of core/compose turns out to be wrong about a real client, stop and say so in the progress file."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/test_imk_client.py"
+        ]
+      ]
+    },
+    {
+      "id": "U5-undo-remarks",
+      "title": "Close the two low remarks of U4",
+      "goal": "Fix the two low findings in design-docs/reviews/U4-undo-in-real-clients.md, and nothing else.",
+      "requirements": [
+        "R3",
+        "R10"
+      ],
+      "needs": [
+        "U4-undo-in-real-clients"
+      ],
+      "files": [
+        "imk/",
+        "docs/",
+        "design-docs/design.md"
+      ],
+      "acceptance": [
+        "U4 low 1: the location offset ends with the composition also after a commit with the result Unknown and whenever the composition is empty; a test shows that the next composition starts without an offset.",
+        "U4 low 2: the fake client in the InputMethodKit range mode sets an offset only when a replacement range was given; a test starts a normal composition over a selection.",
+        "docs/manual-check.md and docs/requirements-status.md record this real-IMKServer trial on macOS 27 (NSTextView test window, 2026-12-30 23:10, build after U4) as done: live conversion in Romaji and Kana mode, one Return from the list, undo at the start and in the middle, twice, after a list choice, followed by typing, Escape twice, voiced kana, the check across a line break, and the key a on a notice. Items that were not tried stay unverified: Safari, Terminal, full-screen, a second display, secure fields and the input menu.",
+        "No test, invariant, threshold or gate is removed or weakened; core/ and specs/ stay unchanged."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/test_imk_client.py"
+        ]
+      ]
+    },
+    {
+      "id": "final-fixes-1",
+      "title": "Resolve the final review: model arrives later, and the app runs what the evaluation measures",
+      "goal": "Resolve every finding in design-docs/reviews/final.md at its cause. The app must do what the evaluation measures. Do not take the alternative of leaving generation out.",
+      "requirements": [
+        "R2",
+        "R3",
+        "R7",
+        "R10"
+      ],
+      "files": [
+        "imk/",
+        "worker/",
+        "engine/",
+        "app/",
+        "model/",
+        "settings/",
+        "cmd/konbu-eval/",
+        "tests/",
+        "eval/README.md",
+        "mise.toml",
+        "docs/",
+        "design-docs/design.md",
+        "design-docs/measurements.md"
+      ],
+      "needs": [
+        "S01-coverage-foundation",
+        "S02-dictionary",
+        "S07-default-model",
+        "S04a-typing-core",
+        "S06a-gekko-parts",
+        "S03-conversion",
+        "S04-typing",
+        "S05a-client-layer",
+        "S08a-worker",
+        "S06b-panel-drawing",
+        "S10a-fix-core",
+        "S08b-context-eval",
+        "S11a-settings-window",
+        "I3-fast-checks",
+        "S10b-correct-core",
+        "S05-input-method",
+        "S06-panel",
+        "I7-check-reuse",
+        "I1-commit-safety",
+        "L3-client-input-bugs",
+        "L8-true-coverage",
+        "L1-composition-bugs",
+        "L2-client-state-bugs",
+        "I2-engine-candidates",
+        "L5-correction-bugs",
+        "I4-worker-and-metrics",
+        "L4-candidate-bugs",
+        "L6-late-results",
+        "L9-true-evaluation",
+        "L7-settings-bugs",
+        "I5-model-tools",
+        "G1-genmai-engine",
+        "G2a-verified-core",
+        "G4a-packed-dictionary",
+        "K1-kana-input",
+        "G2-verified-conversion",
+        "G3-genmai-default",
+        "G5-remove-old-models",
+        "G4-speed-and-memory",
+        "S08-context",
+        "S09-metal",
+        "S11-settings-and-check-window",
+        "S10-range-correction",
+        "S12a-second-engine",
+        "S08c-context-range",
+        "S13-evaluation-and-release-build",
+        "S14-model-cleanup",
+        "V1-bounded-verdicts",
+        "U1-japanese-texts",
+        "U2-one-return",
+        "U3-review-remarks",
+        "U4-undo-in-real-clients",
+        "U5-undo-remarks"
+      ],
+      "acceptance": [
+        "High 1: with the default model missing at the start, putting its file in place makes Konbu.app use it at the next activation without a restart and without a change of settings.json; the same holds when the file is replaced or repaired and after an earlier loading error. A half-written file is never opened for good: loading is tried again when the file changes. No file check or loading happens in a key event, and a loaded model is not reloaded without a change. End-to-end tests go through activateServer:, not through a direct reload call.",
+        "Medium 2: the generation gate of core/rank, draft surface, core/request.begin_generate, the worker, engine.verify_reading, scoring of new surfaces and core/compose.add_generated run in the app for live conversion and for the list, by the same rules as engine/model_rank.odin (one shared implementation of each rule, no second copy). Generated text joins only after its reading is verified. Generation stops at once for a newer key, never delays a key event, never changes an open list or a chosen candidate, and late results are ignored.",
+        "Round 2 follows the same live and pause rule in the app and in the engine.",
+        "A new check drives every row of the mozc and context sets and the long texts through the real path of the app (controller or session host, worker thread, real model) and compares the settled result with engine.rank_two_round row by row. Every difference is listed and explained; accuracy figures for the app path are reported beside the engine figures. The gates of eval/ hold for the app path too. No tuning on any row.",
+        "Time and memory of the app path are measured again: key event p50 and p99 with the worker busy, live and pause times, peak and steady footprint. The existing gates hold; a target that is missed is reported as missed. Deadlines and limits are not raised.",
+        "Low 3: the documents show the figures of the final logs, and say which figures belong to the app path. The baseline figures in design-docs/model-baseline.md stay as they are.",
+        "The models in specs/ already hold these transitions. If the host needs a transition that core/ does not have, change the Quint model first as AGENTS.md says. No theorem, invariant, witness, fault probe, test, threshold or gate is removed or weakened."
+      ],
+      "checks": [
+        [
+          "mise",
+          "run",
+          "verify:packages"
+        ],
+        [
+          "mise",
+          "run",
+          "verify:safety"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:typing"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:keys"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle"
+        ],
+        [
+          "mise",
+          "run",
+          "bundle:check"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:context"
+        ],
+        [
+          "mise",
+          "run",
+          "eval:long"
+        ],
+        [
+          "mise",
+          "run",
+          "soak"
+        ],
+        [
+          "python3",
+          "-B",
+          "tests/test_imk_client.py"
+        ]
+      ]
     }
   ]
 }

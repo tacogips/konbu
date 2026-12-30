@@ -1325,30 +1325,28 @@ test_random_100k_keys_reading_preservation :: proc(t: ^testing.T) {
 					erased_kana += 1
 				}
 			case .Enter:
-				if prev_mode != .Choose {
-					if oracle_kana.pending_len > 0 {
-						fbuf: [MAX_KANA_EMIT_BYTES]u8
-						flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
-						if fr > 0 {
-							if prev_mode == .Convert || u16(fr) > compose.MAX_READING - prev_reading_len {
-								strings.write_string(&oracle_doc, strings.to_string(oracle_active))
-								inserted_kana += i64(prev_reading_len)
-								strings.builder_reset(&oracle_active)
-								prev_reading_len = 0
-							}
-							strings.write_bytes(&oracle_active, fbuf[:flen])
-							typed_kana += i64(fr)
-							prev_reading_len += u16(fr)
+				if oracle_kana.pending_len > 0 {
+					fbuf: [MAX_KANA_EMIT_BYTES]u8
+					flen, fr, _ := kana_flush_state(sess.kana_rules, sess.kana_pool, &oracle_kana, fbuf[:])
+					if fr > 0 {
+						if prev_mode == .Convert || prev_mode == .Choose || u16(fr) > compose.MAX_READING - prev_reading_len {
+							strings.write_string(&oracle_doc, strings.to_string(oracle_active))
+							inserted_kana += i64(prev_reading_len)
+							strings.builder_reset(&oracle_active)
+							prev_reading_len = 0
 						}
+						strings.write_bytes(&oracle_active, fbuf[:flen])
+						typed_kana += i64(fr)
+						prev_reading_len += u16(fr)
 					}
-					if prev_reading_len > 0 {
-						act := strings.to_string(oracle_active)
-						strings.builder_reset(&oracle_last_commit)
-						strings.write_string(&oracle_last_commit, act)
-						strings.write_string(&oracle_doc, act)
-						inserted_kana += i64(prev_reading_len)
-						strings.builder_reset(&oracle_active)
-					}
+				}
+				if prev_reading_len > 0 {
+					act := strings.to_string(oracle_active)
+					strings.builder_reset(&oracle_last_commit)
+					strings.write_string(&oracle_last_commit, act)
+					strings.write_string(&oracle_doc, act)
+					inserted_kana += i64(prev_reading_len)
+					strings.builder_reset(&oracle_active)
 				}
 			case .Space:
 				if oracle_kana.pending_len > 0 {
@@ -2076,15 +2074,11 @@ test_unloaded_dict_session_kana_fallback :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.mode, compose.Mode.Choose)
 		testing.expect_value(t, st.marked, "きょうはいい")
 
-		// First Enter closes Choose -> Edit (live) or Convert (classic); second Enter commits kana.
+		// Single Enter in Choose closes the list and commits kana in one step.
 		st, err = session_key(&sess, Key{kind = .Enter})
 		testing.expect_value(t, err, Error.None)
-		want_after_choose := compose.Mode.Edit if live_mode else compose.Mode.Convert
-		testing.expect_value(t, st.mode, want_after_choose)
-		testing.expect_value(t, st.marked, "きょうはいい")
-
-		st, err = session_key(&sess, Key{kind = .Enter})
-		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Empty)
+		testing.expect_value(t, st.effect.close_list, true)
 		testing.expect_value(t, st.inserted, "きょうはいい")
 		testing.expect_value(t, st.marked, "")
 
@@ -2463,7 +2457,7 @@ test_session_focus_candidate_syncs_preview_return_arrows_and_escape :: proc(t: ^
 	testing.expect_value(t, st.mode, compose.Mode.Edit)
 	testing.expect_value(t, st.marked, cand0)
 
-	// Re-open, focus candidate 2, Return confirms candidate 2, second Return commits it.
+	// Re-open, focus candidate 2, single Return closes list and commits candidate 2 in one step.
 	st, err = session_key(&sess, Key{kind = .Space})
 	testing.expect_value(t, err, Error.None)
 	st, err = session_focus_candidate(&sess, 2)
@@ -2471,10 +2465,9 @@ test_session_focus_candidate_syncs_preview_return_arrows_and_escape :: proc(t: ^
 	testing.expect_value(t, st.marked, cand2)
 	st, err = session_key(&sess, Key{kind = .Enter})
 	testing.expect_value(t, err, Error.None)
-	testing.expect_value(t, st.mode, compose.Mode.Edit)
-	testing.expect_value(t, st.marked, cand2)
-	st, err = session_key(&sess, Key{kind = .Enter})
-	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, st.mode, compose.Mode.Empty)
+	testing.expect_value(t, st.effect.close_list, true)
+	testing.expect_value(t, st.marked, "")
 	testing.expect_value(t, st.inserted, cand2)
 }
 
@@ -3965,7 +3958,7 @@ test_l1_lp12_live_toggle_shows_raw_kana_in_classic_edit :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.marked, before_marked)
 		testing.expect_value(t, st.inserted, "")
 
-		st, err2 = session_key(&sess, Key{kind = .Enter})
+		st, err2 = session_key(&sess, Key{kind = .Char, r = '1'})
 		testing.expect_value(t, err2, Error.None)
 		testing.expect_value(t, st.mode, compose.Mode.Convert)
 		testing.expect_value(t, st.inserted, "")
@@ -3977,7 +3970,7 @@ test_l1_lp12_live_toggle_shows_raw_kana_in_classic_edit :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.inserted, "")
 		testing.expect_value(t, st.marked, before_marked)
 
-		// Opening Choose in classic mode and toggling live ON keeps list open; choosing returns to live Edit.
+		// Opening Choose in classic mode and toggling live ON keeps list open; digit '1' returns to live Edit.
 		_, _ = session_set_live(&sess, false)
 		_, _ = session_key(&sess, Key{kind = .Space}) // Edit -> Convert
 		st, err2 = session_key(&sess, Key{kind = .Space}) // Convert -> Choose
@@ -3987,7 +3980,7 @@ test_l1_lp12_live_toggle_shows_raw_kana_in_classic_edit :: proc(t: ^testing.T) {
 		testing.expect_value(t, err2, Error.None)
 		testing.expect_value(t, st.mode, compose.Mode.Choose)
 		testing.expect_value(t, st.inserted, "")
-		st, err2 = session_key(&sess, Key{kind = .Enter})
+		st, err2 = session_key(&sess, Key{kind = .Char, r = '1'})
 		testing.expect_value(t, err2, Error.None)
 		testing.expect_value(t, st.mode, compose.Mode.Edit)
 		testing.expect_value(t, st.inserted, "")
@@ -5571,5 +5564,188 @@ test_k1_direct_kana_voicing_and_punctuation :: proc(t: ^testing.T) {
 
 		st_lit, _ := session_key(&sess, Key{kind = .Char, r = '、'})
 		testing.expect(t, strings.has_suffix(st_lit.marked, "、"), "non-JIS direct 、 kept literal")
+	}
+}
+
+@(test)
+test_u2_one_return_from_choose_and_edge_cases :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Live mode: Space -> Down -> single Return commits chosen candidate, closes list,
+	//    and Control+Backspace restores the composition with the chosen surface saved for undo.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err := type_ascii_string(&sess, "hasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		st, err2 := session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err2, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		cands, _ := session_seg_candidates(&sess)
+		testing.expect(t, len(cands) >= 2)
+		cand1, cerr1 := strings.clone(cands[1].surface)
+		testing.expect_value(t, cerr1, runtime.Allocator_Error.None)
+		defer delete(cand1)
+
+		st, err = session_key(&sess, Key{kind = .Down})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.marked, cand1)
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Empty)
+		testing.expect_value(t, st.effect.close_list, true)
+		testing.expect_value(t, st.effect.cancel, true)
+		testing.expect_value(t, st.inserted, cand1)
+		testing.expect_value(t, st.inserted_reading, "はし")
+		testing.expect_value(t, st.marked, "")
+		testing.expect_value(t, strings.to_string(sess.last_commit_surface), cand1)
+		testing.expect_value(t, strings.to_string(sess.last_commit_reading), "はし")
+		testing.expect_value(t, sess.comp.undo, u16(2))
+
+		// Control+Backspace restores composition once.
+		st, err = session_key(&sess, Key{kind = .Backspace, mods = {.Control}})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.reading, "はし")
+		testing.expect_value(t, st.restored_kana, u16(2))
+
+		// Digit '2' and session_choose (click) still return to Edit without committing.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		st, err = session_key(&sess, Key{kind = .Char, r = '2'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.inserted, "")
+		testing.expect_value(t, st.marked, cand1)
+
+		// Click (session_choose) also returns without committing.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		st, err = session_choose(&sess, 0)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.inserted, "")
+
+		// Escape in Choose returns without committing; letter commits first and starts new composition.
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		st, err = session_key(&sess, Key{kind = .Escape})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.inserted, "")
+
+		st, err = session_key(&sess, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		st, err = session_key(&sess, Key{kind = .Char, r = 'a'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Edit)
+		testing.expect_value(t, st.inserted, cand1)
+		testing.expect_value(t, st.marked, "あ")
+	}
+
+	// 2. Classic mode + multi-segment composition: Space -> Space -> Down -> single Return commits
+	//    the whole composition with the focused candidate in one step.
+	{
+		sess, serr := session_init(&eng, live = false, model_off = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err := type_ascii_string(&sess, "kyouhasi", &doc)
+		testing.expect_value(t, err, Error.None)
+		st, _ := session_key(&sess, Key{kind = .Space}) // Convert
+		testing.expect_value(t, st.mode, compose.Mode.Convert)
+		st, _ = session_key(&sess, Key{kind = .Right})  // focus second segment ("はし")
+		st, _ = session_key(&sess, Key{kind = .Space})  // Choose
+		testing.expect_value(t, st.mode, compose.Mode.Choose)
+		st, _ = session_key(&sess, Key{kind = .Down})   // select 2nd candidate of 2nd segment
+		want_whole, werr := strings.clone(st.marked)
+		testing.expect_value(t, werr, runtime.Allocator_Error.None)
+		defer delete(want_whole)
+
+		st, err = session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Empty)
+		testing.expect_value(t, st.effect.close_list, true)
+		testing.expect_value(t, st.inserted, want_whole)
+		testing.expect_value(t, st.inserted_reading, "きょうはし")
+		testing.expect_value(t, sess.comp.undo, u16(5))
+	}
+
+	// 3. Staged commits (IMK mode): Return from Choose with Failed, Unknown, late model scores,
+	//    and blocked when a prior pending_insert > 0 exists.
+	{
+		sess, serr := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&sess)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, _ = type_ascii_string(&sess, "hasi", &doc)
+		g := sess.comp.gen
+		_, _ = session_key(&sess, Key{kind = .Space})
+		cands, _ := session_seg_candidates(&sess)
+		cand1, cerr1 := strings.clone(cands[1].surface)
+		testing.expect_value(t, cerr1, runtime.Allocator_Error.None)
+		defer delete(cand1)
+		_, _ = session_key(&sess, Key{kind = .Down})
+
+		st, err := session_key(&sess, Key{kind = .Enter})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, st.mode, compose.Mode.Empty)
+		testing.expect_value(t, st.effect.close_list, true)
+		testing.expect_value(t, st.effect.insert, u16(2))
+		testing.expect_value(t, sess.comp.pending_insert, u16(2))
+		testing.expect_value(t, sess.comp.pending_undo, true)
+		psurf, pread, pk := session_pending_commit(&sess)
+		testing.expect_value(t, psurf, cand1)
+		testing.expect_value(t, pread, "はし")
+		testing.expect_value(t, pk, u16(2))
+
+		// Failed commit retains pending_commit_surface and blocks undo.
+		_ = session_commit_done(&sess, .Failed)
+		testing.expect_value(t, sess.comp.pending_insert, u16(2))
+		testing.expect_value(t, sess.comp.undo, u16(0))
+
+		// Late model result for the same generation right after Return from Choose is ignored.
+		lp := [?]i32{-100, -50}
+		lout, lerr := session_scores(&sess, g, true, false, lp[:])
+		testing.expect_value(t, lerr, Error.None)
+		testing.expect_value(t, lout.effect.accepted, false)
+		testing.expect_value(t, lout.effect.apply, false)
+
+		// Confirmed retry unlocks undo with the chosen surface.
+		_ = session_commit_done(&sess, .Confirmed)
+		testing.expect_value(t, sess.comp.pending_insert, u16(0))
+		testing.expect_value(t, sess.comp.undo, u16(2))
+		testing.expect_value(t, strings.to_string(sess.last_commit_surface), cand1)
+
+		// Unknown outcome clears pending without undo.
+		_, _ = type_ascii_string(&sess, "hasi", &doc)
+		_, _ = session_key(&sess, Key{kind = .Space})
+		_, _ = session_key(&sess, Key{kind = .Down})
+		_, _ = session_key(&sess, Key{kind = .Enter})
+		_ = session_commit_done(&sess, .Unknown)
+		testing.expect_value(t, sess.comp.pending_insert, u16(0))
+		testing.expect_value(t, sess.comp.undo, u16(0))
 	}
 }

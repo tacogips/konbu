@@ -14,13 +14,20 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
+import CF "core:sys/darwin/CoreFoundation"
+import CG "core:sys/darwin/CoreGraphics"
+import CT "core:sys/darwin/CoreText"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
 import paint "gekko:scene_paint"
+import gtext "gekko:text"
+import ui "gekko:ui"
 import window "gekko:window"
 
+import "konbu:correct"
+import "konbu:dictfile"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
 import "konbu:model/gpt2"
@@ -324,7 +331,7 @@ test_broken_settings_file_not_overwritten_by_ui :: proc(t: ^testing.T) {
 		if !s.checked && app.draws >= 1 && gpu.finished >= 1 {
 			testing.expect_value(s.t, app.load_status, settings.Load_Status.Broken)
 			testing.expect_value(s.t, app.cfg, settings.defaults())
-			testing.expect(s.t, app_has_label_containing(app, "broken"), "warning banner shown")
+			testing.expect(s.t, app_has_label_containing(app, "破損"), "warning banner shown")
 			s.checked = true
 			window.request_close(w)
 		}
@@ -400,13 +407,13 @@ test_model_page_disclosure_download_and_responsiveness :: proc(t: ^testing.T) {
 		case 0:
 			// Verify pre-download disclosure of licence, size, and source.
 			if app.draws >= 1 && gpu.finished >= 1 {
-				size_str := fmt.aprintf("%d bytes", g.fx.total_bytes, allocator = context.allocator)
+				size_str := fmt.aprintf("%d B", g.fx.total_bytes, allocator = context.allocator)
 				defer delete(size_str)
 				testing.expect(g.t, app_has_label_containing(app, "CC BY-SA 4.0 test licence"), "licence shown before download")
 				testing.expect(g.t, app_has_label_containing(app, size_str), "size shown before download")
 				testing.expect(g.t, app_has_label_containing(app, g.fx.base_url), "source URL shown before download")
 				testing.expect(g.t, app_has_label_containing(app, "example/tiny-gpt2"), "repository shown before download")
-				testing.expect(g.t, app_has_label_containing(app, "Not installed"), "not installed badge shown")
+				testing.expect(g.t, app_has_label_containing(app, TEXT_BADGE_MISSING), "not installed badge shown")
 				g.saw_disclosure = true
 
 				// Start real download on background worker thread.
@@ -457,7 +464,7 @@ test_model_page_disclosure_download_and_responsiveness :: proc(t: ^testing.T) {
 				testing.expect_value(g.t, app.dl_snap.stage, model_fetch.Stage.Done)
 				testing.expect(g.t, app.dl_snap.fraction == 1.0, "progress reached 100%")
 				testing.expect(g.t, app.models[0].installed, "model marked installed")
-				testing.expect(g.t, app_has_label_containing(app, "Installed"), "Installed badge shown")
+				testing.expect(g.t, app_has_label_containing(app, TEXT_BADGE_INSTALLED), "Installed badge shown")
 				g.completed_ok = true
 				g.stage = 4
 				window.request_display(w)
@@ -534,7 +541,7 @@ test_model_page_error_and_cancel :: proc(t: ^testing.T) {
 			if !app.dl_snap.active && app.dl_snap.stage != .Idle {
 				testing.expect_value(s.t, app.dl_snap.stage, model_fetch.Stage.Failed)
 				testing.expect(s.t, !app.dl_snap.result_ok, "bad hash failed")
-				testing.expect(s.t, app_has_label_containing(app, "Error:"), "error prefix shown")
+				testing.expect(s.t, app_has_label_containing(app, "エラー:"), "error prefix shown")
 				testing.expect(s.t, app_has_label_containing(app, "SHA-256"), "SHA-256 reason shown")
 				testing.expect(s.t, !app.models[0].installed, "not installed on error")
 				s.saw_error = true
@@ -608,7 +615,7 @@ test_model_page_error_and_cancel :: proc(t: ^testing.T) {
 		case 1:
 			if sync.atomic_load_explicit(&s.in_download, .Acquire) != 0 {
 				_ = app_poll_download(app)
-				testing.expect(s.t, app_has_label_containing(app, "Cancel"), "Cancel button shown while downloading")
+				testing.expect(s.t, app_has_label_containing(app, TEXT_CANCEL_BTN), "Cancel button shown while downloading")
 				testing.expect(s.t, app_click_control(app, ID_MODEL_CANCEL_BASE), "click Cancel")
 				s.stage = 2
 			}
@@ -680,7 +687,7 @@ test_offscreen_capture_settings_and_models_pages :: proc(t: ^testing.T) {
 		testing.expect_value(t, app.model_count, 2)
 		testing.expect(t, app_has_label_containing(&app, "genmai-90M"), "real manifest genmai-90M present")
 		testing.expect(t, app_has_label_containing(&app, "CC BY-SA 4.0"), "real manifest licence present")
-		testing.expect(t, app_has_label_containing(&app, "Base model:"), "real manifest base model present")
+		testing.expect(t, app_has_label_containing(&app, "ベースモデル:"), "real manifest base model present")
 		testing.expect(t, app_has_label_containing(&app, "genmai-310M"), "real manifest genmai-310M present")
 		testing.expect(t, !app_has_label_containing(&app, "zenz-v3.5-xsmall"), "retired zenz hidden on Models page")
 		testing.expect(t, !app_has_label_containing(&app, "nagamochi-v1-stage2"), "retired nagamochi hidden on Models page")
@@ -738,7 +745,7 @@ test_lp13_cancel_release_never_starts_download :: proc(t: ^testing.T) {
 	app.downloads.shared.version = 10
 	sync.mutex_unlock(&app.downloads.shared.mutex)
 	_ = app_poll_download(&app)
-	testing.expect(t, app_has_label_containing(&app, "Cancel"), "Cancel button visible")
+	testing.expect(t, app_has_label_containing(&app, TEXT_CANCEL_BTN), "Cancel button visible")
 
 	// Find Cancel button rect and press down (without releasing).
 	cancel_rect, ok_r := app_control_rect(&app, ID_MODEL_CANCEL_BASE)
@@ -875,8 +882,8 @@ test_lp16_ui_model_page_states_missing_invalid_installed :: proc(t: ^testing.T) 
 	defer app_destroy(&app)
 	testing.expect_value(t, app.models[0].install_state, model_fetch.Install_State.Missing)
 	testing.expect(t, !app.models[0].installed, "missing is not installed")
-	testing.expect(t, app_has_label_containing(&app, "Not installed"), "Not installed shown")
-	testing.expect(t, app_has_label_containing(&app, "Download") && !app_has_label_containing(&app, "Re-download"), "Download offered for missing")
+	testing.expect(t, app_has_label_containing(&app, TEXT_BADGE_MISSING), "Not installed shown")
+	testing.expect(t, app_has_label_containing(&app, TEXT_BTN_DOWNLOAD) && !app_has_label_containing(&app, TEXT_BTN_REDOWNLOAD), "Download offered for missing")
 
 	// 2. 48-byte truncated file with matching adapter name -> Invalid file + Download (NEVER Installed or Re-download!).
 	mdir, _ := filepath.join({fx.konbu_home, "models", "tiny-gpt2"}, context.allocator)
@@ -892,9 +899,9 @@ test_lp16_ui_model_page_states_missing_invalid_installed :: proc(t: ^testing.T) 
 	testing.expect(t, app_click_control(&app, ID_TAB_MODELS), "switch back to Models to refresh")
 	testing.expect_value(t, app.models[0].install_state, model_fetch.Install_State.Invalid)
 	testing.expect(t, !app.models[0].installed, "48B truncated must not be installed")
-	testing.expect(t, app_has_label_containing(&app, "Invalid file"), "Invalid file badge shown")
-	testing.expect(t, !app_has_label_containing(&app, "Installed"), "Installed badge must NOT be shown")
-	testing.expect(t, app_has_label_containing(&app, "Download") && !app_has_label_containing(&app, "Re-download"), "Download (not Re-download) offered for invalid file")
+	testing.expect(t, app_has_label_containing(&app, TEXT_BADGE_INVALID), "Invalid file badge shown")
+	testing.expect(t, !app_has_label_containing(&app, TEXT_BADGE_INSTALLED), "Installed badge must NOT be shown")
+	testing.expect(t, app_has_label_containing(&app, TEXT_BTN_DOWNLOAD) && !app_has_label_containing(&app, TEXT_BTN_REDOWNLOAD), "Download (not Re-download) offered for invalid file")
 
 	// 3. Real fetch installs intact weights -> Installed + Re-download.
 	rf := model_fetch.fetch_model(model_fetch.Fetch_Options{
@@ -911,8 +918,8 @@ test_lp16_ui_model_page_states_missing_invalid_installed :: proc(t: ^testing.T) 
 	testing.expect(t, app_click_control(&app, ID_TAB_MODELS), "switch back to Models to refresh")
 	testing.expect_value(t, app.models[0].install_state, model_fetch.Install_State.Installed)
 	testing.expect(t, app.models[0].installed, "intact weights reported installed")
-	testing.expect(t, app_has_label_containing(&app, "Installed"), "Installed badge shown")
-	testing.expect(t, app_has_label_containing(&app, "Re-download"), "Re-download offered for intact file")
+	testing.expect(t, app_has_label_containing(&app, TEXT_BADGE_INSTALLED), "Installed badge shown")
+	testing.expect(t, app_has_label_containing(&app, TEXT_BTN_REDOWNLOAD), "Re-download offered for intact file")
 }
 
 // 8. LP17 reproduction: at multiple window sizes (720x320, 420x260, 320x240, 720x560),
@@ -972,7 +979,7 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 		// Footer status message must be reachable inside viewport at bottom of Settings.
 		saw_status := false
 		for lbl in app.labels {
-			if strings.contains(lbl.text, "Broken settings.json") || strings.contains(lbl.text, "Settings") || strings.contains(lbl.text, "defaults") {
+			if strings.contains(lbl.text, "settings.json が破損") || strings.contains(lbl.text, "設定") || strings.contains(lbl.text, "既定値") {
 				if f64(lbl.clip.top) >= TOP_BAR_HEIGHT && f64(lbl.clip.top + lbl.clip.height) <= h + 0.5 {
 					saw_status = true
 				}
@@ -982,7 +989,7 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 
 		// Scroll back to top via Home key and verify broken banner is visible.
 		_ = app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_HOME})
-		testing.expect(t, app_has_label_containing(&app, "broken"), "LP17: broken banner reachable at top")
+		testing.expect(t, app_has_label_containing(&app, "破損"), "LP17: broken banner reachable at top")
 
 		// Switch to Models page and verify both models' Licence, Size, Source, error message, and Download buttons are reachable.
 		testing.expect(t, app_click_control(&app, ID_TAB_MODELS), "switch to Models")
@@ -1002,31 +1009,31 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 			for lbl in app.labels {
 				in_view := f64(lbl.clip.top) >= TOP_BAR_HEIGHT && f64(lbl.clip.top + lbl.clip.height) <= h + 0.5
 				if !in_view { continue }
-				if strings.contains(lbl.text, "Size:") {
+				if strings.contains(lbl.text, "サイズ:") {
 					if target_y <= max_sc * 0.5 { saw_m0_size = true } else { saw_m1_size = true }
 					if max_sc == 0 { saw_m0_size = true; saw_m1_size = true }
 				}
-				if strings.contains(lbl.text, "Base model:") {
+				if strings.contains(lbl.text, "ベースモデル:") {
 					if target_y <= max_sc * 0.5 { saw_m0_base = true } else { saw_m1_base = true }
 					if max_sc == 0 { saw_m0_base = true; saw_m1_base = true }
 				}
-				if strings.contains(lbl.text, "Licence:") {
+				if strings.contains(lbl.text, "ライセンス:") {
 					if target_y <= max_sc * 0.5 { saw_m0_lic = true } else { saw_m1_lic = true }
 					if max_sc == 0 { saw_m0_lic = true; saw_m1_lic = true }
 				}
-				if strings.contains(lbl.text, "genmai-90M") && (strings.contains(lbl.text, "Source:") || strings.contains(lbl.text, "huggingface.co") || strings.contains(lbl.text, "resolve/")) {
+				if strings.contains(lbl.text, "genmai-90M") && (strings.contains(lbl.text, "取得元:") || strings.contains(lbl.text, "huggingface.co") || strings.contains(lbl.text, "resolve/")) {
 					saw_m0_src = true
 				}
 				if strings.contains(lbl.text, "huggingface.co") && target_y <= max_sc * 0.5 {
 					saw_m0_src = true
 				}
-				if strings.contains(lbl.text, "genmai-310M") && (strings.contains(lbl.text, "Source:") || strings.contains(lbl.text, "huggingface.co") || strings.contains(lbl.text, "resolve/")) {
+				if strings.contains(lbl.text, "genmai-310M") && (strings.contains(lbl.text, "取得元:") || strings.contains(lbl.text, "huggingface.co") || strings.contains(lbl.text, "resolve/")) {
 					saw_m1_src = true
 				}
 				if strings.contains(lbl.text, "huggingface.co") && (target_y > max_sc * 0.5 || max_sc == 0) {
 					saw_m1_src = true
 				}
-				if strings.contains(lbl.text, "download stalled") {
+				if strings.contains(lbl.text, "タイムアウト") {
 					saw_m1_err = true
 				}
 			}
@@ -1052,7 +1059,7 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 	testing.expect_value(t, app.scroll_y[.Settings], app_max_scroll(&app))
 	saw_120_status := false
 	for lbl in app.labels {
-		if strings.contains(lbl.text, "Broken settings.json") && f64(lbl.clip.top) >= TOP_BAR_HEIGHT && f64(lbl.clip.top + lbl.clip.height) <= 120.5 {
+		if strings.contains(lbl.text, "settings.json が破損") && f64(lbl.clip.top) >= TOP_BAR_HEIGHT && f64(lbl.clip.top + lbl.clip.height) <= 120.5 {
 			saw_120_status = true
 		}
 	}
@@ -1065,7 +1072,7 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 	testing.expect_value(t, app.scroll_y[.Models], app_max_scroll(&app))
 	saw_120_err := false
 	for lbl in app.labels {
-		if strings.contains(lbl.text, "download stalled") && f64(lbl.clip.top) >= TOP_BAR_HEIGHT && f64(lbl.clip.top + lbl.clip.height) <= 120.5 {
+		if strings.contains(lbl.text, "タイムアウト") && f64(lbl.clip.top) >= TOP_BAR_HEIGHT && f64(lbl.clip.top + lbl.clip.height) <= 120.5 {
 			saw_120_err = true
 		}
 	}
@@ -1307,10 +1314,10 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect_value(t, app.load_status, settings.Load_Status.Ok)
 	testing.expect_value(t, app.invalid_context_range, true)
 	testing.expect_value(t, app.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 40})
-	testing.expect_value(t, count_labels_containing(&app, "Invalid context_range"), 1)
-	testing.expect(t, app_has_label_containing(&app, "Context range"), "Settings shows Context range card")
-	testing.expect(t, app_has_label_containing(&app, "line break"), "Settings explains line break vs window wrap")
-	testing.expect(t, app_has_label_containing(&app, "window wraps"), "Settings states not where the window wraps")
+	testing.expect_value(t, count_labels_containing(&app, "context_range が無効"), 1)
+	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_CTX_RNG_TITLE), "Settings shows Context range card")
+	testing.expect(t, app_has_label_containing(&app, "改行まで参照"), "Settings explains line break vs window wrap")
+	testing.expect(t, app_has_label_containing(&app, "画面の折り返しではなく"), "Settings states not where the window wraps")
 
 	// File on disk must remain untouched before user saves.
 	raw_before, rerr0 := os.read_entire_file_from_path(sf_path, context.allocator)
@@ -1371,7 +1378,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect_value(t, app_both.cfg.model, settings.Model_Choice.Genmai_90M)
 	testing.expect_value(t, app_both.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 40})
 	testing.expect_value(t, count_labels_containing(&app_both, "zenz-v3.5-xsmall"), 1)
-	testing.expect_value(t, count_labels_containing(&app_both, "Invalid context_range"), 1)
+	testing.expect_value(t, count_labels_containing(&app_both, "context_range が無効"), 1)
 
 	raw_both, rerr_both := os.read_entire_file_from_path(sf_path, context.allocator)
 	testing.expect(t, rerr_both == nil, "read combined settings before save")
@@ -1383,7 +1390,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect_value(t, app_both.legacy_model, settings.Legacy_Model.None)
 	testing.expect_value(t, app_both.invalid_context_range, false)
 	testing.expect_value(t, count_labels_containing(&app_both, "zenz-v3.5-xsmall"), 0)
-	testing.expect_value(t, count_labels_containing(&app_both, "Invalid context_range"), 0)
+	testing.expect_value(t, count_labels_containing(&app_both, "context_range が無効"), 0)
 
 	raw_both_saved, rerr_both_saved := os.read_entire_file_from_path(sf_path, context.allocator)
 	testing.expect(t, rerr_both_saved == nil, "read combined settings after save")
@@ -1392,4 +1399,537 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect(t, strings.contains(saved_both_str, `"genmai-90M"`), "saved model is genmai-90M")
 	testing.expect(t, strings.contains(saved_both_str, `"context_range": 40`), "saved context_range is 40")
 	testing.expect(t, strings.contains(saved_both_str, `"keep_both": true`), "unknown key kept")
+}
+
+// S14: Models page cleanup action previews the exact `model_fetch.plan_clean` list,
+// asks for confirmation before deleting, leaves everything intact on Cancel, and
+// deletes ONLY the listed files on Confirm (never deleting automatically).
+@(test)
+test_s14_models_page_clean_preview_cancel_and_delete :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	models_dir, _ := filepath.join({fx.konbu_home, "models"}, context.allocator)
+	defer delete(models_dir)
+	testing.expect(t, model_fetch.mkdir_p(models_dir), "mkdir models")
+
+	// 1. Install tiny-gpt2 through fetch_model so both konbu.weights and source/* exist.
+	fres := model_fetch.fetch_model(model_fetch.Fetch_Options{
+		model_name    = "tiny-gpt2",
+		out_dir       = models_dir,
+		manifest_path = fx.manifest_ok,
+		base_url      = fx.base_url,
+	})
+	defer delete(fres.err_msg)
+	testing.expect(t, fres.ok, fres.err_msg)
+
+	// Plant a user file inside tiny-gpt2/source/, a stale staging leftover, and a retired model with a LICENSE.
+	user_file, _ := filepath.join({models_dir, "tiny-gpt2", "source", "user-keep.txt"}, context.allocator)
+	stale_dir, _ := filepath.join({models_dir, "tiny-gpt2", ".staging-old-1"}, context.allocator)
+	stale_file, _ := filepath.join({stale_dir, "partial.tmp"}, context.allocator)
+	zenz_dir, _ := filepath.join({models_dir, "zenz-v3.5-xsmall"}, context.allocator)
+	zenz_src, _ := filepath.join({zenz_dir, "source"}, context.allocator)
+	zenz_w, _ := filepath.join({zenz_dir, "konbu.weights"}, context.allocator)
+	zenz_lic, _ := filepath.join({zenz_src, "LICENSE"}, context.allocator)
+	sf_path, _ := filepath.join({models_dir, "tiny-gpt2", "source", "model.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({models_dir, "tiny-gpt2", "konbu.weights"}, context.allocator)
+	defer {
+		delete(user_file); delete(stale_dir); delete(stale_file)
+		delete(zenz_dir); delete(zenz_src); delete(zenz_w); delete(zenz_lic)
+		delete(sf_path); delete(w_path)
+	}
+	testing.expect(t, os.write_entire_file(user_file, transmute([]u8)string("keep")) == nil, "write user file")
+	testing.expect(t, model_fetch.mkdir_p(stale_dir), "mkdir stale")
+	testing.expect(t, os.write_entire_file(stale_file, transmute([]u8)string("partial")) == nil, "write stale file")
+	testing.expect(t, model_fetch.mkdir_p(zenz_src), "mkdir zenz src")
+	testing.expect(t, os.write_entire_file(zenz_w, transmute([]u8)string("retired-weights")) == nil, "write zenz weights")
+	testing.expect(t, os.write_entire_file(zenz_lic, transmute([]u8)string("Apache 2.0")) == nil, "write zenz licence")
+
+	// Capture authoritative CLI plan to assert UI previews the EXACT same list.
+	expected_plan := model_fetch.plan_clean(model_fetch.Clean_Options{
+		models_dir    = models_dir,
+		manifest_path = fx.manifest_ok,
+		chosen_model  = "genmai-90M",
+	})
+	defer model_fetch.destroy_clean_plan(&expected_plan)
+	testing.expect(t, expected_plan.ok && len(expected_plan.items) == 5, "3 sources + 1 stale + 1 retired")
+
+	Step_State :: struct {
+		t:             ^testing.T,
+		expected_plan: ^model_fetch.Clean_Plan,
+		sf_path:       string,
+		w_path:        string,
+		user_file:     string,
+		stale_file:    string,
+		zenz_w:        string,
+		zenz_lic:      string,
+		stage:         int,
+		done:          bool,
+	}
+	st := Step_State{
+		t             = t,
+		expected_plan = &expected_plan,
+		sf_path       = sf_path,
+		w_path        = w_path,
+		user_file     = user_file,
+		stale_file    = stale_file,
+		zenz_w        = zenz_w,
+		zenz_lic      = zenz_lic,
+	}
+
+	step_fn :: proc(app: ^App, w: ^window.Window) {
+		s := (^Step_State)(app.config.unattended_user)
+		assert_unattended_inert(s.t, w)
+		gpu := window.gpu_snapshot(w)
+		switch s.stage {
+		case 0:
+			if app.draws >= 1 && gpu.finished >= 1 {
+				// Nothing deleted automatically on opening Models page.
+				testing.expect_value(s.t, app.clean_stage, Clean_UI_Stage.Idle)
+				testing.expect(s.t, os.exists(s.sf_path) && os.exists(s.stale_file) && os.exists(s.zenz_w), "nothing deleted automatically")
+
+				// Click the single "Clean unused files..." action at the top of the Models page.
+				testing.expect(s.t, app_click_control(app, ID_MODEL_CLEAN_SCAN), "click Clean unused files")
+				testing.expect_value(s.t, app.clean_stage, Clean_UI_Stage.Preview)
+				testing.expect(s.t, app.clean_has_plan, "preview holds plan")
+				testing.expect_value(s.t, len(app.clean_plan.items), len(s.expected_plan.items))
+				for it, k in s.expected_plan.items {
+					testing.expect_value(s.t, app.clean_plan.items[k].rel_path, it.rel_path)
+					testing.expect_value(s.t, app.clean_plan.items[k].size, it.size)
+					testing.expect_value(s.t, app.clean_plan.items[k].reason, it.reason)
+				}
+
+				// Preview shows confirmation prompt and items, and deletes NOTHING yet.
+				testing.expect(s.t, app_has_label_containing(app, "未使用ファイル 5件"), "confirmation prompt shown")
+				testing.expect(s.t, app_has_label_containing(app, "zenz-v3.5-xsmall/konbu.weights"), "retired model shown in preview")
+				testing.expect(s.t, os.exists(s.sf_path) && os.exists(s.stale_file) && os.exists(s.zenz_w), "preview deletes nothing")
+
+				// Clicking Cancel dismisses preview and deletes nothing.
+				testing.expect(s.t, app_click_control(app, ID_MODEL_CLEAN_CANCEL), "click Cancel")
+				testing.expect_value(s.t, app.clean_stage, Clean_UI_Stage.Idle)
+				testing.expect(s.t, os.exists(s.sf_path) && os.exists(s.stale_file) && os.exists(s.zenz_w), "cancel deletes nothing")
+
+				// Scan again and confirm deletion.
+				testing.expect(s.t, app_click_control(app, ID_MODEL_CLEAN_SCAN), "click Clean unused files again")
+				testing.expect(s.t, app_click_control(app, ID_MODEL_CLEAN_CONFIRM), "click Delete listed files")
+				testing.expect_value(s.t, app.clean_stage, Clean_UI_Stage.Done)
+				testing.expect_value(s.t, app.clean_is_error, false)
+				testing.expect(s.t, app_has_label_containing(app, "未使用ファイル 5件"), "completion summary shown")
+				testing.expect(s.t, app_has_label_containing(app, "削除しました"), "deletion confirmed")
+
+				// Exact listed files are gone; weights, user file, and LICENSE remain intact.
+				testing.expect(s.t, !os.exists(s.sf_path) && !os.exists(s.stale_file) && !os.exists(s.zenz_w), "listed files deleted")
+				testing.expect(s.t, os.exists(s.w_path) && os.exists(s.user_file) && os.exists(s.zenz_lic), "protected files preserved")
+				testing.expect(s.t, app.model_count == 1 && app.models[0].installed, "tiny-gpt2 still installed")
+
+				s.done = true
+				s.stage = 1
+				window.request_close(w)
+			}
+		}
+	}
+
+	app: App
+	res, ok := run_ui(&app, App_Config{
+		initial_page    = .Models,
+		manifest_path   = fx.manifest_ok,
+		base_url        = fx.base_url,
+		unattended      = true,
+		unattended_step = step_fn,
+		unattended_user = &st,
+	})
+	defer app_destroy(&app)
+
+	testing.expect(t, ok && window.result_ok(res), "unattended S14 UI session succeeded")
+	testing.expect(t, st.done, "S14 preview/cancel/delete flow completed")
+}
+
+@(private = "file")
+ui_rects_overlap :: proc(a, b: ui.Rect) -> bool {
+	if a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0 {
+		return false
+	}
+	return a.left < b.left + b.width - 0.5 &&
+		b.left < a.left + a.width - 0.5 &&
+		a.top < b.top + b.height - 0.5 &&
+		b.top < a.top + a.height - 0.5
+}
+
+@(private = "file")
+verify_ui_glyphs_present :: proc(t: ^testing.T, sample: string, size_pt: f64) {
+	if len(sample) == 0 {
+		return
+	}
+	line: gtext.Line
+	err := gtext.line_init(&line, sample, "", size_pt)
+	testing.expectf(t, err == .None, "gtext.line_init failed for %q: %v", sample, err)
+	if err != .None {
+		return
+	}
+	defer gtext.line_destroy(&line)
+	if line.ct_line == nil {
+		return
+	}
+	runs := CT.LineGetGlyphRuns(line.ct_line)
+	n_runs := CF.ArrayGetCount(runs)
+	testing.expectf(t, n_runs > 0, "no CT runs for %q", sample)
+	glyph_buf: [512]CG.Glyph
+	for ri in 0 ..< n_runs {
+		run := cast(CT.RunRef)CF.ArrayGetValueAtIndex(runs, ri)
+		gc := int(CT.RunGetGlyphCount(run))
+		testing.expectf(t, gc > 0 && gc <= len(glyph_buf), "unexpected glyph count %d for %q", gc, sample)
+		if gc <= 0 || gc > len(glyph_buf) {
+			continue
+		}
+		CT.RunGetGlyphs(run, CF.Range{0, CF.Index(gc)}, &glyph_buf[0])
+		for gi in 0 ..< gc {
+			testing.expectf(t, glyph_buf[gi] != 0, "missing glyph (.notdef) for %q", sample)
+		}
+	}
+}
+
+@(private = "file")
+verify_scene_no_overlap_and_no_unellipsized_cut :: proc(t: ^testing.T, app: ^App, max_width: f64, label_ctx: string) {
+	// Verify every control fits horizontally inside [0, max_width].
+	for i in 0 ..< app.control_count {
+		r := app.controls[i].rect
+		testing.expectf(
+			t,
+			f64(r.left) >= -0.5 && f64(r.left + r.width) <= max_width + 0.5,
+			"%s: control %v rect %v exceeds width %.0f",
+			label_ctx, app.controls[i].id, r, max_width,
+		)
+	}
+
+	// Verify no two label clips overlap and every label's CoreText advance fits inside its clip width.
+	for i in 0 ..< len(app.labels) {
+		a := app.labels[i]
+		fnt: gtext.Font
+		testing.expect_value(t, gtext.font_init(&fnt, "", a.size_pt), gtext.Error.None)
+		m, merr := gtext.font_measure(&fnt, a.text)
+		gtext.font_destroy(&fnt)
+		testing.expect_value(t, merr, gtext.Error.None)
+		right_edge := a.baseline.x + m.advance
+		clip_right := f64(a.clip.left + a.clip.width)
+		testing.expectf(
+			t,
+			right_edge <= clip_right + 0.5 && right_edge <= max_width + 0.5,
+			"%s: label %q (pt=%.1f) right edge %.1f exceeds clip %.1f / width %.0f",
+			label_ctx, a.text, a.size_pt, right_edge, clip_right, max_width,
+		)
+		for j in i + 1 ..< len(app.labels) {
+			b := app.labels[j]
+			testing.expectf(
+				t,
+				!ui_rects_overlap(a.clip, b.clip),
+				"%s: label overlap between %q (%v) and %q (%v)",
+				label_ctx, a.text, a.clip, b.text, b.clip,
+			)
+		}
+	}
+}
+
+// U1: Verify konbu-ui Japanese texts at 320 px (MIN_WIDTH) and 720 px across all 3 pages,
+// including 3-digit counts, long single-line truncation with ellipsis, zero overlap, and
+// CoreText glyph presence for every Japanese UI string.
+@(test)
+test_u1_konbu_ui_320px_truncation_overlap_3digit_and_glyphs :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	// Seed combined legacy model + invalid context_range so all Settings banners render.
+	sf_path, _ := filepath.join({fx.konbu_home, "settings.json"}, context.allocator)
+	defer delete(sf_path)
+	seed := `{"live": true, "model": "zenz-v3.5-xsmall", "context": true, "context_range": "bad", "punctuation": "kuten_touten"}`
+	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed) == nil, "seed settings")
+
+	app: App
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json"}), "app_init")
+	defer app_destroy(&app)
+
+	// Set 3-digit context_range (200) and check Settings page at 320 px and 720 px across scroll positions.
+	app.cfg.context_range = settings.Context_Range{kind = .Chars, chars = 200}
+	for w in ([2]f64{MIN_WIDTH, DEFAULT_WIDTH}) {
+		app.width = w
+		app.height = 560.0
+		app.page = .Settings
+		app.scroll_y[.Settings] = 0
+		testing.expect(t, app_rebuild_scene(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Settings top")
+		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_SETTINGS), "Settings tab untruncated")
+		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_MODELS), "Models tab untruncated")
+		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_CHECK), "Check tab untruncated")
+		app_set_scroll(&app, app_max_scroll(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Settings bottom")
+		testing.expect(t, app_has_label_containing(&app, "200文字/側"), "3-digit context range value untruncated")
+		testing.expect(t, app_has_label_containing(&app, "-10"), "-10 button untruncated")
+		testing.expect(t, app_has_label_containing(&app, "+10"), "+10 button untruncated")
+	}
+
+	// Check Models page at 320 px with 3-digit download progress, 3-digit cleanup preview (105 items),
+	// and 3-digit cleanup summary.
+	app.page = .Models
+	app.dl_snap.active = true
+	app.dl_snap.model_index = 0
+	app.dl_snap.stage = .Downloading
+	app.dl_snap.file_index = 122
+	app.dl_snap.file_count = 456
+	fname := "model.safetensors"
+	copy(app.dl_snap.file_name_buf[:len(fname)], fname)
+	app.dl_snap.file_name_len = len(fname)
+	app.dl_snap.bytes_done = 123_400_000
+	app.dl_snap.bytes_total = 456_700_000
+	app.dl_snap.fraction = 0.27
+	// Seed a 105-item clean preview plan to verify 3-digit item count + overflow summary + action buttons at 320 px.
+	model_fetch.destroy_clean_plan(&app.clean_plan)
+	app.clean_plan = model_fetch.Clean_Plan{
+		allocator = app.allocator,
+		items     = make([dynamic]model_fetch.Clean_Item, app.allocator),
+		ok        = true,
+	}
+	for ci in 0 ..< 105 {
+		append(&app.clean_plan.items, model_fetch.Clean_Item{
+			rel_path = fmt.aprintf("genmai-90M/source/shard-%03d.safetensors", ci, allocator = app.allocator),
+			size     = 1_000_000,
+			reason   = .Verified_Model_Source,
+		})
+		app.clean_plan.total_bytes += 1_000_000
+	}
+	app.clean_has_plan = true
+	app.clean_stage = .Preview
+	for w in ([2]f64{MIN_WIDTH, DEFAULT_WIDTH}) {
+		app.width = w
+		app.height = 560.0
+		app.scroll_y[.Models] = 0
+		testing.expect(t, app_rebuild_scene(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Models preview top")
+		testing.expect(t, app_has_label_containing(&app, "未使用ファイル 105件"), "3-digit clean preview count shown")
+		// Scroll down so the overflow line and confirm/cancel buttons are in the viewport.
+		btn_scroll := max(app_max_scroll(&app) - 420.0, 0.0)
+		app_set_scroll(&app, btn_scroll)
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Models preview mid")
+		// Find exact confirm button position via a full scroll scan if needed.
+		app_set_scroll(&app, app_max_scroll(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Models preview bottom")
+	}
+	// Also verify confirm/cancel buttons and overflow label directly with a tall viewport at 320 px.
+	app.width = MIN_WIDTH
+	app.height = 3200.0
+	app.scroll_y[.Models] = 0
+	testing.expect(t, app_rebuild_scene(&app))
+	verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, MIN_WIDTH, "Models preview full 320")
+	testing.expect(t, app_has_label_containing(&app, "…他 41件"), "3-digit overflow count shown")
+	testing.expect(t, app_has_label_containing(&app, TEXT_CLEAN_DELETE_BTN), "Delete button untruncated")
+	testing.expect(t, app_has_label_containing(&app, TEXT_CANCEL_BTN), "Cancel button untruncated")
+	model_fetch.destroy_clean_plan(&app.clean_plan)
+	app.clean_has_plan = false
+	app.clean_stage = .Done
+	delete(app.clean_msg, app.allocator)
+	app.clean_msg = strings.clone("未使用ファイル 128件（999.9 MB）を削除しました。", app.allocator)
+	app.dl_snap.active = false
+	for w in ([2]f64{MIN_WIDTH, DEFAULT_WIDTH}) {
+		app.width = w
+		app.height = 560.0
+		app.scroll_y[.Models] = 0
+		testing.expect(t, app_rebuild_scene(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Models done top")
+		testing.expect(t, app_has_label_containing(&app, TEXT_BTN_DOWNLOAD), "Download button untruncated")
+		app_set_scroll(&app, app_max_scroll(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Models done bottom")
+	}
+
+	// Check Check page at 320 px with 3-digit status count and a super-long candidate pill that must truncate with "…".
+	app.page = .Check
+	st := &app.check
+	st.fix.phase = .Showing
+	st.fix.count = 1
+	st.fix.cursor = 0
+	long_alt := "東京都千代田区丸の内一丁目一番地一号から大手町方面への非常に長い変換候補の文字列テスト"
+	alts := make([]correct.Finding_Alt, 2, st.allocator)
+	alts[0] = correct.Finding_Alt{surface = strings.clone(long_alt, st.allocator), gain = 40000, eligible = true}
+	alts[1] = correct.Finding_Alt{surface = strings.clone("公園", st.allocator), gain = 20000, eligible = false}
+	f0 := correct.Finding{
+		original     = strings.clone("講演", st.allocator),
+		reading      = strings.clone("こうえん", st.allocator),
+		proposal     = strings.clone(long_alt, st.allocator),
+		gain         = 40000,
+		eligible     = true,
+		alternatives = alts,
+	}
+	append(&st.findings, Check_Finding{finding = f0, chosen_alt = 0})
+	check_set_status(st, "未完了: 128件の候補（123/456区間を確認、100区間一部、234件失敗、111区間上限超過）")
+
+	app.width = MIN_WIDTH
+	app.height = 560.0
+	app.scroll_y[.Check] = 0
+	testing.expect(t, app_rebuild_scene(&app))
+	verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, MIN_WIDTH, "Check 320 top")
+	testing.expect(t, app_has_label_containing(&app, TEXT_CHECK_APPLY_ALL_BTN), "Apply all button untruncated at 320 px")
+	testing.expect(t, app_has_label_containing(&app, TEXT_CHECK_COPY_BTN), "Copy button untruncated at 320 px")
+	app_set_scroll(&app, app_max_scroll(&app))
+	verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, MIN_WIDTH, "Check 320 bottom")
+	// Super-long single-line candidate pill at 320 px must have been truncated with an ellipsis.
+	testing.expect(t, app_has_label_containing(&app, "…"), "long candidate pill truncated with ellipsis at 320 px")
+
+	// Verify CoreText glyph presence (zero .notdef) for EVERY konbu-ui Japanese text constant and helper.
+	ui_samples := [?]string{
+		TEXT_WINDOW_TITLE, TEXT_TAB_SETTINGS, TEXT_TAB_MODELS, TEXT_TAB_CHECK, TEXT_TOP_DOWNLOADING,
+		TEXT_SETTINGS_BROKEN_BANNER, TEXT_SETTINGS_LEGACY_FMT, TEXT_SETTINGS_BAD_CTX_BANNER,
+		TEXT_SETTINGS_LIVE_TITLE, TEXT_SETTINGS_LIVE_SUB, TEXT_ON, TEXT_OFF,
+		TEXT_SETTINGS_MODEL_TITLE, TEXT_SETTINGS_MODEL_SUB, TEXT_MODEL_NONE_BTN,
+		TEXT_SETTINGS_CTX_TITLE, TEXT_SETTINGS_CTX_SUB,
+		TEXT_SETTINGS_CTX_RNG_TITLE, TEXT_SETTINGS_CTX_RNG_SUB, TEXT_SETTINGS_CTX_RNG_LINE, TEXT_SETTINGS_CTX_RNG_FMT,
+		TEXT_SETTINGS_PUNCT_TITLE,
+		TEXT_STATUS_LOADED, TEXT_STATUS_LEGACY_AND_BAD, TEXT_STATUS_LEGACY, TEXT_STATUS_BAD_CTX,
+		TEXT_STATUS_DEFAULTS, TEXT_STATUS_BROKEN, TEXT_STATUS_SAVED, TEXT_STATUS_SAVE_FAILED,
+		TEXT_MODELS_MANIFEST_ERR,
+		TEXT_CLEAN_HEADER, TEXT_CLEAN_SCAN_BTN, TEXT_CLEAN_CONFIRM_FMT, TEXT_CLEAN_MORE_FMT, TEXT_CLEAN_SKIP_FMT,
+		TEXT_CLEAN_DELETE_BTN, TEXT_CANCEL_BTN, TEXT_CLEAN_SCAN_ERR, TEXT_CLEAN_NONE, TEXT_CLEAN_NONE_WITH_SKIP,
+		TEXT_CLEAN_CANCELLED, TEXT_CLEAN_DELETED_FMT, TEXT_CLEAN_PARTIAL_FAIL_FMT, TEXT_CLEAN_FAILED,
+		TEXT_BADGE_INSTALLED, TEXT_BADGE_INVALID, TEXT_BADGE_MISSING,
+		TEXT_MODEL_SIZE_COMP_FMT, TEXT_MODEL_SIZE_RAW_FMT, TEXT_MODEL_BASE_FMT,
+		TEXT_MODEL_LICENCE_FMT, TEXT_MODEL_SOURCE_FMT, TEXT_MODEL_REPO_FMT,
+		TEXT_BTN_DOWNLOAD, TEXT_BTN_REDOWNLOAD, TEXT_BTN_BUSY,
+		TEXT_DL_DONE_FMT, TEXT_DL_ERROR_FMT, TEXT_DL_CANCELLED, TEXT_DL_THREAD_FAILED,
+		TEXT_CHECK_PASTE_BTN, TEXT_CHECK_RUN_BTN, TEXT_CHECK_CANCEL_BTN,
+		TEXT_CHECK_APPLY_ALL_BTN, TEXT_CHECK_REVERT_BTN, TEXT_CHECK_COPY_BTN, TEXT_CHECK_CLEAR_BTN,
+		TEXT_CHECK_PLACEHOLDER, TEXT_CHECK_EDITED, TEXT_CHECK_EMPTY_PROMPT, TEXT_CHECK_NO_MODEL,
+		TEXT_CHECK_DICT_ERR_FMT, TEXT_CHECK_OOM_START, TEXT_CHECK_TOO_LONG, TEXT_CHECK_BAD_DICT,
+		TEXT_CHECK_START_FAILED, TEXT_CHECK_PROGRESS_FMT, TEXT_CHECK_OOM_FINALIZE,
+		TEXT_CHECK_NO_FINDINGS, TEXT_CHECK_READY,
+		TEXT_CHECK_APPLY_BAD_IDX, TEXT_CHECK_VERIFY_FAILED, TEXT_CHECK_OOM_APPLY, TEXT_CHECK_POST_VERIFY_FAIL,
+		TEXT_CHECK_APPLIED_ONE, TEXT_CHECK_APPLIED_ALL, TEXT_CHECK_REVERTED,
+		TEXT_CHECK_COPY_EMPTY, TEXT_CHECK_CLIP_UNAVAIL, TEXT_CHECK_COPY_FAILED, TEXT_CHECK_COPIED,
+		TEXT_CHECK_PASTE_FAILED, TEXT_CHECK_PASTE_EMPTY, TEXT_CHECK_PASTE_BAD,
+		TEXT_CHECK_GAIN_HIGH, TEXT_CHECK_GAIN_MEDIUM, TEXT_CHECK_GAIN_LOW,
+		TEXT_CHECK_BADGE_APPLIED, TEXT_CHECK_BADGE_SKIPPED, TEXT_CHECK_BADGE_AUTO, TEXT_CHECK_BADGE_SUGGEST,
+		TEXT_CHECK_APPLY_BTN, TEXT_CHECK_READING_FMT, TEXT_CHECK_FINDING_HDR_FMT,
+	}
+	for s in ui_samples {
+		verify_ui_glyphs_present(t, s, 12.5)
+	}
+	for st_val in model_fetch.Stage {
+		verify_ui_glyphs_present(t, stage_label_ja(st_val), 12.5)
+	}
+	for gl in correct.Gain_Level {
+		verify_ui_glyphs_present(t, gain_level_text_ja(gl), 12.5)
+	}
+	for cr_val in model_fetch.Clean_Reason {
+		verify_ui_glyphs_present(t, clean_reason_label_ja(cr_val), 12.5)
+	}
+	for de in dictfile.Error {
+		verify_ui_glyphs_present(t, dict_error_label_ja(de), 12.5)
+	}
+	for sk in ([?]string{
+		"source directory is a symlink",
+		"directory is a symlink",
+		"download in progress",
+		"model is currently open",
+		"konbu.weights is a symlink; keeping sources",
+		"konbu.weights missing; keeping sources",
+		"konbu.weights failed verification; keeping sources",
+	}) {
+		verify_ui_glyphs_present(t, localize_clean_skip_reason(sk), 12.5)
+	}
+}
+
+// U3 (U1 low 1 & 2): Verify all remaining model/fetch error families localize to Japanese
+// while preserving paths, filenames, model names, and system error codes, and verify all
+// localized outputs render with zero missing (.notdef) glyphs.
+@(test)
+test_u3_localize_all_model_fetch_errors_and_glyphs :: proc(t: ^testing.T) {
+	Clean_Case :: struct {
+		raw:      string,
+		want_ja:  string,
+		keep_tok: string,
+	}
+	clean_cases := [?]Clean_Case{
+		{"invalid models directory", "モデルディレクトリ", ""},
+		{"out of memory", "メモリ不足", ""},
+		{"path escapes models directory", "モデルディレクトリ外", ""},
+		{"invalid model name", "モデル名が無効", ""},
+		{"models directory missing or symlink", "シンボリックリンク", ""},
+		{"model directory missing or symlink", "シンボリックリンク", ""},
+		{"parent directory missing or symlink", "親ディレクトリ", ""},
+		{"download in progress", "ダウンロード中", ""},
+		{"refusing to follow symlink", "シンボリックリンク", ""},
+		{"file no longer exists", "存在しません", ""},
+		{"expected directory", "ディレクトリではありません", ""},
+		{"not a regular file", "通常ファイルではありません", ""},
+		{"model is currently open", "使用中のモデル", ""},
+		{"invalid clean plan", "整理計画が無効", ""},
+		{"skipped because an earlier deletion for this model failed", "中断しました", ""},
+		{"cannot load model manifest /tmp/models.json", "モデル一覧を読み込めません", "/tmp/models.json"},
+		{"refusing to follow symlinked models directory: /tmp/models", "シンボリックリンク", "/tmp/models"},
+		{"models path is not a directory: /tmp/notdir", "ディレクトリではありません", "/tmp/notdir"},
+		{`invalid model name "../x"`, "モデル名が無効", `"../x"`},
+		{`refusing to delete chosen model "genmai-90M"; switch model in settings first`, "選択中のモデル", `"genmai-90M"`},
+		{`unknown model "foo" (not in manifest or retired list)`, "不明なモデル", `"foo"`},
+		{"rmdir failed: ENOTEMPTY", "ディレクトリの削除に失敗", "ENOTEMPTY"},
+		{"unlink failed: EACCES", "ファイルの削除に失敗", "EACCES"},
+		{"cannot open weights for lock check: EPERM", "ロック確認に失敗", "EPERM"},
+	}
+	for c in clean_cases {
+		got := localize_clean_error(c.raw, context.allocator)
+		defer delete(got)
+		testing.expectf(t, strings.contains(got, c.want_ja), "clean err %q -> %q missing %q", c.raw, got, c.want_ja)
+		if len(c.keep_tok) > 0 {
+			testing.expectf(t, strings.contains(got, c.keep_tok), "clean err %q -> %q lost %q", c.raw, got, c.keep_tok)
+		}
+		verify_ui_glyphs_present(t, got, 12.5)
+	}
+
+	Dl_Case :: struct {
+		raw:      string,
+		want_ja:  string,
+		keep_tok: string,
+	}
+	dl_cases := [?]Dl_Case{
+		{"", "不明なエラー", ""},
+		{"cancelled", "キャンセル", ""},
+		{"failed to start download thread", "スレッド", ""},
+		{"out of memory allocating verified paths", "メモリ不足", ""},
+		{`model "genmai-90M" not found in /tmp/models.json`, "見つかりません", "/tmp/models.json"},
+		{`unsupported adapter "foo" for genmai-90M`, "未対応のアダプター", "genmai-90M"},
+		{"cannot create model directory /tmp/models/genmai-90M", "モデルディレクトリを作成できません", "/tmp/models/genmai-90M"},
+		{"cannot create staging dir in /tmp/models/genmai-90M", "一時作業ディレクトリを作成できません", "/tmp/models/genmai-90M"},
+		{"size or SHA-256 mismatch for model.safetensors", "一致しません", "model.safetensors"},
+		{"failed moving verified source tokenizer.json into place", "配置に失敗", "tokenizer.json"},
+		{"failed atomically renaming konbu.weights into /tmp/models/genmai-90M/konbu.weights", "配置できませんでした", "/tmp/models/genmai-90M/konbu.weights"},
+		{"download failed for model.safetensors: curl exit 22: HTTP 404", "curl がエラー終了", "exit 22"},
+		{"download failed for model.safetensors: curl killed by signal 9", "シグナルで終了", "signal 9"},
+		{"download failed for model.safetensors: curl start error: ENOENT", "curl を起動できませんでした", "ENOENT"},
+		{"download failed for model.safetensors: curl wait error: ECHILD", "curl の待機に失敗", "ECHILD"},
+		{"download failed for model.safetensors: cannot create staging file /tmp/stage/model.safetensors", "一時ファイルを作成できません", "/tmp/stage/model.safetensors"},
+		{"download failed for model.safetensors: pipe error: EMFILE", "パイプの作成に失敗", "EMFILE"},
+		{"download failed for model.safetensors: posix_spawn_file_actions_init failed", "起動準備に失敗", "posix_spawn_file_actions_init failed"},
+		{"download failed for model.safetensors: download stalled (no data for 30000 ms) for model.safetensors", "タイムアウト", "30000 ms"},
+		{"download failed for model.safetensors: poll error during download of model.safetensors", "待機エラー", "model.safetensors"},
+		{"download failed for model.safetensors: read error during download of model.safetensors", "読み取りエラー", "model.safetensors"},
+		{"download failed for model.safetensors: download exceeded expected size (1234 bytes) for model.safetensors", "想定を超えました", "1234 bytes"},
+		{"download failed for model.safetensors: disk write failed for model.safetensors", "ディスクへの書き込みに失敗", "model.safetensors"},
+		{"download failed for model.safetensors: failed closing staged file model.safetensors", "クローズに失敗", "model.safetensors"},
+		{"manifest missing required model.safetensors or model-8bit.safetensors for gpt2", "必要なファイルが不足", "model.safetensors"},
+		{"cannot read config.json: EACCES", "読み込めません", "EACCES"},
+		{"invalid gpt2 config.json", "形式が不正", "config.json"},
+		{"cannot read tokenizer.json: ENOENT", "読み込めません", "ENOENT"},
+		{"failed to compile tokenizer from tokenizer.json", "コンパイルに失敗", "tokenizer.json"},
+		{"converted gpt2 weights failed metadata inspection: Bad_Format", "メタデータ検証に失敗", "Bad_Format"},
+		{"converted gpt2 weights failed verification open: Bad_Format", "検証オープンに失敗", "Bad_Format"},
+	}
+	for c in dl_cases {
+		got := localize_download_error(c.raw, context.allocator)
+		defer delete(got)
+		testing.expectf(t, strings.contains(got, c.want_ja), "dl err %q -> %q missing %q", c.raw, got, c.want_ja)
+		if len(c.keep_tok) > 0 {
+			testing.expectf(t, strings.contains(got, c.keep_tok), "dl err %q -> %q lost %q", c.raw, got, c.keep_tok)
+		}
+		verify_ui_glyphs_present(t, got, 12.5)
+	}
 }

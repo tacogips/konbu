@@ -18,6 +18,7 @@ foreign {
 	konbu_client_bundle_identifier :: proc(client: rawptr, out_utf8: ^[^]u8, out_len: ^c.size_t) -> bool ---
 	konbu_client_selected_range :: proc(client: rawptr, out_loc: ^u64, out_len: ^u64) -> bool ---
 	konbu_client_marked_range :: proc(client: rawptr, out_loc: ^u64, out_len: ^u64) -> bool ---
+	konbu_client_length :: proc(client: rawptr, out_len: ^u64) -> bool ---
 	konbu_client_string_from_range :: proc(
 		client: rawptr,
 		loc: u64,
@@ -48,6 +49,7 @@ foreign {
 		client: rawptr,
 		loc: u64,
 		len: u64,
+		marked_offset: i64,
 		out_actual_loc: ^u64,
 		out_actual_len: ^u64,
 		out_x: ^f64,
@@ -75,11 +77,13 @@ objc_client :: proc(client_obj: rawptr) -> Client {
 		bundle_identifier = objc_bundle_identifier,
 		selected_range    = objc_selected_range,
 		marked_range      = objc_marked_range,
+		length            = objc_length,
 		string_from_range = objc_string_from_range,
 		insert_text       = objc_insert_text,
 		set_marked_text   = objc_set_marked_text,
 		window_level      = objc_window_level,
 		first_rect        = objc_first_rect,
+		first_rect_inline = objc_first_rect_inline,
 	}
 }
 
@@ -142,6 +146,18 @@ objc_marked_range :: proc(data: rawptr) -> (r: UTF16_Range, ok: bool) {
 		return NOT_FOUND_RANGE, false
 	}
 	return UTF16_Range{location = loc, length = length}, true
+}
+
+@(private = "file")
+objc_length :: proc(data: rawptr) -> (len_u16: u64, ok: bool) {
+	if data == nil {
+		return NOT_FOUND, false
+	}
+	n: u64 = NOT_FOUND
+	if !konbu_client_length(data, &n) {
+		return NOT_FOUND, false
+	}
+	return n, true
 }
 
 @(private = "file")
@@ -220,15 +236,24 @@ objc_window_level :: proc(data: rawptr) -> (level: i32, ok: bool) {
 }
 
 @(private = "file")
-objc_first_rect :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
+objc_first_rect_inline :: proc(
+	data: rawptr,
+	req: UTF16_Range,
+	marked_offset: i64,
+) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
 	if data == nil {
 		return {}, NOT_FOUND_RANGE, false
 	}
 	act_loc: u64 = NOT_FOUND
 	act_len: u64 = NOT_FOUND
 	x, y, w, h: f64
-	if !konbu_client_first_rect(data, req.location, req.length, &act_loc, &act_len, &x, &y, &w, &h) {
+	if !konbu_client_first_rect(data, req.location, req.length, marked_offset, &act_loc, &act_len, &x, &y, &w, &h) {
 		return {}, NOT_FOUND_RANGE, false
 	}
 	return Rect{x = x, y = y, w = w, h = h}, UTF16_Range{location = act_loc, length = act_len}, true
+}
+
+@(private = "file")
+objc_first_rect :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
+	return objc_first_rect_inline(data, req, 0)
 }

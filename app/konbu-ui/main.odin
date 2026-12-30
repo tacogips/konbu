@@ -259,7 +259,7 @@ run_ui :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> (w
 	}
 
 	wcfg := window.Config{
-		title      = "konbu",
+		title      = TEXT_WINDOW_TITLE,
 		width      = DEFAULT_WIDTH,
 		height     = DEFAULT_HEIGHT,
 		min_width  = MIN_WIDTH,

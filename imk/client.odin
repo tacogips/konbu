@@ -42,13 +42,76 @@ Client :: struct {
 	bundle_identifier: proc(data: rawptr, allocator: runtime.Allocator) -> (id: string, ok: bool),
 	selected_range:    proc(data: rawptr) -> (r: UTF16_Range, ok: bool),
 	marked_range:      proc(data: rawptr) -> (r: UTF16_Range, ok: bool),
+	length:            proc(data: rawptr) -> (len_u16: u64, ok: bool),
 	string_from_range: proc(data: rawptr, req: UTF16_Range, allocator: runtime.Allocator) -> (res: String_Result, ok: bool),
 	insert_text:       proc(data: rawptr, text: string, replacement: UTF16_Range) -> (ok: bool),
 	set_marked_text:   proc(data: rawptr, text: string, selection: UTF16_Range, replacement: UTF16_Range) -> (ok: bool),
 	window_level:      proc(data: rawptr) -> (level: i32, ok: bool),
 	first_rect:        proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
+	first_rect_inline: proc(data: rawptr, req: UTF16_Range, marked_offset: i64) -> (rect: Rect, actual: UTF16_Range, ok: bool),
+	marked_loc_offset: i64,
+	marked_offset_ctx: rawptr,
+	get_marked_offset: proc(ctx: rawptr) -> i64,
 	abort_ctx:         rawptr,
 	should_abort:      proc(ctx: rawptr) -> bool,
+}
+
+// Active InputMethodKit markedRange location offset (raw_mr.location - real_mr.location).
+client_marked_offset :: proc(c: ^Client) -> i64 {
+	if c == nil {
+		return 0
+	}
+	if c.get_marked_offset != nil {
+		return c.get_marked_offset(c.marked_offset_ctx)
+	}
+	return c.marked_loc_offset
+}
+
+// Adjust a raw IMK markedRange into true document coordinates using `offset` (raw - real).
+adjust_marked_range :: proc(raw: UTF16_Range, offset: i64) -> (r: UTF16_Range, ok: bool) {
+	if !range_valid(raw) || raw.length == 0 || offset == 0 {
+		return raw, true
+	}
+	if offset > 0 {
+		off := u64(offset)
+		if raw.location < off {
+			return NOT_FOUND_RANGE, false
+		}
+		adj := UTF16_Range{location = raw.location - off, length = raw.length}
+		return adj, range_valid(adj)
+	}
+	off := u64(-(offset + 1)) + 1
+	if raw.location > (NOT_FOUND - 1) - off {
+		return NOT_FOUND_RANGE, false
+	}
+	adj := UTF16_Range{location = raw.location + off, length = raw.length}
+	return adj, range_valid(adj)
+}
+
+// Query Client.marked_range and apply any active InputMethodKit markedRange offset.
+client_marked_range :: proc(c: ^Client) -> (r: UTF16_Range, ok: bool) {
+	if client_aborted(c) || c.marked_range == nil {
+		return NOT_FOUND_RANGE, false
+	}
+	raw, rok := c.marked_range(c.data)
+	if client_aborted(c) || !rok {
+		return NOT_FOUND_RANGE, false
+	}
+	return adjust_marked_range(raw, client_marked_offset(c))
+}
+
+// Query Client.first_rect, forwarding any active markedRange offset for inline anchor lookup.
+client_first_rect :: proc(c: ^Client, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
+	if client_aborted(c) {
+		return {}, NOT_FOUND_RANGE, false
+	}
+	if c.first_rect_inline != nil {
+		return c.first_rect_inline(c.data, req, client_marked_offset(c))
+	}
+	if c.first_rect == nil {
+		return {}, NOT_FOUND_RANGE, false
+	}
+	return c.first_rect(c.data, req)
 }
 
 // True iff the client is nil or its owning session was closed during an in-flight callback (LL2).

@@ -183,13 +183,174 @@ def _test_no_f16_flag_rejected(bin_path: Path) -> None:
     assert r.returncode == 2, f"expected exit 2 for removed --no-f16-matrices flag, got {r.returncode}: {r.stderr}"
 
 
+def _test_clean_cli_and_running_download(bin_path: Path) -> None:
+    """Verify `konbu-model clean` / `--delete` CLI end-to-end, including leaving a live download alone."""
+    with tempfile.TemporaryDirectory(prefix="konbu-s14-clean-") as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        models_dir = tmp / "models"
+        settings_path = tmp / "settings.json"
+        repo.mkdir()
+        models_dir.mkdir()
+        settings_path.write_text('{"model": "genmai-90M"}\n', encoding="utf-8")
+
+        # 1. Retired model files + preserved LICENSE and user file.
+        zenz_src = models_dir / "zenz-v3.5-xsmall" / "source"
+        zenz_src.mkdir(parents=True)
+        zenz_w = models_dir / "zenz-v3.5-xsmall" / "konbu.weights"
+        zenz_sf = zenz_src / "model.safetensors"
+        zenz_lic = zenz_src / "LICENSE"
+        zenz_user = models_dir / "zenz-v3.5-xsmall" / "notes.txt"
+        zenz_w.write_bytes(b"retired-weights-bytes")
+        zenz_sf.write_bytes(b"retired-source-bytes")
+        zenz_lic.write_bytes(b"licence text must stay")
+        zenz_user.write_bytes(b"user file must stay")
+
+        # Dry run lists path, size, reason and deletes nothing.
+        r_dry = subprocess.run(
+            [
+                str(bin_path),
+                "clean",
+                "--dir",
+                str(models_dir),
+                "--manifest",
+                "models/models.json",
+                "--settings",
+                str(settings_path),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_dry.returncode == 0, f"clean dry-run failed: {r_dry.stderr}"
+        assert "zenz-v3.5-xsmall/konbu.weights" in r_dry.stdout, r_dry.stdout
+        assert "zenz-v3.5-xsmall/source/model.safetensors" in r_dry.stdout, r_dry.stdout
+        assert "retired model file" in r_dry.stdout, r_dry.stdout
+        assert "LICENSE" not in r_dry.stdout and "notes.txt" not in r_dry.stdout, r_dry.stdout
+        assert zenz_w.exists() and zenz_sf.exists(), "dry-run must delete nothing"
+
+        # Named chosen model is refused.
+        r_chosen = subprocess.run(
+            [
+                str(bin_path),
+                "clean",
+                "genmai-90M",
+                "--dir",
+                str(models_dir),
+                "--manifest",
+                "models/models.json",
+                "--settings",
+                str(settings_path),
+                "--delete",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_chosen.returncode != 0, "clean must refuse chosen model"
+
+        # --delete removes ONLY the listed retired files; LICENSE & user file stay.
+        r_del = subprocess.run(
+            [
+                str(bin_path),
+                "clean",
+                "--dir",
+                str(models_dir),
+                "--manifest",
+                "models/models.json",
+                "--settings",
+                str(settings_path),
+                "--delete",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_del.returncode == 0, f"clean --delete failed: {r_del.stderr}"
+        assert not zenz_w.exists() and not zenz_sf.exists(), "listed retired files should be deleted"
+        assert zenz_lic.exists() and zenz_user.exists(), "LICENSE and user file must remain"
+
+        # 2. Live FIFO download in progress: `konbu-model clean --delete` must leave it alone!
+        fifo = repo / "tokenizer.json"
+        os.mkfifo(fifo)
+        manifest = {
+            "models": [
+                {
+                    "name": "tiny-live",
+                    "adapter": "gpt2",
+                    "repository": "test/live",
+                    "revision": "rev1",
+                    "licence": "test",
+                    "files": [{"name": "tokenizer.json", "size": 64, "sha256": "0" * 64}],
+                }
+            ]
+        }
+        mpath = tmp / "manifest.json"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        base_url = "file://" + urllib.parse.quote(str(repo))
+
+        dl_proc = subprocess.Popen(
+            [
+                str(bin_path),
+                "fetch",
+                "tiny-live",
+                "--dir",
+                str(models_dir),
+                "--manifest",
+                str(mpath),
+                "--base-url",
+                base_url,
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            live_dir = models_dir / "tiny-live"
+            staged = _wait_for_staging(live_dir, timeout=5.0)
+            assert staged, "live download never created staging dir"
+            r_live = subprocess.run(
+                [
+                    str(bin_path),
+                    "clean",
+                    "--dir",
+                    str(models_dir),
+                    "--manifest",
+                    str(mpath),
+                    "--settings",
+                    str(settings_path),
+                    "--delete",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_live.returncode == 0, f"clean during live download failed: {r_live.stderr}"
+            assert "Skipped tiny-live: download in progress" in r_live.stdout, r_live.stdout
+            still_staged = [p for p in live_dir.iterdir() if p.name.startswith(".staging-")]
+            assert still_staged, "running download staging dir must not be deleted"
+        finally:
+            os.kill(dl_proc.pid, signal.SIGTERM)
+            try:
+                dl_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                dl_proc.kill()
+                dl_proc.wait()
+
+
 def main() -> int:
     bin_path = build_konbu_model()
     _test_no_f16_flag_rejected(bin_path)
     _test_signal_interrupt(bin_path, signal.SIGTERM, "sigterm", expect_staging_removed=True)
     _test_signal_interrupt(bin_path, signal.SIGINT, "sigint", expect_staging_removed=True)
     _test_signal_interrupt(bin_path, signal.SIGKILL, "sigkill", expect_staging_removed=False)
-    print("PASS test_model_fetch_lifecycle.py: SIGTERM, SIGINT, SIGKILL, stale cleanup, and --no-f16-matrices refusal")
+    _test_clean_cli_and_running_download(bin_path)
+    print("PASS test_model_fetch_lifecycle.py: SIGTERM, SIGINT, SIGKILL, stale cleanup, --no-f16-matrices refusal, and clean CLI")
     return 0
 
 

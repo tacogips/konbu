@@ -25,13 +25,21 @@ Mock_State :: struct {
 	bundle_id:        string,
 	sel_range:        NS.Range,
 	marked_range:     NS.Range,
+	doc_length:       NS.Integer,
 	str_units:        []u16,
 	str_actual:       NS.Range,
 	write_actual:     bool,
 	window_level:     i32,
 	first_rect:       NS.Rect,
 	first_actual:     NS.Range,
+	attr_rect:        NS.Rect,
+	attr_throw:       bool,
+	last_attr_index:  NS.UInteger,
+	attr_calls:       int,
+	last_first_req:   NS.Range,
+	first_rect_calls: int,
 	selected_calls:   int,
+	length_calls:     int,
 	insert_calls:     int,
 	set_marked_calls: int,
 	last_rep_range:   NS.Range,
@@ -123,6 +131,35 @@ imp_marked_range :: proc "c" (self: rawptr, _cmd: NS.SEL) -> NS.Range {
 }
 
 @(private = "file")
+imp_length :: proc "c" (self: rawptr, _cmd: NS.SEL) -> NS.Integer {
+	context = runtime.default_context()
+	g_mock.length_calls += 1
+	if g_mock.throw_all {
+		raise_nsexception()
+	}
+	return g_mock.doc_length
+}
+
+@(private = "file")
+imp_attributes_for_char_index :: proc "c" (
+	self: rawptr,
+	_cmd: NS.SEL,
+	idx: NS.UInteger,
+	line_rect: ^NS.Rect,
+) -> rawptr {
+	context = runtime.default_context()
+	g_mock.attr_calls += 1
+	g_mock.last_attr_index = idx
+	if g_mock.throw_all || g_mock.attr_throw {
+		raise_nsexception()
+	}
+	if line_rect != nil {
+		line_rect^ = g_mock.attr_rect
+	}
+	return nil
+}
+
+@(private = "file")
 imp_string_from_range :: proc "c" (
 	self: rawptr,
 	_cmd: NS.SEL,
@@ -183,6 +220,8 @@ imp_first_rect :: proc "c" (
 	actual: ^NS.Range,
 ) -> NS.Rect {
 	context = runtime.default_context()
+	g_mock.first_rect_calls += 1
+	g_mock.last_first_req = req
 	if g_mock.throw_all {
 		raise_nsexception()
 	}
@@ -208,6 +247,13 @@ ensure_mock_class :: proc() -> NS.Class {
 	_ = class_addMethod(cls, ObjC.sel_registerName("bundleIdentifier"), rawptr(imp_bundle_identifier), "@@:")
 	_ = class_addMethod(cls, ObjC.sel_registerName("selectedRange"), rawptr(imp_selected_range), "{_NSRange=QQ}@:")
 	_ = class_addMethod(cls, ObjC.sel_registerName("markedRange"), rawptr(imp_marked_range), "{_NSRange=QQ}@:")
+	_ = class_addMethod(cls, ObjC.sel_registerName("length"), rawptr(imp_length), "q@:")
+	_ = class_addMethod(
+		cls,
+		ObjC.sel_registerName("attributesForCharacterIndex:lineHeightRectangle:"),
+		rawptr(imp_attributes_for_char_index),
+		"@@:Q^{CGRect={CGPoint=dd}{CGSize=dd}}",
+	)
 	_ = class_addMethod(
 		cls,
 		ObjC.sel_registerName("stringFromRange:actualRange:"),
@@ -273,6 +319,9 @@ test_client_call_catches_exceptions_all_methods :: proc(t: ^testing.T) {
 
 	_, ok4 := c.marked_range(c.data)
 	testing.expect(t, !ok4)
+
+	_, ok4b := c.length(c.data)
+	testing.expect(t, !ok4b)
 
 	sr, ok5 := c.string_from_range(c.data, UTF16_Range{0, 5}, context.allocator)
 	testing.expect(t, !ok5)
@@ -385,4 +434,79 @@ test_client_call_roundtrip_nsstring_surrogates_and_exclusions :: proc(t: ^testin
 		destroy_context_result(&ctx_off)
 		testing.expect_value(t, g_mock.selected_calls, 0)
 	}
+}
+
+@(test)
+test_client_call_length_and_first_rect_shifted_marked_range :: proc(t: ^testing.T) {
+	obj := new_mock_client()
+	defer release_objc(obj)
+	defer g_mock = {}
+
+	c := objc_client(obj)
+
+	// 1. konbu_client_length normal, negative, and NSNotFound.
+	g_mock = Mock_State{doc_length = 8}
+	n, lok := c.length(c.data)
+	testing.expect(t, lok)
+	testing.expect_value(t, n, u64(8))
+
+	g_mock.doc_length = -1
+	n2, lok2 := c.length(c.data)
+	testing.expect(t, lok2)
+	testing.expect_value(t, n2, NOT_FOUND)
+
+	g_mock.doc_length = NS.Integer(NOT_FOUND)
+	n3, lok3 := c.length(c.data)
+	testing.expect(t, lok3)
+	testing.expect_value(t, n3, NOT_FOUND)
+
+	// 2. U4: After undo of {5,2} -> "きかい" {5,3}, IMK reports raw markedRange {7,3} (offset +2).
+	//    konbu_client_first_rect adjusts raw markedRange by marked_offset = +2 so
+	//    attributesForCharacterIndex: receives the true inline segment index (0 for {5,3}, 2 for {7,1}).
+	g_mock = Mock_State{
+		marked_range = NS.Range{location = 7, length = 3},
+		attr_rect    = NS.Rect{origin = NS.Point{x = 120.0, y = 340.0}, size = NS.Size{width = 1.0, height = 18.0}},
+		first_rect   = NS.Rect{origin = NS.Point{x = 999.0, y = 999.0}, size = NS.Size{width = 2.0, height = 16.0}},
+		first_actual = NS.Range{location = 5, length = 3},
+	}
+	c.marked_loc_offset = 2
+
+	// Segment 0 at true document {5, 3} -> inline index 0.
+	r0, act0, ok0 := client_first_rect(&c, UTF16_Range{location = 5, length = 3})
+	testing.expect(t, ok0)
+	testing.expect_value(t, g_mock.attr_calls, 1)
+	testing.expect_value(t, u64(g_mock.last_attr_index), u64(0))
+	testing.expect_value(t, g_mock.first_rect_calls, 0)
+	testing.expect_value(t, r0, Rect{x = 120.0, y = 340.0, w = 1.0, h = 18.0})
+	testing.expect_value(t, act0, UTF16_Range{location = 5, length = 0})
+
+	// Segment 1 at true document {7, 1} -> inline index 2 (NOT 0!).
+	r1, act1, ok1 := client_first_rect(&c, UTF16_Range{location = 7, length = 1})
+	testing.expect(t, ok1)
+	testing.expect_value(t, g_mock.attr_calls, 2)
+	testing.expect_value(t, u64(g_mock.last_attr_index), u64(2))
+	testing.expect_value(t, g_mock.first_rect_calls, 0)
+	testing.expect_value(t, r1, Rect{x = 120.0, y = 340.0, w = 1.0, h = 18.0})
+	testing.expect_value(t, act1, UTF16_Range{location = 7, length = 0})
+
+	// 3. When attributesForCharacterIndex: throws, fallback calls firstRectForCharacterRange:
+	//    with the true document range {5, 3} (NOT shifted {7, 3}).
+	g_mock.attr_throw = true
+	rf, actf, okf := client_first_rect(&c, UTF16_Range{location = 5, length = 3})
+	testing.expect(t, okf)
+	testing.expect_value(t, g_mock.first_rect_calls, 1)
+	testing.expect_value(t, u64(g_mock.last_first_req.location), u64(5))
+	testing.expect_value(t, u64(g_mock.last_first_req.length), u64(3))
+	testing.expect_value(t, rf, Rect{x = 999.0, y = 999.0, w = 2.0, h = 16.0})
+	testing.expect_value(t, actf, UTF16_Range{location = 5, length = 3})
+
+	// 4. Document selection anchor (len == 0) bypasses attributesForCharacterIndex: and uses absolute range.
+	g_mock.attr_throw = false
+	g_mock.attr_calls = 0
+	g_mock.first_rect_calls = 0
+	_, _, oks := client_first_rect(&c, UTF16_Range{location = 5, length = 0})
+	testing.expect(t, oks)
+	testing.expect_value(t, g_mock.attr_calls, 0)
+	testing.expect_value(t, g_mock.first_rect_calls, 1)
+	testing.expect_value(t, u64(g_mock.last_first_req.location), u64(5))
 }

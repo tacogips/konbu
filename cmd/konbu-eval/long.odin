@@ -110,15 +110,100 @@ build_synthetic_long_reading :: proc(target_runes: int, punctuated: bool) -> str
 	return strings.to_string(b)
 }
 
+PRODUCT_LONG_BUDGET_MS :: u16(120)
+
 Long_Stress_Case :: struct {
 	name:        string,
 	runes:       int,
 	punctuated:  bool,
+	deadline_ms: u16,
 	ok:          bool,
 	reading_ok:  bool,
 	prot_ok:     bool,
 	path_ok_err: int,
 	elapsed_ms:  f64,
+}
+
+Long_2000_Pair :: struct {
+	deadline_ms: u16,
+	punct:       Long_Stress_Case,
+	unpunct:     Long_Stress_Case,
+}
+
+Long_2000_Comparison :: struct {
+	budget_120ms: Long_2000_Pair,
+	unlimited:    Long_2000_Pair,
+}
+
+@(private)
+run_one_long_stress_case :: proc(
+	eng: ^engine.Engine,
+	adp: model.Adapter,
+	handle: model.Handle,
+	params: engine.Rank_Params,
+	target_len: int,
+	punct: bool,
+	deadline_ms: u16,
+) -> Long_Stress_Case {
+	rd := build_synthetic_long_reading(target_len, punct)
+	defer delete(rd)
+	engine.reset(eng)
+	t0 := time.tick_now()
+	res, cerr := engine.convert_and_rank(eng, adp, handle, "", "", rd, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, false)
+	dt_ms := f64(time.duration_nanoseconds(time.tick_since(t0))) / 1e6
+	sc := Long_Stress_Case{
+		name        = fmt.aprintf("%d_%s", target_len, "punct" if punct else "unpunct"),
+		runes       = target_len,
+		punctuated  = punct,
+		deadline_ms = deadline_ms,
+		elapsed_ms  = dt_ms,
+	}
+	if cerr == .None && len(res.candidates) > 0 {
+		sc.ok = true
+		sc.reading_ok = engine.segments_match_reading(rd, res.candidates[0].segs)
+		sc.prot_ok = engine.verify_protected_spans(rd, res.candidates[0].surface)
+		sc.path_ok_err = int(res.path_ok_failures)
+		engine.free_convert_and_rank_result(&res)
+	} else if cerr == .None {
+		engine.free_convert_and_rank_result(&res)
+	}
+	return sc
+}
+
+@(private)
+long_stress_case_ok :: proc(sc: Long_Stress_Case) -> bool {
+	return sc.ok && sc.reading_ok && sc.prot_ok && sc.path_ok_err == 0
+}
+
+@(private)
+format_long_2000_comparison_json :: proc(jb: ^strings.Builder, cmp: Long_2000_Comparison) {
+	write_pair :: proc(jb: ^strings.Builder, key: string, pair: Long_2000_Pair, comma: string) {
+		fmt.sbprintf(jb, "    \"%s\": {{\n", key)
+		fmt.sbprintf(jb, "      \"deadline_ms\": %d,\n", pair.deadline_ms)
+		fmt.sbprintf(jb, "      \"2000_punct\": {{\"ok\": %v, \"reading_ok\": %v, \"prot_ok\": %v, \"path_ok_err\": %d, \"elapsed_ms\": %.3f}},\n",
+			pair.punct.ok, pair.punct.reading_ok, pair.punct.prot_ok, pair.punct.path_ok_err, pair.punct.elapsed_ms)
+		fmt.sbprintf(jb, "      \"2000_unpunct\": {{\"ok\": %v, \"reading_ok\": %v, \"prot_ok\": %v, \"path_ok_err\": %d, \"elapsed_ms\": %.3f}}\n",
+			pair.unpunct.ok, pair.unpunct.reading_ok, pair.unpunct.prot_ok, pair.unpunct.path_ok_err, pair.unpunct.elapsed_ms)
+		fmt.sbprintf(jb, "    }}%s\n", comma)
+	}
+	fmt.sbprintln(jb, "  \"stress_2000_comparison\": {")
+	write_pair(jb, "budget_120ms", cmp.budget_120ms, ",")
+	write_pair(jb, "unlimited", cmp.unlimited, "")
+	fmt.sbprintln(jb, "  },")
+}
+
+@(private)
+format_long_2000_comparison_text :: proc(cmp: Long_2000_Comparison, allocator := context.allocator) -> string {
+	return fmt.aprintf(
+		"  stress 2,000-char comparison:\n" +
+		"    budget_120ms (120 ms product budget): 2000_punct=%.2f ms (ok=%v reading_ok=%v prot_ok=%v path_ok_err=%d), 2000_unpunct=%.2f ms (ok=%v reading_ok=%v prot_ok=%v path_ok_err=%d)\n" +
+		"    unlimited (no deadline limit):        2000_punct=%.2f ms (ok=%v reading_ok=%v prot_ok=%v path_ok_err=%d), 2000_unpunct=%.2f ms (ok=%v reading_ok=%v prot_ok=%v path_ok_err=%d)",
+		cmp.budget_120ms.punct.elapsed_ms, cmp.budget_120ms.punct.ok, cmp.budget_120ms.punct.reading_ok, cmp.budget_120ms.punct.prot_ok, cmp.budget_120ms.punct.path_ok_err,
+		cmp.budget_120ms.unpunct.elapsed_ms, cmp.budget_120ms.unpunct.ok, cmp.budget_120ms.unpunct.reading_ok, cmp.budget_120ms.unpunct.prot_ok, cmp.budget_120ms.unpunct.path_ok_err,
+		cmp.unlimited.punct.elapsed_ms, cmp.unlimited.punct.ok, cmp.unlimited.punct.reading_ok, cmp.unlimited.punct.prot_ok, cmp.unlimited.punct.path_ok_err,
+		cmp.unlimited.unpunct.elapsed_ms, cmp.unlimited.unpunct.ok, cmp.unlimited.unpunct.reading_ok, cmp.unlimited.unpunct.prot_ok, cmp.unlimited.unpunct.path_ok_err,
+		allocator = allocator,
+	)
 }
 
 run_long_eval :: proc(args: []string) {
@@ -231,28 +316,8 @@ run_long_eval :: proc(args: []string) {
 	ci := 0
 	for target_len in lengths {
 		for punct in ([2]bool{true, false}) {
-			rd := build_synthetic_long_reading(target_len, punct)
-			defer delete(rd)
-			engine.reset(&eng_full)
-			t0 := time.tick_now()
-			res, cerr := engine.convert_and_rank(&eng_full, adp, handle, "", "", rd, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, false)
-			dt_ms := f64(time.duration_nanoseconds(time.tick_since(t0))) / 1e6
-			sc := Long_Stress_Case{
-				name       = fmt.aprintf("%d_%s", target_len, "punct" if punct else "unpunct"),
-				runes      = target_len,
-				punctuated = punct,
-				elapsed_ms = dt_ms,
-			}
-			if cerr == .None && len(res.candidates) > 0 {
-				sc.ok = true
-				sc.reading_ok = engine.segments_match_reading(rd, res.candidates[0].segs)
-				sc.prot_ok = engine.verify_protected_spans(rd, res.candidates[0].surface)
-				sc.path_ok_err = int(res.path_ok_failures)
-				engine.free_convert_and_rank_result(&res)
-			} else if cerr == .None {
-				engine.free_convert_and_rank_result(&res)
-			}
-			if !sc.ok || !sc.reading_ok || !sc.prot_ok || sc.path_ok_err != 0 {
+			sc := run_one_long_stress_case(&eng_full, adp, handle, params, target_len, punct, deadline_ms)
+			if !long_stress_case_ok(sc) {
 				stress_all_ok = false
 			}
 			stress_cases[ci] = sc
@@ -261,6 +326,46 @@ run_long_eval :: proc(args: []string) {
 	}
 	defer for sc in stress_cases {
 		delete(sc.name)
+	}
+
+	// 1b. Always report 2,000-character times both with the 120 ms product budget and unlimited
+	// (reusing the matching pair already measured in stress_cases when deadline_ms is 0 or 120).
+	cmp_2000 := Long_2000_Comparison{
+		budget_120ms = Long_2000_Pair{deadline_ms = PRODUCT_LONG_BUDGET_MS},
+		unlimited    = Long_2000_Pair{deadline_ms = 0},
+	}
+	extra_2000_owned: [4]string
+	extra_2000_n := 0
+	defer for k in 0 ..< extra_2000_n {
+		delete(extra_2000_owned[k])
+	}
+	if deadline_ms == PRODUCT_LONG_BUDGET_MS {
+		cmp_2000.budget_120ms.punct = stress_cases[6]
+		cmp_2000.budget_120ms.unpunct = stress_cases[7]
+	} else {
+		sc_p := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, true, PRODUCT_LONG_BUDGET_MS)
+		sc_u := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, false, PRODUCT_LONG_BUDGET_MS)
+		extra_2000_owned[extra_2000_n] = sc_p.name; extra_2000_n += 1
+		extra_2000_owned[extra_2000_n] = sc_u.name; extra_2000_n += 1
+		cmp_2000.budget_120ms.punct = sc_p
+		cmp_2000.budget_120ms.unpunct = sc_u
+	}
+	if deadline_ms == 0 {
+		cmp_2000.unlimited.punct = stress_cases[6]
+		cmp_2000.unlimited.unpunct = stress_cases[7]
+	} else {
+		sc_p := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, true, 0)
+		sc_u := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, false, 0)
+		extra_2000_owned[extra_2000_n] = sc_p.name; extra_2000_n += 1
+		extra_2000_owned[extra_2000_n] = sc_u.name; extra_2000_n += 1
+		cmp_2000.unlimited.punct = sc_p
+		cmp_2000.unlimited.unpunct = sc_u
+	}
+	if !long_stress_case_ok(cmp_2000.budget_120ms.punct) ||
+	   !long_stress_case_ok(cmp_2000.budget_120ms.unpunct) ||
+	   !long_stress_case_ok(cmp_2000.unlimited.punct) ||
+	   !long_stress_case_ok(cmp_2000.unlimited.unpunct) {
+		stress_all_ok = false
 	}
 
 	// 2. Evaluate all 40 rows in eval/long.tsv:
@@ -420,10 +525,11 @@ run_long_eval :: proc(args: []string) {
 	fmt.sbprintln(&jb, "  \"stress\": [")
 	for sc, idx in stress_cases {
 		comma := "," if idx + 1 < len(stress_cases) else ""
-		fmt.sbprintf(&jb, "    {{\"name\": \"%s\", \"runes\": %d, \"punctuated\": %v, \"ok\": %v, \"reading_ok\": %v, \"prot_ok\": %v, \"path_ok_err\": %d, \"elapsed_ms\": %.3f}}%s\n",
-			sc.name, sc.runes, sc.punctuated, sc.ok, sc.reading_ok, sc.prot_ok, sc.path_ok_err, sc.elapsed_ms, comma)
+		fmt.sbprintf(&jb, "    {{\"name\": \"%s\", \"runes\": %d, \"punctuated\": %v, \"deadline_ms\": %d, \"ok\": %v, \"reading_ok\": %v, \"prot_ok\": %v, \"path_ok_err\": %d, \"elapsed_ms\": %.3f}}%s\n",
+			sc.name, sc.runes, sc.punctuated, sc.deadline_ms, sc.ok, sc.reading_ok, sc.prot_ok, sc.path_ok_err, sc.elapsed_ms, comma)
 	}
 	fmt.sbprintln(&jb, "  ],")
+	format_long_2000_comparison_json(&jb, cmp_2000)
 	fmt.sbprintln(&jb, "  \"long_tsv\": {")
 	fmt.sbprintf(&jb, "    \"total\": %d,\n", len(rows))
 	fmt.sbprintf(&jb, "    \"tune_total\": %d,\n", tune_total)
@@ -458,9 +564,12 @@ run_long_eval :: proc(args: []string) {
 
 	fmt.printf("long eval (model=%s, deadline_ms=%d):\n", model_name, deadline_ms)
 	for sc in stress_cases {
-		fmt.printf("  stress %-12s: ok=%v reading_ok=%v prot_ok=%v path_ok_err=%d elapsed=%.2f ms\n",
-			sc.name, sc.ok, sc.reading_ok, sc.prot_ok, sc.path_ok_err, sc.elapsed_ms)
+		fmt.printf("  stress %-12s (deadline=%d ms): ok=%v reading_ok=%v prot_ok=%v path_ok_err=%d elapsed=%.2f ms\n",
+			sc.name, sc.deadline_ms, sc.ok, sc.reading_ok, sc.prot_ok, sc.path_ok_err, sc.elapsed_ms)
 	}
+	cmp_txt := format_long_2000_comparison_text(cmp_2000)
+	defer delete(cmp_txt)
+	fmt.println(cmp_txt)
 	fmt.printf("  long.tsv (%d rows: tune=%d, test=%d): full=%d/%d (tune=%d/%d %.2f%%, test=%d/%d %.2f%%) live=%d/%d (tune=%d/%d %.2f%%, test=%d/%d %.2f%%)\n",
 		len(rows), tune_total, test_total,
 		tune_full_hits + test_full_hits, len(rows),

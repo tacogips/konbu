@@ -1474,6 +1474,774 @@ class CoverageNegativeTests(unittest.TestCase):
         for i in range(len(parts)):
             self.assertIsNotNone(problem(text, "safe", parts[:i] + parts[i + 1:]))
 
+    # 31. V1: Recorded bounded Java (Apalache) fallback verdicts when Veil gives no verdict.
+    def test_31_bounded_fallback_verdicts(self):
+        import hashlib
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        try:
+            import coverage as cov_mod  # noqa: E402
+            import quint_search as qs_mod  # noqa: E402
+        finally:
+            sys.path.pop(0)
+
+        def make_no_verdict_rq(sub: Path, name: str = "fake_rq_nv.sh") -> Path:
+            p = sub / name
+            p.write_text(
+                f'#!/bin/sh\n'
+                f'if [ "$1" = "verify" ]; then\n'
+                f'  echo "no verdict: stubbed veil recursion limit" >&2\n'
+                f'  exit 3\n'
+                f'fi\n'
+                f'exec "{REPO_ROOT / "bin" / "raven-quint"}" "$@"\n',
+                encoding="utf-8",
+            )
+            p.chmod(0o755)
+            return p
+
+        def make_violated_rq(sub: Path, name: str = "fake_rq_viol.sh") -> Path:
+            p = sub / name
+            p.write_text(
+                f'#!/bin/sh\n'
+                f'if [ "$1" = "verify" ]; then\n'
+                f'  echo "violated safe: veil, 3 states"\n'
+                f'  exit 1\n'
+                f'fi\n'
+                f'exec "{REPO_ROOT / "bin" / "raven-quint"}" "$@"\n',
+                encoding="utf-8",
+            )
+            p.chmod(0o755)
+            return p
+
+        def compute_native_key(
+            proj: Path,
+            fake_rq: Path,
+            *,
+            module: str = "qmini_spec",
+            invariant: str = "safe",
+            init: str | None = None,
+            vopts: list[str] | None = None,
+            limit: int = 180,
+        ) -> str:
+            spec = (proj / "specs" / "qmini_spec.qnt").resolve()
+            files, missing = cov_mod.collect_quint_files(spec.parent, spec.name)
+            self.assertEqual(missing, [])
+            closure = [(spec.parent / rel, h) for rel, h in files]
+            cmd = [str(fake_rq), str(spec), "verify", "--main", module, "--invariant", invariant]
+            if init:
+                cmd.extend(["--init", init])
+            if vopts:
+                cmd.extend(vopts)
+            old_env = os.environ.get("RAVEN_TOOL_RAVEN_QUINT")
+            os.environ["RAVEN_TOOL_RAVEN_QUINT"] = str(fake_rq)
+            try:
+                key, _ = qs_mod.identity(REPO_ROOT, closure, cmd, limit)
+            finally:
+                if old_env is None:
+                    os.environ.pop("RAVEN_TOOL_RAVEN_QUINT", None)
+                else:
+                    os.environ["RAVEN_TOOL_RAVEN_QUINT"] = old_env
+            return key
+
+        def write_native_no_verdict(ev_dir: Path, key: str) -> Path:
+            qdir = ev_dir / "quint"
+            qdir.mkdir(parents=True, exist_ok=True)
+            nlog = qdir / f"{key}-1.log"
+            nlog.write_text(
+                json.dumps([3, "", "no verdict: stubbed veil recursion limit\n", None, ""]),
+                encoding="utf-8",
+            )
+            nrec = {
+                "hash": key,
+                "result": "no verdict",
+                "log": str(nlog.resolve()),
+                "log_hash": hashlib.sha256(nlog.read_bytes()).hexdigest(),
+                "elapsed": 0.01,
+            }
+            (qdir / f"{key}.json").write_text(json.dumps(nrec), encoding="utf-8")
+            return nlog
+
+        def write_java_log(ev_dir: Path, name: str, content: str) -> tuple[Path, str]:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            p = ev_dir / name
+            p.write_text(content, encoding="utf-8")
+            return p.resolve(), hashlib.sha256(p.read_bytes()).hexdigest()
+
+        def write_bounded(
+            ev_dir: Path,
+            key: str,
+            java_log: Path,
+            java_hash: str,
+            **overrides,
+        ) -> Path:
+            rec = {
+                "native_key": key,
+                "package": "qmini",
+                "module": "qmini_spec",
+                "invariant": "safe",
+                "initializer": None,
+                "depth": 4,
+                "options": [],
+                "result": "passed",
+                "engine": "apalache",
+                "date": "2026-12-30T10:00:00Z",
+                "log": str(java_log),
+                "log_hash": java_hash,
+            }
+            rec.update(overrides)
+            return qs_mod.write_bounded_record(ev_dir, key, rec)
+
+        ok_java_text = (
+            "# APALACHE version: 0.62.4\n"
+            "The outcome is: NoError\n"
+            "[ok] No violation found (42ms).\n"
+        )
+        expected_cmd = 'python3 -B scripts/bounded_fallback.py qmini qmini_spec safe --reason "Veil no verdict"'
+
+        # 31a. Accepted record (both cached and --no-cache cold run)
+        with self.subTest(case="accepted_record"):
+            sub = self.tmp / "v1_accepted"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash)
+
+            for label, cold_flag in (("cached", False), ("cold", True)):
+                cc_dir = sub / f"cc_{label}"
+                rc, out, rep = run_cov(
+                    proj,
+                    sub / f"work_{label}",
+                    no_cache=cold_flag,
+                    cache_file=sub / "mut_cache.json",
+                    check_cache_dir=cc_dir,
+                    env_overrides={
+                        "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                        "KONBU_EVIDENCE_DIR": str(ev_dir),
+                    },
+                )
+                self.assertEqual(rc, 0, f"accepted bounded record ({label}) failed:\n{out}")
+                self.assertTrue(rep.get("passed"))
+                self.assertTrue(rep.get("has_bounded_verdicts"))
+                qchk = rep["checks"]["quint_models"][0]
+                self.assertEqual(qchk["engine"], "apalache")
+                self.assertEqual(qchk["scope"], "up to 4 steps")
+                self.assertNotEqual(qchk["scope"], "all reachable states")
+                self.assertEqual(qchk["native_status"], "no verdict")
+                self.assertEqual(qchk["veil_verdict"], "Veil: no verdict")
+                self.assertTrue(qchk["bounded_fallback"])
+                self.assertFalse(qchk["cold"])
+                self.assertEqual(qchk["ran_at"], "2026-12-30T10:00:00Z")
+                qpkg = rep["packages"]["quint"]["qmini"]
+                self.assertEqual(qpkg["engine"], "apalache")
+                self.assertEqual(qpkg["scope"], "up to 4 steps")
+                bchecks = rep["checks"]["bounded_checks"]
+                self.assertEqual(len(bchecks), 1)
+                self.assertEqual(bchecks[0]["veil"], "Veil: no verdict")
+                self.assertEqual(bchecks[0]["scope"], "up to 4 steps")
+                self.assertEqual(bchecks[0]["date"], "2026-12-30T10:00:00Z")
+                self.assertFalse(bchecks[0]["cold"])
+                self.assertIn("Veil: no verdict", out)
+                self.assertIn("up to 4 steps", out)
+                self.assertIn("engine=apalache", out)
+                self.assertIn("Accepted bounded checks (Veil: no verdict):", out)
+                self.assertNotIn("scope=all", out)
+                self.assertNotIn("[veil reused=", out)
+                # Bounded fallback must never be stored in CheckCacheStore as a Veil pass.
+                if (cc_dir / "store.json").is_file():
+                    entries = json.loads((cc_dir / "store.json").read_text(encoding="utf-8")).get("entries", {})
+                    self.assertNotIn(qchk["cache_key"], entries)
+
+        # 31b. No record
+        with self.subTest(case="no_record"):
+            sub = self.tmp / "v1_no_record"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure with no bounded record:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("no bounded fallback record", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31c. Other invariant
+        with self.subTest(case="other_invariant"):
+            sub = self.tmp / "v1_other_inv"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash, invariant="bounded")
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on mismatched invariant:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("mismatched invariant", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31d. Other initializer
+        with self.subTest(case="other_initializer"):
+            sub = self.tmp / "v1_other_init"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash, initializer="init_other")
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on mismatched initializer:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("mismatched initializer", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31e. Smaller depth
+        with self.subTest(case="smaller_depth"):
+            sub = self.tmp / "v1_smaller_depth"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash, depth=3)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on smaller depth:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("shorter than required depth 4", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31f. Changed model
+        with self.subTest(case="changed_model"):
+            sub = self.tmp / "v1_changed_model"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            old_key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, old_key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, old_key, jlog, jhash)
+            # Mutate the Quint model after recording bounded verdict
+            sp = proj / "specs" / "qmini_spec.qnt"
+            sp.write_text(sp.read_text(encoding="utf-8") + "\n// changed model\n", encoding="utf-8")
+            regen_quint_codegen(proj)
+            new_key = compute_native_key(proj, fake_rq)
+            self.assertNotEqual(old_key, new_key)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure after model change:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("no bounded fallback record", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31g. Damaged Java log (hash mismatch)
+        with self.subTest(case="damaged_java_log"):
+            sub = self.tmp / "v1_damaged_java"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash)
+            jlog.write_text("tampered java log\n", encoding="utf-8")
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on damaged Java log:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("Java bounded log is damaged", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31h. Damaged native log (hash mismatch)
+        with self.subTest(case="damaged_native_log"):
+            sub = self.tmp / "v1_damaged_native"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            nlog = write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash)
+            nlog.write_text("tampered native log\n", encoding="utf-8")
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on damaged native log:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("native log is damaged", failures)
+            self.assertIn(expected_cmd, failures)
+
+        # 31i. Java log with a violation
+        with self.subTest(case="java_log_with_violation"):
+            sub = self.tmp / "v1_java_violation"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            write_native_no_verdict(ev_dir, key)
+            viol_text = (
+                "# APALACHE version: 0.62.4\n"
+                "[violation] Found an issue (120ms).\n"
+                "  ❌ safe\n"
+                "The outcome is: Error\n"
+                "error: found a counterexample\n"
+            )
+            jlog, jhash = write_java_log(ev_dir, "java_viol.log", viol_text)
+            write_bounded(ev_dir, key, jlog, jhash)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on Java violation log:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("reports a violation", failures)
+
+        # 31k. Mismatched options and --init in suggested command
+        with self.subTest(case="mismatched_options_and_init_cmd"):
+            sub = self.tmp / "v1_mismatched_opts"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            mp = proj / "coverage" / "map.json"
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            data["packages"]["qmini"]["verify_modules"] = [
+                {"module": "qmini_spec", "init": "init", "options": ["--cinit=init"]},
+            ]
+            mp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            fake_rq = make_no_verdict_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq, init="init", vopts=["--cinit=init"])
+            write_native_no_verdict(ev_dir, key)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash, initializer="init", options=[])
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"expected failure on mismatched options:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("mismatched options", failures)
+            self.assertIn(
+                'python3 -B scripts/bounded_fallback.py qmini qmini_spec safe --init init --reason "Veil no verdict"',
+                failures,
+            )
+
+        # 31l. Native violation with a passing bounded record must still fail
+        with self.subTest(case="native_violation_with_passing_record"):
+            sub = self.tmp / "v1_native_violation"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_rq = make_violated_rq(sub)
+            ev_dir = sub / "evidence"
+            key = compute_native_key(proj, fake_rq)
+            jlog, jhash = write_java_log(ev_dir, "java_ok.log", ok_java_text)
+            write_bounded(ev_dir, key, jlog, jhash)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(ev_dir),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"native violation must fail even with passing bounded record:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("Quint invariant violated", failures)
+            self.assertEqual(rep.get("checks", {}).get("bounded_checks", []), [])
+
+    # 32. V1: Quint mutant not refuted by simulator with Veil no verdict -> not_decided (not killed);
+    #     threshold decides, while a tool crash stays an error.
+    def test_32_quint_mutant_no_verdict_not_decided(self):
+        real_quint = shutil.which("quint")
+        self.assertIsNotNone(real_quint)
+
+        # 32a. One non-refuted bump mutant gets Veil no verdict -> reported as not_decided (never killed),
+        #      no tool error; existing mutant threshold decides (4/5 = 80% passes 80% threshold, fails 90%).
+        with self.subTest(case="not_decided_threshold_decides"):
+            sub = self.tmp / "v1_mut_nd_pass"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            marker_file = sub / "chosen_mut.txt"
+            fake_q = sub / "fake_q_one_hold.sh"
+            fake_q.write_text(
+                f'#!/bin/sh\n'
+                f'for a in "$@"; do\n'
+                f'  case "$a" in\n'
+                f'    */mut/*)\n'
+                f'      mut_dir=$(echo "$a" | sed "s|/specs/.*||")\n'
+                f'      if [ ! -f "{marker_file}" ] && grep -q "s.count = 0" "$mut_dir/core/qmini/qmini.odin"; then\n'
+                f'        echo "$mut_dir" > "{marker_file}"\n'
+                f'      fi\n'
+                f'      if [ -f "{marker_file}" ] && [ "$mut_dir" = "$(cat "{marker_file}")" ]; then exit 0; fi\n'
+                f'      ;;\n'
+                f'  esac\n'
+                f'done\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_q.chmod(0o755)
+            fake_rq = sub / "fake_rq_mut_nv.sh"
+            fake_rq.write_text(
+                f'#!/bin/sh\n'
+                f'case "$2" in\n'
+                f'  */mut/*) echo "no verdict: veil recursion limit" >&2; exit 3 ;;\n'
+                f'  *) exec "{REPO_ROOT / "bin" / "raven-quint"}" "$@" ;;\n'
+                f'esac\n',
+                encoding="utf-8",
+            )
+            fake_rq.chmod(0o755)
+            # With default 80% threshold, 4/5 killed (80%) + 1 not_decided passes with no tool error.
+            rc_ok, out_ok, rep_ok = run_cov(
+                proj,
+                sub / "work_80",
+                extra_args=["--quint-bin", str(fake_q)],
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertEqual(rc_ok, 0, f"4/5 killed + 1 not_decided should pass 80% threshold:\n{out_ok}")
+            self.assertTrue(rep_ok.get("passed"))
+            self.assertEqual(rep_ok.get("counts", {}).get("mutants_not_decided"), 1)
+            self.assertEqual(rep_ok.get("counts", {}).get("mutants_killed"), 4)
+            self.assertEqual(rep_ok.get("counts", {}).get("mutants_counted"), 5)
+            self.assertIn("not_decided=1", out_ok)
+            all_muts = [m for mlist in rep_ok.get("mutants", {}).values() for m in mlist]
+            nd_muts = [m for m in all_muts if m.get("status") == "not_decided"]
+            self.assertEqual(len(nd_muts), 1)
+            self.assertFalse(nd_muts[0].get("functional_killed"))
+
+            # With 90% threshold in the fixture, the same 4/5 (80%) + 1 not_decided fails on mutants_killed_pct,
+            # proving not_decided is never counted as killed and the threshold decides.
+            tp = proj / "coverage" / "thresholds.json"
+            th = json.loads(tp.read_text(encoding="utf-8"))
+            th["mutants_killed_pct"] = 90.0
+            tp.write_text(json.dumps(th, indent=2), encoding="utf-8")
+            marker_file.unlink(missing_ok=True)
+            rc_fail, out_fail, rep_fail = run_cov(
+                proj,
+                sub / "work_90",
+                extra_args=["--quint-bin", str(fake_q)],
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertNotEqual(rc_fail, 0, f"80% killed must fail 90% threshold:\n{out_fail}")
+            failures = "\n".join(rep_fail.get("failures", []))
+            self.assertNotIn("mutant evaluation tool error", failures)
+            self.assertIn("mutants_killed_pct", failures)
+            self.assertEqual(rep_fail.get("counts", {}).get("mutants_not_decided"), 1)
+            self.assertEqual(rep_fail.get("counts", {}).get("mutants_killed"), 4)
+
+        # 32b. All mutants get Veil no verdict -> 0 kills, fails on threshold (never tool error)
+        with self.subTest(case="all_not_decided_fails_threshold"):
+            sub = self.tmp / "v1_mut_nd_fail"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_q = sub / "fake_q_all_hold.sh"
+            fake_q.write_text(
+                f'#!/bin/sh\n'
+                f'for a in "$@"; do case "$a" in */mut/*) exit 0 ;; esac; done\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_q.chmod(0o755)
+            fake_rq = sub / "fake_rq_mut_nv.sh"
+            fake_rq.write_text(
+                f'#!/bin/sh\n'
+                f'case "$2" in\n'
+                f'  */mut/*) echo "no verdict: veil recursion limit" >&2; exit 3 ;;\n'
+                f'  *) exec "{REPO_ROOT / "bin" / "raven-quint"}" "$@" ;;\n'
+                f'esac\n',
+                encoding="utf-8",
+            )
+            fake_rq.chmod(0o755)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                extra_args=["--quint-bin", str(fake_q)],
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"all not_decided mutants must fail threshold:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertNotIn("mutant evaluation tool error", failures)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed"), 0)
+            self.assertGreater(rep.get("counts", {}).get("mutants_not_decided", 0), 0)
+            self.assertIn("procedure has no killed mutant", failures)
+            self.assertIn("mutants_killed_pct", failures)
+
+        # 32c. Veil crash (SIGKILL) on a mutant stays an error, never not_decided
+        with self.subTest(case="veil_crash_stays_error"):
+            sub = self.tmp / "v1_mut_crash"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_q = sub / "fake_q_all_hold.sh"
+            fake_q.write_text(
+                f'#!/bin/sh\n'
+                f'for a in "$@"; do case "$a" in */mut/*) exit 0 ;; esac; done\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_q.chmod(0o755)
+            fake_rq = sub / "fake_rq_crash.sh"
+            fake_rq.write_text(
+                f'#!/bin/sh\n'
+                f'case "$2" in\n'
+                f'  */mut/*) kill -9 $$ ;;\n'
+                f'  *) exec "{REPO_ROOT / "bin" / "raven-quint"}" "$@" ;;\n'
+                f'esac\n',
+                encoding="utf-8",
+            )
+            fake_rq.chmod(0o755)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                extra_args=["--quint-bin", str(fake_q)],
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_RAVEN_QUINT": str(fake_rq),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"Veil SIGKILL on mutant must fail coverage:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("mutant evaluation tool error", failures)
+            self.assertEqual(rep.get("counts", {}).get("mutants_not_decided", 0), 0)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed", 0), 0)
+
+        # 32d. Default production path (quint_bin == 'quint', real bin/raven-quint refute):
+        #      RAVEN_TOOL_QUINT SIGKILL during quint run stays an error (0 not_decided, not cached, fails coverage).
+        with self.subTest(case="default_path_quint_run_sigkill_stays_error"):
+            sub = self.tmp / "v1_mut_default_run_kill"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_quint = sub / "fake_quint_kill_run.sh"
+            fake_quint.write_text(
+                f'#!/bin/sh\n'
+                f'if [ "$1" = "run" ]; then\n'
+                f'  case "$2" in\n'
+                f'    */mut/*) kill -9 $$ ;;\n'
+                f'  esac\n'
+                f'fi\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_quint.chmod(0o755)
+            mut_cache = sub / "mut_cache.json"
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                cache_file=mut_cache,
+                env_overrides={
+                    "RAVEN_TOOL_QUINT": str(fake_quint),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"child quint run SIGKILL on default path must fail coverage:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("mutant evaluation tool error", failures)
+            self.assertEqual(rep.get("counts", {}).get("mutants_not_decided", 0), 0)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed", 0), 0)
+            if mut_cache.is_file():
+                cached_entries = json.loads(mut_cache.read_text(encoding="utf-8")).get("entries", {})
+                self.assertEqual(cached_entries, {}, f"crashed mutant must not be cached: {cached_entries}")
+
+        # 32e. Default production path (quint_bin == 'quint', real bin/raven-quint refute):
+        #      RAVEN_TOOL_QUINT SIGKILL during quint compile after simulator non-refutation stays an error.
+        with self.subTest(case="default_path_quint_compile_sigkill_stays_error"):
+            sub = self.tmp / "v1_mut_default_compile_kill"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            fake_quint = sub / "fake_quint_kill_compile.sh"
+            fake_quint.write_text(
+                f'#!/bin/sh\n'
+                f'if [ "$1" = "run" ]; then\n'
+                f'  case "$2" in\n'
+                f'    */mut/*)\n'
+                f'      out_file=""\n'
+                f'      prev=""\n'
+                f'      for a in "$@"; do\n'
+                f'        if [ "$prev" = "--out" ]; then out_file="$a"; break; fi\n'
+                f'        prev="$a"\n'
+                f'      done\n'
+                f'      if [ -n "$out_file" ]; then printf \'{{"status":"ok","errors":[]}}\\n\' > "$out_file"; fi\n'
+                f'      exit 0\n'
+                f'      ;;\n'
+                f'  esac\n'
+                f'fi\n'
+                f'if [ "$1" = "compile" ]; then\n'
+                f'  case "$2" in\n'
+                f'    */mut/*) kill -9 $$ ;;\n'
+                f'  esac\n'
+                f'fi\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_quint.chmod(0o755)
+            mut_cache = sub / "mut_cache.json"
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                cache_file=mut_cache,
+                env_overrides={
+                    "RAVEN_TOOL_QUINT": str(fake_quint),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertNotEqual(rc, 0, f"child quint compile SIGKILL on default path must fail coverage:\n{out}")
+            failures = "\n".join(rep.get("failures", []))
+            self.assertIn("mutant evaluation tool error", failures)
+            self.assertEqual(rep.get("counts", {}).get("mutants_not_decided", 0), 0)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed", 0), 0)
+            if mut_cache.is_file():
+                cached_entries = json.loads(mut_cache.read_text(encoding="utf-8")).get("entries", {})
+                self.assertEqual(cached_entries, {}, f"crashed mutant must not be cached: {cached_entries}")
+
+        # 32f. Default production path (quint_bin == 'quint', real bin/raven-quint refute):
+        #      genuine Veil no verdict after simulator non-refutation classifies as not_decided (4/5 killed passes 80%).
+        with self.subTest(case="default_path_veil_no_verdict_after_sim_not_decided"):
+            sub = self.tmp / "v1_mut_default_veil_nv"
+            sub.mkdir()
+            proj = make_fixture("quint", sub)
+            marker_file = sub / "chosen_mut.txt"
+            fake_quint = sub / "fake_quint_veil_nv.sh"
+            fake_quint.write_text(
+                f'#!/bin/sh\n'
+                f'case "$2" in\n'
+                f'  */mut/*)\n'
+                f'    mut_id=$(echo "$2" | sed \'s|.*/mut/\\([^/]*\\)/.*|\\1|\')\n'
+                f'    if [ "$1" = "run" ]; then\n'
+                f'      if [ ! -f "{marker_file}" ] && grep -q "count: 0" "$(dirname "$2")/extracted/qmini.qnt"; then\n'
+                f'        echo "$mut_id" > "{marker_file}"\n'
+                f'      fi\n'
+                f'      if [ -f "{marker_file}" ] && [ "$mut_id" = "$(cat "{marker_file}")" ]; then\n'
+                f'        out_file=""\n'
+                f'        prev=""\n'
+                f'        for a in "$@"; do\n'
+                f'          if [ "$prev" = "--out" ]; then out_file="$a"; break; fi\n'
+                f'          prev="$a"\n'
+                f'        done\n'
+                f'        if [ -n "$out_file" ]; then printf \'{{"status":"ok","errors":[]}}\\n\' > "$out_file"; fi\n'
+                f'        exit 0\n'
+                f'      fi\n'
+                f'    fi\n'
+                f'    if [ "$1" = "verify" ] && [ -f "{marker_file}" ] && [ "$mut_id" = "$(cat "{marker_file}")" ]; then\n'
+                f'      out_file=""\n'
+                f'      prev=""\n'
+                f'      for a in "$@"; do\n'
+                f'        if [ "$prev" = "--out" ]; then out_file="$a"; break; fi\n'
+                f'        prev="$a"\n'
+                f'      done\n'
+                f'      if [ -n "$out_file" ]; then\n'
+                f'        printf \'{{"status":"error","errors":[{{"explanation":"Veil could not build a model checker for the spec: maximum recursion depth has been reached"}}]}}\\n\' > "$out_file"\n'
+                f'      fi\n'
+                f'      exit 1\n'
+                f'    fi\n'
+                f'    ;;\n'
+                f'esac\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_quint.chmod(0o755)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_QUINT": str(fake_quint),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertEqual(rc, 0, f"default path 4/5 killed + 1 genuine Veil not_decided should pass 80%:\n{out}")
+            self.assertTrue(rep.get("passed"))
+            self.assertEqual(rep.get("counts", {}).get("mutants_not_decided"), 1)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed"), 4)
+            self.assertEqual(rep.get("counts", {}).get("mutants_counted"), 5)
+            all_muts = [m for mlist in rep.get("mutants", {}).values() for m in mlist]
+            nd_muts = [m for m in all_muts if m.get("status") == "not_decided"]
+            self.assertEqual(len(nd_muts), 1)
+            self.assertFalse(nd_muts[0].get("functional_killed"))
+
 
 def run_alone(name: str) -> bool:
     start = time.monotonic()

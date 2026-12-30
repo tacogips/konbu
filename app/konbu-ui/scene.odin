@@ -4,9 +4,11 @@ package konbu_ui
 // Contains zero direct Apple framework imports; page layouts live in `pages.odin`.
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 
 import paint "gekko:scene_paint"
+import gtext "gekko:text"
 import tf "gekko:text_field"
 import ui "gekko:ui"
 import window "gekko:window"
@@ -28,6 +30,12 @@ MAX_SCENE_QUADS  :: 1024
 MAX_SCENE_LABELS :: 512
 MAX_MODELS       :: 8
 MAX_CONTROLS     :: 256
+MAX_UI_FONTS     :: 16
+
+UI_Font_Slot :: struct {
+	size_pt: f64,
+	font:    gtext.Font,
+}
 
 Page :: enum u8 {
 	Settings,
@@ -60,6 +68,9 @@ ID_PUNCT_KUTEN_PERIOD   :: ui.ID(42)
 ID_PUNCT_COMMA_TOUTEN   :: ui.ID(43)
 ID_MODEL_ACTION_BASE    :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
+ID_MODEL_CLEAN_SCAN     :: ui.ID(260) // Scan & show unused model files (deletes nothing)
+ID_MODEL_CLEAN_CONFIRM  :: ui.ID(261) // Confirm deletion of the shown cleanup list
+ID_MODEL_CLEAN_CANCEL   :: ui.ID(262) // Dismiss cleanup preview without deleting
 ID_SCROLLBAR_TRACK      :: ui.ID(300)
 ID_CHECK_PASTE          :: ui.ID(400)
 ID_CHECK_RUN            :: ui.ID(401)
@@ -92,6 +103,12 @@ Model_View :: struct {
 	url:           string,
 	install_state: model_fetch.Install_State,
 	installed:     bool, // true iff install_state == .Installed
+}
+
+Clean_UI_Stage :: enum u8 {
+	Idle,
+	Preview,
+	Done,
 }
 
 App_Config :: struct {
@@ -135,6 +152,12 @@ App :: struct {
 	downloads:          Download_Manager,
 	dl_snap:            Download_Snapshot,
 	last_dl_version:    u64,
+	// Models page cleanup state (S14-model-cleanup)
+	clean_stage:        Clean_UI_Stage,
+	clean_plan:         model_fetch.Clean_Plan,
+	clean_has_plan:     bool,
+	clean_msg:          string,
+	clean_is_error:     bool,
 	// Check page state & gekko text_field
 	check:              Check_State,
 	check_clipboard:    tf.Clipboard,
@@ -164,6 +187,8 @@ App :: struct {
 	control_count:      int,
 	labels:             [dynamic]paint.Label,
 	label_strings:      [dynamic]string,
+	fonts:              [MAX_UI_FONTS]UI_Font_Slot,
+	font_count:         int,
 	// runtime window handles (non-owning; valid between init and close)
 	win:                ^window.Window,
 	poll_timer:         window.Service_Timer,
@@ -184,6 +209,107 @@ set_status :: proc(app: ^App, msg: string) {
 		if cloned, cerr := strings.clone(msg, app.allocator); cerr == nil {
 			app.status_msg = cloned
 		}
+	}
+}
+
+@(private = "file")
+set_clean_msg :: proc(app: ^App, msg: string, is_error := false) {
+	if len(app.clean_msg) > 0 {
+		delete(app.clean_msg, app.allocator)
+		app.clean_msg = ""
+	}
+	app.clean_is_error = is_error
+	if len(msg) > 0 {
+		if cloned, cerr := strings.clone(msg, app.allocator); cerr == nil {
+			app.clean_msg = cloned
+		}
+	}
+}
+
+@(private = "file")
+reset_clean_preview :: proc(app: ^App, clear_msg := false) {
+	if app.clean_has_plan {
+		model_fetch.destroy_clean_plan(&app.clean_plan)
+		app.clean_has_plan = false
+	}
+	app.clean_stage = .Idle
+	if clear_msg {
+		set_clean_msg(app, "", false)
+	}
+}
+
+@(private = "file")
+start_clean_preview :: proc(app: ^App) {
+	if app.dl_snap.active {
+		return
+	}
+	reset_clean_preview(app, clear_msg = true)
+	plan := model_fetch.plan_clean(model_fetch.Clean_Options{
+		models_dir    = app.paths.models_dir,
+		manifest_path = app.config.manifest_path,
+		chosen_model  = settings.model_name(app.cfg.model),
+	}, app.allocator)
+	if !plan.ok {
+		err_txt := localize_clean_error(plan.err_msg, app.allocator)
+		defer delete(err_txt, app.allocator)
+		set_clean_msg(app, err_txt if len(err_txt) > 0 else TEXT_CLEAN_SCAN_ERR, is_error = true)
+		model_fetch.destroy_clean_plan(&plan)
+		app.clean_stage = .Done
+		return
+	}
+	if len(plan.items) == 0 {
+		if len(plan.skips) > 0 {
+			msg := fmt.aprintf(
+				TEXT_CLEAN_NONE_WITH_SKIP,
+				plan.skips[0].model_name, localize_clean_skip_reason(plan.skips[0].reason),
+				allocator = app.allocator,
+			)
+			set_clean_msg(app, msg, is_error = false)
+			delete(msg, app.allocator)
+		} else {
+			set_clean_msg(app, TEXT_CLEAN_NONE, is_error = false)
+		}
+		model_fetch.destroy_clean_plan(&plan)
+		app.clean_stage = .Done
+		return
+	}
+	app.clean_plan = plan
+	app.clean_has_plan = true
+	app.clean_stage = .Preview
+}
+
+@(private = "file")
+confirm_clean_delete :: proc(app: ^App) {
+	if app.dl_snap.active || !app.clean_has_plan || app.clean_stage != .Preview {
+		return
+	}
+	res := model_fetch.execute_clean(&app.clean_plan, app.allocator)
+	defer model_fetch.destroy_clean_delete_result(&res)
+
+	model_fetch.destroy_clean_plan(&app.clean_plan)
+	app.clean_has_plan = false
+	app.clean_stage = .Done
+	refresh_installed_flags(app)
+
+	del_h := model_fetch.format_clean_bytes(res.deleted_bytes, app.allocator)
+	defer delete(del_h, app.allocator)
+	if res.ok {
+		msg := fmt.aprintf(TEXT_CLEAN_DELETED_FMT, res.deleted_count, del_h, allocator = app.allocator)
+		set_clean_msg(app, msg, is_error = false)
+		delete(msg, app.allocator)
+	} else if len(res.failures) > 0 {
+		fail_ja := localize_clean_error(res.failures[0].err_msg, app.allocator)
+		defer delete(fail_ja, app.allocator)
+		msg := fmt.aprintf(
+			TEXT_CLEAN_PARTIAL_FAIL_FMT,
+			res.deleted_count, del_h, len(res.failures),
+			res.failures[0].rel_path, fail_ja,
+			allocator = app.allocator,
+		)
+		set_clean_msg(app, msg, is_error = true)
+		delete(msg, app.allocator)
+	} else {
+		set_clean_msg(app, TEXT_CLEAN_FAILED, is_error = true)
 	}
 }
 
@@ -371,18 +497,18 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 	switch lr.status {
 	case .Ok:
 		if lr.legacy_model != .None && lr.invalid_context_range {
-			set_status(app, "Previous model replaced by genmai-90M and invalid context_range reset to 40 (not saved yet)")
+			set_status(app, TEXT_STATUS_LEGACY_AND_BAD)
 		} else if lr.legacy_model != .None {
-			set_status(app, "Previous model replaced by genmai-90M (not saved yet)")
+			set_status(app, TEXT_STATUS_LEGACY)
 		} else if lr.invalid_context_range {
-			set_status(app, "Invalid context_range in settings.json: using default 40 (not saved yet)")
+			set_status(app, TEXT_STATUS_BAD_CTX)
 		} else {
-			set_status(app, "Settings loaded")
+			set_status(app, TEXT_STATUS_LOADED)
 		}
 	case .Not_Found:
-		set_status(app, "Using defaults")
+		set_status(app, TEXT_STATUS_DEFAULTS)
 	case .Broken:
-		set_status(app, "Broken settings.json: using defaults (not overwritten)")
+		set_status(app, TEXT_STATUS_BROKEN)
 	}
 
 	// Load model catalogue from models.json, hiding retired legacy models from the Models page
@@ -441,9 +567,14 @@ app_destroy :: proc(app: ^App) {
 		app.check_field_ready = false
 	}
 	download_shutdown(&app.downloads)
+	reset_clean_preview(app, clear_msg = true)
 	clear_labels(app)
 	delete(app.labels)
 	delete(app.label_strings)
+	for i in 0 ..< app.font_count {
+		gtext.font_destroy(&app.fonts[i].font)
+	}
+	app.font_count = 0
 	if app.scene_ready {
 		ui.window_close(&app.scene)
 		app.scene_ready = false
@@ -496,12 +627,12 @@ rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
 	tab_settings := ui.Rect{16, 9, tab_w, 30}
 	tab_models := ui.Rect{16 + tab_w + 8, 9, tab_w, 30}
 	tab_check := ui.Rect{16 + (tab_w + 8) * 2, 9, tab_w, 30}
-	draw_bar_button(app, ID_TAB_SETTINGS, tab_settings, "Settings", app.page == .Settings)
-	draw_bar_button(app, ID_TAB_MODELS, tab_models, "Models", app.page == .Models)
-	draw_bar_button(app, ID_TAB_CHECK, tab_check, "Check", app.page == .Check)
+	draw_bar_button(app, ID_TAB_SETTINGS, tab_settings, TEXT_TAB_SETTINGS, app.page == .Settings)
+	draw_bar_button(app, ID_TAB_MODELS, tab_models, TEXT_TAB_MODELS, app.page == .Models)
+	draw_bar_button(app, ID_TAB_CHECK, tab_check, TEXT_TAB_CHECK, app.page == .Check)
 
 	if app.dl_snap.active && w >= 520 {
-		push_label(app, "Download in progress...", 11.5, COLOR_ACCENT, f64(w) - 180, 16, 160, 20)
+		push_label(app, TEXT_TOP_DOWNLOADING, 11.5, COLOR_ACCENT, f64(w) - 180, 16, 160, 20)
 	}
 
 	_, cerr := ui.commit_frame(&app.scene)
@@ -541,9 +672,9 @@ save_settings :: proc(app: ^App, want: settings.Settings, changed: settings.Fiel
 		app.load_status = .Ok
 		app.legacy_model = .None
 		app.invalid_context_range = false
-		set_status(app, "Saved to settings.json")
+		set_status(app, TEXT_STATUS_SAVED)
 	} else {
-		set_status(app, "Failed to save settings.json")
+		set_status(app, TEXT_STATUS_SAVE_FAILED)
 	}
 }
 
@@ -624,18 +755,21 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want := app.cfg
 		want.model = .Genmai_90M
 		save_settings(app, want, {.Model})
+		reset_clean_preview(app)
 		check_sync_model(app)
 		app.dirty = true
 	case ID_MODEL_GENMAI_310M:
 		want := app.cfg
 		want.model = .Genmai_310M
 		save_settings(app, want, {.Model})
+		reset_clean_preview(app)
 		check_sync_model(app)
 		app.dirty = true
 	case ID_MODEL_NONE:
 		want := app.cfg
 		want.model = .None
 		save_settings(app, want, {.Model})
+		reset_clean_preview(app)
 		check_sync_model(app)
 		app.dirty = true
 	case ID_TOGGLE_CONTEXT:
@@ -668,6 +802,16 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want := app.cfg
 		want.punctuation = .Comma_Touten
 		save_settings(app, want, {.Punctuation})
+		app.dirty = true
+	case ID_MODEL_CLEAN_SCAN:
+		start_clean_preview(app)
+		app.dirty = true
+	case ID_MODEL_CLEAN_CONFIRM:
+		confirm_clean_delete(app)
+		app.dirty = true
+	case ID_MODEL_CLEAN_CANCEL:
+		reset_clean_preview(app)
+		set_clean_msg(app, TEXT_CLEAN_CANCELLED, is_error = false)
 		app.dirty = true
 	case ID_CHECK_PASTE:
 		check_paste_from_clipboard(app)
@@ -703,6 +847,7 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 			app.dirty = true
 		} else if dl_idx, is_dl := is_download_id(id, app.model_count); is_dl {
 			if !app.dl_snap.active {
+				reset_clean_preview(app)
 				mv := &app.models[dl_idx]
 				_ = download_start(&app.downloads, Download_Request{
 					model_index     = dl_idx,

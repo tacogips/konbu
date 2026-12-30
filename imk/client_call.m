@@ -117,6 +117,27 @@ bool konbu_client_marked_range(void *client, uint64_t *out_loc, uint64_t *out_le
 	}
 }
 
+bool konbu_client_length(void *client, uint64_t *out_len) {
+	if (!client || !out_len) {
+		return false;
+	}
+	*out_len = (uint64_t)NSNotFound;
+	@autoreleasepool {
+		@try {
+			NSInteger n = [(__bridge id<IMKTextInput>)client length];
+			if (n < 0 || (uint64_t)n >= (uint64_t)NSNotFound) {
+				*out_len = (uint64_t)NSNotFound;
+			} else {
+				*out_len = (uint64_t)n;
+			}
+			return true;
+		} @catch (id e) {
+			(void)e;
+			return false;
+		}
+	}
+}
+
 bool konbu_client_string_from_range(
 	void *client,
 	uint64_t loc,
@@ -246,6 +267,7 @@ bool konbu_client_first_rect(
 	void *client,
 	uint64_t loc,
 	uint64_t len,
+	int64_t marked_offset,
 	uint64_t *out_actual_loc,
 	uint64_t *out_actual_len,
 	double *out_x,
@@ -268,21 +290,42 @@ bool konbu_client_first_rect(
 			id<IMKTextInput> input = (__bridge id<IMKTextInput>)client;
 			// IMK's candidate anchor uses a UTF-16 index relative to the
 			// inline session. Document selections still use absolute ranges.
+			// Adjust raw IMK markedRange by marked_offset (raw - real) so
+			// post-undo anchors resolve the true segment index.
 			if (len > 0) {
 				@try {
 					NSRange marked = [input markedRange];
-					if (marked.location != NSNotFound && loc >= marked.location &&
-					    loc - marked.location < marked.length) {
-						NSRect line = NSZeroRect;
-						[input attributesForCharacterIndex:loc - marked.location lineHeightRectangle:&line];
-						if (line.size.height > 0 && line.size.width >= 0) {
-							*out_actual_loc = loc;
-							*out_actual_len = 0;
-							*out_x = line.origin.x;
-							*out_y = line.origin.y;
-							*out_w = line.size.width;
-							*out_h = line.size.height;
-							return true;
+					if (marked.location != NSNotFound) {
+						bool valid_real = true;
+						uint64_t real_marked_loc = (uint64_t)marked.location;
+						if (marked_offset > 0) {
+							uint64_t off = (uint64_t)marked_offset;
+							if (real_marked_loc < off) {
+								valid_real = false;
+							} else {
+								real_marked_loc -= off;
+							}
+						} else if (marked_offset < 0) {
+							uint64_t off = (uint64_t)(-(marked_offset + 1)) + 1ULL;
+							if (real_marked_loc > (uint64_t)NSNotFound - 1ULL - off) {
+								valid_real = false;
+							} else {
+								real_marked_loc += off;
+							}
+						}
+						if (valid_real && loc >= real_marked_loc &&
+						    loc - real_marked_loc < (uint64_t)marked.length) {
+							NSRect line = NSZeroRect;
+							[input attributesForCharacterIndex:(NSUInteger)(loc - real_marked_loc) lineHeightRectangle:&line];
+							if (line.size.height > 0 && line.size.width >= 0) {
+								*out_actual_loc = loc;
+								*out_actual_len = 0;
+								*out_x = line.origin.x;
+								*out_y = line.origin.y;
+								*out_w = line.size.width;
+								*out_h = line.size.height;
+								return true;
+							}
 						}
 					}
 				} @catch (id exception) {

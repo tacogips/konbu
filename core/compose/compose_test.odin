@@ -422,3 +422,97 @@ test_replace_last :: proc(t: ^testing.T) {
 	testing.expect_value(t, es.pass, true)
 	testing.expect_value(t, es.accepted, false)
 }
+
+@(test)
+test_enter_in_choose_one_step_commit_and_edge_cases :: proc(t: ^testing.T) {
+	// 1. Live mode: Space -> Choose, single Enter closes list and stages commit with undo eligibility.
+	c := Compose{live = true}
+	_ = type_kana(&c, 3)
+	g := c.gen
+	_ = space(&c)
+	testing.expect_value(t, c.mode, Mode.Choose)
+
+	ent := enter(&c)
+	testing.expect_value(t, ent.insert, u16(3))
+	testing.expect_value(t, ent.close_list, true)
+	testing.expect_value(t, ent.cancel, true)
+	testing.expect_value(t, ent.pass, false)
+	testing.expect_value(t, c.mode, Mode.Empty)
+	testing.expect_value(t, c.reading, u16(0))
+	testing.expect_value(t, c.pending_insert, u16(3))
+	testing.expect_value(t, c.pending_undo, true)
+	testing.expect_value(t, c.refined, g)
+
+	// Late scores / add_generated right after Return from Choose are ignored.
+	late_s := scores(&c, g, true, false)
+	testing.expect_value(t, late_s.accepted, false)
+	testing.expect_value(t, late_s.apply, false)
+	late_g := add_generated(&c, g, 2)
+	testing.expect_value(t, late_g.accepted, false)
+
+	// Confirmed -> one-shot undo restores composition.
+	_ = commit_done(&c, .Confirmed)
+	testing.expect_value(t, c.pending_insert, u16(0))
+	testing.expect_value(t, c.undo, u16(3))
+	ub := undo_begin(&c)
+	testing.expect_value(t, ub.accepted, true)
+	ud := undo_done(&c, true)
+	testing.expect_value(t, ud.accepted, true)
+	testing.expect_value(t, c.mode, Mode.Edit)
+	testing.expect_value(t, c.reading, u16(3))
+
+	// 2. Client refuses commit from Choose (.Failed), then focus change (finish) clears undo eligibility
+	//    while preserving pending_insert, then retry confirms.
+	_ = space(&c)
+	testing.expect_value(t, c.mode, Mode.Choose)
+	_ = enter(&c)
+	_ = commit_done(&c, .Failed)
+	testing.expect_value(t, c.pending_insert, u16(3))
+	testing.expect_value(t, c.pending_undo, true)
+	testing.expect_value(t, c.undo, u16(0))
+	_ = finish(&c)
+	testing.expect_value(t, c.pending_insert, u16(3))
+	testing.expect_value(t, c.pending_undo, false)
+	_ = commit_done(&c, .Confirmed)
+	testing.expect_value(t, c.pending_insert, u16(0))
+	testing.expect_value(t, c.undo, u16(0))
+
+	// 3. Unknown commit result from Choose clears pending_insert without offering undo.
+	_ = type_kana(&c, 2)
+	_ = space(&c)
+	_ = enter(&c)
+	_ = commit_done(&c, .Unknown)
+	testing.expect_value(t, c.pending_insert, u16(0))
+	testing.expect_value(t, c.pending_undo, false)
+	testing.expect_value(t, c.undo, u16(0))
+
+	// 4. Enter in Choose while an earlier pending_insert > 0 exists refuses and keeps Choose intact.
+	_ = type_kana(&c, 4)
+	_ = trim(&c, 2)
+	testing.expect_value(t, c.pending_insert, u16(2))
+	_ = space(&c)
+	testing.expect_value(t, c.mode, Mode.Choose)
+	blocked := enter(&c)
+	testing.expect_value(t, blocked.insert, u16(0))
+	testing.expect_value(t, blocked.close_list, false)
+	testing.expect_value(t, blocked.keep, u16(2))
+	testing.expect_value(t, c.mode, Mode.Choose)
+	testing.expect_value(t, c.pending_insert, u16(2))
+	_ = set_secure(&c, true)
+	testing.expect_value(t, c.secure, true)
+	testing.expect_value(t, c.pending_insert, u16(0))
+	testing.expect_value(t, c.mode, Mode.Empty)
+	_ = set_secure(&c, false)
+
+	// 5. Classic mode: Space -> Convert -> Space -> Choose -> single Enter commits.
+	cc := Compose{live = false}
+	_ = type_kana(&cc, 2)
+	_ = space(&cc)
+	_ = space(&cc)
+	testing.expect_value(t, cc.mode, Mode.Choose)
+	cent := enter(&cc)
+	testing.expect_value(t, cent.insert, u16(2))
+	testing.expect_value(t, cent.close_list, true)
+	testing.expect_value(t, cc.mode, Mode.Empty)
+	testing.expect_value(t, cc.pending_undo, true)
+}

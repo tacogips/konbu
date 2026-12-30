@@ -216,7 +216,7 @@ check_init :: proc(st: ^Check_State, allocator := context.allocator) -> bool {
 		return false
 	}
 	st.findings = fl
-	check_set_status(st, "Paste or type Japanese text, then click Check.")
+	check_set_status(st, TEXT_CHECK_PLACEHOLDER)
 	return true
 }
 
@@ -266,7 +266,7 @@ check_reset_on_edit :: proc(app: ^App) {
 		teardown_active_checker(st)
 		clear_check_findings(st)
 		st.last_stats = {}
-		check_set_status(st, "Text edited — click Check to inspect again.")
+		check_set_status(st, TEXT_CHECK_EDITED)
 	}
 }
 
@@ -422,7 +422,7 @@ finalize_check_findings :: proc(app: ^App) {
 
 	if ferr != .None {
 		_ = fix.end(&st.fix)
-		check_set_status(st, "Check failed: out of memory.", is_error = true)
+		check_set_status(st, TEXT_CHECK_OOM_FINALIZE, is_error = true)
 		return
 	}
 
@@ -451,14 +451,14 @@ finalize_check_findings :: proc(app: ^App) {
 	_ = fix.found(&st.fix, actual_count, eligible_mask)
 	st.checks_completed += 1
 
-	msg, merr := correct.status_message(st.last_stats, len(st.findings), st.allocator)
+	msg, merr := correct.ui_status_message(st.last_stats, len(st.findings), st.allocator)
 	if merr == nil {
 		check_set_status(st, msg, is_error = st.last_stats.no_model)
 		delete(msg, st.allocator)
 	} else if len(st.findings) == 0 {
-		check_set_status(st, "No findings.")
+		check_set_status(st, TEXT_CHECK_NO_FINDINGS)
 	} else {
-		check_set_status(st, "Findings ready.")
+		check_set_status(st, TEXT_CHECK_READY)
 	}
 }
 
@@ -502,7 +502,7 @@ publish_next_check_batch :: proc(app: ^App) {
 	st.active_ticket = ticket
 	st.active_batch_last = b.last_of_part
 
-	msg := fmt.aprintf("Checking... (part %d of %d)", int(b.part_idx) + 1, int(st.checker.stats.parts_total), allocator = st.allocator)
+	msg := fmt.aprintf(TEXT_CHECK_PROGRESS_FMT, int(b.part_idx) + 1, int(st.checker.stats.parts_total), allocator = st.allocator)
 	check_set_status(st, msg)
 	delete(msg, st.allocator)
 }
@@ -522,27 +522,27 @@ check_start_run :: proc(app: ^App) {
 
 	src := tf.text(&app.check_field)
 	if len(strings.trim_space(src)) == 0 {
-		check_set_status(st, "Paste or type Japanese text to check.")
+		check_set_status(st, TEXT_CHECK_EMPTY_PROMPT)
 		return
 	}
 
 	if !ensure_check_worker(app) {
 		st.last_stats = correct.Check_Stats{no_model = true}
-		check_set_status(st, "No model available; select or download a model to check text.", is_error = true)
+		check_set_status(st, TEXT_CHECK_NO_MODEL, is_error = true)
 		return
 	}
 
 	dv, derr := ensure_check_dict(app)
 	if derr != .None {
 		msg_buf: [256]u8
-		msg := fmt.bprintf(msg_buf[:], "Dictionary unavailable: %s", dictfile.error_message(derr))
+		msg := fmt.bprintf(msg_buf[:], TEXT_CHECK_DICT_ERR_FMT, dict_error_label_ja(derr))
 		check_set_status(st, msg, is_error = true)
 		return
 	}
 
 	owned_src, serr := strings.clone(src, st.allocator)
 	if serr != nil {
-		check_set_status(st, "Out of memory starting check.", is_error = true)
+		check_set_status(st, TEXT_CHECK_OOM_START, is_error = true)
 		return
 	}
 	st.source_text = owned_src
@@ -570,13 +570,13 @@ check_start_run :: proc(app: ^App) {
 		st.source_text = ""
 		#partial switch ierr {
 		case .Text_Too_Long:
-			check_set_status(st, "Text exceeds the 2,000-character limit.", is_error = true)
+			check_set_status(st, TEXT_CHECK_TOO_LONG, is_error = true)
 		case .No_Model:
-			check_set_status(st, "No model available; check is not possible.", is_error = true)
+			check_set_status(st, TEXT_CHECK_NO_MODEL, is_error = true)
 		case .Bad_Dict:
-			check_set_status(st, "Dictionary unavailable; cannot check text.", is_error = true)
+			check_set_status(st, TEXT_CHECK_BAD_DICT, is_error = true)
 		case:
-			check_set_status(st, "Could not start check on this text.", is_error = true)
+			check_set_status(st, TEXT_CHECK_START_FAILED, is_error = true)
 		}
 		return
 	}
@@ -589,7 +589,7 @@ check_start_run :: proc(app: ^App) {
 
 	if !fix.begin(&st.fix, st.checker.stats.parts_total) {
 		teardown_active_checker(st)
-		check_set_status(st, "Could not start check.", is_error = true)
+		check_set_status(st, TEXT_CHECK_START_FAILED, is_error = true)
 		return
 	}
 
@@ -775,7 +775,7 @@ run_fix_apply_loop :: proc(app: ^App, initial_step: fix.Step) -> bool {
 		idx := int(st.fix.target)
 		if idx < 0 || idx >= len(st.findings) {
 			_ = fix.verified(&st.fix, false)
-			check_set_status(st, "Replacement aborted: invalid finding index.", is_error = true)
+			check_set_status(st, TEXT_CHECK_APPLY_BAD_IDX, is_error = true)
 			return false
 		}
 		cf := &st.findings[idx]
@@ -793,7 +793,7 @@ run_fix_apply_loop :: proc(app: ^App, initial_step: fix.Step) -> bool {
 
 		step = fix.verified(&st.fix, verify_ok)
 		if step != .Replace {
-			check_set_status(st, "Verification failed: text changed at target range.", is_error = true)
+			check_set_status(st, TEXT_CHECK_VERIFY_FAILED, is_error = true)
 			return applied_any
 		}
 
@@ -807,7 +807,7 @@ run_fix_apply_loop :: proc(app: ^App, initial_step: fix.Step) -> bool {
 		buf, berr := make([]u8, new_len, st.allocator)
 		if berr != nil {
 			_ = fix.replaced(&st.fix, false)
-			check_set_status(st, "Out of memory applying replacement.", is_error = true)
+			check_set_status(st, TEXT_CHECK_OOM_APPLY, is_error = true)
 			return applied_any
 		}
 		copy(buf[:byte_r.start], cur[:byte_r.start])
@@ -849,18 +849,18 @@ run_fix_apply_loop :: proc(app: ^App, initial_step: fix.Step) -> bool {
 
 		step = fix.replaced(&st.fix, replace_ok)
 		if step == .Failed {
-			check_set_status(st, "Replacement failed verification.", is_error = true)
+			check_set_status(st, TEXT_CHECK_POST_VERIFY_FAIL, is_error = true)
 			return applied_any
 		}
 	}
 
 	switch last_mode {
 	case .One:
-		check_set_status(st, "Applied selected replacement.")
+		check_set_status(st, TEXT_CHECK_APPLIED_ONE)
 	case .All_Eligible:
-		check_set_status(st, "Applied all eligible findings.")
+		check_set_status(st, TEXT_CHECK_APPLIED_ALL)
 	case .Revert:
-		check_set_status(st, "Reverted applied findings.")
+		check_set_status(st, TEXT_CHECK_REVERTED)
 	case .None:
 	}
 	return applied_any
@@ -936,19 +936,19 @@ check_copy_result :: proc(app: ^App) -> bool {
 	st := &app.check
 	val := tf.text(&app.check_field)
 	if len(val) == 0 {
-		check_set_status(st, "Nothing to copy.")
+		check_set_status(st, TEXT_CHECK_COPY_EMPTY)
 		return false
 	}
 	if app.check_clipboard.write == nil {
-		check_set_status(st, "Clipboard unavailable.", is_error = true)
+		check_set_status(st, TEXT_CHECK_CLIP_UNAVAIL, is_error = true)
 		return false
 	}
 	if !app.check_clipboard.write(app.check_clipboard.user, val) {
-		check_set_status(st, "Failed to copy result to clipboard.", is_error = true)
+		check_set_status(st, TEXT_CHECK_COPY_FAILED, is_error = true)
 		return false
 	}
 	st.copies_done += 1
-	check_set_status(st, "Copied result to clipboard.")
+	check_set_status(st, TEXT_CHECK_COPIED)
 	return true
 }
 
@@ -958,7 +958,7 @@ check_paste_from_clipboard :: proc(app: ^App) {
 		return
 	}
 	if app.check_clipboard.read == nil {
-		check_set_status(&app.check, "Clipboard unavailable.", is_error = true)
+		check_set_status(&app.check, TEXT_CHECK_CLIP_UNAVAIL, is_error = true)
 		return
 	}
 	data, present, ok := app.check_clipboard.read(app.check_clipboard.user, app.allocator)
@@ -966,16 +966,16 @@ check_paste_from_clipboard :: proc(app: ^App) {
 		delete(data, app.allocator)
 	}
 	if !ok {
-		check_set_status(&app.check, "Failed to read clipboard.", is_error = true)
+		check_set_status(&app.check, TEXT_CHECK_PASTE_FAILED, is_error = true)
 		return
 	}
 	if !present || len(data) == 0 {
-		check_set_status(&app.check, "Clipboard is empty.")
+		check_set_status(&app.check, TEXT_CHECK_PASTE_EMPTY)
 		return
 	}
 	ierr := tf.insert(&app.check_field, string(data))
 	if ierr != .None {
-		check_set_status(&app.check, "Could not paste text (too long or invalid UTF-8).", is_error = true)
+		check_set_status(&app.check, TEXT_CHECK_PASTE_BAD, is_error = true)
 		return
 	}
 	app.dirty = true
@@ -994,7 +994,7 @@ check_clear_text :: proc(app: ^App) {
 	st.suppress_field_reset = true
 	_ = tf.set_text(&app.check_field, "", 0, 0)
 	st.suppress_field_reset = false
-	check_set_status(st, "Paste or type Japanese text, then click Check.")
+	check_set_status(st, TEXT_CHECK_PLACEHOLDER)
 }
 
 @(private)

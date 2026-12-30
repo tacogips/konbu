@@ -597,8 +597,9 @@ test_le11_per_request_timing_and_outcome_counts :: proc(t: ^testing.T) {
 
 @(test)
 test_le12_strict_tsv_loading_rejects_malformed_empty_and_wrong_counts :: proc(t: ^testing.T) {
-	tmp_dir := ".raven/test_le12_strict"
-	_ = os.make_directory_all(tmp_dir)
+	tmp_dir, tmp_err := os.make_directory_temp("", "konbu-eval-le12-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir)
 	defer _ = os.remove_all(tmp_dir)
 
 	// 1. Malformed rows (missing tab, extra tab, empty column) report exact path and line.
@@ -831,4 +832,125 @@ test_g4_self_lm_skip_threshold_exceeds_beam_mass_threshold :: proc(t: ^testing.T
 		skip_mass,
 		beam_mass,
 	)
+}
+
+// U3 (S13 low 1): `konbu-eval context --second-model` prints the second model's gates and targets
+// (>=85% / >=87%, latency and memory reported-only without default-model FAIL labels).
+@(test)
+test_u3_second_model_summary_labels :: proc(t: ^testing.T) {
+	metrics := Process_Metrics{load_1m = 1.5, load_5m = 2.0, load_15m = 2.5}
+	fp := Footprint_Eval{
+		available            = true,
+		phys_footprint_bytes = 220_000_000,
+		phys_footprint_mb    = 220.0,
+		rss_bytes            = 240_000_000,
+		rss_mb               = 240.0,
+		gate_passed          = false,
+		target_met           = false,
+	}
+
+	sec := format_context_summary_labels(
+		second_model = true,
+		gate_mozc_79 = true, target_mozc_82 = true, gate_mozc_85 = true, target_mozc_87 = true,
+		req_count = 100, r1_count = 90, r2_count = 10,
+		r1_dl = 0, r1_fail = 0, r2_dl = 0, r2_fail = 0, r2_dropped = 0,
+		req_p50_ms = 24.5, req_p95_ms = 55.0, req_p99_ms = 70.0,
+		gate_req_p50 = false, target_req_p50 = false, target_req_p95 = false,
+		op_count = 90,
+		op_p50_ms = 25.0, op_p95_ms = 60.0, op_p99_ms = 75.0, op_mean_ms = 28.0,
+		gate_ranking_op_p50 = false,
+		metrics = metrics,
+		fp = fp,
+	)
+	defer destroy_context_summary_labels(&sec)
+
+	testing.expect(t, strings.contains(sec.mozc_tag, "gate >=85%: PASS"), sec.mozc_tag)
+	testing.expect(t, strings.contains(sec.mozc_tag, "target >=87%: met"), sec.mozc_tag)
+	testing.expect(t, !strings.contains(sec.mozc_tag, "79%"), sec.mozc_tag)
+	testing.expect(t, strings.contains(sec.req_timing_line, "second model: reported"), sec.req_timing_line)
+	testing.expect(t, !strings.contains(sec.req_timing_line, "FAIL"), sec.req_timing_line)
+	testing.expect(t, !strings.contains(sec.req_timing_line, "gate<=20ms"), sec.req_timing_line)
+	testing.expect(t, strings.contains(sec.op_timing_line, "second model: reported"), sec.op_timing_line)
+	testing.expect(t, !strings.contains(sec.op_timing_line, "FAIL"), sec.op_timing_line)
+	testing.expect(t, strings.contains(sec.memory_line, "second model: reported"), sec.memory_line)
+	testing.expect(t, !strings.contains(sec.memory_line, "gate<=160"), sec.memory_line)
+
+	// Default model keeps default gates (>=79% / >=82%, <=20ms, <=160 MB).
+	def := format_context_summary_labels(
+		second_model = false,
+		gate_mozc_79 = true, target_mozc_82 = true, gate_mozc_85 = false, target_mozc_87 = false,
+		req_count = 100, r1_count = 90, r2_count = 10,
+		r1_dl = 0, r1_fail = 0, r2_dl = 0, r2_fail = 0, r2_dropped = 0,
+		req_p50_ms = 12.0, req_p95_ms = 22.0, req_p99_ms = 26.0,
+		gate_req_p50 = true, target_req_p50 = false, target_req_p95 = true,
+		op_count = 90,
+		op_p50_ms = 12.5, op_p95_ms = 23.0, op_p99_ms = 27.0, op_mean_ms = 13.0,
+		gate_ranking_op_p50 = true,
+		metrics = metrics,
+		fp = fp,
+	)
+	defer destroy_context_summary_labels(&def)
+
+	testing.expect(t, strings.contains(def.mozc_tag, "gate >=79%: PASS"), def.mozc_tag)
+	testing.expect(t, strings.contains(def.mozc_tag, "target >=82%: met"), def.mozc_tag)
+	testing.expect(t, strings.contains(def.req_timing_line, "gate<=20ms: PASS"), def.req_timing_line)
+	testing.expect(t, strings.contains(def.op_timing_line, "gate<=20ms: PASS"), def.op_timing_line)
+	testing.expect(t, strings.contains(def.memory_line, "gate<=160 MB:"), def.memory_line)
+}
+
+// U3: Long-text evaluation formats both the 120 ms product-budget and unlimited 2,000-char times
+// with both named clearly in JSON and stdout.
+@(test)
+test_u3_long_2000_comparison_reporting :: proc(t: ^testing.T) {
+	md := build_eval_mock_dict()
+	defer mock_dict_destroy(&md)
+
+	eng, err := engine.init(md.view)
+	if !testing.expect(t, err == .None) { return }
+	defer engine.destroy(&eng)
+
+	params := engine.default_rank_params()
+	cmp := Long_2000_Comparison{
+		budget_120ms = Long_2000_Pair{
+			deadline_ms = PRODUCT_LONG_BUDGET_MS,
+			punct       = run_one_long_stress_case(&eng, model.Adapter{}, nil, params, 2000, true, PRODUCT_LONG_BUDGET_MS),
+			unpunct     = run_one_long_stress_case(&eng, model.Adapter{}, nil, params, 2000, false, PRODUCT_LONG_BUDGET_MS),
+		},
+		unlimited = Long_2000_Pair{
+			deadline_ms = 0,
+			punct       = run_one_long_stress_case(&eng, model.Adapter{}, nil, params, 2000, true, 0),
+			unpunct     = run_one_long_stress_case(&eng, model.Adapter{}, nil, params, 2000, false, 0),
+		},
+	}
+	defer {
+		delete(cmp.budget_120ms.punct.name)
+		delete(cmp.budget_120ms.unpunct.name)
+		delete(cmp.unlimited.punct.name)
+		delete(cmp.unlimited.unpunct.name)
+	}
+
+	testing.expect(t, long_stress_case_ok(cmp.budget_120ms.punct))
+	testing.expect(t, long_stress_case_ok(cmp.budget_120ms.unpunct))
+	testing.expect(t, long_stress_case_ok(cmp.unlimited.punct))
+	testing.expect(t, long_stress_case_ok(cmp.unlimited.unpunct))
+
+	jb: strings.Builder
+	strings.builder_init(&jb)
+	defer strings.builder_destroy(&jb)
+	format_long_2000_comparison_json(&jb, cmp)
+	js := strings.to_string(jb)
+	testing.expect(t, strings.contains(js, `"stress_2000_comparison"`), js)
+	testing.expect(t, strings.contains(js, `"budget_120ms"`), js)
+	testing.expect(t, strings.contains(js, `"deadline_ms": 120`), js)
+	testing.expect(t, strings.contains(js, `"unlimited"`), js)
+	testing.expect(t, strings.contains(js, `"deadline_ms": 0`), js)
+	testing.expect(t, strings.contains(js, `"2000_punct"`), js)
+	testing.expect(t, strings.contains(js, `"2000_unpunct"`), js)
+
+	txt := format_long_2000_comparison_text(cmp)
+	defer delete(txt)
+	testing.expect(t, strings.contains(txt, "budget_120ms (120 ms product budget)"), txt)
+	testing.expect(t, strings.contains(txt, "unlimited (no deadline limit)"), txt)
+	testing.expect(t, strings.contains(txt, "2000_punct="), txt)
+	testing.expect(t, strings.contains(txt, "2000_unpunct="), txt)
 }

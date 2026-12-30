@@ -1322,6 +1322,112 @@ measure_120ms_spacing :: proc(
 	return st
 }
 
+@(private)
+Context_Summary_Labels :: struct {
+	mozc_tag:        string,
+	req_timing_line: string,
+	op_timing_line:  string,
+	memory_line:     string,
+}
+
+@(private)
+destroy_context_summary_labels :: proc(lbl: ^Context_Summary_Labels, allocator := context.allocator) {
+	delete(lbl.mozc_tag, allocator)
+	delete(lbl.req_timing_line, allocator)
+	delete(lbl.op_timing_line, allocator)
+	delete(lbl.memory_line, allocator)
+	lbl^ = {}
+}
+
+@(private)
+format_context_summary_labels :: proc(
+	second_model: bool,
+	gate_mozc_79, target_mozc_82, gate_mozc_85, target_mozc_87: bool,
+	req_count, r1_count, r2_count: int,
+	r1_dl, r1_fail, r2_dl, r2_fail, r2_dropped: int,
+	req_p50_ms, req_p95_ms, req_p99_ms: f64,
+	gate_req_p50, target_req_p50, target_req_p95: bool,
+	op_count: int,
+	op_p50_ms, op_p95_ms, op_p99_ms, op_mean_ms: f64,
+	gate_ranking_op_p50: bool,
+	metrics: Process_Metrics,
+	fp: Footprint_Eval,
+	allocator := context.allocator,
+) -> Context_Summary_Labels {
+	out: Context_Summary_Labels
+	if second_model {
+		out.mozc_tag = fmt.aprintf(
+			"[gate >=85%%: %s; target >=87%%: %s]",
+			"PASS" if gate_mozc_85 else "FAIL",
+			"met" if target_mozc_87 else "missed",
+			allocator = allocator,
+		)
+		out.req_timing_line = fmt.aprintf(
+			"timing requests (%d reqs = %d r1 + %d r2; r1_dl=%d r1_fail=%d r2_dl=%d r2_fail=%d r2_dropped_time=%d): p50=%.3f ms p95=%.3f ms p99=%.3f ms (second model: reported)",
+			req_count, r1_count, r2_count,
+			r1_dl, r1_fail, r2_dl, r2_fail, r2_dropped,
+			req_p50_ms, req_p95_ms, req_p99_ms,
+			allocator = allocator,
+		)
+		out.op_timing_line = fmt.aprintf(
+			"timing ranking_ops (%d ops): p50=%.3f ms p95=%.3f ms p99=%.3f ms mean=%.3f ms (second model: reported) load=%.2f/%.2f/%.2f",
+			op_count, op_p50_ms, op_p95_ms, op_p99_ms, op_mean_ms,
+			metrics.load_1m, metrics.load_5m, metrics.load_15m,
+			allocator = allocator,
+		)
+		if fp.available {
+			out.memory_line = fmt.aprintf(
+				"memory: phys_footprint=%.2f MB (%d B; second model: reported) rss=%.2f MB (%d B)",
+				fp.phys_footprint_mb, fp.phys_footprint_bytes, fp.rss_mb, fp.rss_bytes,
+				allocator = allocator,
+			)
+		} else {
+			out.memory_line = fmt.aprintf(
+				"memory: phys_footprint=unavailable (second model: reported) rss=unavailable",
+				allocator = allocator,
+			)
+		}
+	} else {
+		out.mozc_tag = fmt.aprintf(
+			"[gate >=79%%: %s; target >=82%%: %s]",
+			"PASS" if gate_mozc_79 else "FAIL",
+			"met" if target_mozc_82 else "missed",
+			allocator = allocator,
+		)
+		out.req_timing_line = fmt.aprintf(
+			"timing requests (%d reqs = %d r1 + %d r2; r1_dl=%d r1_fail=%d r2_dl=%d r2_fail=%d r2_dropped_time=%d): p50=%.3f ms (gate<=20ms: %s; target<=8ms: %s) p95=%.3f ms (target<=25ms: %s) p99=%.3f ms",
+			req_count, r1_count, r2_count,
+			r1_dl, r1_fail, r2_dl, r2_fail, r2_dropped,
+			req_p50_ms, "PASS" if gate_req_p50 else "FAIL", "met" if target_req_p50 else "missed",
+			req_p95_ms, "met" if target_req_p95 else "missed", req_p99_ms,
+			allocator = allocator,
+		)
+		out.op_timing_line = fmt.aprintf(
+			"timing ranking_ops (%d ops): p50=%.3f ms (gate<=20ms: %s) p95=%.3f ms p99=%.3f ms mean=%.3f ms load=%.2f/%.2f/%.2f",
+			op_count, op_p50_ms, "PASS" if gate_ranking_op_p50 else "FAIL",
+			op_p95_ms, op_p99_ms, op_mean_ms,
+			metrics.load_1m, metrics.load_5m, metrics.load_15m,
+			allocator = allocator,
+		)
+		if fp.available {
+			out.memory_line = fmt.aprintf(
+				"memory: phys_footprint=%.2f MB (%d B; gate<=160 MB: %s; target<=110 MB: %s) rss=%.2f MB (%d B)",
+				fp.phys_footprint_mb, fp.phys_footprint_bytes,
+				footprint_gate_label(fp), footprint_target_label(fp),
+				fp.rss_mb, fp.rss_bytes,
+				allocator = allocator,
+			)
+		} else {
+			out.memory_line = fmt.aprintf(
+				"memory: phys_footprint=unavailable (gate<=160 MB: %s; target<=110 MB: %s) rss=unavailable",
+				footprint_gate_label(fp), footprint_target_label(fp),
+				allocator = allocator,
+			)
+		}
+	}
+	return out
+}
+
 run_context_eval :: proc(args: []string) {
 	dict_path := ".raven/konbu.dict"
 	model_dir := ".raven/models/genmai-90M"
@@ -2009,15 +2115,30 @@ run_context_eval :: proc(args: []string) {
 	}
 
 	// 9. Print human-readable summary.
-	fmt.printf("dataset_mode: %s\n", dataset_mode)
+	summary_labels := format_context_summary_labels(
+		second_model,
+		gate_mozc_79, target_mozc_82, gate_mozc_85, target_mozc_87,
+		len(timing.request_ns), len(timing.round1_ns), len(timing.round2_ns),
+		timing.round1_deadline, timing.round1_failed, timing.round2_deadline, timing.round2_failed, timing.round2_dropped_time,
+		req_p50_ms, req_p95_ms, req_p99_ms,
+		gate_req_p50, target_req_p50, target_req_p95,
+		len(timing.ranking_op_ns),
+		op_p50_ms, op_p95_ms, op_p99_ms, op_mean_ms,
+		gate_ranking_op_p50,
+		metrics,
+		fp,
+	)
+	defer destroy_context_summary_labels(&summary_labels)
+
+	fmt.printf("dataset_mode: %s (model_role=%s)\n", dataset_mode, model_role)
 	fmt.printf("model: %s (backend=%s, context_range=%s, deadline=%d ms, lm_w=%d, dict_w=%d, ctx_w=%d, use_ctx=%v, name_margin=%d)\n",
 		minfo.name, minfo.backend, cr_label, deadline_ms, params.lm_weight, params.dict_weight, params.context_dict_weight, params.use_context_weight, params.name_margin)
-	fmt.printf("mozc (%d rows): dict=%.2f%% (%d/%d) -> model=%.2f%% (%d/%d, tune=%.2f%%, test=%.2f%%) [gate >=79%%: %s; target >=82%%: %s]\n",
+	fmt.printf("mozc (%d rows): dict=%.2f%% (%d/%d) -> model=%.2f%% (%d/%d, tune=%.2f%%, test=%.2f%%) %s\n",
 		mozc_st.total, mozc_dict_pct, mozc_st.dict_top1_hits, mozc_st.total,
 		mozc_model_pct, mozc_st.model_top1_hits, mozc_st.total,
 		pct(mozc_st.tune_model_hits, mozc_st.tune_total),
 		pct(mozc_st.test_model_hits, mozc_st.test_total),
-		"PASS" if gate_mozc_79 else "FAIL", "met" if target_mozc_82 else "missed")
+		summary_labels.mozc_tag)
 	fmt.printf("  mozc broken=%d/%d (%.2f%%, target <=3%%: %s) fixed=%d r1: reqs=%d done=%d deadline=%d failed=%d; r2: wanted=%d ran=%d done=%d changed=%d dropped_time=%d deadline=%d failed=%d path_ok_err=%d\n",
 		mozc_st.broken_dict_correct, mozc_st.dict_top1_hits, mozc_broken_pct,
 		"met" if target_mozc_broken_3 else "missed",
@@ -2052,24 +2173,15 @@ run_context_eval :: proc(args: []string) {
 		"PASS" if gate_no_osc else "FAIL")
 	fmt.printf("invariants: reading_err=%d prot_err=%d path_ok_err=%d feas_err=%d opt_cert_err=%d\n",
 		total_reading_err, total_prot_err, total_path_ok_err, total_feas_err, total_opt_cert_err)
-	fmt.printf("timing requests (%d reqs = %d r1 + %d r2; r1_dl=%d r1_fail=%d r2_dl=%d r2_fail=%d r2_dropped_time=%d): p50=%.3f ms (gate<=20ms: %s; target<=8ms: %s) p95=%.3f ms (target<=25ms: %s) p99=%.3f ms\n",
-		len(timing.request_ns), len(timing.round1_ns), len(timing.round2_ns),
-		timing.round1_deadline, timing.round1_failed, timing.round2_deadline, timing.round2_failed, timing.round2_dropped_time,
-		req_p50_ms, "PASS" if gate_req_p50 else "FAIL", "met" if target_req_p50 else "missed",
-		req_p95_ms, "met" if target_req_p95 else "missed", req_p99_ms)
-	fmt.printf("timing ranking_ops (%d ops): p50=%.3f ms (gate<=20ms: %s) p95=%.3f ms p99=%.3f ms mean=%.3f ms load=%.2f/%.2f/%.2f\n",
-		len(timing.ranking_op_ns), op_p50_ms, "PASS" if gate_ranking_op_p50 else "FAIL",
-		op_p95_ms, op_p99_ms, op_mean_ms,
-		metrics.load_1m, metrics.load_5m, metrics.load_15m)
-	if fp.available {
-		fmt.printf("memory: phys_footprint=%.2f MB (%d B; gate<=160 MB: %s; target<=110 MB: %s) rss=%.2f MB (%d B)\n",
-			fp.phys_footprint_mb, fp.phys_footprint_bytes,
-			footprint_gate_label(fp), footprint_target_label(fp),
-			fp.rss_mb, fp.rss_bytes)
-	} else {
-		fmt.printf("memory: phys_footprint=unavailable (gate<=160 MB: %s; target<=110 MB: %s) rss=unavailable\n",
-			footprint_gate_label(fp), footprint_target_label(fp))
+	if measure_120ms {
+		fmt.printf("spacing 120ms (%d reqs, deadline=%d ms): within_deadline=%d/%d (%.2f%%, target >=95%%: %s) p50=%.3f ms p95=%.3f ms p99=%.3f ms\n",
+			spacing_st.requests, spacing_st.deadline_ms, spacing_st.within_deadline, spacing_st.requests,
+			spacing_st.within_deadline_pct, "met" if (spacing_st.measured && spacing_st.within_deadline_pct >= 95.0) else "missed",
+			spacing_st.p50_ms, spacing_st.p95_ms, spacing_st.p99_ms)
 	}
+	fmt.println(summary_labels.req_timing_line)
+	fmt.println(summary_labels.op_timing_line)
+	fmt.println(summary_labels.memory_line)
 	fmt.printf("report written: %s\n", out_path)
 
 	if !all_gates_pass {

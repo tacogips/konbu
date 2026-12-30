@@ -27,6 +27,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import odin_flags  # noqa: E402
 import tool_identity  # noqa: E402
 import quint_search
+import verification
 
 # Expose the adapter used by the coverage suite to integration preflight.
 QUINT_BACKEND = "veil"
@@ -301,6 +302,27 @@ def verify_apalache_succeeded(
             rep_ver,
         )
     return True, "NoError", rep_ver
+
+
+APALACHE_VIOLATION_MARKERS = (
+    "[violation] Found an issue",
+    "error: found a counterexample",
+    "The outcome is: Error",
+    "The outcome is: Deadlock",
+)
+
+
+def verify_apalache_bounded_log(text: str) -> tuple[bool, str, str]:
+    """Strict parser for a recorded Java (Apalache) bounded log.
+
+    Rejects any violation indicator and requires complete NoError confirmation
+    from verify_apalache_succeeded.
+    """
+    clean = strip_ansi(text or "")
+    for marker in APALACHE_VIOLATION_MARKERS:
+        if marker in clean:
+            return False, f"Java bounded log reports a violation ({marker})", ""
+    return verify_apalache_succeeded(0, text, "", None, "")
 
 
 HEAVY_WORKERS = max(1, min(2, int(os.environ.get("KONBU_CHECK_WORKERS", "2"))))
@@ -1413,6 +1435,228 @@ def native_verdict(name, result, *, refute=False):
     return "error", "without complete verification confirmation: " + (err or out or f"exit {rc}").strip()[-600:]
 
 
+_QUINT_CHILD_EXIT_RE = re.compile(
+    r"(?:\bquint\s+(?P<cmd1>run|compile|verify)\s+ended\s+with\s+exit\s+(?P<code1>-?\d+)(?P<nomsg>\s+and\s+no\s+message)?\b"
+    r"|\(quint\s+(?P<cmd2>run|compile|verify)\s+exit\s+(?P<code2>-?\d+)\))"
+)
+
+_RAVEN_QUINT_SETUP_ERROR_MARKERS = (
+    "Veil requires Quint",
+    "Veil requires Darwin or Linux",
+    "Veil is not installed",
+    "raven veil install",
+    "cannot prepare the Raven output directory",
+    "cannot create a Veil run directory",
+    "cannot lock ",
+    "cannot find quint on PATH",
+    "is a mise shim",
+    "does not point to an executable",
+    "cannot open /dev/null",
+    "cannot suppress Quint output",
+    "cannot write Veil wrapper",
+    "Veil is missing ",
+    "Veil's private home is not a directory",
+    "Veil's git cannot run",
+    "Veil's pinned toolchain cannot run",
+    "Veil's workspace",
+    "Veil's Lean build settings are outdated or missing",
+    "Veil could not run git",
+    "cannot allocate a local Quint verification endpoint",
+    "cannot start ",
+    "waiting for ",
+    "prior log missing or damaged",
+)
+
+
+def is_native_no_verdict(result) -> bool:
+    rc, _out, _err, kind, _detail = result
+    return kind == "timeout" or rc == 3
+
+
+def _is_native_tool_crash_or_setup_error(result) -> bool:
+    """Return True if a raven-quint result wraps a child tool crash, simulator failure, or setup error."""
+    rc, _out, err, kind, _detail = result
+    if kind == "timeout":
+        return False
+    if kind is not None or rc != 3:
+        return True
+    text = strip_ansi(err or "")
+    for marker in _RAVEN_QUINT_SETUP_ERROR_MARKERS:
+        if marker in text:
+            return True
+    for m in _QUINT_CHILD_EXIT_RE.finditer(text):
+        cmd = m.group("cmd1") or m.group("cmd2")
+        code = int(m.group("code1") or m.group("code2"))
+        if cmd == "run":
+            return True
+        if code < 0 or code >= 126:
+            return True
+        if m.group("nomsg"):
+            return True
+    return False
+
+
+def is_mutant_veil_no_verdict(result, *, refute: bool = False) -> bool:
+    """Return True only for a genuine Veil no-verdict result after simulator non-refutation.
+
+    Simulator failures/timeouts, child tool signal exits (>= 128) or exec errors (126/127),
+    silent child exits, and Raven/Veil setup errors wrapped into exit 3 stay 'error'.
+    """
+    if not is_native_no_verdict(result):
+        return False
+    if _is_native_tool_crash_or_setup_error(result):
+        return False
+    if refute:
+        text = strip_ansi(result[2] or "")
+        if (
+            "checking every reachable state with veil" not in text
+            and "engine veil" not in text
+        ):
+            return False
+    return True
+
+
+def native_verify_key(command: list[str], limit: int) -> str | None:
+    spec = Path(command[2]).resolve()
+    files, missing = collect_quint_files(spec.parent, spec.name)
+    if missing or not Path(command[0]).is_file():
+        return None
+    closure = [(spec.parent / p, h) for p, h in files]
+    key, _ = quint_search.identity(
+        REPO_ROOT,
+        closure,
+        [command[0], str(spec), command[1], *command[3:]],
+        limit,
+    )
+    return key
+
+
+def format_bounded_fallback_cmd(pkg: str, module: str, invariant: str, init: str | None) -> str:
+    cmd = f"python3 -B scripts/bounded_fallback.py {pkg} {module} {invariant}"
+    if init:
+        cmd += f" --init {init}"
+    cmd += ' --reason "Veil no verdict"'
+    return cmd
+
+
+def validate_bounded_fallback(
+    native_key: str | None,
+    pkg: str,
+    module: str,
+    invariant: str,
+    init: str | None,
+    depth: int,
+    options: list[str],
+) -> tuple[bool, str, dict | None]:
+    """Validate a recorded bounded Java (Apalache) pass beside native no-verdict evidence."""
+    if not native_key:
+        return False, "could not compute native evidence key", None
+    store = verification.evidence_store(REPO_ROOT)
+    native_path = quint_search.native_record_path(store, native_key)
+    if not native_path.is_file():
+        return False, f"native evidence record missing: {native_path}", None
+    try:
+        native_rec = json.loads(native_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"native evidence record is damaged: {exc}", None
+    if not isinstance(native_rec, dict):
+        return False, "native evidence record is damaged (expected JSON object)", None
+    if native_rec.get("hash") != native_key:
+        return False, "native evidence hash does not match current native key", None
+    if native_rec.get("result") != "no verdict":
+        return False, f"native evidence result is {native_rec.get('result')!r}, not 'no verdict'", None
+    native_log_str = native_rec.get("log")
+    native_log_hash = native_rec.get("log_hash")
+    if (
+        not isinstance(native_log_str, str)
+        or not native_log_str
+        or not isinstance(native_log_hash, str)
+        or not HEX64_RE.match(native_log_hash)
+    ):
+        return False, "native evidence log metadata is missing or damaged", None
+    native_log = Path(native_log_str)
+    if not native_log.is_file():
+        return False, f"native log is missing: {native_log}", None
+    if sha256_file(native_log) != native_log_hash:
+        return False, f"native log is damaged (SHA-256 mismatch): {native_log}", None
+    try:
+        native_tuple = json.loads(native_log.read_text(encoding="utf-8"))
+        if not isinstance(native_tuple, list) or len(native_tuple) != 5:
+            return False, f"native log is damaged (unexpected payload): {native_log}", None
+        nv_tuple = tuple(native_tuple)
+        nv_status, _ = native_verdict(invariant, nv_tuple)
+        if nv_status == "violated":
+            return False, "native log records a violation", None
+        if not is_native_no_verdict(nv_tuple) or _is_native_tool_crash_or_setup_error(nv_tuple):
+            return False, "native log does not record a Veil no verdict", None
+    except (OSError, json.JSONDecodeError):
+        return False, f"native log is damaged (unreadable JSON): {native_log}", None
+
+    bounded_path = quint_search.bounded_record_path(store, native_key)
+    if not bounded_path.is_file():
+        return False, f"no bounded fallback record found at {bounded_path}", None
+    try:
+        rec = json.loads(bounded_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"bounded fallback record is damaged: {exc}", None
+    if not isinstance(rec, dict):
+        return False, "bounded fallback record is damaged (expected JSON object)", None
+    if rec.get("native_key") != native_key:
+        return False, f"stale or mismatched native_key in bounded record ({rec.get('native_key')!r} != {native_key!r})", None
+    if rec.get("package") != pkg:
+        return False, f"mismatched package in bounded record ({rec.get('package')!r} != {pkg!r})", None
+    if rec.get("module") != module:
+        return False, f"mismatched module in bounded record ({rec.get('module')!r} != {module!r})", None
+    if rec.get("invariant") != invariant:
+        return False, f"mismatched invariant in bounded record ({rec.get('invariant')!r} != {invariant!r})", None
+    if rec.get("initializer") != init:
+        return False, f"mismatched initializer in bounded record ({rec.get('initializer')!r} != {init!r})", None
+    rec_depth = rec.get("depth")
+    if type(rec_depth) is not int:
+        return False, f"damaged depth in bounded record ({rec_depth!r})", None
+    if rec_depth < depth:
+        return False, f"bounded record depth {rec_depth} is shorter than required depth {depth}", None
+    if rec_depth != depth:
+        return False, f"mismatched depth in bounded record ({rec_depth} != {depth})", None
+    if rec.get("options") != list(options):
+        return False, f"mismatched options in bounded record ({rec.get('options')!r} != {list(options)!r})", None
+    if rec.get("result") != "passed":
+        return False, f"bounded record result is {rec.get('result')!r}, not 'passed'", None
+    date_val = rec.get("date")
+    if not isinstance(date_val, str) or not date_val.strip():
+        return False, "bounded record is missing date", None
+    java_log_str = rec.get("log")
+    java_log_hash = rec.get("log_hash")
+    if (
+        not isinstance(java_log_str, str)
+        or not java_log_str
+        or not isinstance(java_log_hash, str)
+        or not HEX64_RE.match(java_log_hash)
+    ):
+        return False, "bounded record Java log metadata is missing or damaged", None
+    java_log = Path(java_log_str)
+    if not java_log.is_file():
+        return False, f"Java bounded log is missing: {java_log}", None
+    if sha256_file(java_log) != java_log_hash:
+        return False, f"Java bounded log is damaged (SHA-256 mismatch): {java_log}", None
+    try:
+        java_text = java_log.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, f"Java bounded log is unreadable: {exc}", None
+    ok_java, detail_java, rep_ver = verify_apalache_bounded_log(java_text)
+    if not ok_java:
+        return False, detail_java, None
+    return True, "NoError", {
+        "native_key": native_key,
+        "native_log": str(native_log),
+        "native_log_hash": native_log_hash,
+        "date": date_val,
+        "log": str(java_log),
+        "log_hash": java_log_hash,
+        "apalache_version": rep_ver,
+    }
+
+
 def named_search(command, limit):
     refuting = command[1] == "refute"
     spec = Path(command[2]).resolve()
@@ -1423,7 +1667,7 @@ def named_search(command, limit):
     name = command[3] if refuting else command[command.index("--invariant") + 1]
 
     def classify(result):
-        if result[3] == "timeout" or result[0] == 3:
+        if is_mutant_veil_no_verdict(result, refute=refuting):
             return "no verdict"
         status, _ = native_verdict(name, result, refute=refuting)
         return "passed" if status == ("violated" if refuting else "holds") else "failed"
@@ -1708,10 +1952,16 @@ def evaluate_mutant(
             spec_dst = _copy_quint_spec_tree(project_root, mut_root, pkg_cfg)
             inv_name = str(pkg_cfg.get("invariant") or "safe")
             if quint_bin == "quint":
-                status, detail = refute(spec_dst, pkg_cfg["module"], inv_name, quint_timeout)
+                raw_ref = named_search(
+                    [raven_quint_bin, "refute", str(spec_dst), inv_name, "--main", pkg_cfg["module"]],
+                    quint_timeout,
+                )
+                status, detail = native_verdict(inv_name, raw_ref, refute=True)
                 if status == "violated":
                     return "killed", f"Quint invariant violated ({detail})", True
                 if status == "error":
+                    if is_mutant_veil_no_verdict(raw_ref, refute=True):
+                        return "not_decided", f"Quint mutant not decided (Veil: no verdict: {detail})", False
                     return "error", f"Quint mutant refutation failed: {detail}", False
             else:
                 rc_sim, out_sim, err_sim, ek_sim, em_sim = run_cmd_safe(
@@ -1766,12 +2016,21 @@ def evaluate_mutant(
                     vcmd.extend(["--init", vinit])
                 vcmd.extend(vopts)
                 checks.append((vinv, label, vcmd))
+            had_no_verdict = False
+            no_verdict_detail = ""
             for inv, label, command in checks:
-                status, detail = native_verdict(inv, named_search(command, apalache_timeout))
-                if status == "error":
-                    return "error", f"Quint mutant check failed ({label}.{inv}): {detail}", False
+                raw_v = named_search(command, apalache_timeout)
+                status, detail = native_verdict(inv, raw_v)
                 if status == "violated":
                     return "killed", f"Quint invariant violated ({label}.{inv})", True
+                if status == "error":
+                    if is_mutant_veil_no_verdict(raw_v, refute=False):
+                        had_no_verdict = True
+                        no_verdict_detail = f"{label}.{inv}: {detail}"
+                        continue
+                    return "error", f"Quint mutant check failed ({label}.{inv}): {detail}", False
+            if had_no_verdict:
+                return "not_decided", f"Quint mutant not decided (Veil: no verdict: {no_verdict_detail})", False
             return "survived", "Quint invariant held", False
     finally:
         shutil.rmtree(mut_root, ignore_errors=True)
@@ -2276,6 +2535,7 @@ def run_coverage(args: argparse.Namespace) -> int:
     quint_pkg_stats: dict[str, dict] = {}
     quint_spec_ok: dict[str, bool] = {}
     quint_model_checks: list[dict] = []
+    accepted_bounded_checks: list[dict] = []
     quint_wp_jobs: list[dict] = []
     quint_workers = max(1, min(HEAVY_WORKERS, int(args.quint_workers)))
     quint_timeout = max(1, int(args.quint_timeout))
@@ -2399,12 +2659,12 @@ def run_coverage(args: argparse.Namespace) -> int:
             can_reuse = (not args.no_cache) and q_tools["ok"] and not missing_imports
             hit = check_store.lookup_quint(cache_key, payload) if can_reuse else None
             vcmd = [raven_quint_bin, "verify", str(spec_path), *canonical_opts[1:]]
-            planned.append((vmod, vinit, vinv, label, ap_ver_opt, q_tools, payload, cache_key, check_t0, hit, vcmd))
+            planned.append((vmod, vinit, vinv, vopts, label, ap_ver_opt, q_tools, payload, cache_key, check_t0, hit, vcmd))
 
         ap_pool = ThreadPoolExecutor(max_workers=APALACHE_WORKERS)
         ap_runs = [None if plan[-2] is not None else ap_pool.submit(_run_apalache, plan[-1]) for plan in planned]
         for plan, ap_run in zip(planned, ap_runs):
-            vmod, vinit, vinv, label, ap_ver_opt, q_tools, payload, cache_key, check_t0, hit, vcmd = plan
+            vmod, vinit, vinv, vopts, label, ap_ver_opt, q_tools, payload, cache_key, check_t0, hit, vcmd = plan
             if hit is not None:
                 chk_rec = {
                     "pkg": pkg,
@@ -2413,6 +2673,11 @@ def run_coverage(args: argparse.Namespace) -> int:
                     "init": vinit,
                     "invariant": vinv,
                     "depth": depth,
+                    "engine": "veil",
+                    "scope": "all reachable states",
+                    "native_status": "holds",
+                    "cold": False,
+                    "bounded_fallback": False,
                     "ok": True,
                     "reused": True,
                     "status": "reused",
@@ -2425,11 +2690,97 @@ def run_coverage(args: argparse.Namespace) -> int:
                 quint_model_checks.append(chk_rec)
                 continue
 
-            ran_at, chk_dt, (rc_ap, out_ap, err_ap, ek_ap, em_ap) = ap_run.result()
-            verdict, detail_ap = native_verdict(vinv, (rc_ap, out_ap, err_ap, ek_ap, em_ap))
+            ran_at, chk_dt, raw_ap = ap_run.result()
+            rc_ap, out_ap, err_ap, ek_ap, em_ap = raw_ap
+            verdict, detail_ap = native_verdict(vinv, raw_ap)
             ok_ap = verdict == "holds"
             rep_ap_ver = "veil"
             if not ok_ap:
+                no_verdict_ap = verdict != "violated" and is_native_no_verdict(raw_ap)
+                if no_verdict_ap:
+                    nkey = native_verify_key(vcmd, apalache_timeout)
+                    ok_bounded, bounded_reason, bounded_info = validate_bounded_fallback(
+                        nkey, pkg, vmod, vinv, vinit, depth, vopts
+                    )
+                    if ok_bounded and bounded_info is not None:
+                        chk_rec = {
+                            "pkg": pkg,
+                            "spec": Path(cfg["spec"]).as_posix(),
+                            "module": vmod,
+                            "init": vinit,
+                            "invariant": vinv,
+                            "depth": depth,
+                            "engine": "apalache",
+                            "scope": f"up to {depth} steps",
+                            "native_engine": "veil",
+                            "native_status": "no verdict",
+                            "veil_verdict": "Veil: no verdict",
+                            "cold": False,
+                            "bounded_fallback": True,
+                            "ok": True,
+                            "reused": True,
+                            "status": "recorded_bounded",
+                            "ran_at": bounded_info["date"],
+                            "date": bounded_info["date"],
+                            "elapsed_seconds": chk_dt,
+                            "original_elapsed_seconds": chk_dt,
+                            "cache_key": cache_key,
+                            "native_key": bounded_info["native_key"],
+                            "native_log": bounded_info["native_log"],
+                            "native_log_hash": bounded_info["native_log_hash"],
+                            "bounded_log": bounded_info["log"],
+                            "bounded_log_hash": bounded_info["log_hash"],
+                        }
+                        pkg_ap_checks.append(chk_rec)
+                        quint_model_checks.append(chk_rec)
+                        accepted_bounded_checks.append({
+                            "pkg": pkg,
+                            "spec": Path(cfg["spec"]).as_posix(),
+                            "module": vmod,
+                            "init": vinit,
+                            "invariant": vinv,
+                            "depth": depth,
+                            "engine": "apalache",
+                            "scope": f"up to {depth} steps",
+                            "veil": "Veil: no verdict",
+                            "date": bounded_info["date"],
+                            "cold": False,
+                            "native_key": bounded_info["native_key"],
+                            "native_log": bounded_info["native_log"],
+                            "bounded_log": bounded_info["log"],
+                        })
+                        continue
+                    chk_rec = {
+                        "pkg": pkg,
+                        "spec": Path(cfg["spec"]).as_posix(),
+                        "module": vmod,
+                        "init": vinit,
+                        "invariant": vinv,
+                        "depth": depth,
+                        "engine": "veil",
+                        "scope": "none",
+                        "native_status": "no verdict",
+                        "cold": bool(args.no_cache),
+                        "bounded_fallback": False,
+                        "ok": False,
+                        "reused": False,
+                        "status": "no verdict",
+                        "bounded_error": bounded_reason,
+                        "ran_at": ran_at,
+                        "elapsed_seconds": chk_dt,
+                        "original_elapsed_seconds": chk_dt,
+                        "cache_key": cache_key,
+                    }
+                    pkg_ap_checks.append(chk_rec)
+                    quint_model_checks.append(chk_rec)
+                    cmd_hint = format_bounded_fallback_cmd(pkg, vmod, vinv, vinit)
+                    failures.append(
+                        f"Quint Veil no verdict in {cfg['spec']} ({label}.{vinv}, depth {depth}): "
+                        f"{detail_ap}; bounded fallback rejected: {bounded_reason}. Run: {cmd_hint}"
+                    )
+                    ap_all_ok = False
+                    continue
+
                 chk_rec = {
                     "pkg": pkg,
                     "spec": Path(cfg["spec"]).as_posix(),
@@ -2437,9 +2788,14 @@ def run_coverage(args: argparse.Namespace) -> int:
                     "init": vinit,
                     "invariant": vinv,
                     "depth": depth,
+                    "engine": "veil",
+                    "scope": "all reachable states" if verdict == "violated" else "none",
+                    "native_status": verdict,
+                    "cold": bool(args.no_cache),
+                    "bounded_fallback": False,
                     "ok": False,
                     "reused": False,
-                    "status": "no verdict" if ek_ap == "timeout" or rc_ap == 3 else "failed",
+                    "status": "failed",
                     "ran_at": ran_at,
                     "elapsed_seconds": chk_dt,
                     "original_elapsed_seconds": chk_dt,
@@ -2474,6 +2830,11 @@ def run_coverage(args: argparse.Namespace) -> int:
                 "init": vinit,
                 "invariant": vinv,
                 "depth": depth,
+                "engine": "veil",
+                "scope": "all reachable states",
+                "native_status": "holds",
+                "cold": bool(args.no_cache),
+                "bounded_fallback": False,
                 "ok": True,
                 "reused": False,
                 "status": "ran",
@@ -2492,6 +2853,24 @@ def run_coverage(args: argparse.Namespace) -> int:
         qstat["apalache_ok"] = ap_all_ok
         qstat["apalache_checks"] = pkg_ap_checks
         qstat["apalache_reused"] = bool(pkg_ap_checks) and all(c["reused"] for c in pkg_ap_checks)
+        bounded_in_pkg = [c for c in pkg_ap_checks if c.get("bounded_fallback")]
+        veil_ok_in_pkg = [c for c in pkg_ap_checks if c.get("engine") == "veil" and c.get("ok")]
+        if not pkg_ap_checks:
+            qstat["engine"] = QUINT_BACKEND
+            qstat["scope"] = "none"
+        elif bounded_in_pkg and veil_ok_in_pkg:
+            qstat["engine"] = "mixed (veil, apalache)"
+            qstat["scope"] = f"mixed (all reachable states; up to {depth} steps)"
+        elif bounded_in_pkg:
+            qstat["engine"] = "apalache"
+            qstat["scope"] = f"up to {depth} steps"
+        elif ap_all_ok:
+            qstat["engine"] = "veil"
+            qstat["scope"] = "all reachable states"
+        else:
+            qstat["engine"] = "veil"
+            qstat["scope"] = "incomplete"
+        qstat["bounded_fallback_count"] = len(bounded_in_pkg)
         quint_spec_ok[pkg] = ap_all_ok
 
         # Collect 5c (witnesses) and 5d (fault probes) for bounded concurrent execution
@@ -2739,7 +3118,7 @@ def run_coverage(args: argparse.Namespace) -> int:
                 for ck, cv in raw_cache["entries"].items():
                     if (
                         isinstance(cv, dict)
-                        and cv.get("status") in ("killed", "survived", "invalid")
+                        and cv.get("status") in ("killed", "survived", "invalid", "not_decided")
                         and isinstance(cv.get("functional_killed"), bool)
                     ):
                         cache[ck] = cv
@@ -2870,11 +3249,15 @@ def run_coverage(args: argparse.Namespace) -> int:
     mutants_counted = 0
     mutants_killed = 0
     mutants_equiv = 0
+    mutants_not_decided = 0
     per_pkg_mutants: dict[str, dict] = {}
     for key in mapped_keys:
         pkg = enumerated[key]["pkg"]
         is_lean = packages_cfg[pkg]["kind"] == "lean"
-        pm = per_pkg_mutants.setdefault(pkg, {"counted": 0, "killed": 0, "functional_killed": 0, "survived": 0, "equivalent": 0})
+        pm = per_pkg_mutants.setdefault(
+            pkg,
+            {"counted": 0, "killed": 0, "functional_killed": 0, "survived": 0, "not_decided": 0, "equivalent": 0},
+        )
         counted_list = [m for m in mutant_results[key] if m["status"] != "invalid"]
         proc_killed = 0
         proc_func_killed = 0
@@ -2893,6 +3276,9 @@ def run_coverage(args: argparse.Namespace) -> int:
                 pm["equivalent"] += 1
                 m["status"] = "equivalent"
                 m["equivalent_reason"] = equiv_lookup[(key, m["desc"])]
+            elif m["status"] == "not_decided":
+                mutants_not_decided += 1
+                pm["not_decided"] += 1
             else:
                 pm["survived"] += 1
         if proc_killed >= 1 and (not is_lean or proc_func_killed >= 1):
@@ -2987,9 +3373,11 @@ def run_coverage(args: argparse.Namespace) -> int:
             "quint_workers": quint_workers,
         },
         "no_cache": bool(args.no_cache),
+        "has_bounded_verdicts": bool(accepted_bounded_checks),
         "checks": {
             "lean_proofs": lean_proof_checks,
             "quint_models": quint_model_checks,
+            "bounded_checks": accepted_bounded_checks,
             "store_warnings": check_store.load_warnings,
         },
         "lean_audit": lean_audit_report,
@@ -3010,6 +3398,7 @@ def run_coverage(args: argparse.Namespace) -> int:
             "branches_reached": branches_reached,
             "mutants_counted": mutants_counted,
             "mutants_killed": mutants_killed,
+            "mutants_not_decided": mutants_not_decided,
             "mutants_equivalent": mutants_equiv,
             "procs_with_killed_mutant": procs_with_kill,
         },
@@ -3052,7 +3441,10 @@ def run_coverage(args: argparse.Namespace) -> int:
     # ------------------------------------------------------------------
     # Print summary table
     # ------------------------------------------------------------------
-    print(f"konbu coverage ({elapsed:.2f}s, cache={'off' if args.no_cache else 'on'})")
+    cache_label = "off" if args.no_cache else "on"
+    if args.no_cache and accepted_bounded_checks:
+        cache_label = "off (bounded fallback checks are recorded evidence, not cold results)"
+    print(f"konbu coverage ({elapsed:.2f}s, cache={cache_label})")
     print("=" * 72)
     print(f"{'Measure':<44} {'Value':>8} {'Threshold':>12} {'Status':>6}")
     print("-" * 72)
@@ -3075,25 +3467,46 @@ def run_coverage(args: argparse.Namespace) -> int:
     for pkg, info in sorted(report["packages"]["quint"].items()):
         m = info.get("mutants", {})
         ap_checks = info.get("apalache_checks", [])
-        n_reused = sum(1 for c in ap_checks if c.get("reused"))
         n_total = len(ap_checks)
+        n_bounded = sum(1 for c in ap_checks if c.get("bounded_fallback"))
+        n_veil_ok = sum(1 for c in ap_checks if c.get("engine") == "veil" and c.get("ok"))
+        n_reused = sum(1 for c in ap_checks if c.get("reused") and not c.get("bounded_fallback"))
+        engine_tag = (
+            f"[veil={n_veil_ok}/{n_total}, bounded={n_bounded}/{n_total}]"
+            if n_bounded > 0
+            else f"[veil reused={n_reused}/{n_total}]"
+        )
+        nd_part = f" not_decided={m.get('not_decided', 0)}" if m.get("not_decided", 0) else ""
         print(
             f"Quint core/{pkg:<14} procs={info.get('procedures', 0)} "
-            f"scope=all legacy_depth={info.get('apalache_depth', 0)} "
+            f"engine={info.get('engine', QUINT_BACKEND)} "
+            f"scope={info.get('scope', 'all reachable states')} "
             f"actions={info.get('actions_reached', 0)}/{info.get('actions_total', 0)} "
             f"branches={info.get('branches_reached', 0)}/{info.get('branches_total', 0)} "
             f"probe={info.get('obligations_covered', 0)}/{info.get('obligations_total', 0)} "
-            f"mutants={m.get('killed', 0)}/{m.get('counted', 0)} "
-            f"[veil reused={n_reused}/{n_total}]"
+            f"mutants={m.get('killed', 0)}/{m.get('counted', 0)}{nd_part} "
+            f"{engine_tag}"
         )
         for c in ap_checks:
             lbl = f"{c['module']}({c['init']})" if c.get("init") else c["module"]
+            extra = ", Veil: no verdict" if c.get("bounded_fallback") else ""
+            cold_note = ", recorded (not cold)" if (c.get("bounded_fallback") and args.no_cache) else ""
             print(
-                f"  check {lbl} inv={c['invariant']} depth={c['depth']}: "
-                f"{c['status']} (ran_at={c['ran_at']}, {c['elapsed_seconds']:.2f}s)"
+                f"  check {lbl} inv={c['invariant']} engine={c['engine']} scope={c['scope']} depth={c['depth']}: "
+                f"{c['status']}{extra}{cold_note} (ran_at={c['ran_at']}, {c['elapsed_seconds']:.2f}s)"
             )
         for mb in info.get("missed_branches", []):
             print(f"  missed branch: {mb['proc']} {mb['file']}:{mb['line']} ({mb['kind']})")
+    if accepted_bounded_checks:
+        print("-" * 72)
+        print("Accepted bounded checks (Veil: no verdict):")
+        for b in accepted_bounded_checks:
+            lbl = f"{b['module']}({b['init']})" if b.get("init") else b["module"]
+            print(
+                f"  core/{b['pkg']} {lbl} inv={b['invariant']} "
+                f"engine={b['engine']} scope={b['scope']} "
+                f"(Veil: no verdict, recorded {b['date']}, log={b['bounded_log']})"
+            )
     print("-" * 72)
     print("Phase timings:")
     for pname, psec in phase_timings.items():

@@ -1632,8 +1632,8 @@ test_lm1_oversized_requests_leave_worker_ready :: proc(t: ^testing.T) {
 	// LM1: Three oversized requests (exceeding the open model's token budget) must NEVER
 	// count as model failures: the worker stays Ready with fails == 0 and accepts a
 	// subsequent valid Rank request.
-	tmp_dir, _ := filepath.join({".raven", "worker_test_lm1"}, context.temp_allocator)
-	_ = os.make_directory_all(tmp_dir)
+	tmp_dir, tmp_err := os.make_directory_temp("", "worker-test-lm1-*", context.temp_allocator)
+	testing.expect_value(t, tmp_err, nil)
 	wpath, _ := filepath.join({tmp_dir, "konbu.weights"}, context.temp_allocator)
 	testing.expect(t, model.write_fake_weights(wpath, model.FAKE_ADAPTER_NAME), "write fake weights")
 	defer {
@@ -2784,4 +2784,280 @@ test_g3_worker_forwards_allow_self_lm_skip :: proc(t: ^testing.T) {
 	testing.expect_value(t, calls, 2)
 	testing.expect(t, skip0)
 	testing.expect(t, !skip1)
+}
+
+@(test)
+test_final_fixes_worker_gated_verified_scored_generation :: proc(t: ^testing.T) {
+	Gated_State :: struct {
+		mu:                     sync.Mutex,
+		cond:                   sync.Cond,
+		gen_calls:              int,
+		score_calls:            int,
+		last_draft_buf:         [64]u8,
+		last_draft_len:         int,
+		last_beams:             int,
+		last_novel_used_kkc:    bool,
+		novel_score_status:     model.Status,
+		novel_gate:             bool,
+		novel_entered:          bool,
+		novel_saw_cancel:       bool,
+		gate_allow:             bool,
+	}
+
+	g_state: Gated_State
+	g_state.novel_score_status = .Done
+	g_state.gate_allow = true
+
+	@(static) s_gs: ^Gated_State
+	s_gs = &g_state
+	defer { s_gs = nil }
+
+	open_fn :: proc(dir: string, alloc: runtime.Allocator) -> (model.Handle, model.Error) {
+		_ = dir
+		_ = alloc
+		return model.Handle(rawptr(s_gs)), .None
+	}
+	close_fn :: proc(h: model.Handle) { _ = h }
+	info_fn :: proc(h: model.Handle) -> model.Info {
+		_ = h
+		return model.Info{name = "gated-gen", max_tokens = 256, backend = "mock", rank_deadline_ms = 200}
+	}
+	score_fn :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+		st := (^Gated_State)(h)
+		sync.mutex_lock(&st.mu)
+		st.score_calls += 1
+		is_novel := len(r.candidates) == 1 && r.candidates[0] == "端"
+		if is_novel {
+			st.last_novel_used_kkc = len(r.known_kkc_log_probs) == 1
+			if st.novel_gate {
+				st.novel_entered = true
+				sync.cond_broadcast(&st.cond)
+				sync.mutex_unlock(&st.mu)
+				for i := 0; i < 4000; i += 1 {
+					if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+						sync.mutex_lock(&st.mu)
+						st.novel_saw_cancel = true
+						sync.mutex_unlock(&st.mu)
+						return .Cancelled
+					}
+					time.sleep(500 * time.Microsecond)
+				}
+				return .Done
+			}
+			nst := st.novel_score_status
+			sync.mutex_unlock(&st.mu)
+			if nst != .Done {
+				return nst
+			}
+			out[0] = model.Score{log_prob = -0.1, kkc_log_prob = -0.1, has_kkc_log_prob = true, diverge_at = 0}
+			return .Done
+		}
+		sync.mutex_unlock(&st.mu)
+		for _, i in r.candidates {
+			out[i] = model.Score{
+				log_prob         = -2.0 if i == 0 else -1.0,
+				kkc_log_prob     = -2.0 if i == 0 else -0.8,
+				has_kkc_log_prob = true,
+				diverge_at       = 0,
+			}
+		}
+		return .Done
+	}
+	gen_fn :: proc(h: model.Handle, r: model.Generate_Request, cancel: ^u32, out: []model.Generated_Candidate, alloc: runtime.Allocator) -> (int, model.Status) {
+		_ = cancel
+		st := (^Gated_State)(h)
+		sync.mutex_lock(&st.mu)
+		st.gen_calls += 1
+		st.last_beams = r.num_beams
+		n := min(len(r.draft_surface), len(st.last_draft_buf))
+		st.last_draft_len = n
+		if n > 0 {
+			copy(st.last_draft_buf[:n], transmute([]u8)r.draft_surface[:n])
+		}
+		sync.mutex_unlock(&st.mu)
+		if len(out) < 2 {
+			return 0, .Done
+		}
+		// Emit one invalid-reading surface ("山") and one valid novel surface ("端").
+		s0, _ := strings.clone("山", alloc)
+		s1, _ := strings.clone("端", alloc)
+		out[0] = model.Generated_Candidate{surface = s0, log_prob = -0.05, exact_canonical_kkc = true}
+		out[1] = model.Generated_Candidate{surface = s1, log_prob = -0.10, exact_canonical_kkc = true}
+		return 2, .Done
+	}
+
+	gate_fn :: proc(
+		user: rawptr,
+		meta: Job_Meta,
+		candidates: []string,
+		scores: []model.Score,
+		deadline: time.Tick,
+		has_generator: bool,
+	) -> Generate_Gate_Decision {
+		_ = meta
+		_ = scores
+		_ = deadline
+		st := (^Gated_State)(user)
+		sync.mutex_lock(&st.mu)
+		allow := st.gate_allow
+		sync.mutex_unlock(&st.mu)
+		if !allow || !has_generator {
+			return {}
+		}
+		draft := candidates[1] if len(candidates) > 1 else ""
+		return Generate_Gate_Decision{run = true, num_beams = 2, draft_surface = draft}
+	}
+	verify_fn :: proc(
+		user: rawptr,
+		reading: string,
+		existing_surfaces: []string,
+		gen_cands: []model.Generated_Candidate,
+		out_indices: []int,
+	) -> int {
+		_ = user
+		_ = reading
+		_ = existing_surfaces
+		kept := 0
+		for gc, i in gen_cands {
+			if gc.surface == "端" && kept < len(out_indices) {
+				out_indices[kept] = i
+				kept += 1
+			}
+		}
+		return kept
+	}
+
+	Cap :: struct {
+		mu:         sync.Mutex,
+		cond:       sync.Cond,
+		count:      int,
+		statuses:   [8]Result_Status,
+		dels:       [8]request.Delivery,
+		gen_cnts:   [8]int,
+		gen_scored: [8]bool,
+		gen_lps:    [8]f32,
+	}
+	on_res :: proc(res: ^Result, ctx: rawptr) {
+		defer free_result(res)
+		c := (^Cap)(ctx)
+		sync.mutex_lock(&c.mu)
+		idx := c.count
+		if idx < len(c.statuses) {
+			c.statuses[idx] = res.status
+			c.dels[idx] = res.delivery
+			c.gen_cnts[idx] = len(result_generated(res))
+			gs := result_generated_scores(res)
+			c.gen_scored[idx] = len(gs) > 0
+			if len(gs) > 0 {
+				c.gen_lps[idx] = gs[0].log_prob
+			}
+		}
+		c.count += 1
+		sync.cond_broadcast(&c.cond)
+		sync.mutex_unlock(&c.mu)
+	}
+	wait_n :: proc(c: ^Cap, want: int) -> bool {
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&c.mu)
+		defer sync.mutex_unlock(&c.mu)
+		for c.count < want {
+			rem := time.tick_diff(time.tick_now(), dl)
+			if rem <= 0 do return false
+			_ = sync.cond_wait_with_timeout(&c.cond, &c.mu, rem)
+		}
+		return true
+	}
+
+	adp := model.Adapter{
+		name             = "gated-gen",
+		rank_deadline_ms = 200,
+		open             = open_fn,
+		close            = close_fn,
+		info             = info_fn,
+		score            = score_fn,
+		generate         = gen_fn,
+	}
+
+	cap: Cap
+	w, err := start(Options{
+		initial              = Model_Config{adapter = adp, dir = "mock"},
+		on_result            = on_res,
+		sink_ctx             = &cap,
+		handoff              = direct_handoff,
+		generate_gate        = gate_fn,
+		generate_gate_ctx    = &g_state,
+		verify_generated     = verify_fn,
+		verify_generated_ctx = nil,
+	})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer destroy(w)
+
+	_, ok_open := wait_for_have(w, 1, 2 * time.Second)
+	testing.expect(t, ok_open)
+
+	cands := []string{"橋", "箸"}
+	req := model.Request{reading = "はし", candidates = cands}
+
+	// 1. Gate false skips generate completely.
+	sync.mutex_lock(&g_state.mu)
+	g_state.gate_allow = false
+	sync.mutex_unlock(&g_state.mu)
+	_, ok1 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 1, round = 1, allow_generate = true}, req)
+	testing.expect(t, ok1 && wait_n(&cap, 1))
+	testing.expect_value(t, cap.statuses[0], Result_Status.Scores)
+	testing.expect_value(t, cap.gen_cnts[0], 0)
+	testing.expect_value(t, g_state.gen_calls, 0)
+
+	// 2. Gate true runs generate with draft_surface, drops unverified "山", scores verified "端" with known_kkc_log_probs.
+	sync.mutex_lock(&g_state.mu)
+	g_state.gate_allow = true
+	sync.mutex_unlock(&g_state.mu)
+	_, ok2 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 2, round = 1, allow_generate = true}, req)
+	testing.expect(t, ok2 && wait_n(&cap, 2))
+	testing.expect_value(t, cap.statuses[1], Result_Status.Scores)
+	testing.expect_value(t, cap.gen_cnts[1], 1)
+	testing.expect(t, cap.gen_scored[1])
+	testing.expect_value(t, cap.gen_lps[1], f32(-0.1))
+	testing.expect_value(t, string(g_state.last_draft_buf[:g_state.last_draft_len]), "箸")
+	testing.expect_value(t, g_state.last_beams, 2)
+	testing.expect(t, g_state.last_novel_used_kkc)
+
+	// 3. Deadline during novel-surface scoring delivers Status/Deadline with 0 generated candidates and 0 fails.
+	sync.mutex_lock(&g_state.mu)
+	g_state.novel_score_status = .Deadline
+	sync.mutex_unlock(&g_state.mu)
+	_, ok3 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 3, round = 1, allow_generate = true}, req)
+	testing.expect(t, ok3 && wait_n(&cap, 3))
+	testing.expect_value(t, cap.dels[2], request.Delivery.Status)
+	testing.expect_value(t, cap.statuses[2], Result_Status.Deadline)
+	testing.expect_value(t, cap.gen_cnts[2], 0)
+	testing.expect(t, !cap.gen_scored[2])
+	testing.expect_value(t, snapshot(w).fails, u8(0))
+
+	// 4. Cancellation during novel-surface scoring stops immediately and drops stale ticket.
+	sync.mutex_lock(&g_state.mu)
+	g_state.novel_score_status = .Done
+	g_state.novel_gate = true
+	g_state.novel_entered = false
+	g_state.novel_saw_cancel = false
+	sync.mutex_unlock(&g_state.mu)
+	_, ok4 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 4, round = 1, allow_generate = true}, req)
+	testing.expect(t, ok4)
+	{
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&g_state.mu)
+		for !g_state.novel_entered {
+			rem := time.tick_diff(time.tick_now(), dl)
+			if rem <= 0 do break
+			_ = sync.cond_wait_with_timeout(&g_state.cond, &g_state.mu, rem)
+		}
+		testing.expect(t, g_state.novel_entered)
+		sync.mutex_unlock(&g_state.mu)
+	}
+	_, ok5 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 5, round = 1, allow_generate = false}, req)
+	testing.expect(t, ok5 && wait_n(&cap, 5))
+	testing.expect(t, g_state.novel_saw_cancel)
+	testing.expect_value(t, cap.dels[3], request.Delivery.Drop)
+	testing.expect_value(t, cap.gen_cnts[3], 0)
+	testing.expect_value(t, cap.statuses[4], Result_Status.Scores)
 }

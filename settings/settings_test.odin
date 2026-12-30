@@ -511,3 +511,51 @@ test_s08c_context_range_parsing_validation_and_note :: proc(t: ^testing.T) {
 	bad_cfg.context_range = Context_Range{kind = .Chars, chars = 201}
 	testing.expect_value(t, save(sf, bad_cfg, context.allocator), Error.Invalid_Argument)
 }
+
+@(test)
+test_file_stamp_detects_create_grow_replace_and_remove :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "konbu-settings-stamp-*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+
+	// Directory itself is not a regular file.
+	testing.expect(t, !file_stamp(dir).exists)
+
+	p, _ := filepath.join({dir, "konbu.weights"}, context.allocator)
+	defer delete(p)
+	tmp_p, _ := filepath.join({dir, "konbu.weights.tmp"}, context.allocator)
+	defer delete(tmp_p)
+
+	s0 := file_stamp(p)
+	testing.expect(t, !s0.exists)
+
+	// Half-written file appears.
+	testing.expect(t, os.write_entire_file(p, transmute([]u8)string("partial")) == nil)
+	s1 := file_stamp(p)
+	testing.expect(t, s1.exists)
+	testing.expect_value(t, s1.size, i64(7))
+	testing.expect(t, s1 != s0)
+	testing.expect_value(t, file_stamp(p), s1)
+
+	// Growing the file changes the stamp.
+	testing.expect(t, os.write_entire_file(p, transmute([]u8)string("partial-complete-weights")) == nil)
+	s2 := file_stamp(p)
+	testing.expect(t, s2.exists)
+	testing.expect(t, s2 != s1)
+
+	// Atomic replacement with the same size changes inode/stamp.
+	testing.expect(t, os.write_entire_file(tmp_p, transmute([]u8)string("REPLACED-complete-weight")) == nil)
+	testing.expect(t, os.rename(tmp_p, p) == nil)
+	s3 := file_stamp(p)
+	testing.expect(t, s3.exists)
+	testing.expect(t, s3 != s2)
+
+	// Removing the file flips exists back to false.
+	testing.expect(t, os.remove(p) == nil)
+	s4 := file_stamp(p)
+	testing.expect(t, !s4.exists)
+	testing.expect(t, s4 != s3)
+}

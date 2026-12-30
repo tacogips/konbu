@@ -331,7 +331,7 @@ fix_open_notice :: proc(
 	if !ensure_session_panel(st) {
 		return
 	}
-	if serr := panel.set_rows(&st.cand_panel, nil, -1, fx.status_msg); serr != .None {
+	if serr := panel.set_rows(&st.cand_panel, nil, -1, fx.status_msg, TEXT_FIX_KEY_HINT_NOTICE); serr != .None {
 		st.last_panel_err = serr
 		st.panel_draw_failures += 1
 		return
@@ -379,19 +379,6 @@ extract_snippet_after :: proc(src: string, byte_end: u32, max_runes: int) -> (s:
 	return src[start:pos], pos < len(src)
 }
 
-@(private = "file")
-gain_level_label :: proc "contextless" (lvl: correct.Gain_Level) -> string {
-	switch lvl {
-	case .High:
-		return "High"
-	case .Medium:
-		return "Med"
-	case .Low:
-		return "Low"
-	}
-	return "Low"
-}
-
 @(private = "package")
 fix_has_bit :: proc "contextless" (mask: u32, idx: int) -> bool {
 	if idx < 0 || idx >= 32 {
@@ -401,7 +388,7 @@ fix_has_bit :: proc "contextless" (mask: u32, idx: int) -> bool {
 }
 
 // Rebuild panel rows for all findings in `Showing` (design 11.1: original -> proposal,
-// gain as three levels, surrounding text snippet, plus [Applied] / [Skipped] state).
+// gain as three levels, surrounding text snippet, plus applied/skipped state and key hints).
 @(private = "file")
 fix_sync_findings_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initial_show: bool) {
 	if st == nil || entry == nil || entry.closed {
@@ -413,7 +400,7 @@ fix_sync_findings_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initi
 	}
 	n := min(len(fx.findings), int(fix.MAX_FINDINGS))
 	if n == 0 {
-		if serr := panel.set_rows(&st.cand_panel, nil, -1, fx.status_msg); serr != .None {
+		if serr := panel.set_rows(&st.cand_panel, nil, -1, fx.status_msg, TEXT_FIX_KEY_HINT_NOTICE); serr != .None {
 			st.last_panel_err = serr
 			st.panel_draw_failures += 1
 			return
@@ -468,21 +455,21 @@ fix_sync_findings_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initi
 			before, b_clip := extract_snippet_before(fx.selected, f.byte_start, 4)
 			after, a_clip := extract_snippet_after(fx.selected, f.byte_end, 4)
 			if len(before) > 0 || len(after) > 0 {
-				strings.write_string(tb, "  (")
+				strings.write_string(tb, "  （")
 				if b_clip do strings.write_string(tb, "…")
 				strings.write_string(tb, before)
-				strings.write_string(tb, "·")
+				strings.write_string(tb, "・")
 				strings.write_string(tb, after)
 				if a_clip do strings.write_string(tb, "…")
-				strings.write_byte(tb, ')')
+				strings.write_string(tb, "）")
 			}
 		}
 
 		ab := &anno_builders[i]
 		if fix_has_bit(fx.sm.applied, i) {
-			strings.write_string(ab, "Applied")
+			strings.write_string(ab, TEXT_FIX_APPLIED)
 		} else if fix_has_bit(fx.sm.skipped, i) {
-			strings.write_string(ab, "Skipped")
+			strings.write_string(ab, TEXT_FIX_SKIPPED)
 		} else {
 			lvl := correct.gain_level(alt_gain, correct.DEFAULT_THRESHOLDS)
 			strings.write_string(ab, gain_level_label(lvl))
@@ -504,7 +491,7 @@ fix_sync_findings_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initi
 	if cursor >= n {
 		cursor = 0
 	}
-	if serr := panel.set_rows(&st.cand_panel, rows[:n], cursor, fx.status_msg); serr != .None {
+	if serr := panel.set_rows(&st.cand_panel, rows[:n], cursor, fx.status_msg, TEXT_FIX_KEY_HINT); serr != .None {
 		st.last_panel_err = serr
 		st.panel_draw_failures += 1
 		return
@@ -529,11 +516,7 @@ fix_update_progress_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, ini
 		u64(fx.checker.stats.parts_failed) +
 		u64(fx.checker.stats.parts_skipped_tokens)
 	total_parts := u64(fx.checker.stats.parts_total)
-	strings.write_string(&b, "Checking ")
-	write_u64_dec(&b, done_parts)
-	strings.write_string(&b, " of ")
-	write_u64_dec(&b, total_parts)
-	strings.write_string(&b, " parts...")
+	write_fix_progress_text(&b, done_parts, total_parts)
 	next_msg := strings.to_string(b)
 
 	if !initial_show && next_msg == fx.status_msg {
@@ -543,7 +526,7 @@ fix_update_progress_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, ini
 	if !ensure_session_panel(st) {
 		return
 	}
-	if serr := panel.set_rows(&st.cand_panel, nil, -1, fx.status_msg); serr != .None {
+	if serr := panel.set_rows(&st.cand_panel, nil, -1, fx.status_msg, TEXT_FIX_KEY_HINT_CHECKING); serr != .None {
 		st.last_panel_err = serr
 		st.panel_draw_failures += 1
 		return
@@ -597,7 +580,7 @@ fix_finalize_findings :: proc(st: ^Session_Table, entry: ^Session_Entry, initial
 		}
 	}
 
-	if msg, merr := correct.status_message(fx.stats, count, st.allocator); merr == .None {
+	if msg, merr := correct.ui_status_message(fx.stats, count, st.allocator); merr == .None {
 		set_fix_status_owned(st, fx, msg)
 	}
 
@@ -743,7 +726,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 	fgc := fix_guarded_client(st, entry, gc, &fg_ctx, &fg_buf)
 
 	if st.dict_error || st.eng == nil {
-		fix_open_notice(st, entry, fgc, "Dictionary unavailable; check is not possible.", NOT_FOUND_RANGE)
+		fix_open_notice(st, entry, fgc, TEXT_FIX_NO_DICT, NOT_FOUND_RANGE)
 		return true
 	}
 	if entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0 || entry.sess.comp.pending_insert > 0 {
@@ -756,7 +739,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 		return false
 	}
 	if !supported {
-		fix_open_notice(st, entry, fgc, "Document access unavailable; no check is possible here.", NOT_FOUND_RANGE)
+		fix_open_notice(st, entry, fgc, TEXT_FIX_NO_DOC_ACCESS, NOT_FOUND_RANGE)
 		return true
 	}
 	if sel.length == 0 {
@@ -764,7 +747,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 	}
 
 	if fgc != nil && fgc.marked_range != nil && !client_aborted(fgc) {
-		mr, mr_ok := fgc.marked_range(fgc.data)
+		mr, mr_ok := client_marked_range(fgc)
 		if fix_callback_aborted(st, entry) {
 			return false
 		}
@@ -784,7 +767,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 		if len(sel_text) > 0 {
 			delete(sel_text, st.allocator)
 		}
-		fix_open_notice(st, entry, fgc, "Could not read selected text safely.", sel)
+		fix_open_notice(st, entry, fgc, TEXT_FIX_READ_FAILED, sel)
 		return true
 	}
 
@@ -798,12 +781,12 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 	has_model := st.model_worker != nil && model_is_active(st)
 	if !has_model {
 		delete(sel_text, st.allocator)
-		msg, merr := correct.status_message(correct.Check_Stats{no_model = true}, 0, st.allocator)
+		msg, merr := correct.ui_status_message(correct.Check_Stats{no_model = true}, 0, st.allocator)
 		if merr == .None {
 			fix_open_notice(st, entry, fgc, msg, sel)
 			delete(msg, st.allocator)
 		} else {
-			fix_open_notice(st, entry, fgc, "No model available; check is not possible.", sel)
+			fix_open_notice(st, entry, fgc, TEXT_FIX_NO_MODEL, sel)
 		}
 		return true
 	}
@@ -844,7 +827,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 		context_range = st.context_range,
 	)
 	if cerr != .None {
-		notice := "Selection exceeds 2,000-character limit." if cerr == .Text_Too_Long else "Check could not be started."
+		notice := TEXT_FIX_TOO_LONG if cerr == .Text_Too_Long else TEXT_FIX_START_FAILED
 		fix_clear_buffers(st, fx)
 		fix_open_notice(st, entry, fgc, notice, sel)
 		return true
@@ -857,13 +840,13 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 		fx.stats = fx.checker.stats
 		correct.checker_destroy(&fx.checker)
 		fx.checker_active = false
-		msg, merr := correct.status_message(fx.stats, 0, st.allocator)
+		msg, merr := correct.ui_status_message(fx.stats, 0, st.allocator)
 		fix_clear_buffers(st, fx)
 		if merr == .None {
 			fix_open_notice(st, entry, fgc, msg, sel)
 			delete(msg, st.allocator)
 		} else {
-			fix_open_notice(st, entry, fgc, "No findings (0 skipped characters)", sel)
+			fix_open_notice(st, entry, fgc, TEXT_FIX_NO_FINDINGS_FALLBACK, sel)
 		}
 		return true
 	}
@@ -1009,46 +992,19 @@ fix_host_on_result :: proc(st: ^Session_Table, res: ^worker.Result) {
 }
 
 @(private = "file")
-replace_status_reason :: proc "contextless" (s: Replace_Status) -> string {
-	switch s {
-	case .Ok:
-		return "ok"
-	case .No_Document_Access:
-		return "no document access"
-	case .Invalid_Range:
-		return "invalid range"
-	case .Pre_Read_Failed:
-		return "pre-read failed"
-	case .Pre_Text_Mismatch:
-		return "text changed"
-	case .Insert_Failed:
-		return "insert failed"
-	case .Post_Read_Failed:
-		return "post-read failed"
-	case .Post_Text_Mismatch:
-		return "replacement range not honoured"
-	}
-	return "replacement failed"
-}
-
-@(private = "file")
 set_fix_failure_status :: proc(st: ^Session_Table, fx: ^Fix_State, idx: int, is_revert: bool, reason: string) {
 	b: strings.Builder
 	if _, err := strings.builder_init(&b, st.allocator); err != .None {
 		return
 	}
 	defer strings.builder_destroy(&b)
-	strings.write_string(&b, "Failed to revert finding " if is_revert else "Failed to replace finding ")
-	write_u64_dec(&b, u64(idx + 1))
-	strings.write_string(&b, " (")
-	strings.write_string(&b, reason)
-	strings.write_byte(&b, ')')
+	write_fix_failure_text(&b, idx, is_revert, reason)
 	set_fix_status_copy(st, fx, strings.to_string(b))
 }
 
 @(private = "file")
 set_fix_summary_status :: proc(st: ^Session_Table, fx: ^Fix_State) {
-	if msg, merr := correct.status_message(fx.stats, len(fx.findings), st.allocator); merr == .None {
+	if msg, merr := correct.ui_status_message(fx.stats, len(fx.findings), st.allocator); merr == .None {
 		set_fix_status_owned(st, fx, msg)
 	}
 }
@@ -1126,7 +1082,7 @@ run_fix_apply_steps :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 		idx := int(fx.sm.target)
 		if idx < 0 || idx >= len(fx.findings) {
 			_ = fix.verified(&fx.sm, false)
-			set_fix_failure_status(st, fx, max(idx, 0), fx.sm.apply_mode == .Revert, "invalid index")
+			set_fix_failure_status(st, fx, max(idx, 0), fx.sm.apply_mode == .Revert, TEXT_FIX_REASON_INVALID_INDEX)
 			return
 		}
 		f := &fx.findings[idx]
@@ -1151,7 +1107,7 @@ run_fix_apply_steps :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 
 		if len(expected_text) == 0 || len(new_text) == 0 {
 			_ = fix.verified(&fx.sm, false)
-			set_fix_failure_status(st, fx, idx, is_revert, "text changed or read-back failed")
+			set_fix_failure_status(st, fx, idx, is_revert, TEXT_FIX_REASON_READBACK)
 			return
 		}
 
@@ -1159,7 +1115,7 @@ run_fix_apply_steps :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 		expected_owned, exp_err := strings.clone(expected_text, st.allocator)
 		if exp_err != .None {
 			_ = fix.verified(&fx.sm, false)
-			set_fix_failure_status(st, fx, idx, is_revert, "out of memory")
+			set_fix_failure_status(st, fx, idx, is_revert, TEXT_FIX_REASON_OOM)
 			return
 		}
 		defer delete(expected_owned, st.allocator)
@@ -1167,7 +1123,7 @@ run_fix_apply_steps :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 		new_owned, new_err := strings.clone(new_text, st.allocator)
 		if new_err != .None {
 			_ = fix.verified(&fx.sm, false)
-			set_fix_failure_status(st, fx, idx, is_revert, "out of memory")
+			set_fix_failure_status(st, fx, idx, is_revert, TEXT_FIX_REASON_OOM)
 			return
 		}
 		defer delete(new_owned, st.allocator)
@@ -1185,7 +1141,7 @@ run_fix_apply_steps :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 
 		if !verify_ok {
 			_ = fix.verified(&fx.sm, false)
-			set_fix_failure_status(st, fx, idx, is_revert, "text changed or read-back failed")
+			set_fix_failure_status(st, fx, idx, is_revert, TEXT_FIX_REASON_READBACK)
 			return
 		}
 
@@ -1193,13 +1149,13 @@ run_fix_apply_steps :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 		new_ranges: [correct.MAX_FINDINGS]UTF16_Range
 		if !compute_shifted_fix_ranges(fx, idx, new_owned, &new_ranges) {
 			_ = fix.verified(&fx.sm, false)
-			set_fix_failure_status(st, fx, idx, is_revert, "range shift failed")
+			set_fix_failure_status(st, fx, idx, is_revert, TEXT_FIX_REASON_RANGE_SHIFT)
 			return
 		}
 
 		step = fix.verified(&fx.sm, true)
 		if step != .Replace {
-			set_fix_failure_status(st, fx, idx, is_revert, "text changed or read-back failed")
+			set_fix_failure_status(st, fx, idx, is_revert, TEXT_FIX_REASON_READBACK)
 			return
 		}
 
@@ -1284,11 +1240,21 @@ fix_handle_key :: proc(
 		return false, false
 	}
 
-	// Status-only notice (no model, no findings, no doc access, etc.): Escape closes, other keys end & fall through.
+	// Status-only notice (no model, no findings, no doc access, too long, etc.):
+	// Escape, and unmodified a/z/Return close the notice and are consumed so selected text is
+	// not overwritten by a letter or line break; all other keys close and pass on as before (U4).
 	if fx.sm.phase == .Idle && fx.notice_open {
 		fix_end_session(st, entry)
 		if key.kind == .Escape && !(.Command in key.mods) && !(.Control in key.mods) {
 			return true, true
+		}
+		if key.mods == {} {
+			if key.kind == .Enter {
+				return true, true
+			}
+			if key.kind == .Char && (key.r == 'a' || key.r == 'A' || key.r == 'z' || key.r == 'Z') {
+				return true, true
+			}
 		}
 		return false, false
 	}
@@ -1388,6 +1354,12 @@ fix_handle_key :: proc(
 			step := fix.apply_all_eligible(&fx.sm)
 			if step == .Verify {
 				run_fix_apply_steps(st, entry, gc, step)
+				if !fix_callback_aborted(st, entry) {
+					fix_sync_findings_panel(st, entry, initial_show = false)
+				}
+			} else {
+				msg := TEXT_FIX_NO_ELIGIBLE if fx.sm.eligible == 0 else TEXT_FIX_ALL_ELIGIBLE_DONE
+				set_fix_status_copy(st, fx, msg)
 				if !fix_callback_aborted(st, entry) {
 					fix_sync_findings_panel(st, entry, initial_show = false)
 				}

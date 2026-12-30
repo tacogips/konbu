@@ -1,5 +1,6 @@
 package engine
 
+import "base:runtime"
 import "core:strings"
 import "konbu:core/compose"
 import "konbu:core/kana"
@@ -821,7 +822,7 @@ session_focus_candidate :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Err
 	return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 }
 
-// Confirm candidate `cand_idx` while in `.Choose` (digit, Return, or click; design 7.3).
+// Confirm candidate `cand_idx` while in `.Choose` without committing (digit or click; design 7.3).
 session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 	begin_step(s)
 	if s.comp.secure {
@@ -1473,8 +1474,10 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	case .Backspace:
 		return handle_backspace_key(s)
 	case .Enter:
-		if s.comp.mode == .Choose {
-			return session_choose(s, s.focused_cand)
+		if s.comp.mode == .Choose && s.comp.pending_insert == 0 {
+			if perr := preview_focused_candidate(s); perr != .None {
+				return Step_Output{}, perr
+			}
 		}
 		agg := compose.Effect{}
 		if ferr := finalize_whole_commit(s, .Enter, &agg); ferr != .None do return Step_Output{}, ferr
@@ -1716,6 +1719,216 @@ record_scored_candidates :: proc(
 	return .None
 }
 
+// Align a single-segment generated beam candidate against verified leading segment
+// boundaries from `s.display_segs` (or `s.last_cands` when `display_segs` does not
+// match). Each peeled prefix segment must match both reading and surface verbatim AND
+// leave a non-empty tail that still passes Lean-proved `verify_reading`.
+// Preserves `cand.surface` and `cand.cost` identically while keeping prior segment
+// boundaries intact for `core/segs.keep_surface` and per-segment candidate lists.
+@(private = "file")
+align_beam_candidate_segments :: proc(
+	s: ^Session,
+	cand: Candidate_Output,
+	allocator: runtime.Allocator,
+) -> (Candidate_Output, runtime.Allocator_Error) {
+	if s == nil || s.eng == nil || cand.path_len != 0 || len(cand.segs) != 1 {
+		return clone_candidate_output(cand, allocator)
+	}
+	rd := active_reading(s)
+	rc := cand.segs[0].end
+	if len(rd) == 0 || rc <= 1 || len(cand.surface) == 0 {
+		return clone_candidate_output(cand, allocator)
+	}
+
+	Seg_Ref :: struct {
+		start:           u16,
+		end:             u16,
+		reading:         string,
+		surface:         string,
+		first_lid:       u16,
+		last_rid:        u16,
+		has_proper_noun: bool,
+	}
+
+	count_verified_prefix_session :: proc(
+		s: ^Session,
+		rd: string,
+		rc: u16,
+		surf: string,
+		refs: []Session_Segment,
+	) -> (k: int, end_rune: u16) {
+		surf_pos := 0
+		read_pos := 0
+		rune_pos: u16 = 0
+		for i := 0; i < len(refs); i += 1 {
+			sg := refs[i]
+			if sg.start != rune_pos || sg.end <= sg.start || sg.end >= rc {
+				break
+			}
+			if len(sg.surface) == 0 || surf_pos + len(sg.surface) >= len(surf) {
+				break
+			}
+			if surf[surf_pos:surf_pos + len(sg.surface)] != sg.surface {
+				break
+			}
+			if len(sg.reading) == 0 || read_pos + len(sg.reading) >= len(rd) {
+				break
+			}
+			if rd[read_pos:read_pos + len(sg.reading)] != sg.reading {
+				break
+			}
+			next_surf := surf_pos + len(sg.surface)
+			next_read := read_pos + len(sg.reading)
+			if !verify_reading(s.eng.dict, rd[next_read:], surf[next_surf:]) {
+				break
+			}
+			surf_pos = next_surf
+			read_pos = next_read
+			rune_pos = sg.end
+			k += 1
+		}
+		return k, rune_pos
+	}
+
+	count_verified_prefix_cand :: proc(
+		s: ^Session,
+		rd: string,
+		rc: u16,
+		surf: string,
+		refs: []Segment_Output,
+	) -> (k: int, end_rune: u16) {
+		surf_pos := 0
+		read_pos := 0
+		rune_pos: u16 = 0
+		for i := 0; i < len(refs); i += 1 {
+			sg := refs[i]
+			if sg.start != rune_pos || sg.end <= sg.start || sg.end >= rc {
+				break
+			}
+			if len(sg.surface) == 0 || surf_pos + len(sg.surface) >= len(surf) {
+				break
+			}
+			if surf[surf_pos:surf_pos + len(sg.surface)] != sg.surface {
+				break
+			}
+			if len(sg.reading) == 0 || read_pos + len(sg.reading) >= len(rd) {
+				break
+			}
+			if rd[read_pos:read_pos + len(sg.reading)] != sg.reading {
+				break
+			}
+			next_surf := surf_pos + len(sg.surface)
+			next_read := read_pos + len(sg.reading)
+			if !verify_reading(s.eng.dict, rd[next_read:], surf[next_surf:]) {
+				break
+			}
+			surf_pos = next_surf
+			read_pos = next_read
+			rune_pos = sg.end
+			k += 1
+		}
+		return k, rune_pos
+	}
+
+	best_from_disp := false
+	best_cand_idx := -1
+	best_k := 0
+	best_end: u16 = 0
+
+	if len(s.display_segs) > 1 {
+		k, er := count_verified_prefix_session(s, rd, rc, cand.surface, s.display_segs[:])
+		if k > 0 {
+			best_from_disp = true
+			best_k = k
+			best_end = er
+		}
+	}
+	for lc, ci in s.last_cands {
+		if len(lc.segs) <= 1 {
+			continue
+		}
+		if len(lc.segs[0].surface) == 0 || !strings.has_prefix(cand.surface, lc.segs[0].surface) {
+			continue
+		}
+		k, er := count_verified_prefix_cand(s, rd, rc, cand.surface, lc.segs)
+		if k > 0 && er > best_end {
+			best_from_disp = false
+			best_cand_idx = ci
+			best_k = k
+			best_end = er
+		}
+	}
+
+	if best_k == 0 {
+		return clone_candidate_output(cand, allocator)
+	}
+
+	out := Candidate_Output{
+		cost     = cand.cost,
+		path_len = 0,
+	}
+	ok := false
+	defer if !ok {
+		free_candidate_output(&out, allocator)
+	}
+
+	s_clone, serr := strings.clone(cand.surface, allocator)
+	if serr != .None {
+		return Candidate_Output{}, serr
+	}
+	out.surface = s_clone
+
+	seg_outs, aerr := make([]Segment_Output, best_k + 1, allocator)
+	if aerr != .None {
+		return Candidate_Output{}, aerr
+	}
+	out.segs = seg_outs
+
+	surf_pos := 0
+	read_pos := 0
+	rune_pos: u16 = 0
+	for i in 0 ..< best_k {
+		ref: Seg_Ref
+		if best_from_disp {
+			sg := s.display_segs[i]
+			ref = Seg_Ref{sg.start, sg.end, sg.reading, sg.surface, sg.first_lid, sg.last_rid, sg.has_proper_noun}
+		} else {
+			sg := s.last_cands[best_cand_idx].segs[i]
+			ref = Seg_Ref{sg.start, sg.end, sg.reading, sg.surface, sg.first_lid, sg.last_rid, sg.has_proper_noun}
+		}
+		rc_clone, rerr := strings.clone(ref.reading, allocator)
+		if rerr != .None {
+			return Candidate_Output{}, rerr
+		}
+		seg_outs[i] = Segment_Output{
+			start           = ref.start,
+			end             = ref.end,
+			reading         = rc_clone,
+			surface         = out.surface[surf_pos:surf_pos + len(ref.surface)],
+			first_lid       = ref.first_lid,
+			last_rid        = ref.last_rid,
+			has_proper_noun = ref.has_proper_noun,
+		}
+		surf_pos += len(ref.surface)
+		read_pos += len(ref.reading)
+		rune_pos = ref.end
+	}
+
+	tail_rc, terr := strings.clone(rd[read_pos:], allocator)
+	if terr != .None {
+		return Candidate_Output{}, terr
+	}
+	seg_outs[best_k] = Segment_Output{
+		start    = rune_pos,
+		end      = rc,
+		reading  = tail_rc,
+		surface  = out.surface[surf_pos:],
+		last_rid = cand.segs[0].last_rid,
+	}
+	ok = true
+	return out, .None
+}
+
 // Deliver reading-verified generated candidates for generation `gen` through
 // `core/compose.add_generated` and `core/rank`, merging them into `s.scored_cands`
 // without mutating an open candidate list (`Choose`) or applying to display directly.
@@ -1752,11 +1965,25 @@ session_add_generated :: proc(
 		return build_step_output(s, eff, eff.pass)
 	}
 
+	aligned: [compose.MAX_GEN_CANDS]Candidate_Output
+	aligned_n := 0
+	defer for ai in 0 ..< aligned_n {
+		free_candidate_output(&aligned[ai], s.allocator)
+	}
+	for i in 0 ..< n {
+		ac, aerr := align_beam_candidate_segments(s, gen_cands[i], s.allocator)
+		if aerr != .None {
+			return Step_Output{}, .Out_Of_Memory
+		}
+		aligned[aligned_n] = ac
+		aligned_n += 1
+	}
+
 	eff_params := effective_rank_params(params, left, right, context_range)
 	base: ^Candidate_Output = &s.last_cands[0] if len(s.last_cands) > 0 else nil
 	ch := rerank_extra_candidates(
-		gen_cands[:n],
-		lp500s[:n],
+		aligned[:aligned_n],
+		lp500s[:aligned_n],
 		active_reading(s),
 		base,
 		s.constraints[:],
@@ -1764,12 +1991,12 @@ session_add_generated :: proc(
 		eff_params.dict_weight,
 		eff_params.name_margin,
 	)
-	if rerr := record_scored_candidates(s, gen_cands[:n], lp500s[:n], base, true, eff_params, true); rerr != .None {
+	if rerr := record_scored_candidates(s, aligned[:aligned_n], lp500s[:aligned_n], base, true, eff_params, true); rerr != .None {
 		return Step_Output{}, rerr
 	}
-	if ch.found && int(ch.idx) < n {
+	if ch.found && int(ch.idx) < aligned_n {
 		if !s.has_pending_model || ch.score > s.pending_model_score {
-			cloned, cerr := clone_candidate_output(gen_cands[ch.idx], s.allocator)
+			cloned, cerr := clone_candidate_output(aligned[ch.idx], s.allocator)
 			if cerr != .None do return Step_Output{}, .Out_Of_Memory
 			clear_pending_model(s)
 			s.pending_model_cand = cloned
