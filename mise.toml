@@ -480,14 +480,18 @@ odin check replay/fix $flags
 odin check model -no-entry-point $flags
 # shellcheck disable=SC2086
 odin check model/bpe -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/zenz -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/zenz/metal -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/rwkv -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/rwkv/metal -no-entry-point $flags
+# Check any additional adapters, including zenz and rwkv in checkouts
+# that ship them. The Genmai packages below are always required.
+for adapter in model/*; do
+  [ -d "$adapter" ] || continue
+  case "$adapter" in model/bpe|model/gpt2|model/fetch) continue ;; esac
+  # shellcheck disable=SC2086
+  odin check "$adapter" -no-entry-point $flags
+  if [ -d "$adapter/metal" ]; then
+    # shellcheck disable=SC2086
+    odin check "$adapter/metal" -no-entry-point $flags
+  fi
+done
 # shellcheck disable=SC2086
 odin check model/gpt2 -no-entry-point $flags
 # shellcheck disable=SC2086
