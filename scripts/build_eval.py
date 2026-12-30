@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from raven_output import output as raven_output
 import shutil
 import subprocess
 import sys
@@ -23,8 +24,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import odin_flags  # noqa: E402
 
 EVAL_PKG = "cmd/konbu-eval"
-OUT_BIN = REPO_ROOT / ".raven" / "konbu-eval"
-STAMP_PATH = REPO_ROOT / ".raven" / "konbu-eval.stamp.json"
+OUT_BIN = raven_output(REPO_ROOT) / "konbu-eval"
+STAMP_PATH = raven_output(REPO_ROOT) / "konbu-eval.stamp.json"
 STAMP_SCHEMA_VERSION = 2
 
 
@@ -104,7 +105,7 @@ def build_eval(
     flags: list[str] | None = None,
 ) -> int:
     root = Path(repo_root).resolve()
-    target_bin = Path(out_bin).resolve() if out_bin is not None else (root / ".raven" / "konbu-eval")
+    target_bin = Path(out_bin).resolve() if out_bin is not None else (raven_output(root) / "konbu-eval")
     target_stamp = (
         Path(stamp_path).resolve()
         if stamp_path is not None

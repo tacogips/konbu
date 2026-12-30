@@ -7,6 +7,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from raven_output import linker_object, output as raven_output
 import odin_flags  # noqa: E402
 
 
@@ -65,9 +66,9 @@ def run_build_mode(
     odin_flag_list: list[str],
     extra_env: dict[str, str] | None = None,
 ) -> None:
-    out_dir = ROOT / ".raven" / "imk"
+    out_dir = raven_output(ROOT) / "imk"
     out_dir.mkdir(parents=True, exist_ok=True)
-    obj_rel = Path(".raven") / "imk" / f"client_call_{mode}.o"
+    obj_rel = raven_output() / "imk" / f"client_call_{mode}.o"
 
     clang_cmd = [
         "clang",
@@ -91,19 +92,20 @@ def run_build_mode(
     if extra_env:
         env.update(extra_env)
 
-    test_cmd = [
-        sys.executable,
-        "-B",
-        "scripts/odin-build.py",
-        "test",
-        "imk",
-        *odin_flag_list,
-        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-        "-define:ODIN_TEST_INLINE=true",
-        f"-extra-linker-flags:{obj_rel}",
-    ]
-    print(f"[imk {mode}] running odin test imk", flush=True)
-    r = subprocess.run(test_cmd, cwd=ROOT, env=env)
+    with linker_object(obj_rel) as link:
+        test_cmd = [
+            sys.executable,
+            "-B",
+            "scripts/odin-build.py",
+            "test",
+            "imk",
+            *odin_flag_list,
+            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+            "-define:ODIN_TEST_INLINE=true",
+            f'-extra-linker-flags:{link}',
+        ]
+        print(f"[imk {mode}] running odin test imk", flush=True)
+        r = subprocess.run(test_cmd, cwd=ROOT, env=env)
     if r.returncode != 0:
         raise SystemExit(r.returncode)
 

@@ -10,6 +10,8 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from raven_output import output
 VERIFY_PACKAGES = REPO_ROOT / "scripts" / "verify_packages.py"
 RUN_TESTS = REPO_ROOT / "scripts" / "run_tests.py"
 
@@ -273,7 +275,7 @@ def _make_mini_repo(root: Path, *, bad_import: bool = False) -> Path:
 
 class PackageBoundaryAndGroupTests(unittest.TestCase):
     def setUp(self):
-        base = REPO_ROOT / ".raven" / "pkg_tests"
+        base = output() / "pkg_tests"
         base.mkdir(parents=True, exist_ok=True)
         self._tmp = tempfile.TemporaryDirectory(prefix="case.", dir=str(base))
         self.tmp = Path(self._tmp.name)

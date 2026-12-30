@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from raven_output import output as raven_output
 import shutil
 import subprocess
 import sys
@@ -17,8 +18,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 IR_DIR = ROOT / "ir"
 VENDOR_IR_CMD = ROOT / "vendor" / "raven" / "ir" / "cmd"
-WORKER = ROOT / ".raven" / "raven-ir"
-STAMP = ROOT / ".raven" / "raven-ir.stamp"
+WORKER = raven_output(ROOT) / "raven-ir"
+STAMP = raven_output(ROOT) / "raven-ir.stamp"
 IR_BUILD_FLAGS = "-o:minimal"
 IR_ATTRIBUTE = "-custom-attribute:raven_checked,raven_wrap"
 

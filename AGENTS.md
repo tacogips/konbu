@@ -3,7 +3,7 @@
 Use the odin-coding skill for package changes, raven-quint for state machines
 and raven-lean for verified algorithms. Work from a reviewed invariant or theorem,
 then implement the smallest change that satisfies it. Use the stages below.
-Keep generated traces and binaries under .raven. Check in a minimized failing
+Keep generated traces and binaries under the Raven output directory. Check in a minimized failing
 trace under tests when it becomes a regression test.
 
 ## When to verify
@@ -49,11 +49,17 @@ generated sources, tool configuration and the replay manifest. Directories
 are recursive. Pass every option, seed, bound and target explicitly. Declare
 required artifacts with repeated `--output FILE`. Record hash, result and log
 path from the command in the slice progress file. Logs and input manifests
-live under .raven/workflow/evidence. A passing matching hash with intact
+live under $RAVEN_OUTPUT_DIR/workflow/evidence. A passing matching hash with intact
 evidence is reused across lanes. Refresh stale evidence by recomputing the
 hash before scheduling anything. Reviewers read implementer logs and only
 request a focused repeat for missing, failed or stale evidence. List all
 deferred integration checks. Never run the full test in review.
+
+For the Raven migration, start with design-docs/raven-baseline.md. Compare
+each module, initializer, invariant, depth, witness and proof with its
+recorded inputs. Historical results belong to the old revision only. Never
+use them as passes for a different Raven commit. A missing individual
+duration in an otherwise valid report does not justify rerunning a search.
 
 Run independent work in parallel with two heavy slots total across lanes.
 Use `--alone` for a command that already parallelizes. Put long work last.
@@ -100,22 +106,12 @@ when replacing the sample packages with your own.
 
 ## Temporary files
 
-Run this sequence before changing HOME or writing output:
+Bootstrap with `mise run build:cli`. Resolve active output before changing HOME or writing verification results. References to .raven in workflow prompts mean this directory, including on checkouts without a link.
 
 ```sh
-expected=$(python -IB vendor/raven/cli/build_paths.py --project . --print-path) || exit $?
-if [ -L "$expected" ]; then echo "Invalid configured Raven destination" >&2; exit 1; fi
-if [ -e .raven ] || [ -L .raven ]; then
-  active=$(python -IB vendor/raven/cli/build_paths.py --project . --print-home) || exit $?
-  if [ ! -L .raven ] || [ ! -d .raven ] || [ "$active" != "$expected" ]; then
-    echo "Invalid Raven placement" >&2; exit 1
-  fi
-fi
-python -IB vendor/raven/cli/build_paths.py --project . || exit $?
-output=$(python -IB vendor/raven/cli/build_paths.py --project . --print-home) || exit $?
-if [ -L "$expected" ] || [ ! -L .raven ] || [ ! -d .raven ] || [ "$output" != "$expected" ]; then
-  echo "Invalid Raven placement" >&2; exit 1
-fi
+output=$(bin/raven home --create) || exit $?
+test -n "$output" && test -d "$output" || exit 1
+export RAVEN_OUTPUT_DIR="$output"
 root=$(python3 -B scripts/odin_paths.py) || exit $?
 ```
 
@@ -138,7 +134,7 @@ HOME="$private_home" some-command "$logical" || exit $?
 It names the same directory as the default output, so no separate output tree
 exists. Do not start extra runners, terminals or watchers for it.
 
-After bootstrap, use `raven builds prepare` and `raven home` from the
+After bootstrap, use `raven home --create` from the
 checkout root. Check `raven builds path` for the configured destination.
 Apply the same checks before and after preparation with these commands. Stop on placement errors. Never replace an existing directory or link
 during normal setup. Use the captured paths after switching HOME.

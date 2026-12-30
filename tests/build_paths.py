@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vendor/raven/cli"))
+# Retain the migration and rollback tests for legacy checkouts (Raven 19636c2).
+sys.path.insert(0, str(Path(__file__).resolve().parent / "legacy"))
 import build_paths
 from build_paths import active_home, checkout_dir, configured_dir, prepare
 

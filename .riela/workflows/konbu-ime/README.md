@@ -1,6 +1,8 @@
 # konbu-ime
 
-Start: `MISE_TRUSTED_CONFIG_PATHS="$(dirname "$PWD")/konbu-lanes" riela workflow run konbu-ime --workflow-definition-dir .riela/workflows --session-store .raven/workflow/store --artifact-root .raven/workflow/artifacts --variables '{"workflowInput":{"request":"Build konbu per design-docs/requirements.md"}}' --output jsonl`
+Build the pinned CLI first with `mise run build:cli`.
+
+Start: `output=$(bin/raven home --create) && MISE_TRUSTED_CONFIG_PATHS="$(dirname "$PWD")/konbu-lanes" riela workflow run konbu-ime --workflow-definition-dir .riela/workflows --session-store "$output/workflow/store" --artifact-root "$output/workflow/artifacts" --variables '{"workflowInput":{"request":"Build konbu per design-docs/requirements.md"}}' --output jsonl`
 
 Resume after a stop: fix the cause, then add `--entry-step dispatch`.
 
@@ -27,6 +29,6 @@ already includes the ordinary coverage assertions. Do not run both commands.
 Read .raven/workflow/integration.log and the cited evidence in final review.
 Re-enter joined after a fix. Unchanged passing results are reused.
 
-The current pinned Raven and Java coverage adapter await a separate migration
-after the native engines reach upstream main. Record every verdict comparison
-before enabling native integration. Do not run the old Java suite as fallback.
+Use the pinned Raven CLI. Run `bin/raven home --create` in each checkout
+to resolve every output path shown as .raven here or in the prompts.
+Do not require a checkout link. A Veil timeout leaves the check open.

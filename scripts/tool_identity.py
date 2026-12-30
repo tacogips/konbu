@@ -14,14 +14,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from raven_output import output as raven_output
 import subprocess
 
 import build_ir_worker as worker
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin" / "raven"
-STAMP = ROOT / ".raven" / "raven-cli.stamp.json"
-SOURCES = ("vendor/raven/cli", "vendor/raven/ir/args")
+STAMP = raven_output(ROOT) / "raven-cli.stamp.json"
+SOURCES = ("vendor/raven/cli", "vendor/raven/formal", "vendor/raven/support", "vendor/raven/quint-odin", "vendor/raven/ir/args")
 FLAGS = "-o:none"
 
 

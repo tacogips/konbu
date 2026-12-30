@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from raven_output import output as raven_output
 import signal
 import subprocess
 import sys
@@ -25,7 +26,7 @@ def digest(path):
 
 
 def evidence_store(root):
-    local = root / ".raven/workflow"
+    local = raven_output(root) / "workflow"
     # Lanes share logs, signatures and two resource slots through the gate.
     pointer = local / "evidence-root"
     return Path(pointer.read_text().strip()) if pointer.is_file() else local / "evidence"
@@ -81,9 +82,13 @@ def inputs(root, paths):
     return result
 
 
-def fingerprint(root, paths, command, limit):
-    revision = subprocess.check_output(
+def raven_revision(root):
+    return subprocess.check_output(
         ["git", "-C", "vendor/raven", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def fingerprint(root, paths, command, limit):
+    revision = raven_revision(root)
     declared = inputs(root, paths)
     for config in ("mise.toml", "mise.lock", "lean-toolchain"):
         if (root / config).is_file():
@@ -177,10 +182,15 @@ def run(root, store, command, paths, limit=180, reason="", alone=False, outputs=
                     code = 127
             result = "passed" if code == 0 else "failed"
             message = log.read_text(errors="replace").lower().replace("no-verdict", "no verdict")
-            if code in (None, 124) or "no verdict" in message or (code and ("timed out" in message or "timeout expired" in message)):
+            if code in (None, 124) or (code and "quint" in command and any(word in message for word in
+                    ("no verdict", "timed out", "timeout expired"))) or (
+                    code == 3 and "quint" in command):
                 result = "no verdict"
             elif code in (-signal.SIGKILL, 137):
                 result = "killed"
+            if result == "passed" and "apalache" in command and "verify" in command:
+                if "The outcome is: NoError" not in log.read_text() or "[ok] No violation found" not in log.read_text():
+                    result = "failed"
             if result == "passed" and (fingerprint(root, paths, command, limit)[0] != key or
                                        any(not (root / p).is_file() for p in outputs)):
                 result = "stale"
@@ -211,8 +221,8 @@ def main():
     if args.command[:1] != ["--"] or len(args.command) < 2:
         parser.error("use -- COMMAND ARG...")
     root = Path.cwd()
-    home = root / ".raven"
-    if not home.is_symlink() or not home.is_dir():
+    home = raven_output(root)
+    if not home.is_dir():
         parser.error("prepare Raven storage first")
     row = run(root, evidence_store(root), args.command[1:], args.input,
               args.limit, args.reason, args.alone, args.output)

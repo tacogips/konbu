@@ -236,7 +236,7 @@ def run_verify(
         return res.returncode, res.stdout or "", res.stderr or ""
 
     results: list[tuple[int, str, str] | None] = [None] * len(resolved)
-    pool_size = max(1, min(workers, len(resolved))) if resolved else 1
+    pool_size = max(1, min(2, workers, len(resolved))) if resolved else 1
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
         fut_map = {pool.submit(_run_one, rule): idx for idx, rule in enumerate(resolved)}
         for fut in as_completed(fut_map):
@@ -259,7 +259,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(REPO_ROOT), help="Project root directory")
     parser.add_argument("--inventory", default=None, help="Path to packages.json")
-    parser.add_argument("--workers", type=int, default=3, help="Bounded worker pool size for deps.py")
+    parser.add_argument("--workers", type=int, default=2, help="Bounded worker pool size for deps.py")
     parser.add_argument("--skip-darwin-imports", action="store_true", help="Skip darwin_imports.py check")
     parser.add_argument("--print-rules", action="store_true", help="Print expanded rules JSON and exit")
     args = parser.parse_args(argv)

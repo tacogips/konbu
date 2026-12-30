@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from raven_output import output as raven_output
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,9 +26,10 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import odin_flags  # noqa: E402
 import tool_identity  # noqa: E402
+import quint_search
 
 # Expose the adapter used by the coverage suite to integration preflight.
-QUINT_BACKEND = "apalache"
+QUINT_BACKEND = "veil"
 
 COV_RUNTIME_ODIN = """package cov
 
@@ -187,14 +190,19 @@ def run_cmd(
     env: dict[str, str] | None = None,
     timeout: int = 300,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        cwd=str(cwd),
-        env=base_env(env),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    # Raven starts solver children. The entire search must stop at its deadline.
+    with subprocess.Popen(argv, cwd=cwd, env=base_env(env), start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            out, err = child.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.communicate()
+            raise
+        return subprocess.CompletedProcess(argv, child.returncode, out, err)
 
 
 def run_cmd_safe(
@@ -753,41 +761,21 @@ def probe_apalache_version(env: dict[str, str], requested_version: str) -> dict:
     }
 
 
-def probe_quint_verify_tools(env: dict[str, str], apalache_version_override: str | None = None) -> dict:
-    """Capture versions/hashes of quint, Apalache, Java, and raven-quint."""
-    quint_bin = resolve_tool_binary("quint", env=env)
-    raven_quint_bin = resolve_tool_binary("raven-quint", default_path=REPO_ROOT / "bin" / "raven-quint", env=env)
-    java_home = env.get("JAVA_HOME", "").strip()
-    java_bin = str(Path(java_home) / "bin" / "java") if java_home and (Path(java_home) / "bin" / "java").is_file() else (
-        shutil.which("java", path=env.get("PATH")) or "java"
-    )
-
-    rc_q, out_q, err_q, ek_q, _ = run_cmd_safe([quint_bin, "--version"], env=env, timeout=30)
-    quint_ver = (out_q or err_q).strip() if (ek_q is None and rc_q == 0) else ""
-
-    requested_ap_ver = apalache_version_override or ""
-    if not requested_ap_ver:
-        rc_h, out_h, err_h, ek_h, _ = run_cmd_safe([quint_bin, "verify", "--help"], env=env, timeout=30)
-        if ek_h is None and rc_h == 0:
-            m = re.search(r'--apalache-version[\s\S]*?\[default:\s*"([^"]+)"\]', out_h + "\n" + err_h)
-            if m:
-                requested_ap_ver = m.group(1).strip()
-
-    rc_j, out_j, err_j, ek_j, _ = run_cmd_safe([java_bin, "-version"], env=env, timeout=30)
-    java_ver = ((out_j or "") + "\n" + (err_j or "")).strip() if (ek_j is None and rc_j == 0) else ""
-
-    rq_path = Path(raven_quint_bin)
-    rq_sha = tool_identity.identity(rq_path)
-
-    ap_info = probe_apalache_version(env, requested_ap_ver)
-    ok = bool(quint_ver and java_ver and rq_sha and (requested_ap_ver or ap_info["installed"]))
-    return {
-        "ok": ok,
-        "quint": quint_ver,
-        "apalache": ap_info,
-        "java": java_ver,
-        "raven_quint_sha256": rq_sha,
-    }
+def probe_quint_verify_tools(env: dict[str, str], apalache_version_override=None) -> dict:
+    """Do not start Java to identify native tools."""
+    quint = resolve_tool_binary("quint", env=env)
+    raven = resolve_tool_binary("raven-quint", default_path=REPO_ROOT / "bin/raven-quint", env=env)
+    rc, out, err, kind, _ = run_cmd_safe([quint, "--version"], env=env, timeout=30)
+    version = (out or err).strip() if kind is None and rc == 0 else ""
+    identity = tool_identity.identity(Path(raven))
+    # Legacy executable overrides are inputs even when no JVM is launched.
+    java = shutil.which("java", path=env.get("PATH"))
+    ap = Path(env["APALACHE_HOME"]) / "bin/apalache-mc" if env.get("APALACHE_HOME") else None
+    quint_digest = sha256_file(Path(quint)) if Path(quint).is_file() else ""
+    return dict(ok=bool(version and identity and quint_digest),
+                quint={"version": version, "sha256": quint_digest}, raven_quint_sha256=identity,
+                java=sha256_file(Path(java)) if java else "",
+                apalache=sha256_file(ap) if ap and ap.is_file() else "")
 
 
 def probe_lean_compile_tools(env: dict[str, str]) -> dict:
@@ -801,17 +789,17 @@ def probe_lean_compile_tools(env: dict[str, str]) -> dict:
     rl_path = Path(raven_lean_bin)
     rl_sha = tool_identity.identity(rl_path)
 
-    audit_py = REPO_ROOT / "lean-odin" / "audit_axioms.py"
+    audit_driver = REPO_ROOT / "vendor/raven/cli/audit.odin"
     audit_lean = REPO_ROOT / "lean-odin" / "Audit.lean"
-    audit_py_sha = sha256_file(audit_py) if audit_py.is_file() else ""
+    audit_driver_sha = sha256_file(audit_driver) if audit_driver.is_file() else ""
     audit_lean_sha = sha256_file(audit_lean) if audit_lean.is_file() else ""
 
-    ok = bool(lean_ver and rl_sha and audit_py_sha and audit_lean_sha)
+    ok = bool(lean_ver and rl_sha and audit_driver_sha and audit_lean_sha)
     return {
         "ok": ok,
         "lean": lean_ver,
         "raven_lean_sha256": rl_sha,
-        "audit_axioms_sha256": audit_py_sha,
+        "audit_driver_sha256": audit_driver_sha,
         "audit_lean_sha256": audit_lean_sha,
     }
 
@@ -878,7 +866,7 @@ class CheckCacheStore:
             return None
         if (
             entry.get("schema_version") != CHECK_CACHE_SCHEMA_VERSION
-            or entry.get("kind") != "quint_apalache"
+            or entry.get("kind") != "quint_veil"
             or entry.get("status") != "ok"
             or entry.get("complete") is not True
             or entry.get("key") != key
@@ -901,7 +889,7 @@ class CheckCacheStore:
     ) -> None:
         rec = {
             "schema_version": CHECK_CACHE_SCHEMA_VERSION,
-            "kind": "quint_apalache",
+            "kind": "quint_veil",
             "key": key,
             "status": "ok",
             "complete": True,
@@ -1025,7 +1013,7 @@ def tool_version_fingerprint() -> str:
         h.update(b"\0")
     h.update(sha256_bytes(Path(__file__).read_bytes()).encode("utf-8"))
     h.update(b"\0")
-    ir_worker = REPO_ROOT / ".raven" / "raven-ir"
+    ir_worker = raven_output(REPO_ROOT) / "raven-ir"
     if ir_worker.is_file():
         h.update(tool_identity.identity(ir_worker).encode("utf-8"))
     return h.hexdigest()[:16]
@@ -1409,6 +1397,53 @@ def run_exemption_test(project_root: Path, pkg: str, test_spec: str, work_dir: P
     return True, f"ran {m.group(1)} test(s)"
 
 
+def native_verdict(name, result, *, refute=False):
+    """Only a named final verdict with the matching exit code counts."""
+    rc, out, err, kind, detail = result
+    if kind:
+        return "error", detail
+    line = strip_ansi(out).strip().splitlines()[-1:] or [""]
+    target = re.escape(name)
+    if refute and rc == 0 and re.fullmatch(
+            rf"violated {target}: simulator, [1-9][0-9]* states?, seed 42", line[0]):
+        return "violated", line[0]
+    match = re.fullmatch(rf"(holds|violated) {target}: veil, [1-9][0-9]* states?", line[0])
+    if match and rc == int((match[1] == "violated") != refute):
+        return match[1], line[0]
+    return "error", "without complete verification confirmation: " + (err or out or f"exit {rc}").strip()[-600:]
+
+
+def named_search(command, limit):
+    refuting = command[1] == "refute"
+    spec = Path(command[2]).resolve()
+    files, missing = collect_quint_files(spec.parent, spec.name)
+    if missing or not Path(command[0]).is_file():
+        return run_cmd_safe(command, timeout=limit)
+    closure = [(spec.parent / p, h) for p, h in files]
+    name = command[3] if refuting else command[command.index("--invariant") + 1]
+
+    def classify(result):
+        if result[3] == "timeout" or result[0] == 3:
+            return "no verdict"
+        status, _ = native_verdict(name, result, refute=refuting)
+        return "passed" if status == ("violated" if refuting else "holds") else "failed"
+
+    # Positive invariant results are also checked by CheckCacheStore against
+    # the complete coverage payload, including depth and tool versions.
+    return quint_search.search(REPO_ROOT, closure, [command[0], str(spec), command[1], *command[3:]],
+                               limit, lambda: run_cmd_safe(command, timeout=limit),
+                               classify, cold=not refuting or COLD_SEARCHES)
+
+
+COLD_SEARCHES = False
+
+
+def refute(spec, module, invariant, limit):
+    raven = resolve_tool_binary("raven-quint", default_path=REPO_ROOT / "bin/raven-quint")
+    result = named_search([raven, "refute", str(spec), invariant, "--main", module], limit)
+    return native_verdict(invariant, result, refute=True)
+
+
 def run_witness(
     spec_path: Path,
     spec_rel: str,
@@ -1418,6 +1453,12 @@ def run_witness(
     quint_bin: str = "quint",
     quint_timeout: int = 180,
 ) -> tuple[bool, str]:
+    if quint_bin == "quint":
+        status, detail = refute(spec_path, module, witness, quint_timeout)
+        if status == "violated":
+            return True, detail
+        return False, f"Quint witness without positive violation evidence: {witness} in {spec_rel}: {detail}"
+    # Explicit simulator overrides exercise the original failure-injection path.
     rc, out, err, err_kind, err_msg = run_cmd_safe(
         [
             quint_bin,
@@ -1535,6 +1576,13 @@ def run_fault_probe(
     seed = str(replay_cfg.get("seed", 42))
     steps = str(replay_cfg.get("steps", 30))
     inv_name = str(pkg_cfg.get("invariant") or "safe")
+    if quint_bin == "quint" and int(steps) <= 60 and seed == "42":
+        status, detail = refute(spec_dst, pkg_cfg["module"], inv_name, quint_timeout)
+        if status == "violated":
+            return True, detail
+        if status == "holds":
+            return False, f"fault probe not caught: {detail}"
+        return False, f"fault probe tool failed for {pkg}.{proc_name}: {detail}"
     rc_sim, out_sim, err_sim, ek_sim, em_sim = run_cmd_safe(
         [
             quint_bin,
@@ -1659,35 +1707,42 @@ def evaluate_mutant(
                 return "invalid", "did not compile/extract", False
             spec_dst = _copy_quint_spec_tree(project_root, mut_root, pkg_cfg)
             inv_name = str(pkg_cfg.get("invariant") or "safe")
-            rc_sim, out_sim, err_sim, ek_sim, em_sim = run_cmd_safe(
-                [
-                    quint_bin,
-                    "run",
-                    str(spec_dst),
-                    "--main",
-                    pkg_cfg["module"],
-                    "--backend",
-                    "rust",
-                    "--invariant",
-                    inv_name,
-                    "--max-samples",
-                    "2000",
-                    "--max-steps",
-                    "35",
-                    "--seed",
-                    "42",
-                    "--verbosity",
-                    "1",
-                ],
-                timeout=quint_timeout,
-            )
-            ok_v, kind_v, detail_v = verify_quint_invariant_violated(
-                inv_name, rc_sim, out_sim, err_sim, ek_sim, em_sim
-            )
-            if ok_v:
-                return "killed", "Quint invariant violated (simulation)", True
-            if kind_v in ("timeout", "start_failed", "crashed", "no_evidence"):
-                return "error", f"Quint mutant simulation failed: {detail_v}", False
+            if quint_bin == "quint":
+                status, detail = refute(spec_dst, pkg_cfg["module"], inv_name, quint_timeout)
+                if status == "violated":
+                    return "killed", f"Quint invariant violated ({detail})", True
+                if status == "error":
+                    return "error", f"Quint mutant refutation failed: {detail}", False
+            else:
+                rc_sim, out_sim, err_sim, ek_sim, em_sim = run_cmd_safe(
+                    [
+                        quint_bin,
+                        "run",
+                        str(spec_dst),
+                        "--main",
+                        pkg_cfg["module"],
+                        "--backend",
+                        "rust",
+                        "--invariant",
+                        inv_name,
+                        "--max-samples",
+                        "2000",
+                        "--max-steps",
+                        "35",
+                        "--seed",
+                        "42",
+                        "--verbosity",
+                        "1",
+                    ],
+                    timeout=quint_timeout,
+                )
+                ok_v, kind_v, detail_v = verify_quint_invariant_violated(
+                    inv_name, rc_sim, out_sim, err_sim, ek_sim, em_sim
+                )
+                if ok_v:
+                    return "killed", "Quint invariant violated (simulation)", True
+                if kind_v in ("timeout", "start_failed", "crashed", "no_evidence"):
+                    return "error", f"Quint mutant simulation failed: {detail_v}", False
             depth = str(pkg_cfg.get("depth", 6))
             verify_mods = pkg_cfg.get("verify_modules") or [pkg_cfg["module"]]
             checks = []
@@ -1705,29 +1760,19 @@ def evaluate_mutant(
                     vmod,
                     "--invariant",
                     vinv,
-                    "--max-steps",
-                    depth,
+
                 ]
                 if vinit:
                     vcmd.extend(["--init", vinit])
                 vcmd.extend(vopts)
                 checks.append((vinv, label, vcmd))
-            # Outer mutant workers already fill the available slots. Preserve map order.
-            pool = ThreadPoolExecutor(max_workers=1)
-            try:
-                runs = [pool.submit(run_apalache, vcmd, apalache_timeout) for _, _, vcmd in checks]
-                for (vinv, label, _), run in zip(checks, runs):
-                    rc_ver, out_ver, err_ver, ek_ver, em_ver = run.result()
-                    st_ap, det_ap = verify_apalache_mutant_result(
-                        vinv, rc_ver, out_ver, err_ver, ek_ver, em_ver
-                    )
-                    if st_ap == "error":
-                        return "error", f"Quint mutant Apalache failed ({label}.{vinv}): {det_ap}", False
-                    if st_ap == "killed":
-                        return "killed", f"Quint invariant violated (Apalache: {label}.{vinv})", True
-                return "survived", "Quint invariant held", False
-            finally:
-                pool.shutdown(wait=True, cancel_futures=True)     # before the mutant's files are removed
+            for inv, label, command in checks:
+                status, detail = native_verdict(inv, named_search(command, apalache_timeout))
+                if status == "error":
+                    return "error", f"Quint mutant check failed ({label}.{inv}): {detail}", False
+                if status == "violated":
+                    return "killed", f"Quint invariant violated ({label}.{inv})", True
+            return "survived", "Quint invariant held", False
     finally:
         shutil.rmtree(mut_root, ignore_errors=True)
 
@@ -1761,11 +1806,13 @@ def _extract_apalache_version_opt(opts: list[str]) -> str | None:
 
 
 def run_coverage(args: argparse.Namespace) -> int:
+    global COLD_SEARCHES
+    COLD_SEARCHES = args.no_cache
     t0 = time.monotonic()
     project_root = Path(args.root).resolve()
     map_path = Path(args.map).resolve() if args.map else project_root / "coverage" / "map.json"
     thresh_path = Path(args.thresholds).resolve() if args.thresholds else project_root / "coverage" / "thresholds.json"
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else project_root / ".raven" / "coverage"
+    work_dir = Path(args.work_dir).resolve() if args.work_dir else raven_output(project_root) / "coverage"
     out_path = Path(args.out).resolve() if args.out else work_dir / "report.json"
     check_cache_dir = Path(args.check_cache_dir).resolve() if args.check_cache_dir else (work_dir / "check_cache")
 
@@ -1774,7 +1821,7 @@ def run_coverage(args: argparse.Namespace) -> int:
 
     cov_map = json.loads(map_path.read_text(encoding="utf-8"))
     thresholds = json.loads(thresh_path.read_text(encoding="utf-8"))
-    scan_bin = ensure_odin_scan(REPO_ROOT / ".raven" / "coverage")
+    scan_bin = ensure_odin_scan(raven_output(REPO_ROOT) / "coverage")
     check_store = CheckCacheStore(check_cache_dir)
     cur_env = base_env()
     raven_commit = subprocess.check_output(
@@ -1982,7 +2029,7 @@ def run_coverage(args: argparse.Namespace) -> int:
                 "tool_versions": {
                     "lean": lean_tools["lean"],
                     "raven_lean_sha256": lean_tools["raven_lean_sha256"],
-                    "audit_axioms_sha256": lean_tools["audit_axioms_sha256"],
+                    "audit_driver_sha256": lean_tools["audit_driver_sha256"],
                     "audit_lean_sha256": lean_tools["audit_lean_sha256"],
                 },
             }
@@ -2153,7 +2200,13 @@ def run_coverage(args: argparse.Namespace) -> int:
         # Keep it on the compiler that produced the .olean files, even with elan on PATH.
         checker_env = {"LEAN_PATH": str(olean_dir)}
         if Path(lean_bin).is_absolute():
-            checker_env["PATH"] = str(Path(lean_bin).parent) + os.pathsep + cur_env["PATH"]
+            lean_tools_dir = work_dir / "lean-tools"
+            lean_tools_dir.mkdir(exist_ok=True)
+            for name in ("lean", "lake"):
+                tool = lean_tools_dir / name
+                tool.unlink(missing_ok=True)
+                tool.symlink_to(Path(lean_bin).with_name(name))
+            checker_env["PATH"] = str(lean_tools_dir) + os.pathsep + cur_env["PATH"]
         r_chk = run_cmd(
             [lean_bin, "--run", str(check_lean_path)],
             env=checker_env,
@@ -2255,6 +2308,8 @@ def run_coverage(args: argparse.Namespace) -> int:
             "branches_total": 0,
             "branches_reached": 0,
             "missed_branches": [],
+            "engine": QUINT_BACKEND,
+            "scope": "all reachable states",
             "apalache_depth": depth,
             "apalache_ok": False,
             "apalache_reused": False,
@@ -2295,7 +2350,7 @@ def run_coverage(args: argparse.Namespace) -> int:
 
         def _run_apalache(vcmd: list[str]) -> tuple[str, float, tuple]:
             started, begun = utc_now_iso(), time.monotonic()
-            result = run_cmd_safe(vcmd, timeout=apalache_timeout)
+            result = named_search(vcmd, apalache_timeout)
             return started, round(time.monotonic() - begun, 2), result
 
         planned = []
@@ -2313,14 +2368,13 @@ def run_coverage(args: argparse.Namespace) -> int:
                 vmod,
                 "--invariant",
                 vinv,
-                "--max-steps",
-                str(depth),
+
                 *(["--init", vinit] if vinit else []),
                 *vopts,
             ]
             payload = {
                 "schema_version": CHECK_CACHE_SCHEMA_VERSION,
-                "kind": "quint_apalache",
+                "kind": "quint_veil",
                 "timeout": apalache_timeout,
                 "raven_commit": raven_commit,
                 "pkg": pkg,
@@ -2372,7 +2426,9 @@ def run_coverage(args: argparse.Namespace) -> int:
                 continue
 
             ran_at, chk_dt, (rc_ap, out_ap, err_ap, ek_ap, em_ap) = ap_run.result()
-            ok_ap, detail_ap, rep_ap_ver = verify_apalache_succeeded(rc_ap, out_ap, err_ap, ek_ap, em_ap)
+            verdict, detail_ap = native_verdict(vinv, (rc_ap, out_ap, err_ap, ek_ap, em_ap))
+            ok_ap = verdict == "holds"
+            rep_ap_ver = "veil"
             if not ok_ap:
                 chk_rec = {
                     "pkg": pkg,
@@ -2383,7 +2439,7 @@ def run_coverage(args: argparse.Namespace) -> int:
                     "depth": depth,
                     "ok": False,
                     "reused": False,
-                    "status": "no verdict" if ek_ap == "timeout" else "failed",
+                    "status": "no verdict" if ek_ap == "timeout" or rc_ap == 3 else "failed",
                     "ran_at": ran_at,
                     "elapsed_seconds": chk_dt,
                     "original_elapsed_seconds": chk_dt,
@@ -2391,31 +2447,18 @@ def run_coverage(args: argparse.Namespace) -> int:
                 }
                 pkg_ap_checks.append(chk_rec)
                 quint_model_checks.append(chk_rec)
-                if ek_ap or rc_ap is None or rc_ap < 0 or rc_ap == 0:
+                if verdict != "violated":
                     failures.append(
-                        f"Quint Apalache verify failed in {cfg['spec']} ({label}.{vinv}, depth {depth}): {detail_ap}"
+                        f"Quint Veil verify failed in {cfg['spec']} ({label}.{vinv}, depth {depth}): {detail_ap}"
                     )
                 else:
                     failures.append(
                         f"Quint invariant violated in {cfg['spec']} ({label}.{vinv}, depth {depth}): {detail_ap}"
                     )
                 ap_all_ok = False
-                break
+                continue
 
-            # If Apalache was downloaded during this run, refresh tool probe before storing.
-            store_payload = payload
-            store_key = cache_key
-            if not q_tools["apalache"].get("installed"):
-                quint_verify_tools_cache.pop(ap_ver_opt, None)
-                q_tools = _get_quint_verify_tools(ap_ver_opt)
-                store_payload = dict(payload)
-                store_payload["tool_versions"] = {
-                    "quint": q_tools["quint"],
-                    "apalache": q_tools["apalache"],
-                    "java": q_tools["java"],
-                    "raven_quint_sha256": q_tools["raven_quint_sha256"],
-                }
-                store_key = canonical_cache_key(store_payload)
+            store_payload, store_key = payload, cache_key
             if q_tools["ok"] and not missing_imports:
                 check_store.put_quint(
                     store_key,
@@ -2471,7 +2514,7 @@ def run_coverage(args: argparse.Namespace) -> int:
             })
 
     phase_timings["step5a_quint_typecheck_seconds"] = round(t_step5a_total, 2)
-    phase_timings["step5b_quint_apalache_seconds"] = round(t_step5b_total, 2)
+    phase_timings["step5b_quint_veil_seconds"] = round(t_step5b_total, 2)
 
     # Execute 5c (witnesses) and 5d (fault probes) in a bounded pool; aggregate in fixed order.
     t_wp0 = time.monotonic()
@@ -2545,7 +2588,7 @@ def run_coverage(args: argparse.Namespace) -> int:
 
         # 6a. check-codegen
         r_cg = run_cmd(
-            ["python3", "-B", str(REPO_ROOT / "quint-odin" / "codegen.py"), "check", str(manifest_path)],
+            [raven_quint_bin, "check-codegen", str(manifest_path)],
             cwd=project_root,
         )
         if r_cg.returncode != 0:
@@ -3036,12 +3079,12 @@ def run_coverage(args: argparse.Namespace) -> int:
         n_total = len(ap_checks)
         print(
             f"Quint core/{pkg:<14} procs={info.get('procedures', 0)} "
-            f"depth={info.get('apalache_depth', 0)} "
+            f"scope=all legacy_depth={info.get('apalache_depth', 0)} "
             f"actions={info.get('actions_reached', 0)}/{info.get('actions_total', 0)} "
             f"branches={info.get('branches_reached', 0)}/{info.get('branches_total', 0)} "
             f"probe={info.get('obligations_covered', 0)}/{info.get('obligations_total', 0)} "
             f"mutants={m.get('killed', 0)}/{m.get('counted', 0)} "
-            f"[apalache reused={n_reused}/{n_total}]"
+            f"[veil reused={n_reused}/{n_total}]"
         )
         for c in ap_checks:
             lbl = f"{c['module']}({c['init']})" if c.get("init") else c["module"]
@@ -3096,6 +3139,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--apalache-timeout", type=int, default=180, help="Timeout budget in seconds per search for Apalache checks")
     parser.add_argument("--quint-bin", default="quint", help="Quint executable for simulation commands")
     args = parser.parse_args(argv)
+    if not 1 <= args.apalache_timeout <= 180 or not 1 <= args.quint_timeout <= 180:
+        parser.error("Use a focused search with a written reason for limits above 180 seconds")
     return run_coverage(args)
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+from raven_output import linker_object, output as raven_output
 import plistlib
 import shutil
 import struct
@@ -127,9 +128,9 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
         print(f"error: refusing to write bundle outside repository: {resolved_out}", file=sys.stderr)
         return 1
 
-    raven_imk = ROOT / ".raven" / "imk"
+    raven_imk = raven_output(ROOT) / "imk"
     raven_imk.mkdir(parents=True, exist_ok=True)
-    obj_rel = Path(".raven") / "imk" / "client_call_bundle.o"
+    obj_rel = raven_output() / "imk" / "client_call_bundle.o"
 
     print("[bundle] compiling imk/client_call.m (release)", flush=True)
     run([
@@ -146,22 +147,23 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
         str(obj_rel),
     ])
 
-    stage_root = ROOT / ".raven" / "bundle"
+    stage_root = raven_output(ROOT) / "bundle"
     stage_root.mkdir(parents=True, exist_ok=True)
-    bin_out = Path(".raven") / "bundle" / "konbu"
-    ui_bin_out = Path(".raven") / "bundle" / "konbu-ui"
-    model_bin_out = Path(".raven") / "bundle" / "konbu-model"
+    bin_out = raven_output() / "bundle" / "konbu"
+    ui_bin_out = raven_output() / "bundle" / "konbu-ui"
+    model_bin_out = raven_output() / "bundle" / "konbu-model"
 
     print("[bundle] building app/konbu (release)", flush=True)
     flags = odin_flags.base_flags(release=True)
-    run([
-        "odin",
-        "build",
-        "app/konbu",
-        *flags,
-        f"-extra-linker-flags:{obj_rel}",
-        f"-out:{bin_out}",
-    ])
+    with linker_object(obj_rel) as link:
+        run([
+            "odin",
+            "build",
+            "app/konbu",
+            *flags,
+            f'-extra-linker-flags:{link}',
+            f"-out:{bin_out}",
+        ])
 
     print("[bundle] building app/konbu-ui (release)", flush=True)
     run([
@@ -414,7 +416,7 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_build = sub.add_parser("build", help="Build and ad-hoc sign bin/Konbu.app")
-    p_build.add_argument("--dict", type=Path, default=Path(".raven/konbu.dict"))
+    p_build.add_argument("--dict", type=Path, default=raven_output() / "konbu.dict")
     p_build.add_argument("--out", type=Path, default=Path("bin/Konbu.app"))
 
     p_check = sub.add_parser("check", help="Verify bin/Konbu.app and run --self-test")

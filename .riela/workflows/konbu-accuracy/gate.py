@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 MAIN = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("lanes", MAIN / ".riela/workflows/konbu-ime/gate.py")
 lanes = importlib.util.module_from_spec(spec); spec.loader.exec_module(lanes)
-HOME = MAIN / ".raven/accuracy"; STATE = HOME / "state.json"; HIDDEN = HOME / "sealed"; LOGS = MAIN / ".raven/workflow"
+HOME = lanes.output(MAIN) / "accuracy"; STATE = HOME / "state.json"; HIDDEN = HOME / "sealed"; LOGS = lanes.output(MAIN) / "workflow"
 ACC = lanes.ROOT / "acc"; TREE = ACC / MAIN.name; BEST = ACC / "best"; FIRST = ACC / "first"
 NOTES = "research/accuracy"          # kept when a round is undone
 MAX_ROUNDS = 26; MAX_MISSES = 6; MAX_LOOKS = 9; MAX_MORE = 3; MAX_REVIEWS = 2; MAX_REPAIRS = 2
@@ -30,7 +30,7 @@ def rows(path): return [l.split("\t") for l in path.read_text().splitlines() if 
 class Converter:
     """One line in, one line out: id, mode, left, right, reading -> id, candidates best first. Timed from here."""
     def __init__(self, tree):
-        self.p = subprocess.Popen([str(tree / ".raven/acc/convert")], cwd=tree, stdin=subprocess.PIPE,
+        self.p = subprocess.Popen([str(lanes.output(tree) / "acc/convert")], cwd=tree, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         self.rest = b""; self.ask("warm", "full", "", "", "これはてすとです", 120)
     def ask(self, i, mode, left, right, reading, limit=20):
@@ -63,7 +63,7 @@ def known(tree, data, mode="full"):
     """Answers of a kept state (best, first), which do not change: stored under what they depend on. Never for the
     tree under test, whose answers are always made anew."""
     h = hashlib.sha256(json.dumps([mode, data], ensure_ascii=False).encode())
-    for path in sorted(p for p in (tree / ".raven").rglob("*") if p.is_file() and (p.name in ("convert", "konbu.dict") or "models" in p.parts)):
+    for path in sorted(p for p in (lanes.output(tree)).rglob("*") if p.is_file() and (p.name in ("convert", "konbu.dict") or "models" in p.parts)):
         with path.open("rb") as f: h.update(json.dumps([str(path.relative_to(tree)), path.stat().st_size]).encode() + hashlib.file_digest(f, "sha256").digest())
     path = HOME / "answers" / f"{h.hexdigest()[:32]}.json"
     if path.exists(): return json.loads(path.read_text())
@@ -151,10 +151,10 @@ def look(s, why):
 def copy_tree(source, target):
     target.mkdir(exist_ok=True)
     for path in lanes.changed(target, source): lanes.put(source / path, target / path)
-    (target / ".raven").mkdir(exist_ok=True)
+    (lanes.output(target)).mkdir(exist_ok=True)
     # Everything the server opens, exactly as it is now. Clones cost no space.
     for name in ("acc", "models", "konbu.dict"):
-        a, b = source / ".raven" / name, target / ".raven" / name
+        a, b = lanes.output(source) / name, lanes.output(target) / name
         if a.exists():
             subprocess.run(["rm", "-rf", str(b)], check=True); subprocess.run(["cp", "-Rc", str(a), str(b)], check=True)
 
@@ -174,7 +174,7 @@ def prepare():
     s = state(); s.update(misses=0, more=0, reviews=0); lanes.save(STATE, s); route(ready=True)
 
 def measure():
-    s = state(); folder = TREE / ".raven/acc"; folder.mkdir(parents=True, exist_ok=True)
+    s = state(); folder = lanes.output(TREE) / "acc"; folder.mkdir(parents=True, exist_ok=True)
     (folder / "review.json").unlink(missing_ok=True); s["reviews"] = 0
     flag = TREE / NOTES / "UNFINISHED"
     if flag.exists():
@@ -236,8 +236,8 @@ def verdict(r):
     return False, "no clear gain: " + text
 
 def decide():
-    s = state(); r = lanes.load(TREE / ".raven/acc/result.json", {})
-    try: review = json.loads((TREE / ".raven/acc/review.json").read_text())
+    s = state(); r = lanes.load(lanes.output(TREE) / "acc/result.json", {})
+    try: review = json.loads((lanes.output(TREE) / "acc/review.json").read_text())
     except (OSError, ValueError): review = {}
     ok, why = verdict(r)
     if ok and (review.get("round") != r.get("round") or not isinstance(review.get("approved"), bool)):

@@ -20,10 +20,12 @@ import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from raven_output import output as raven_output
 FIXTURES = REPO_ROOT / "tests" / "coverage"
 COVERAGE_SCRIPT = REPO_ROOT / "scripts" / "coverage.py"
 # Tests run side by side, each in a process and with stored results of its own.
-CACHES = REPO_ROOT / ".raven" / "neg_tests" / os.environ.get("KONBU_NEG_CACHE", "shared")
+CACHES = raven_output(REPO_ROOT) / "neg_tests" / os.environ.get("KONBU_NEG_CACHE", "shared")
 WORKERS = 2
 
 
@@ -133,10 +135,8 @@ def regen_quint_codegen(proj: Path) -> None:
     proj_res = proj.resolve()
     subprocess.run(
         [
-            sys.executable,
-            "-B",
-            str(REPO_ROOT / "quint-odin" / "codegen.py"),
-            "generate",
+            str(REPO_ROOT / "bin/raven-quint"),
+            "codegen",
             str(proj_res / "replay" / "qmini" / "raven.model.json"),
         ],
         cwd=str(proj_res),
@@ -148,7 +148,7 @@ def regen_quint_codegen(proj: Path) -> None:
 
 class CoverageNegativeTests(unittest.TestCase):
     def setUp(self):
-        base = REPO_ROOT / ".raven" / "neg_tests"
+        base = raven_output(REPO_ROOT) / "neg_tests"
         base.mkdir(parents=True, exist_ok=True)
         self._tmp = tempfile.TemporaryDirectory(prefix="case.", dir=str(base))
         self.tmp = Path(self._tmp.name)
@@ -677,7 +677,7 @@ class CoverageNegativeTests(unittest.TestCase):
             "step3_lean_compile_seconds",
             "step4_lean_check_and_obligations_seconds",
             "step5a_quint_typecheck_seconds",
-            "step5b_quint_apalache_seconds",
+            "step5b_quint_veil_seconds",
             "step5cd_quint_witnesses_and_probes_seconds",
             "step6_quint_replay_seconds",
             "step7_mutants_seconds",
@@ -767,13 +767,7 @@ class CoverageNegativeTests(unittest.TestCase):
 
         # 23i. Tool version changes invalidate check cache (quint, java, apalache, raven-quint)
         real_quint = shutil.which("quint")
-        # Match coverage.py before clearing JAVA_HOME for the version wrapper.
-        # On macOS /usr/bin/java may only be a launcher for the configured JDK.
-        java_home = os.environ.get("JAVA_HOME")
-        java_exe = Path(java_home) / "bin" / "java" if java_home else None
-        real_java = str(java_exe) if java_exe and java_exe.is_file() else shutil.which("java")
         self.assertIsNotNone(real_quint)
-        self.assertIsNotNone(real_java)
 
         with self.subTest(change="tool_quint_version"):
             w_quint = sub / "wrap_quint.sh"
@@ -783,15 +777,29 @@ class CoverageNegativeTests(unittest.TestCase):
             )
             w_quint.chmod(0o755)
             rc, out, rep = run_case("tool_quint", env_overrides={"RAVEN_TOOL_QUINT": str(w_quint)})
-            self.assertEqual(rc, 0, f"quint version change run failed:\n{out}")
-            self.assertFalse(rep["checks"]["quint_models"][0]["reused"])
+            self.assertNotEqual(rc, 0, "Veil must reject an unsupported Quint version")
+            self.assertIn("Veil requires Quint", out)
+            check = rep["checks"]["quint_models"][0]
+            self.assertFalse(check["reused"])
+            self.assertEqual(check["status"], "no verdict")
+            self.assertNotIn(check["cache_key"], json.loads((cc_dir / "store.json").read_text())["entries"])
+
+        with self.subTest(change="supported_quint_binary"):
+            # Same path and supported version, different executable bytes.
+            w_quint.write_text(f'#!/bin/sh\nexec "{real_quint}" "$@"\n', encoding="utf-8")
+            rc, out, rep = run_case("supported_quint", env_overrides={"RAVEN_TOOL_QUINT": str(w_quint)})
+            self.assertEqual(rc, 0, f"supported Quint replacement failed:\n{out}")
+            check = rep["checks"]["quint_models"][0]
+            self.assertFalse(check["reused"])
+            self.assertTrue(check["ok"])
+            self.assertNotEqual(check["cache_key"], qchecks1[0]["cache_key"])
 
         with self.subTest(change="tool_java_version"):
             jdir = sub / "fake_java_bin"
             jdir.mkdir()
             w_java = jdir / "java"
             w_java.write_text(
-                f'#!/bin/sh\nif [ "$1" = "-version" ]; then echo \'openjdk version "21.0.99-testver"\' >&2; exit 0; fi\nexec "{real_java}" "$@"\n',
+                f'#!/bin/sh\nif [ "$1" = "-version" ]; then echo \'openjdk version "21.0.99-testver"\' >&2; exit 0; fi\nexit 99\n',
                 encoding="utf-8",
             )
             w_java.chmod(0o755)

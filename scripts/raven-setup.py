@@ -5,9 +5,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "19636c27f9bd2b46968aaa96343ecbfe8efcdb2c"
+INITIAL_REVISION = "d097364f9215b92769a6e1d103569eab4a623684"
 LINKS = (Path("ir"), Path("quint-odin"), *(
-    Path("lean-odin") / name for name in ("Audit.lean", "audit_axioms.py", "bindings.py", "runtime.c")
+    Path("lean-odin") / name for name in ("Audit.lean", "runtime.c")
 ))
 
 
@@ -39,7 +39,11 @@ def setup():
     elif len(entries.splitlines()) != 1 or not entries.startswith("160000 ") or not entries.endswith(f" 0\t{RAVEN}"):
         raise ValueError(f"{RAVEN} must be a Git submodule")
 
-    git("submodule", "update", "--init", "--", str(RAVEN))
+    if not (ROOT / RAVEN / ".git").exists():
+        git("submodule", "update", "--init", "--", str(RAVEN))
+    pin = git("rev-parse", ":vendor/raven", capture=True)
+    if git("-C", str(RAVEN), "rev-parse", "HEAD", capture=True) != pin:
+        raise ValueError("vendor/raven differs from the index. Update the submodule in an idle worktree.")
     for link in LINKS:
         path = ROOT / link
         if path.is_symlink():
@@ -48,6 +52,7 @@ def setup():
         source = path.parent / target
         if not source.exists():
             raise ValueError(f"missing Raven submodule source {source}")
+        path.parent.mkdir(exist_ok=True)
         path.symlink_to(target, target_is_directory=source.is_dir())
 
 

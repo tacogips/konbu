@@ -23,4 +23,6 @@ Check:
 - Tests, thresholds and proofs were not weakened.
 
 List findings with severity, file and line, evidence and the required change. Approve only when no high or medium finding remains. Do not reject for taste.
+Compare each cited result with the synchronized sources, including imports, options and Raven commit. A missing or stale required result blocks approval until resolved. A timeout stays unresolved at the same limits.
+
 Return JSON {"when":{"approved":true or false},"payload":{"slice":"...","findings":[...],"coverage":{"lean":"...","quint":"...","assessment":"..."}}}.

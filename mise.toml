@@ -1,7 +1,6 @@
 [tools]
 python = "3.13.18"
 odin = "dev-2026-12"
-java = "temurin-21.0.13.1+2.0.LTS"
 
 [tools."github:quint-co/quint"]
 version = "0.35.0"
@@ -30,7 +29,7 @@ windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
 [env]
 _.path = ["./bin"]
-# Select only the Lean executable while Raven is pinned to the initial revision.
+# Select only the Lean executable without adding its SDK linker to PATH.
 RAVEN_TOOL_LEAN = { value = """{% if env.RAVEN_TOOL_LEAN %}{{ env.RAVEN_TOOL_LEAN }}{% else %}{{ tools["github:leanprover/lean4"].path }}/bin/lean{% if os() == "windows" %}.exe{% endif %}{% endif %}""", tools = true }
 RAVEN_SPEC_ROOT = "vendor/raven/tests/parity_native"
 
@@ -52,27 +51,34 @@ run = "python -B scripts/coverage.py --no-cache"
 [tasks."data:fetch"]
 description = "Download missing Mozc dictionary sources and verify size and SHA-256"
 depends = ["builds:prepare"]
-run = "python -B scripts/fetch.py"
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+python -B scripts/fetch.py --dest "$RAVEN_OUTPUT_DIR"/downloads/mozc
+'''
 
 [tasks."dict:build"]
 description = "Compile .raven/konbu.dict twice, verify determinism, size <= 80 MB, preconditions, and source parity"
 depends = ["data:fetch"]
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 flags=$(python -B scripts/odin_flags.py release)
 # shellcheck disable=SC2086
-odin build cmd/konbu-dict $flags -out:.raven/konbu-dict
-.raven/konbu-dict build .raven/downloads/mozc .raven/konbu.dict
-.raven/konbu-dict build .raven/downloads/mozc .raven/konbu.dict.check
-cmp .raven/konbu.dict .raven/konbu.dict.check
-rm -f .raven/konbu.dict.check
-size=$(stat -f%z .raven/konbu.dict)
+odin build cmd/konbu-dict $flags -out:"$RAVEN_OUTPUT_DIR"/konbu-dict
+"$RAVEN_OUTPUT_DIR"/konbu-dict build "$RAVEN_OUTPUT_DIR"/downloads/mozc "$RAVEN_OUTPUT_DIR"/konbu.dict
+"$RAVEN_OUTPUT_DIR"/konbu-dict build "$RAVEN_OUTPUT_DIR"/downloads/mozc "$RAVEN_OUTPUT_DIR"/konbu.dict.check
+cmp "$RAVEN_OUTPUT_DIR"/konbu.dict "$RAVEN_OUTPUT_DIR"/konbu.dict.check
+rm -f "$RAVEN_OUTPUT_DIR"/konbu.dict.check
+size=$(stat -f%z "$RAVEN_OUTPUT_DIR"/konbu.dict)
 if [ "$size" -gt 80000000 ]; then
   echo "konbu.dict too large: $size bytes > 80000000" >&2
   exit 1
 fi
-.raven/konbu-dict verify .raven/konbu.dict
-.raven/konbu-dict check-source .raven/downloads/mozc .raven/konbu.dict
+"$RAVEN_OUTPUT_DIR"/konbu-dict verify "$RAVEN_OUTPUT_DIR"/konbu.dict
+"$RAVEN_OUTPUT_DIR"/konbu-dict check-source "$RAVEN_OUTPUT_DIR"/downloads/mozc "$RAVEN_OUTPUT_DIR"/konbu.dict
 '''
 
 [tasks."build:eval"]
@@ -85,8 +91,10 @@ description = "Evaluate dictionary conversion accuracy, invariants, latency and 
 depends = ["dict:build", "build:eval"]
 run = '''
 set -eu
-.raven/konbu-eval dict --dict .raven/konbu.dict --eval-dir eval --out .raven/eval/report.json
-python -B -c "import json; r = json.load(open('.raven/eval/report.json')); assert r['gates']['all_passed'], r['gates']"
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+"$RAVEN_OUTPUT_DIR"/konbu-eval dict --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/report.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/report.json')); assert r['gates']['all_passed'], r['gates']"
 '''
 
 [tasks."eval:typing"]
@@ -94,8 +102,10 @@ description = "Evaluate live typing stability, reading preservation, full Mozc r
 depends = ["dict:build", "build:eval"]
 run = '''
 set -eu
-.raven/konbu-eval typing --dict .raven/konbu.dict --eval-dir eval --out .raven/eval/typing.json
-python -B -c "import json; r = json.load(open('.raven/eval/typing.json')); assert r['gates']['all_passed'], r['gates']"
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+"$RAVEN_OUTPUT_DIR"/konbu-eval typing --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/typing.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/typing.json')); assert r['gates']['all_passed'], r['gates']"
 '''
 
 [tasks."eval:context"]
@@ -103,9 +113,11 @@ description = "Evaluate default model context ranking on eval/context.tsv and ev
 depends = ["dict:build", "model:fetch", "build:eval"]
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 python -B tests/test_eval_context.py
-.raven/konbu-eval context --dict .raven/konbu.dict --model-dir .raven/models/zenz-v3.5-xsmall --eval-dir eval --out .raven/eval/context.json
-python -B -c "import json; r = json.load(open('.raven/eval/context.json')); assert r['gates']['all_passed'], r['gates']"
+"$RAVEN_OUTPUT_DIR"/konbu-eval context --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/zenz-v3.5-xsmall --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/context.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/context.json')); assert r['gates']['all_passed'], r['gates']"
 '''
 
 [tasks."eval:keys"]
@@ -113,17 +125,19 @@ description = "Evaluate 300 key events in the fake client against a blocked mode
 depends = ["dict:build", "model:fetch", "bundle"]
 run = '''
 set -eu
-mkdir -p .raven/eval
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+mkdir -p "$RAVEN_OUTPUT_DIR"/eval
 bin/Konbu.app/Contents/MacOS/konbu --self-test --bench \
-  --dict .raven/konbu.dict \
+  --dict "$RAVEN_OUTPUT_DIR"/konbu.dict \
   --typing eval/typing.tsv \
-  --model-dir .raven/models/zenz-v3.5-xsmall \
-  --out .raven/eval/keys.json
+  --model-dir "$RAVEN_OUTPUT_DIR"/models/zenz-v3.5-xsmall \
+  --out "$RAVEN_OUTPUT_DIR"/eval/keys.json
 python -B -c "
-import json, pathlib
-keys = json.loads(pathlib.Path('.raven/eval/keys.json').read_text(encoding='utf-8'))
+import json, os, pathlib
+keys = json.loads(pathlib.Path(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/keys.json').read_text(encoding='utf-8'))
 assert keys['gates']['all_passed'], keys['gates']
-rep_path = pathlib.Path('.raven/eval/report.json')
+rep_path = pathlib.Path(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/report.json')
 rep = {}
 if rep_path.is_file():
     try:
@@ -144,9 +158,11 @@ description = "Evaluate range correction false-alarm, auto-correction, planted r
 depends = ["dict:build", "model:fetch", "build:eval"]
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 python -B tests/test_eval_check.py
-.raven/konbu-eval check --dict .raven/konbu.dict --model-dir .raven/models/zenz-v3.5-xsmall --eval-dir eval --out .raven/eval/check.json
-python -B -c "import json; r = json.load(open('.raven/eval/check.json')); assert r['gates']['all_passed'], r['gates']"
+"$RAVEN_OUTPUT_DIR"/konbu-eval check --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/zenz-v3.5-xsmall --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/check.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/check.json')); assert r['gates']['all_passed'], r['gates']"
 '''
 
 [tasks.bundle]
@@ -154,10 +170,12 @@ description = "Build and ad-hoc sign bin/Konbu.app with binary, dictionary, Info
 depends = ["builds:prepare"]
 run = '''
 set -eu
-if [ ! -f .raven/konbu.dict ] || ! python -B -c "import struct, sys; b = open('.raven/konbu.dict', 'rb').read(12); sys.exit(0 if len(b) == 12 and b[:8] == b'KNBDICT1' and struct.unpack('<I', b[8:12])[0] == 3 else 1)"; then
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+if [ ! -f "$RAVEN_OUTPUT_DIR"/konbu.dict ] || ! python -B -c "import os, struct, sys; b = open(os.environ['RAVEN_OUTPUT_DIR'] + '/konbu.dict', 'rb').read(12); sys.exit(0 if len(b) == 12 and b[:8] == b'KNBDICT1' and struct.unpack('<I', b[8:12])[0] == 3 else 1)"; then
   mise run dict:build
 fi
-python -B scripts/bundle.py build --dict .raven/konbu.dict --out bin/Konbu.app
+python -B scripts/bundle.py build --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --out bin/Konbu.app
 '''
 
 [tasks."bundle:check"]
@@ -170,10 +188,13 @@ run = [{ task = "test:product" }, { task = "test:coverage-tool" }]
 
 [tasks."test:product"]
 description = "Run the packages, safety, unit and harness tests"
-depends = ["verify:packages", "verify:safety", "build:ir"]
+depends = ["build:ir"]
+# The two checks below each use one heavy slot.
 run = '''
 set -eu
+mise run -j 2 verify:packages ::: verify:safety
 python -B tests/build_paths.py
+python -B tests/test_native_paths.py
 python -B tests/test_harness_timeout.py
 python -B tests/test_fetch.py
 python -B tests/test_parity.py
@@ -199,6 +220,8 @@ depends = ["builds:prepare"]
 usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 target="${usage_model:-zenz-v3.5-xsmall}"
 rflags=$(python -B scripts/odin_flags.py release)
 # shellcheck disable=SC2086
@@ -210,7 +233,7 @@ else
   models="$target"
 fi
 for m in $models; do
-  "$bin_path" fetch "$m" --dir .raven/models
+  "$bin_path" fetch "$m" --dir "$RAVEN_OUTPUT_DIR"/models
 done
 '''
 
@@ -220,6 +243,8 @@ depends = ["builds:prepare"]
 usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 target="${usage_model:-zenz-v3.5-xsmall}"
 rflags=$(python -B scripts/odin_flags.py release)
 # shellcheck disable=SC2086
@@ -231,7 +256,7 @@ else
   models="$target"
 fi
 for m in $models; do
-  "$bin_path" conformance "$m" --dir .raven/models
+  "$bin_path" conformance "$m" --dir "$RAVEN_OUTPUT_DIR"/models
 done
 '''
 
@@ -241,11 +266,13 @@ depends = ["builds:prepare"]
 usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 target="${usage_model:-zenz-v3.5-xsmall}"
 rflags=$(python -B scripts/odin_flags.py release)
 # shellcheck disable=SC2086
 python -B scripts/odin-build.py build cmd/konbu-model $rflags
-python -B scripts/parity.py --model "$target" --dir .raven/models
+python -B scripts/parity.py --model "$target" --dir "$RAVEN_OUTPUT_DIR"/models
 '''
 
 [tasks."model:bench"]
@@ -254,6 +281,8 @@ depends = ["builds:prepare"]
 usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 target="${usage_model:-zenz-v3.5-xsmall}"
 rflags=$(python -B scripts/odin_flags.py release)
 # shellcheck disable=SC2086
@@ -265,7 +294,7 @@ else
   models="$target"
 fi
 for m in $models; do
-  "$bin_path" bench "$m" --dir .raven/models --out ".raven/bench/$m.json"
+  "$bin_path" bench "$m" --dir "$RAVEN_OUTPUT_DIR"/models --out "$RAVEN_OUTPUT_DIR/bench/$m.json"
 done
 '''
 
@@ -274,25 +303,27 @@ description = "Initialize the pinned Raven Git submodule"
 run = "python -B scripts/raven-setup.py"
 
 [tasks."builds:prepare"]
-depends = ["raven:checkout"]
-description = "Link Raven and Apalache scratch directories to per-checkout storage"
-run = "python -IB vendor/raven/cli/build_paths.py --project ."
+depends = ["build:cli"]
+description = "Resolve the checkout's output directory"
+run = "python -B scripts/raven_output.py"
 
 [tasks."builds:migrate"]
-depends = ["raven:checkout"]
+depends = ["build:cli"]
 description = "Move existing local scratch directories to per-checkout storage while idle"
-run = "python -IB vendor/raven/cli/build_paths.py --project . --migrate"
+run = "bin/raven builds migrate"
 
 [tasks."build:cli"]
-depends = ["builds:prepare"]
+depends = ["raven:checkout"]
 description = "Build Raven from the pinned Git submodule"
-sources = ["vendor/raven/cli/*", "vendor/raven/ir/args/*.odin", "vendor/raven/.git", "scripts/raven-setup.py"]
-outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint", ".raven/raven-cli.stamp.json"]
-run = [
-  "odin build vendor/raven/cli -o:none -out:.raven/raven-boot",
-  ".raven/raven-boot install bin",
-  "python -B scripts/tool_identity.py",
-]
+sources = ["vendor/raven/cli/*.odin", "vendor/raven/formal/*.odin", "vendor/raven/support/*.odin", "vendor/raven/quint-odin/*.odin", "vendor/raven/lean-odin/Audit.lean", "vendor/raven/ir/args/*.odin", "vendor/raven/.git/HEAD", "scripts/raven-setup.py", "scripts/tool_identity.py"]
+outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
+run = '''
+set -eu
+boot=$(python -B scripts/odin_paths.py)/raven-boot
+odin build vendor/raven/cli -o:none -out:"$boot"
+"$boot" install bin
+python -B scripts/tool_identity.py
+'''
 
 [tasks."build:ir"]
 description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
@@ -388,13 +419,15 @@ python -B scripts/odin-build.py test "$safety/examples" -vet -vet-nil-deref -vet
 [tasks."verify:packages"]
 description = "Enforce konbu package import boundaries and Darwin import placement from scripts/packages.json"
 depends = ["builds:prepare"]
-run = "python -B scripts/verify_packages.py"
+run = "python -B scripts/verify_packages.py --workers 1"
 
 [tasks."verify:gekko"]
 description = "Check and test the new and changed gekko packages (overlay, native_menu, popup)"
 depends = ["build:cli"]
 run = '''
 set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
 cflags=$(python -B scripts/odin_flags.py check)
 tflags=$(python -B scripts/odin_flags.py test)
 bflags=$(python -B scripts/odin_flags.py base)
@@ -438,9 +471,9 @@ odin check vendor/gekko/native_menu -no-entry-point $cflags
 odin check vendor/gekko/popup -no-entry-point $cflags
 
 # Generate Lean placement oracle rows for popup/place_test.odin.
-mkdir -p .raven/gekko/popup/olean
-python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --output .raven/gekko/popup/olean/popup/Place.olean -- env RAVEN_LEAN_SRC=vendor/gekko RAVEN_LEAN_OLEAN=.raven/gekko/popup/olean ./bin/raven-lean olean vendor/gekko/popup/Place.lean
-python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --input vendor/gekko/popup/PlaceDriver.lean --output .raven/gekko/popup/rows.txt -- sh -ec 'LEAN_PATH=.raven/gekko/popup/olean lean -DwarningAsError=true --run vendor/gekko/popup/PlaceDriver.lean > .raven/gekko/popup/rows.txt'
+mkdir -p "$RAVEN_OUTPUT_DIR"/gekko/popup/olean
+python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --output "$RAVEN_OUTPUT_DIR"/gekko/popup/olean/popup/Place.olean -- env RAVEN_LEAN_SRC=vendor/gekko RAVEN_LEAN_OLEAN="$RAVEN_OUTPUT_DIR"/gekko/popup/olean ./bin/raven-lean olean vendor/gekko/popup/Place.lean
+python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --input vendor/gekko/popup/PlaceDriver.lean --output "$RAVEN_OUTPUT_DIR"/gekko/popup/rows.txt -- sh -ec 'LEAN_PATH="$RAVEN_OUTPUT_DIR/gekko/popup/olean" "$RAVEN_TOOL_LEAN" -DwarningAsError=true --run vendor/gekko/popup/PlaceDriver.lean > "$RAVEN_OUTPUT_DIR/gekko/popup/rows.txt"'
 
 # Run unit tests (main-thread inline for AppKit packages; single-threaded with oracle for popup).
 # shellcheck disable=SC2086
@@ -448,7 +481,7 @@ python -B scripts/odin-build.py test vendor/gekko/overlay $tflags -define:ODIN_T
 # shellcheck disable=SC2086
 python -B scripts/odin-build.py test vendor/gekko/native_menu $tflags -define:ODIN_TEST_INLINE=true
 # shellcheck disable=SC2086
-POPUP_PLACE_ORACLE=.raven/gekko/popup/rows.txt python -B scripts/odin-build.py test vendor/gekko/popup $tflags -define:ODIN_TEST_THREADS=1
+POPUP_PLACE_ORACLE="$RAVEN_OUTPUT_DIR"/gekko/popup/rows.txt python -B scripts/odin-build.py test vendor/gekko/popup $tflags -define:ODIN_TEST_THREADS=1
 # shellcheck disable=SC2086
 python -B scripts/odin-build.py run vendor/gekko/popup/consumer $bflags
 '''

@@ -19,6 +19,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from raven_output import output as raven_output
 os.chdir(ROOT)
 
 # Skips the exhaustive model checkers (TLC, Apalache) so the rest of a stage can run
@@ -74,9 +76,9 @@ class Harness:
     """Per-run scratch directory under .raven plus the expect_failure family."""
 
     def __init__(self, prefix: str, dotless: bool = False) -> None:
-        Path(".raven").mkdir(exist_ok=True)
+        raven_output().mkdir(exist_ok=True)
         name = prefix + ("_" if dotless else ".")
-        made = tempfile.mkdtemp(prefix=name, dir=".raven")
+        made = tempfile.mkdtemp(prefix=name, dir=raven_output())
         # relative, like `mktemp -d .raven/stageN.XXXXXX` (the CLI rejects absolute module paths)
         self.dir = os.path.relpath(made, ROOT)
         self.log = f"{self.dir}/log"

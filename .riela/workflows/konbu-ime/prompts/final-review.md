@@ -16,4 +16,6 @@ Step: final review of the whole product. Inspect .raven/workflow/integration.log
 Take requirements R1 to R10 one by one. For each, find the code, read the evidence for the check that proves it and give a verdict with evidence. Then look for faults between slices: the full path from key event to committed text in the bundle, live conversion as the default, stale results, start without a model, model replacement, range correction from selection to replacement, the gekko changes, licences and notices, installation and removal instructions. Check the evaluation figures and the coverage report. Points that only a person can confirm after installing the input method belong in a separate list with exact steps, and are not a reason to reject.
 
 Approve only when no high or medium finding remains.
+The joined command owns the single complete mise run test before merge. Read its evidence without launching another suite. If a covered input changed after integration, return the tree to joined. Preserve valid evidence after prose-only edits.
+
 Return JSON {"when":{"approved":true or false},"payload":{"requirements":[...],"findings":[...],"coverage":"...","manualChecks":[...]}}.

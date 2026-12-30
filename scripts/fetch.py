@@ -88,7 +88,14 @@ def fetch_sources(
     if not isinstance(files, list) or not files:
         raise ValueError(f"Invalid or empty files list in {sources_path}")
 
-    dest_root = dest_override if dest_override is not None else (ROOT / manifest["destination"])
+    dest_root = dest_override
+    if dest_root is None:
+        dest = Path(manifest["destination"])
+        if dest.parts[:1] == (".raven",):
+            from raven_output import output
+            dest_root = output() / dest.relative_to(".raven")
+        else:
+            dest_root = ROOT / dest
     dest_root.mkdir(parents=True, exist_ok=True)
 
     downloaded = 0

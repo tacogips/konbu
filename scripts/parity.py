@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from raven_output import output as raven_output
 import shutil
 import struct
 import subprocess
@@ -26,12 +27,12 @@ LLAMA_BUILD_REQS_PATH = ROOT / "tests" / "model" / "llama-build-requirements.txt
 LLAMA_REF_SRC = ROOT / "tests" / "model" / "llama_ref.cpp"
 RWKV_REF_SCRIPT = ROOT / "scripts" / "rwkv_ref.py"
 GPT2_REF_SCRIPT = ROOT / "scripts" / "gpt2_ref.py"
-LLAMA_REPO = ROOT / ".raven" / "downloads" / "llama.cpp-azookey"
-LLAMA_BUILD = ROOT / ".raven" / "tools" / "llama-ref-build"
-LLAMA_BIN = ROOT / ".raven" / "tools" / "llama-ref-eval"
-LLAMA_BUILD_VENV = ROOT / ".raven" / "tools" / "llama-build-venv"
-PARITY_VENV = ROOT / ".raven" / "tools" / "parity-venv"
-PARITY_DIR = ROOT / ".raven" / "parity"
+LLAMA_REPO = raven_output(ROOT) / "downloads" / "llama.cpp-azookey"
+LLAMA_BUILD = raven_output(ROOT) / "tools" / "llama-ref-build"
+LLAMA_BIN = raven_output(ROOT) / "tools" / "llama-ref-eval"
+LLAMA_BUILD_VENV = raven_output(ROOT) / "tools" / "llama-build-venv"
+PARITY_VENV = raven_output(ROOT) / "tools" / "parity-venv"
+PARITY_DIR = raven_output(ROOT) / "parity"
 VOCAB_SIZE = 6000
 
 
@@ -749,7 +750,7 @@ def run_model_parity(
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="zenz-v3.5-xsmall")
-    parser.add_argument("--dir", type=Path, default=ROOT / ".raven" / "models")
+    parser.add_argument("--dir", type=Path, default=raven_output(ROOT) / "models")
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     parser.add_argument("--record-first-run", action="store_true", help="Measure first-run max diffs against cap 0.05 without requiring tolerances.json entry")
     args = parser.parse_args(argv)

@@ -13,12 +13,13 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from raven_output import output as raven_output
 import build_eval  # noqa: E402
 
 
 class BuildEvalStampTests(unittest.TestCase):
     def setUp(self):
-        base = REPO_ROOT / ".raven" / "build_eval_tests"
+        base = raven_output(REPO_ROOT) / "build_eval_tests"
         base.mkdir(parents=True, exist_ok=True)
         self._tmp = tempfile.TemporaryDirectory(prefix="case.", dir=str(base))
         self.tmp = Path(self._tmp.name)

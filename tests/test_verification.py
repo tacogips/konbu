@@ -8,12 +8,13 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from raven_output import output as raven_output
 import verification as checks
 
 
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=ROOT / ".raven")
+        tmp = tempfile.TemporaryDirectory(dir=raven_output(ROOT))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.store = self.root / "logs"
@@ -21,12 +22,37 @@ class EvidenceTests(unittest.TestCase):
         (self.root / "Dependency.qnt").write_text('module D { val x = 1 }')
         (self.root / "Proof.lean").write_text("import Helper\n")
         (self.root / "Helper.lean").write_text("def x := 1\n")
-        rev = patch.object(checks.subprocess, "check_output", return_value="revision")
+        rev = patch.object(checks, "raven_revision", return_value="revision")
         self.rev = rev.start()
         self.addCleanup(rev.stop)
 
     def record(self, paths=("Model.qnt",), **options):
         return checks.run(self.root, self.store, [sys.executable, "-c", "print(42)"], paths, **options)
+
+    def test_native_results(self):
+        parse = checks.coverage_module().native_verdict
+        for rc, line, refute, expected in [
+            (0, "holds safe: veil, 1 state", False, "holds"),
+            (1, "violated safe: veil, 7 states", False, "violated"),
+            (0, "violated safe: simulator, 7 states, seed 42", True, "violated"),
+            (0, "holds wrong: veil, 1 state", False, "error"),
+            (0, "holds safe: simulator, 1 state", True, "error"),
+            (0, "violated safe: simulator, 7 states", True, "error"),
+            (0, "violated safe: veil, 7 states", False, "error"),
+            (3, "no verdict", False, "error"),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(parse("safe", (rc, line, "", None, ""), refute=refute)[0], expected)
+
+    def test_direct_output_without_link(self):
+        import os
+        import raven_output
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="path with spaces ") as folder:
+            with patch.dict(os.environ, RAVEN_OUTPUT_DIR=folder):
+                raven_output.output.cache_clear()
+                self.addCleanup(raven_output.output.cache_clear)
+                self.assertEqual(raven_output.output(), Path(folder))
+                self.assertFalse((self.root / ".raven").exists())
 
     def test_dependencies_and_logs(self):
         for key, dep in [("Model.qnt", "Dependency.qnt"), ("Proof.lean", "Helper.lean")]:

@@ -7,14 +7,15 @@ import contextlib, fcntl, filecmp, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 MAIN = Path(__file__).resolve().parents[3]
-STATE = MAIN / ".raven/workflow"; STATE.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(MAIN / "scripts"))
+from raven_output import output
+STATE = output() / "workflow"; STATE.mkdir(parents=True, exist_ok=True)
 SLICES = MAIN / "impl-plans/slices.json"
 DONE = STATE / "done.json"; LANES = STATE / "lanes.json"
 ROOT = MAIN.parent / f"{MAIN.name}-lanes"
 MAX_ATTEMPTS = 8
 WAIT_LIMIT = 7200
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(MAIN / "scripts"))
 import verification
 
 FINAL_TASKS = {"test", "test:product", "test:coverage-tool", "coverage", "coverage:full"}
@@ -78,15 +79,15 @@ def changed(old, new):
 
 def copy_results(source, target, names):
     for name in names:
-        if (source / ".raven" / name).exists():
-            (target / ".raven" / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source / ".raven" / name, target / ".raven" / name)
+        if (output(source) / name).exists():
+            (output(target) / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(output(source) / name, output(target) / name)
 
 def share_caches(source, target):
     # Clones on APFS. Existing files stay; every fetch task checks hashes itself.
     for name in CACHES:
-        if (source / ".raven" / name).is_dir():
-            subprocess.run(["cp", "-Rcn", f"{source}/.raven/{name}", f"{target}/.raven/"], capture_output=True)
+        if (output(source) / name).is_dir():
+            subprocess.run(["cp", "-Rcn", f"{output(source)}/{name}", f"{output(target)}/"], capture_output=True)
 
 def lane_paths(lane):
     return ROOT / lane / MAIN.name, ROOT / lane / "base"
@@ -94,18 +95,19 @@ def lane_paths(lane):
 def open_lane(lane):
     """Create the lane once. Main is copied without its build output."""
     tree, base = lane_paths(lane)
-    if not (tree / ".raven").exists():
+    if not (tree / "bin/raven").is_file():
         if tree.exists():
             raise SystemExit(f"{tree} is incomplete; inspect and remove it")
         tree.mkdir(parents=True)
         for entry in MAIN.iterdir():
             if entry.name not in (".raven", "_apalache-out", "bin"):
                 subprocess.run(["cp", "-Rc", str(entry), str(tree)], check=True)
-        subprocess.run(["mise", "run", "builds:prepare"], cwd=tree, check=True, stdout=sys.stderr)
+        subprocess.run(["mise", "run", "builds:prepare"], cwd=tree, check=True, stdout=sys.stderr,
+                       env={k: v for k, v in os.environ.items() if k != "RAVEN_OUTPUT_DIR"})
         for path in files(tree):
             put(tree / path, base / path)
-    (tree / ".raven/workflow").mkdir(exist_ok=True)
-    (tree / ".raven/workflow/evidence-root").write_text(str(STATE / "evidence"))
+    (output(tree) / "workflow").mkdir(exist_ok=True)
+    (output(tree) / "workflow/evidence-root").write_text(str(STATE / "evidence"))
     share_caches(MAIN, tree)
     return tree, base
 
@@ -154,28 +156,32 @@ def unresolved(tree, paths):
 def share_mutants(tree):
     """Results of mutants that any lane has checked. The keys hash the package, its proofs or model and the tool, so
     an entry is used only where all of them are the same."""
-    name = ".raven/coverage/mutant_cache.json"; found = {}
+    name = "coverage/mutant_cache.json"; found = {}
     for source in [MAIN, *(lane_paths(l)[0] for l in "abc"), tree]:
+        if not source.is_dir():
+            continue
         with contextlib.suppress(OSError, ValueError):
-            one = json.loads((source / name).read_text())
+            one = json.loads((output(source) / name).read_text())
             if isinstance(one.get("entries"), dict):      # since L8; the format before it is ignored by coverage
                 same = one["schema_version"] == found.get("schema_version")
                 if same or one["schema_version"] > found.get("schema_version", 0):
                     found = {"schema_version": one["schema_version"], "entries": {**(found["entries"] if same else {}), **one["entries"]}}
     if found:
-        (tree / name).parent.mkdir(parents=True, exist_ok=True)
-        save(tree / name, found)
+        (output(tree) / name).parent.mkdir(parents=True, exist_ok=True)
+        save(output(tree) / name, found)
     # The same for finished proofs and model checks (I7). Every entry holds all that it depends on, and coverage
     # compares that and the hash of each blob again before it uses one.
-    store = tree / ".raven/coverage/check_cache"; merged = None
+    store = output(tree) / "coverage/check_cache"; merged = None
     for source in [MAIN, *(lane_paths(l)[0] for l in "abc"), tree]:
+        if not source.is_dir():
+            continue
         with contextlib.suppress(OSError, ValueError, KeyError):
-            one = json.loads((source / ".raven/coverage/check_cache/store.json").read_text())
+            one = json.loads((output(source) / "coverage/check_cache/store.json").read_text())
             if merged is None or merged["schema_version"] == one["schema_version"]:
                 merged = {**one, "entries": {**(merged or {}).get("entries", {}), **one["entries"]}}
                 if source != tree:
                     (store / "blobs").mkdir(parents=True, exist_ok=True)
-                    subprocess.run(["cp", "-Rcn", f"{source}/.raven/coverage/check_cache/blobs/.", f"{store}/blobs/"],
+                    subprocess.run(["cp", "-Rcn", f"{output(source)}/coverage/check_cache/blobs/.", f"{store}/blobs/"],
                                    capture_output=True)
     if merged:
         save(store / "store.json", merged)
@@ -200,7 +206,7 @@ NOTE = ("Follow AGENTS.md, When to verify. Run changed package checks and only t
         "Do not retry timeouts at unchanged limits.")
 
 def tell(lane, name):
-    folder = lane_paths(lane)[0] / ".raven/workflow"
+    folder = output(lane_paths(lane)[0]) / "workflow"
     (folder / "evidence-root").write_text(str(STATE / "evidence"))
     save(folder / "current.json", {"id": name, "lane": lane, "note": NOTE})
 
@@ -255,18 +261,19 @@ def run_check(command, cwd, log, out, lane):
         outputs = ["coverage/report.json"] if name.startswith("coverage") else []
         row = verification.run(cwd, STATE / "evidence", command, ["."],
                                limit=10800, reason="Aggregate suite, separate budgets per search",
-                               alone=True, outputs=[".raven/" + x for x in outputs])
+                               alone=True, outputs=[str(output(cwd) / x) for x in outputs])
     elif command[:3] in (["python3", "-B", "scripts/verification.py"],
                         ["python", "-B", "scripts/verification.py"]):
         # The focused runner acquires its own slot.
-        return subprocess.run(command, cwd=cwd, stdout=out, stderr=subprocess.STDOUT).returncode
+        return subprocess.run(command, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                              env=dict(os.environ, RAVEN_OUTPUT_DIR=str(output(cwd)))).returncode
     else:
         # Non-search steps retain their original wall clock ceiling.
         with verification.slot(STATE / "evidence", True):
-            code = verification.execute(command, cwd, out, 900, KONBU_PARENT_EXCLUSIVE=str((STATE / "evidence").resolve()))
+            code = verification.execute(command, cwd, out, 900, RAVEN_OUTPUT_DIR=str(output(cwd)), KONBU_PARENT_EXCLUSIVE=str((STATE / "evidence").resolve()))
             if code in (-9, 137):
                 print("System kill, one isolated retry", file=out, flush=True)
-                code = verification.execute(command, cwd, out, 900, KONBU_PARENT_EXCLUSIVE=str((STATE / "evidence").resolve()))
+                code = verification.execute(command, cwd, out, 900, RAVEN_OUTPUT_DIR=str(output(cwd)), KONBU_PARENT_EXCLUSIVE=str((STATE / "evidence").resolve()))
         if code is None:
             print("no verdict: command timed out", file=out, flush=True)
             return 124
@@ -280,8 +287,7 @@ def run_check(command, cwd, log, out, lane):
 def integrate():
     log = STATE / "integration.log"
     with lock("verify"), log.open("w") as out:
-        # The pinned legacy verifier starts Java unconditionally. Do not run a
-        # project-wide Java fallback while waiting for the separate Raven migration.
+        # A readiness check must never install or clean a shared tool.
         raven = MAIN / "bin/raven"
         if not raven.is_file():
             print("Build the pinned Raven CLI before integration.", file=out)
@@ -292,8 +298,6 @@ def integrate():
         if ready.returncode or not any(line.split()[:1] == ["ready"] for line in ready.stdout.splitlines()):
             print("Blocked: pinned Raven did not report Veil ready.", file=out)
             return False
-        # The separately reviewed vendor change must also migrate the legacy
-        # coverage adapter before this tree can dispatch native checks.
         if verification.coverage_module().QUINT_BACKEND != "veil":
             print("Blocked: coverage still requires suite-wide Java. See AGENTS.md.", file=out)
             return False
@@ -329,7 +333,7 @@ def verify(lane):
     item = next(s for s in slices() if s["id"] == mine["id"])
     commands = slice_commands(item)
     code = 0
-    failed, log = None, tree / ".raven/workflow/verify.log"
+    failed, log = None, output(tree) / "workflow/verify.log"
     # One verification at a time, so that lanes do not disturb each other's timing gates.
     # A merge conflict runs nothing, so it does not wait for the turn.
     with contextlib.nullcontext() if mine["conflicts"] else lock("verify"), log.open("w") as out:
