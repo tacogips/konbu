@@ -784,6 +784,7 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 			return 0, false
 		}
 		entry.sess = sess
+		entry.sess.word_navigation = true
 		entry.sess.english_lookup = likely_english
 		entry.sess.punctuation = st.punctuation_default
 		entry.has_sess = true
@@ -1264,7 +1265,7 @@ set_client_marked_combined :: proc(
 			outcome := set_marked_text_checked(
 				client,
 				marked,
-				UTF16_Range{location = u64(m_u16), length = 0},
+				word_selection(&entry.sess, u64(m_u16)),
 				NOT_FOUND_RANGE,
 			)
 			if !entry.closed {
@@ -1808,7 +1809,7 @@ query_caret_cocoa_rect :: proc(entry: ^Session_Entry, client: ^Client) -> (rect:
 	return panel.Rect{x = r.x, y = r.y, w = r.w, h = r.h}, level, true
 }
 
-@(private = "file")
+@(private = "package")
 sync_panel_for_session :: proc(
 	st: ^Session_Table,
 	entry: ^Session_Entry,
@@ -1862,7 +1863,13 @@ sync_panel_for_session :: proc(
 				annotation = seg_cand_annotation(c.kind),
 			}
 		}
-		if serr := panel.set_rows(&st.cand_panel, rows, focused_cand); serr != .None {
+		status, hint := "", ""
+		if entry.sess.words.count > 1 {
+			status = entry.sess.display_segs[entry.sess.focused_seg].reading
+			hint = "← → 文節　⌥← → 単語　↑ ↓ 候補　↩ 確定"
+			if entry.sess.words.by_word do hint = "← → 単語　↑ ↓ 候補　↩ 確定"
+		}
+		if serr := panel.set_rows(&st.cand_panel, rows, focused_cand, status, hint); serr != .None {
 			session_hide_panel(st, entry.id)
 			st.last_panel_err = serr
 			st.panel_draw_failures += 1
@@ -1870,6 +1877,7 @@ sync_panel_for_session :: proc(
 		}
 		st.panel_owner = entry.id
 		st.panel_mode = .Candidates
+		show_word_columns(&st.cand_panel, &entry.sess)
 		st.panel_cands_gen = entry.sess.seg_cands_gen
 		engine.session_set_cand_scroll(&entry.sess, panel.current_page(&st.cand_panel).first_visible)
 

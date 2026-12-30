@@ -137,7 +137,7 @@ apply_pending_model_to_display :: proc(s: ^Session) -> (applied: bool, err: Erro
 	return true, .None
 }
 
-@(private = "file")
+@(private = "package")
 capture_pre_list_snapshot :: proc(s: ^Session, seg_idx: int) -> Error {
 	clear_pre_list_snapshot(s)
 	if seg_idx < 0 || seg_idx >= len(s.display_segs) {
@@ -155,7 +155,7 @@ capture_pre_list_snapshot :: proc(s: ^Session, seg_idx: int) -> Error {
 	return .None
 }
 
-@(private = "file")
+@(private = "package")
 restore_pre_list_snapshot :: proc(s: ^Session) -> Error {
 	if !s.pre_list_valid {
 		return .None
@@ -257,9 +257,9 @@ project_cand_onto_span :: proc(
 // When an accepted model result exists for the current generation, projects compatible scored
 // candidates onto the focused span in descending score order, followed by unscored dictionary
 // and transliteration choices in deterministic order. Snapshots the pre-list segment for Escape.
-@(private = "file")
-open_seg_candidate_list :: proc(s: ^Session) -> Error {
-	clear_seg_cands(s)
+@(private = "package")
+open_current_list :: proc(s: ^Session) -> Error {
+	clear_current_list(s)
 	if len(s.display_segs) == 0 {
 		return .None
 	}
@@ -271,7 +271,7 @@ open_seg_candidate_list :: proc(s: ^Session) -> Error {
 	}
 
 	sg := s.display_segs[s.focused_seg]
-	dict_cands, err := segment_candidates(s.eng, sg.reading, s.allocator)
+	dict_cands, err := segment_candidates(s.eng, sg.reading, s.allocator, s.words.by_word)
 	if err != .None {
 		clear_pre_list_snapshot(s)
 		return err
@@ -845,11 +845,14 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 		if err := preview_focused_candidate(s); err != .None {
 			return Step_Output{}, err
 		}
-		sg := &s.display_segs[s.focused_seg]
-		sg.fixed = true
-		if err := upsert_constraint(s, sg.start, sg.end, sg.surface, sg.first_lid, sg.last_rid, sg.has_proper_noun); err != .None {
-			return Step_Output{}, .Out_Of_Memory
+		if s.words.by_word && s.words.count > 1 && s.comp.pending_insert == 0 {
+			if err := pin_word(s); err != .None do return Step_Output{}, err
+			if err := capture_pre_list_snapshot(s, s.focused_seg); err != .None do return Step_Output{}, err
+			return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 		}
+		sg := &s.display_segs[s.focused_seg]
+		if err := fix_display_word(s, sg); err != .None do return Step_Output{}, err
+		sg.fixed = true
 	}
 	eff := compose.choose(&s.comp)
 	clear_seg_cands(s)
@@ -1213,7 +1216,7 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 }
 
 @(private = "file")
-handle_space_key :: proc(s: ^Session) -> (Step_Output, Error) {
+handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) {
 	agg := compose.Effect{}
 	if s.kana_state.pending_len > 0 {
 		if ferr := flush_pending_into_compose(s, &agg); ferr != .None do return Step_Output{}, ferr
@@ -1254,7 +1257,7 @@ handle_space_key :: proc(s: ^Session) -> (Step_Output, Error) {
 			}
 		}
 		resolve_focused_seg(s, fpos, has_fpos)
-		if oerr := open_seg_candidate_list(s); oerr != .None {
+		if oerr := open_seg_candidate_list(s, by_word); oerr != .None {
 			if !already_committed do return Step_Output{}, oerr
 		}
 	} else if prev_mode == .Edit && !s.comp.live {
@@ -1285,11 +1288,12 @@ handle_space_key :: proc(s: ^Session) -> (Step_Output, Error) {
 			}
 		}
 		resolve_focused_seg(s, fpos, has_fpos)
-		if oerr := open_seg_candidate_list(s); oerr != .None {
+		if oerr := open_seg_candidate_list(s, by_word); oerr != .None {
 			if !already_committed do return Step_Output{}, oerr
 		}
 	} else if prev_mode == .Choose {
 		if len(s.seg_cands) > 0 {
+			s.words.preview = true
 			s.focused_cand = (s.focused_cand + 1) % len(s.seg_cands)
 			sync_cand_scroll_to_focus(s)
 			if perr := preview_focused_candidate(s); perr != .None {
@@ -1429,6 +1433,12 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		return build_step_output(s, agg, false)
 	}
 	if len(s.display_segs) > 0 {
+		if s.word_navigation && s.comp.mode == .Choose && .Option in key.mods && !s.words.by_word {
+			if s.words.preview {
+				if err := pin_word(s); err != .None do return Step_Output{}, err
+			} else if err := restore_pre_list_snapshot(s); err != .None do return Step_Output{}, err
+			if err := open_seg_candidate_list(s, true); err != .None do return Step_Output{}, err
+		}
 		new_seg := s.focused_seg
 		if key.kind == .Left && s.focused_seg > 0 {
 			new_seg = s.focused_seg - 1
@@ -1436,6 +1446,10 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			new_seg = s.focused_seg + 1
 		}
 		if new_seg != s.focused_seg {
+			if s.comp.mode == .Choose && s.words.count > 1 {
+				if err := move_word(s, new_seg); err != .None do return Step_Output{}, err
+				return build_step_output(s, agg, false)
+			}
 			if s.comp.mode == .Choose {
 				if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
 			}
@@ -1505,7 +1519,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		}
 		return build_step_output(s, agg, false)
 	case .Space:
-		return handle_space_key(s)
+		return handle_space_key(s, .Option in key.mods)
 	case .Escape:
 		return handle_escape_key(s)
 	case .Left, .Right:
@@ -1539,6 +1553,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				}
 			case .Char, .Backspace, .Enter, .Space, .Escape, .Left, .Right, .Commit, .Undo, .Pass_Mod:
 			}
+			s.words.preview = true
 			if perr := preview_focused_candidate(s); perr != .None do return Step_Output{}, perr
 		}
 		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)

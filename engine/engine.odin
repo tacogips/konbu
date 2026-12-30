@@ -313,7 +313,7 @@ intern_local_pos :: proc(e: ^Engine, real_pos: u16) -> u16 {
 	return loc
 }
 
-@(private = "file")
+@(private = "package")
 real_pos_of :: proc(e: ^Engine, pos_id: u16) -> u16 {
 	if !e.dict.compact_conns {
 		return pos_id
@@ -1691,6 +1691,7 @@ segment_candidates :: proc(
 	e: ^Engine,
 	seg_reading: string,
 	allocator := context.allocator,
+	word_order := false,
 ) -> ([]Seg_Candidate, Error) {
 	if len(seg_reading) == 0 {
 		return nil, .None
@@ -1765,6 +1766,20 @@ segment_candidates :: proc(
 			lrid := c.segs[len(c.segs) - 1].last_rid if len(c.segs) > 0 else e.unknown_pos
 			if err := append_unique_seg_cand(&out, c.surface, .Homophone, false, allocator, flid, lrid, c.has_proper_noun); err != .None {
 				return nil, .Out_Of_Memory
+			}
+		}
+		// In a word column, prefer complete dictionary words by path cost
+		// over inflected fragments sorted only by their token cost.
+		if word_order {
+			for i := len(conv_res.candidates)-1; i >= 0; i -= 1 {
+				cand := conv_res.candidates[i]
+				if cand.path_len != 1 do continue
+				for item,j in out {
+					if item.surface == cand.surface {
+						promote_word(out[:], j)
+						break
+					}
+				}
 			}
 		}
 	} else if cerr == .Out_Of_Memory {

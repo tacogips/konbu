@@ -2353,3 +2353,74 @@ test_final_fixes_medium2_generation_live_list_cancel_and_frozen_choose :: proc(t
 	testing.expect_value(t, worker.snapshot(session_table_worker(st)).fails, u8(0))
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 }
+
+@(test)
+test_word_panel_context_after_choice :: proc(t: ^testing.T) {
+	md, eng, ok := build_hashi_test_engine()
+	if !testing.expect(t, ok) do return
+	defer {
+		engine.destroy(&eng)
+		test_mock_dict_destroy(&md)
+	}
+
+	// Drive the asynchronous worker through the real controller.
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	ctrl := Host_Mock_Ctrl{
+		id               = 30,
+		mode             = .Context_Hashi,
+		rank_deadline_ms = 200,
+	}
+	key, slot := host_mock_register(&ctrl)
+	defer host_mock_unregister(slot)
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = host_mock_adapter(200), dir = key},
+		initial_model_name = "word-mock",
+		use_context        = true,
+	}))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	testing.expect(t, ctl != nil)
+	defer release_controller(ctl)
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	controller_activate(ctl)
+
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+
+	testing.expect(t, send_ascii_string(ctl, "hashihashi"))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space, mods = {.Option}}))
+	entry, _ := session_table_lookup(st,id)
+	s := &entry.sess
+	if !testing.expect(t, s.words.count == 2 && s.words.by_word) do return
+	pick := -1
+	for cand,i in s.seg_cands {
+		if cand.surface == "端" do pick = i
+	}
+	if !testing.expect(t, pick >= 0 && pick < 9) do return
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = '1'+rune(pick)}))
+	testing.expect(t, s.comp.mode == .Choose)
+	deadline := time.tick_add(time.tick_now(), 2*time.Second)
+	for entry.active_ticket != 0 && time.tick_diff(time.tick_now(),deadline) > 0 {
+		pump_main_runloop(0.005)
+	}
+	testing.expect_value(t, entry.active_ticket, u32(0))
+	testing.expect_value(t, host_marked_text(&fc), "端端")
+	testing.expect_value(t, s.seg_cands[0].surface,"端")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Right}))
+	testing.expect_value(t, s.focused_seg,1)
+	testing.expect_value(t, s.seg_cands[0].surface,"端")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc),"端端")
+}

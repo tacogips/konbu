@@ -5749,3 +5749,75 @@ test_u2_one_return_from_choose_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, sess.comp.undo, u16(0))
 	}
 }
+
+@(test)
+test_word_navigation_and_pinned_ranking :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+	s, _ := session_init(&eng, live = true, model_off = false)
+	defer session_destroy(&s)
+	s.word_navigation = true
+	for r in "はしをあめ" {
+		_, err := session_key(&s, Key{kind = .Char, r = r})
+		testing.expect_value(t, err, Error.None)
+	}
+	_, _ = session_key(&s, Key{kind = .Space})
+	_, _ = session_key(&s, Key{kind = .Left, mods = {.Option}})
+	testing.expect_value(t, s.words.count, 3)
+	if s.words.count != 3 do return
+	testing.expect_value(t, s.display_segs[0].reading, "はし")
+	_, _ = session_key(&s, Key{kind = .Down})
+	_, _ = session_key(&s, Key{kind = .Right, mods = {.Option}})
+	testing.expect_value(t, s.focused_seg, 1)
+	testing.expect(t, s.words.refresh && s.display_segs[0].fixed)
+	testing.expect_value(t, s.display_segs[0].surface, "箸")
+	testing.expect(t, apply_word_scores(&s, 0, {"箸","橋","端"}, {-20,0,10}))
+	testing.expect_value(t, word_candidates(&s,0)[0].surface,"箸")
+	testing.expect_value(t, word_candidates(&s,0)[1].surface,"端")
+	testing.expect(t, !apply_word_scores(&s, 0, {"箸","橋","端"}, {-20,0,10}))
+	testing.expect(t, apply_word_scores(&s, 2, {"雨","飴"}, {-20,10}))
+	_, _ = session_key(&s, Key{kind = .Right})
+	testing.expect_value(t, s.focused_seg, 2)
+	testing.expect_value(t, s.seg_cands[0].surface, "飴")
+	_, _ = session_key(&s, Key{kind = .Left})
+	_, _ = session_key(&s, Key{kind = .Left})
+	testing.expect_value(t, s.seg_cands[0].surface, "箸")
+	out, err := session_key(&s, Key{kind = .Enter})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, out.inserted,"箸を飴")
+}
+
+@(test)
+test_split_settled_word_keeps_neighbor :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+	s, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&s)
+	s.word_navigation = true
+	for r in "はしをみるあした" {
+		_, err := session_key(&s, Key{kind = .Char, r = r})
+		testing.expect_value(t, err, Error.None)
+	}
+	boundary := s.settled_end
+	testing.expect(t, boundary >= 3)
+	_, _ = session_key(&s, Key{kind = .Space})
+	_, _ = session_key(&s, Key{kind = .Left, mods = {.Option}})
+	if !testing.expect(t, s.words.count >= 3) do return
+	testing.expect_value(t, s.display_segs[0].reading,"はし")
+	_, _ = session_key(&s, Key{kind = .Down})
+	out, err := session_key(&s, Key{kind = .Right})
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, strings.has_prefix(out.marked,"箸を"))
+	testing.expect_value(t, s.settled_end,boundary)
+	if !testing.expect(t,len(s.settled_segs) >= 2) do return
+	testing.expect_value(t, s.settled_segs[0].surface,"箸")
+	testing.expect_value(t, s.settled_segs[1].surface,"を")
+}

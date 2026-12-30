@@ -1098,3 +1098,27 @@ test_u1_panel_widths_truncation_3digit_counts_and_glyphs :: proc(t: ^testing.T) 
 		verify_all_glyphs_present(t, s, FOOTER_FONT_PT)
 	}
 }
+
+@(test)
+test_parallel_columns :: proc(t: ^testing.T) {
+	p: Panel
+	testing.expect_value(t, init(&p, Config{unattended = true}), Error.None)
+	defer destroy(&p)
+	testing.expect_value(t, set_rows(&p, {{text = "橋"}, {text = "箸"}}, 0, "はし", "← → 単語"), Error.None)
+	cols := Columns{count = 3, focus = 1}
+	put_preview(&cols,0,0,"川")
+	put_preview(&cols,2,0,"渡る")
+	set_columns(&p,&cols)
+	l := current_layout(&p)
+	testing.expect_value(t, row_at(&p, 10, 14), -1)
+	testing.expect_value(t, row_at(&p, l.list_box.x+20, 14), 0)
+	pixels, err := render(&p, 2)
+	testing.expect_value(t, err, Error.None)
+	if err != .None do return
+	defer paint.release(&pixels)
+	positions := [2]f32{8, f32(l.list_box.x+l.list_box.w)+8}
+	for x in positions {
+		_, ink, _ := sample_region(pixels, ui.Rect{x, LIST_PAD_Y, SIDE_WIDTH-16, ROW_HEIGHT}, 2, bgra_of(COLOR_BG), 60)
+		testing.expect(t, ink > 20, "neighbor candidate must be visible in the rendered frame")
+	}
+}

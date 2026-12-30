@@ -573,6 +573,12 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 		}
 	}
 
+	if entry.sess.words.refresh && entry.sess.comp.mode == .Choose {
+		entry.sess.words.refresh = false
+		invalidate_entry_request(st, entry)
+		request_word_scores(st, entry, 0)
+		return
+	}
 	if !out.effect.request {
 		return
 	}
@@ -644,7 +650,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 
 // Capture the current visible marked string into `buf` so we can detect whether
 // an async model result actually changed the displayed text.
-@(private = "file")
+@(private = "package")
 capture_visible_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) {
 	if entry == nil || !entry.has_sess {
 		return "", false
@@ -781,6 +787,13 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	}
 	if entry.active_ticket != 0 && res.ticket != entry.active_ticket {
 		st.model_results_ignored += 1
+		return
+	}
+	if res.meta.round == WORD_ROUND {
+		if res.ticket != 0 && res.ticket == entry.active_ticket {
+			entry.active_ticket = 0
+			deliver_word_scores(st, entry, gc, res)
+		}
 		return
 	}
 	if res.ticket == entry.active_ticket {

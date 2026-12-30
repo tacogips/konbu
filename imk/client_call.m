@@ -234,8 +234,17 @@ bool konbu_client_set_marked_text(
 			if (!s) {
 				return false;
 			}
+			id mark = s;
+			if (sel_len && sel_loc <= s.length && sel_len <= s.length - sel_loc) {
+				NSMutableAttributedString *styled = [[NSMutableAttributedString alloc]
+					initWithString:s attributes:@{NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle)}];
+				NSRange focus = NSMakeRange(sel_loc, sel_len);
+				[styled addAttributes:@{NSUnderlineStyleAttributeName: @(NSUnderlineStyleThick),
+					NSUnderlineColorAttributeName: NSColor.controlAccentColor} range:focus];
+				mark = styled;
+			}
 			[(__bridge id<IMKTextInput>)client
-				setMarkedText:s
+				setMarkedText:mark
 				selectionRange:NSMakeRange((NSUInteger)sel_loc, (NSUInteger)sel_len)
 				replacementRange:NSMakeRange((NSUInteger)rep_loc, (NSUInteger)rep_len)];
 			return true;

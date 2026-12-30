@@ -133,6 +133,8 @@ Session :: struct {
 	settled_end:         u16,
 
 	// Candidate list state (frozen while compose.mode == .Choose).
+	word_navigation:          bool,
+	words:                    Word_Lists,
 	focused_seg:              int,
 	seg_cands:                []Seg_Candidate,
 	focused_cand:             int,
@@ -238,6 +240,15 @@ clear_pre_list_snapshot :: proc(s: ^Session) {
 
 @(private = "package")
 clear_seg_cands :: proc(s: ^Session) {
+	for list in s.words.other {
+		if list != nil do free_seg_candidates(list, s.allocator)
+	}
+	s.words = {}
+	clear_current_list(s)
+}
+
+@(private = "package")
+clear_current_list :: proc(s: ^Session) {
 	if s.seg_cands != nil {
 		free_seg_candidates(s.seg_cands, s.allocator)
 		s.seg_cands = nil
@@ -876,6 +887,14 @@ set_raw_kana_display :: proc(s: ^Session) -> runtime.Allocator_Error {
 
 @(private = "package")
 upsert_constraint :: proc(s: ^Session, start: u16, end: u16, value: string, lid: u16 = 0, rid: u16 = 0, has_proper_noun: bool = false) -> runtime.Allocator_Error {
+	// Reserve and clone before changing any existing user selection.
+	if rerr := reserve(&s.constraints, len(s.constraints)+1); rerr != .None do return rerr
+	val_clone := ""
+	if value != "" {
+		vc, verr := strings.clone(value, s.allocator)
+		if verr != .None do return verr
+		val_clone = vc
+	}
 	// Remove any existing constraints overlapping [start, end).
 	i := 0
 	for i < len(s.constraints) {
@@ -886,12 +905,6 @@ upsert_constraint :: proc(s: ^Session, start: u16, end: u16, value: string, lid:
 		} else {
 			i += 1
 		}
-	}
-	val_clone := ""
-	if value != "" {
-		vc, verr := strings.clone(value, s.allocator)
-		if verr != .None do return verr
-		val_clone = vc
 	}
 	if _, aerr := append(&s.constraints, Constraint{
 		start           = start,

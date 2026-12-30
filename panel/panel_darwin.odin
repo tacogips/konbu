@@ -25,7 +25,7 @@ import ui "gekko:ui"
 @(private)
 MAX_SCENE_QUADS :: 64
 @(private)
-MAX_SCENE_LABELS :: 40
+MAX_SCENE_LABELS :: 96
 @(private = "file")
 ELLIPSIS :: "…"
 
@@ -50,6 +50,7 @@ Panel :: struct {
 
 @(private)
 State :: struct {
+	columns: Columns,
 	allocator:        runtime.Allocator,
 	unattended:       bool,
 	callbacks:        Callbacks,
@@ -371,6 +372,7 @@ recompute_layout :: proc(st: ^State) {
 		}
 	}
 	st.layout = compute_layout(st.list, st.rows[:], w, st.status, st.hint)
+	layout_columns(st)
 }
 
 @(private)
@@ -462,6 +464,7 @@ set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "", hint:
 	old_disabled := st.disabled
 	old_status := st.status
 	old_hint := st.hint
+	st.columns = {}
 	st.rows = new_rows
 	st.disabled = new_disabled
 	st.status = new_status
@@ -798,6 +801,13 @@ build_scene :: proc(st: ^State) -> bool {
 			return false
 		}
 	}
+	if st.columns.count > 1 {
+		box := st.layout.list_box
+		if ui.add_decoration(&st.scene, ui.Rect{f32(box.x), 1, f32(box.w), f32(box.h)-1}, .Ordinary, ui.Color{0.88,0.93,1,1}) != .None {
+			ok = false
+			return false
+		}
+	}
 	// Focused row highlight.
 	for s in 0 ..< st.layout.visible_count {
 		if st.layout.row_indices[s] == st.list.cursor {
@@ -942,6 +952,7 @@ build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) 
 			n_labels += 1
 		}
 	}
+	n_labels += column_labels(st, labels[n_labels:], have_fonts)
 	return n_labels
 }
 

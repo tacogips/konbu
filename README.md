@@ -63,6 +63,26 @@ candidate list. The lookup covers one uninterrupted word of 3–48 ASCII
 letters. It uses a built-in list and the local macOS dictionary when available.
 Ambiguous words may stay Japanese. For arbitrary English text, use Roman mode.
 
+### Editing individual words
+
+Open the candidate panel with Space (twice in classic mode). Left and Right
+move between phrases. Press Option+Left or Option+Right to split the current
+composition into words and navigate them with plain Left and Right. Only
+dictionary paths that reproduce the displayed text exactly are split.
+The active range is selected and marked with a thick underline where the
+client supports attributed text. Up to seven columns follow the focus.
+
+Use Up, Down or Space to preview a candidate. Moving to another column pins
+the preview. In word mode a digit or click in the active column pins that
+candidate without closing the multiword panel. Escape cancels the current
+preview. Return commits the composition.
+
+When a model is available, pinning starts background scoring of each column
+against the surrounding text. The top 16 candidates participate. Pinned and
+already settled surfaces keep their first place, and their alternatives can
+change order. Editing a candidate prevents a late score from replacing the
+preview. The remaining candidates stay available in their original order.
+
 Language models are never bundled in `Konbu.app` and are downloaded explicitly by the user from Settings (`konbu-ui`) or `mise run model:fetch`:
 
 - **`genmai-90M`** (default) — `subdiox/genmai-90M` (`gpt2` Metal engine with Accelerate/plain CPU fallback; locally converted to 6-bit `Q6_G64` linear layers + 8-bit `Q8_G64` token embeddings, ~76 MB on disk; CC BY-SA 4.0)
