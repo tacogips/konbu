@@ -310,19 +310,22 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 	if ceff.insert > 0 {
 		stage_pending := trigger != .Secure
 		reserve_undo := trigger == .Enter
-		// ceff.insert == s.comp.reading + u16(n_runes): stage existing displayed segments + flushed suffix.
-		_, _, serr := stage_prefix_text(
-			s,
-			s.comp.reading,
-			trigger == .Secure,
-			stage_pending,
-			reserve_undo,
-			flushed_str,
-			flushed_str,
-		)
-		if serr != .None {
-			return .Out_Of_Memory
+		// Stage exactly the visible word, retaining its Japanese reading for
+		// undo. A zero boundary keeps Japanese segments out of the surface.
+		boundary := s.comp.reading
+		surface, reading := flushed_str, flushed_str
+		word_reading: [int(compose.MAX_READING) * 4 + MAX_KANA_EMIT_BYTES]u8
+		if s.english.visible {
+			boundary = 0
+			surface = string(s.english.letters[:s.english.count])
+			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
+			copy(word_reading[s.reading_bytes:], buf[:out_len])
+			reading = string(word_reading[:s.reading_bytes + out_len])
 		}
+		_, _, serr := stage_prefix_text(
+			s, boundary, trigger == .Secure, stage_pending, reserve_undo, surface, reading,
+		)
+		if serr != .None do return .Out_Of_Memory
 		s.kana_state = probe_kana
 		s.comp = next_comp
 		agg.insert += ceff.insert

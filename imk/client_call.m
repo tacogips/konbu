@@ -429,3 +429,29 @@ bool konbu_activate_pid(int32_t pid) {
 		}
 	}
 }
+
+// Read only the system word list. Never send typed text to a spell checker
+// or retain a lookup key. Fall back to the small built-in list if unavailable.
+bool konbu_english_word(const uint8_t *word, size_t n) {
+	static NSData *words;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		words = [NSData dataWithContentsOfFile:@"/usr/share/dict/words"
+		                              options:NSDataReadingMappedIfSafe error:NULL];
+	});
+	const char *bytes = words.bytes;
+	size_t lo = 0, hi = words.length;
+	if (!bytes || !word || !n) return false;
+	while (lo < hi) {
+		size_t start = lo + (hi - lo) / 2;
+		while (start > lo && bytes[start - 1] != '\n') --start;
+		size_t end = start;
+		while (end < hi && bytes[end] != '\n') ++end;
+		size_t len = end - start;
+		int cmp = strncasecmp(bytes + start, (const char *)word, MIN(n, len));
+		if (!cmp && len == n) return true;
+		if (cmp < 0 || (!cmp && len < n)) lo = end + 1;
+		else hi = start;
+	}
+	return false;
+}

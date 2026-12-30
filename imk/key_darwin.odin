@@ -218,6 +218,10 @@ translate_nsevent :: proc(
 	if r == ' ' {
 		return engine.Key{kind = .Space, mods = mods}, true
 	}
+	latin: u8
+	if .Option not_in mods && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+		latin = u8(r)
+	}
 	// Validate the complete event before looking up a physical key. A client
 	// may already supply composed kana or a multi-scalar text event.
 	// Apple Kana uses Option+Shift+/ for a full-width question mark.
@@ -244,10 +248,10 @@ translate_nsevent :: proc(
 			}
 		}
 		if cp := kana.jis_kana_lookup(kc, .Shift in mods); cp != 0 {
-			return engine.Key{kind = .Char, r = rune(cp), mods = mods, jis_kana = true}, true
+			return engine.Key{kind = .Char, r = rune(cp), mods = mods, jis_kana = true, latin = latin}, true
 		}
 	}
-	return engine.Key{kind = .Char, r = r, mods = mods}, true
+	return engine.Key{kind = .Char, r = r, mods = mods, latin = latin}, true
 }
 
 // Construct an autoreleased AppKit NSEvent for a given engine.Key (used by --self-test and tests).
