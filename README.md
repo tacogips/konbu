@@ -40,9 +40,9 @@ See [docs/install.md](docs/install.md) for the owner-run commands to copy `bin/K
 
 Konbu provides three localized input sources in System Settings and the macOS input menu:
 
-- **Konbu** (`Konbu（ローマ字）`, `dev.tacogips.inputmethod.konbu.Japanese`) — romaji-to-kana typing with live conversion by default (classic Space conversion available)
-- **Konbu Kana** (`Konbu（かな）`, `dev.tacogips.inputmethod.konbu.Kana`) — direct JIS kana typing with dakuten/handakuten voicing (`゛`/`゜`) and ANSI-keyboard fallback keys
-- **Konbu Roman** (`Konbu（英数）`, `dev.tacogips.inputmethod.konbu.Roman`) — direct Latin typing
+- **Konbu Japanese (Romaji)** (`Konbu（ローマ字）`, `dev.tacogips.inputmethod.konbu.Japanese`) — romaji-to-kana typing with live conversion by default (classic Space conversion available)
+- **Konbu Japanese (Kana)** (`Konbu（かな）`, `dev.tacogips.inputmethod.konbu.Kana`) — direct JIS kana typing with dakuten/handakuten voicing (`゛`/`゜`) and ANSI-keyboard fallback keys
+- **Konbu Alphanumeric** (`Konbu（英数）`, `dev.tacogips.inputmethod.konbu.Roman`) — direct Latin typing
 
 Language models are never bundled in `Konbu.app` and are downloaded explicitly by the user from Settings (`konbu-ui`) or `mise run model:fetch`:
 

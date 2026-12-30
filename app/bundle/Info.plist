@@ -4,11 +4,6 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ja</string>
-	<key>CFBundleLocalizations</key>
-	<array>
-		<string>en</string>
-		<string>ja</string>
-	</array>
 	<key>CFBundleDisplayName</key>
 	<string>Konbu</string>
 	<key>CFBundleExecutable</key>
@@ -19,6 +14,11 @@
 	<string>dev.tacogips.inputmethod.konbu</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ja</string>
+	</array>
 	<key>CFBundleName</key>
 	<string>Konbu</string>
 	<key>CFBundlePackageType</key>
@@ -26,17 +26,21 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>ComponentInputModeDict</key>
 	<dict>
 		<key>tsInputModeListKey</key>
 		<dict>
 			<key>dev.tacogips.inputmethod.konbu.Japanese</key>
 			<dict>
+				<key>TISIconIsTemplate</key>
+				<true/>
 				<key>TISInputSourceID</key>
 				<string>dev.tacogips.inputmethod.konbu.Japanese</string>
 				<key>TISIntendedLanguage</key>
 				<string>ja</string>
+				<key>tsInputModeAlternateMenuIconFileKey</key>
+				<string>JapaneseTemplate.png</string>
 				<key>tsInputModeDefaultStateKey</key>
 				<true/>
 				<key>tsInputModeIsVisibleKey</key>
@@ -44,9 +48,9 @@
 				<key>tsInputModeKeyEquivalentKey</key>
 				<string>J</string>
 				<key>tsInputModeMenuIconFileKey</key>
-				<string>konbu.icns</string>
+				<string>JapaneseTemplate.png</string>
 				<key>tsInputModePaletteIconFileKey</key>
-				<string>konbu.icns</string>
+				<string>JapaneseTemplate.png</string>
 				<key>tsInputModePrimaryInScriptKey</key>
 				<true/>
 				<key>tsInputModeScriptKey</key>
@@ -54,10 +58,14 @@
 			</dict>
 			<key>dev.tacogips.inputmethod.konbu.Kana</key>
 			<dict>
+				<key>TISIconIsTemplate</key>
+				<true/>
 				<key>TISInputSourceID</key>
 				<string>dev.tacogips.inputmethod.konbu.Kana</string>
 				<key>TISIntendedLanguage</key>
 				<string>ja</string>
+				<key>tsInputModeAlternateMenuIconFileKey</key>
+				<string>KanaTemplate.png</string>
 				<key>tsInputModeDefaultStateKey</key>
 				<false/>
 				<key>tsInputModeIsVisibleKey</key>
@@ -65,18 +73,22 @@
 				<key>tsInputModeKeyEquivalentKey</key>
 				<string>K</string>
 				<key>tsInputModeMenuIconFileKey</key>
-				<string>konbu.icns</string>
+				<string>KanaTemplate.png</string>
 				<key>tsInputModePaletteIconFileKey</key>
-				<string>konbu.icns</string>
+				<string>KanaTemplate.png</string>
 				<key>tsInputModeScriptKey</key>
 				<string>smJapanese</string>
 			</dict>
 			<key>dev.tacogips.inputmethod.konbu.Roman</key>
 			<dict>
+				<key>TISIconIsTemplate</key>
+				<true/>
 				<key>TISInputSourceID</key>
 				<string>dev.tacogips.inputmethod.konbu.Roman</string>
 				<key>TISIntendedLanguage</key>
 				<string>en</string>
+				<key>tsInputModeAlternateMenuIconFileKey</key>
+				<string>RomanTemplate.png</string>
 				<key>tsInputModeDefaultStateKey</key>
 				<true/>
 				<key>tsInputModeIsVisibleKey</key>
@@ -84,9 +96,9 @@
 				<key>tsInputModeKeyEquivalentKey</key>
 				<string>A</string>
 				<key>tsInputModeMenuIconFileKey</key>
-				<string>konbu.icns</string>
+				<string>RomanTemplate.png</string>
 				<key>tsInputModePaletteIconFileKey</key>
-				<string>konbu.icns</string>
+				<string>RomanTemplate.png</string>
 				<key>tsInputModeScriptKey</key>
 				<string>smRoman</string>
 			</dict>
@@ -108,6 +120,8 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>TISIconIsTemplate</key>
+	<true/>
 	<key>TISIntendedLanguage</key>
 	<string>ja</string>
 	<key>tsInputMethodCharacterRepertoireKey</key>
@@ -118,6 +132,6 @@
 		<string>Latn</string>
 	</array>
 	<key>tsInputMethodIconFileKey</key>
-	<string>konbu.icns</string>
+	<string>JapaneseTemplate.png</string>
 </dict>
 </plist>

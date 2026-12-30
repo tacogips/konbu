@@ -221,6 +221,10 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
     shutil.copy2(dict_path, res_dir / "konbu.dict")
     shutil.copy2(manifest_src, res_dir / "models.json")
     generate_icns(res_dir / "konbu.icns")
+    renderer = stage_root / "mode-icons"
+    run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
+         "scripts/mode_icons.m", "-o", str(renderer)])
+    run([str(renderer), str(res_dir)])
 
     for lang in EXPECTED_LOCALIZATIONS:
         src_strings = ROOT / "app" / "bundle" / f"{lang}.lproj" / "InfoPlist.strings"
@@ -229,7 +233,9 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
             return 1
         dst_lproj = res_dir / f"{lang}.lproj"
         dst_lproj.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_strings, dst_lproj / "InfoPlist.strings")
+        # Keep TIS's default strings table and the bundle metadata in sync.
+        for table in ("InfoPlist.strings", "Localizable.strings"):
+            shutil.copy2(src_strings, dst_lproj / table)
 
     src_lic = ROOT / "licenses"
     for name in REQUIRED_LICENSES:
@@ -284,7 +290,8 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
         ("LSUIElement", True),
         ("NSPrincipalClass", "NSApplication"),
         ("TISIntendedLanguage", "ja"),
-        ("tsInputMethodIconFileKey", "konbu.icns"),
+        ("tsInputMethodIconFileKey", "JapaneseTemplate.png"),
+        ("TISIconIsTemplate", True),
     ]
     for key, want in checks:
         got = pl.get(key)
@@ -311,6 +318,16 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
         if not isinstance(entry, dict) or entry.get("TISInputSourceID") != m:
             print(f"error: Info.plist missing valid input mode {m}", file=sys.stderr)
             return 1
+        name = m.rsplit(".", 1)[1] + "Template"
+        for kind in ("Menu", "AlternateMenu", "Palette"):
+            if entry.get(f"tsInputMode{kind}IconFileKey") != name + ".png":
+                print(f"error: wrong {kind} icon for {m}", file=sys.stderr)
+                return 1
+        for suffix, side in (("", 18), ("@2x", 36)):
+            png = contents / "Resources" / f"{name}{suffix}.png"
+            if not png.is_file() or png.read_bytes()[16:24] != struct.pack(">II", side, side):
+                print(f"error: missing or incorrectly sized mode icon {png}", file=sys.stderr)
+                return 1
         if m not in ordered:
             print(f"error: Info.plist ordered modes missing {m}", file=sys.stderr)
             return 1
@@ -325,6 +342,10 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
         strings_path = contents / "Resources" / f"{lang}.lproj" / "InfoPlist.strings"
         if not strings_path.is_file():
             print(f"error: missing bundled {strings_path}", file=sys.stderr)
+            return 1
+        table = strings_path.with_name("Localizable.strings")
+        if not table.is_file() or table.read_bytes() != strings_path.read_bytes():
+            print(f"error: missing or stale input menu names in {table}", file=sys.stderr)
             return 1
         run(["plutil", "-lint", str(strings_path)])
         xml_out = run(["plutil", "-convert", "xml1", "-o", "-", str(strings_path)], capture=True)

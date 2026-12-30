@@ -802,6 +802,91 @@ check_dict_error_fallback :: proc() -> bool {
 	return true
 }
 
+// Dispatch the user's no-punctuation sequences as individual NSEvents. Only
+// these fixed fixtures may be printed, never text from a real client.
+@(private = "file")
+check_live_sequences :: proc() -> bool {
+	st := imk.runtime_table()
+	p := imk.runtime_panel()
+	sequences := []string{"kyouhaiitenkidesu", "kaigishitsuwoyoyakushitekudasai", "atarashiikikainotsukaikatawooboeru", "kikai", "nihongo"}
+	expected := []string{"今日はいい天気です", "会議室を予約してください", "新しい機械の使い方を覚える", "機会", "日本語"}
+	for keys, i in sequences {
+		fc: imk.Fake_Client
+		if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit"}) {
+			return false
+		}
+		defer imk.fake_client_destroy(&fc)
+		fc.first_rect = imk.Rect{240, 420, 2, 18}
+		c := imk.fake_client_table(&fc)
+		ctrl := imk.create_controller_for_test()
+		if ctrl == nil {
+			return false
+		}
+		defer imk.release_controller(ctrl)
+		defer imk.controller_will_close(ctrl)
+		id := imk.controller_session_id(ctrl)
+		if !imk.session_set_client_override(st, id, &c) {
+			return false
+		}
+		imk.controller_activate(ctrl)
+		if !send_ascii_keys(ctrl, keys) || !fc.has_marked {
+			return false
+		}
+		fmt.printf("fixture %s live=%s ", keys, imk.fake_client_text(&fc))
+		if imk.fake_client_text(&fc) != expected[i] {
+			fmt.eprintf("self-test FAIL: expected live %s\n", expected[i])
+			return false
+		}
+		if keys == "nihongo" {
+			_ = send_key_event(ctrl, engine.Key{kind = .Escape})
+			fmt.printf("escape=%s\n", imk.fake_client_text(&fc))
+			if !fc.has_marked || imk.fake_client_text(&fc) != "にほんご" {
+				return false
+			}
+			_ = send_key_event(ctrl, engine.Key{kind = .Escape})
+			if fc.has_marked || imk.fake_client_text(&fc) != "" {
+				return false
+			}
+			continue
+		}
+		if keys == "kikai" {
+			_ = send_key_event(ctrl, engine.Key{kind = .Space})
+			entry, found := imk.session_table_lookup(st, id)
+			if !found || !panel.is_open(p) || panel.row_count(p) < 2 {
+				return false
+			}
+			cands, _ := engine.session_seg_candidates(&entry.sess)
+			for cand in cands {
+				fmt.printf("[%s]", cand.surface)
+			}
+			_ = send_key_event(ctrl, engine.Key{kind = .Space})
+			fmt.printf(" next=%s ", imk.fake_client_text(&fc))
+			if panel.focused(p) != 1 || imk.fake_client_text(&fc) != "機械" {
+				return false
+			}
+		}
+		live, err := strings.clone(imk.fake_client_text(&fc))
+		if err != .None || len(live) == 0 {
+			return false
+		}
+		defer delete(live)
+		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		if keys == "kikai" {
+			// Return in Choose confirms the segment. The next Return commits.
+			fmt.printf("confirmed=%s marked=%v ", imk.fake_client_text(&fc), fc.has_marked)
+			if !fc.has_marked || panel.is_open(p) || imk.fake_client_text(&fc) != live {
+				return false
+			}
+			_ = send_key_event(ctrl, engine.Key{kind = .Enter})
+		}
+		fmt.printf("commit=%s\n", imk.fake_client_text(&fc))
+		if fc.has_marked || imk.fake_client_text(&fc) != live || panel.is_open(p) {
+			return false
+		}
+	}
+	return true
+}
+
 // Verify candidate panel, menu, and drawing-failure fallback through real KonbuInputController (S06).
 @(private = "file")
 check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
@@ -2146,7 +2231,7 @@ run_self_test :: proc(dict_path: string, typing_path: string, model_dir: string 
 
 	// 5b. Candidate panel, menu, and drawing-failure fallback scenarios (S06).
 	panel_passed, panel_total, panel_ok := check_panel_and_menu()
-	if !panel_ok {
+	if !panel_ok || !check_live_sequences() {
 		return false
 	}
 	scen_passed += panel_passed
