@@ -23,6 +23,7 @@ NSEVENT_MOD_COMMAND   :: NS.UInteger(1 << 20)
 // macOS virtual key codes (HIToolbox/Events.h).
 KEYCODE_A         :: u16(0x00)
 KEYCODE_Z         :: u16(0x06)
+KEYCODE_SLASH     :: u16(0x2C)
 KEYCODE_R         :: u16(0x0F)
 KEYCODE_RETURN    :: u16(0x24)
 KEYCODE_TAB       :: u16(0x30)
@@ -219,6 +220,12 @@ translate_nsevent :: proc(
 	}
 	// Validate the complete event before looking up a physical key. A client
 	// may already supply composed kana or a multi-scalar text event.
+	// Apple Kana uses Option+Shift+/ for a full-width question mark.
+	// ABC supplies the inverted question mark for that same chord.
+	if kana_mode && kc == KEYCODE_SLASH && .Option in mods && .Shift in mods &&
+	   (r == '¿' || r == '?' || r == '？') {
+		return engine.Key{kind = .Char, r = '？', mods = mods, jis_kana = true}, true
+	}
 	if kana_mode && .Option not_in mods && (r < 0x7F || r == '¥') {
 		if choose_digits && .Shift not_in mods {
 			if d := kana.jis_number_key(kc); d != 0 {

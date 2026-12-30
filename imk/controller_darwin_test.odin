@@ -4797,6 +4797,19 @@ test_kana_event_boundaries :: proc(t: ^testing.T) {
 	option, opt_ok := translate_nsevent(make_raw_char_event("å", 0x00, NSEVENT_MOD_OPTION), true)
 	testing.expect(t, opt_ok && option.r == 'å' && !option.jis_kana)
 
+	question_flags := NSEVENT_MOD_OPTION | NSEVENT_MOD_SHIFT
+	question_forms := [?]string{"¿", "?", "？"}
+	for text in question_forms {
+		key, matched := translate_nsevent(make_raw_char_event(text, 0x2C, question_flags), true)
+		testing.expect(t, matched && key.r == '？' && key.jis_kana)
+	}
+	latin, latin_ok := translate_nsevent(make_raw_char_event("¿", 0x2C, question_flags), false)
+	testing.expect(t, latin_ok && latin.r == '¿' && !latin.jis_kana)
+	dot, dot_ok := translate_nsevent(make_raw_char_event("?", 0x2C, NSEVENT_MOD_SHIFT), true)
+	testing.expect(t, dot_ok && dot.r == '・' && dot.jis_kana)
+	_, suffix_ok := translate_nsevent(make_raw_char_event("¿a", 0x2C, question_flags), true)
+	testing.expect(t, !suffix_ok)
+
 	one := make_raw_char_event("1", 0x12)
 	normal, normal_ok := translate_nsevent(one, true)
 	testing.expect(t, normal_ok && normal.r == 'ぬ' && normal.jis_kana)
