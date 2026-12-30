@@ -20,7 +20,8 @@ convert_gpt2 :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
-	sf_path, has_sf := find_staged_file(input.entry, input.staged_paths, "model-8bit.safetensors")
+	sf_path, has_q8_sf := find_staged_file(input.entry, input.staged_paths, "model-8bit.safetensors")
+	has_sf := has_q8_sf
 	if !has_sf {
 		sf_path, has_sf = find_staged_file(input.entry, input.staged_paths, "model.safetensors")
 	}
@@ -64,8 +65,11 @@ convert_gpt2 :: proc(
 	}
 	defer delete(tok_blob, allocator)
 
-	// quantize_q8 = true quantizes float safetensors (genmai-90M) locally to Q8_G64;
-	// native genmai-quantized-out-in 8-bit safetensors (genmai-310M) are preserved directly.
+	// Float safetensors (genmai-90M) are quantized locally to 6-bit Q6_G64 layers + 8-bit Q8_G64
+	// embeddings (72.53 MiB on disk); native genmai-quantized-out-in 8-bit safetensors
+	// (genmai-310M) are preserved directly as Q8_G64.
+	qmode := gpt2.Quant_Mode.Q8_G64 if has_q8_sf else gpt2.Quant_Mode.Q6_G64
+	qwte := !has_q8_sf
 	gstats, cmsg, cok := gpt2.convert_safetensors(
 		sf_path,
 		tok_blob,
@@ -74,7 +78,8 @@ convert_gpt2 :: proc(
 		input.source_sha256,
 		input.out_weights_path,
 		allocator,
-		quantize_q8 = true,
+		quant_mode = qmode,
+		quantize_wte_q8 = qwte,
 	)
 	if !cok {
 		return {}, cmsg, false
@@ -92,7 +97,6 @@ convert_gpt2 :: proc(
 
 	return Convert_Stats{
 		rounded_values   = gstats.rounded_matrices,
-		rounded_engram   = 0,
 		rounded_matrices = gstats.rounded_matrices,
 		total_tensors    = gstats.total_tensors,
 		file_bytes       = gstats.file_bytes,

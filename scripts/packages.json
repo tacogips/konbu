@@ -73,6 +73,7 @@
     "panel": {
       "entry": "panel",
       "inline": true,
+      "sanitizers": ["address"],
       "mode": "serial"
     },
     "konbu-ui": {
@@ -165,6 +166,7 @@
         "core/lattice",
         "core/segs",
         "core/rank",
+        "core/verify",
         "dictfile",
         "model"
       ],
@@ -172,10 +174,6 @@
         "core/request",
         "core/fix",
         "model/bpe",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "model/gpt2",
         "model/gpt2/metal",
         "vendor/raven/cli",
@@ -204,10 +202,6 @@
         "worker",
         "panel",
         "model/bpe",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "model/gpt2",
         "model/gpt2/metal",
         "vendor/raven/cli",
@@ -237,17 +231,13 @@
         "engine",
         "correct",
         "model",
-        "model/zenz",
-        "model/zenz/metal"
+        "model/gpt2",
+        "model/gpt2/metal"
       ],
       "forbid": [
         "core/request",
         "core/fix",
         "imk",
-        "model/rwkv",
-        "model/rwkv/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
         "vendor/raven/cli",
         "quint-odin",
         "vendor/gekko"
@@ -272,17 +262,13 @@
         "engine",
         "correct",
         "model",
-        "model/zenz",
-        "model/zenz/metal"
+        "model/gpt2",
+        "model/gpt2/metal"
       ],
       "forbid": [
         "core/request",
         "core/fix",
         "imk",
-        "model/rwkv",
-        "model/rwkv/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
         "vendor/raven/cli",
         "quint-odin",
         "vendor/gekko"
@@ -351,8 +337,6 @@
       "forbid": [
         "core",
         "model/bpe",
-        "model/zenz",
-        "model/rwkv",
         "model/gpt2",
         "vendor/raven",
         "vendor/gekko"
@@ -365,75 +349,7 @@
       "kind": "library",
       "forbid": [
         "core",
-        "model/zenz",
-        "model/rwkv",
         "model/gpt2",
-        "vendor/raven",
-        "vendor/gekko"
-      ],
-      "forbid_tests_under": ["model"],
-      "test_group": "model"
-    },
-    {
-      "path": "model/zenz",
-      "kind": "library",
-      "require": ["model", "model/bpe"],
-      "forbid": [
-        "core",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
-        "vendor/raven",
-        "vendor/gekko"
-      ],
-      "forbid_tests_under": ["model"],
-      "test_group": "model"
-    },
-    {
-      "path": "model/zenz/metal",
-      "kind": "backend",
-      "require": ["model", "model/bpe", "model/zenz"],
-      "forbid": [
-        "core",
-        "model/rwkv",
-        "model/rwkv/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
-        "vendor/raven",
-        "vendor/gekko"
-      ],
-      "forbid_tests_under": ["model"],
-      "test_group": "model"
-    },
-    {
-      "path": "model/rwkv",
-      "kind": "library",
-      "require": ["model", "model/bpe"],
-      "forbid": [
-        "core",
-        "model/rwkv/metal",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
-        "vendor/raven",
-        "vendor/gekko"
-      ],
-      "forbid_tests_under": ["model"],
-      "test_group": "model"
-    },
-    {
-      "path": "model/rwkv/metal",
-      "kind": "backend",
-      "require": ["model", "model/bpe", "model/rwkv"],
-      "forbid": [
-        "core",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
         "vendor/raven",
         "vendor/gekko"
       ],
@@ -447,10 +363,6 @@
       "forbid": [
         "core",
         "model/gpt2/metal",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "vendor/raven",
         "vendor/gekko"
       ],
@@ -463,10 +375,6 @@
       "require": ["model", "model/bpe", "model/gpt2"],
       "forbid": [
         "core",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "vendor/raven",
         "vendor/gekko"
       ],
@@ -477,7 +385,7 @@
       "path": "model/fetch",
       "kind": "library",
       "portable": true,
-      "require": ["model", "model/bpe", "model/zenz", "model/rwkv", "model/gpt2"],
+      "require": ["model", "model/bpe", "model/gpt2"],
       "forbid": [
         "core",
         "dictfile",
@@ -485,8 +393,6 @@
         "worker",
         "imk",
         "panel",
-        "model/zenz/metal",
-        "model/rwkv/metal",
         "model/gpt2/metal",
         "vendor/raven",
         "vendor/gekko"
@@ -501,10 +407,6 @@
         "model",
         "model/bpe",
         "model/fetch",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "model/gpt2",
         "model/gpt2/metal"
       ],
@@ -549,10 +451,6 @@
         "vendor/gekko/native_menu"
       ],
       "forbid": [
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "model/gpt2",
         "model/gpt2/metal",
         "vendor/raven/cli",
@@ -576,14 +474,10 @@
         "worker",
         "settings",
         "model",
-        "model/zenz",
-        "model/zenz/metal"
+        "model/gpt2",
+        "model/gpt2/metal"
       ],
       "forbid": [
-        "model/rwkv",
-        "model/rwkv/metal",
-        "model/gpt2",
-        "model/gpt2/metal",
         "vendor/raven/cli",
         "quint-odin"
       ],
@@ -599,10 +493,6 @@
         "dictfile",
         "engine",
         "model/bpe",
-        "model/zenz",
-        "model/zenz/metal",
-        "model/rwkv",
-        "model/rwkv/metal",
         "model/gpt2",
         "model/gpt2/metal",
         "vendor/raven/cli",
@@ -651,6 +541,8 @@
         "worker",
         "settings",
         "model/fetch",
+        "model/gpt2",
+        "model/gpt2/metal",
         "vendor/gekko/ui",
         "vendor/gekko/window",
         "vendor/gekko/scene_paint",
@@ -658,9 +550,6 @@
       ],
       "forbid": [
         "imk",
-        "model/zenz/metal",
-        "model/rwkv/metal",
-        "model/gpt2/metal",
         "vendor/raven/cli",
         "quint-odin"
       ],

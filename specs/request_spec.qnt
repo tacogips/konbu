@@ -5,6 +5,7 @@ module request_spec {
     | Init(int)
     | Publish({ ticket: int, kind: int })
     | Take
+    | BeginGenerate
     | Finish(int)
     | Reload
     | Opened({ version: int, ok: bool })
@@ -35,6 +36,7 @@ module request_spec {
     running_kind: m::Kind_None,
     latest: 0,
     latest_invalidated: false,
+    generating: false,
     cancel: false,
     stopping: false,
     model: m::Model_Loading,
@@ -58,6 +60,7 @@ module request_spec {
   var last_pub_ok: bool
   var last_replaced: int
   var last_task: m::Task
+  var last_gen_ok: bool
   var last_delivery: m::Delivery
   var last_fin_ticket: int
   var last_dropped: int
@@ -67,6 +70,9 @@ module request_spec {
   var last_del_ver: int
   var last_del_expired: bool
   var saw_deliver_downgraded: bool
+  var saw_generate_done: bool
+  var saw_generate_cancelled: bool
+  var saw_generate_late: bool
 
   // Harness ghost state (scalars for fast Apalache SMT solving)
   var opening_ver: int
@@ -98,6 +104,7 @@ module request_spec {
       last_pub_ok' = false,
       last_replaced' = 0,
       last_task' = m::Task_Wait,
+      last_gen_ok' = false,
       last_delivery' = m::Delivery_Drop,
       last_fin_ticket' = 0,
       last_dropped' = 0,
@@ -107,6 +114,9 @@ module request_spec {
       last_del_ver' = 0,
       last_del_expired' = false,
       saw_deliver_downgraded' = false,
+      saw_generate_done' = false,
+      saw_generate_cancelled' = false,
+      saw_generate_late' = false,
       opening_ver' = 0,
       running_ver' = 0,
       last_fin_ver' = 0,
@@ -140,6 +150,7 @@ module request_spec {
       last_pub_ok' = (r.ret.outcome == m::Publish_Outcome_Queued),
       last_replaced' = r.ret.replaced,
       last_task' = m::Task_Wait,
+      last_gen_ok' = false,
       last_delivery' = m::Delivery_Drop,
       last_fin_ticket' = 0,
       last_dropped' = 0,
@@ -149,6 +160,9 @@ module request_spec {
       last_del_ver' = 0,
       last_del_expired' = false,
       saw_deliver_downgraded' = saw_deliver_downgraded,
+      saw_generate_done' = saw_generate_done,
+      saw_generate_cancelled' = saw_generate_cancelled,
+      saw_generate_late' = saw_generate_late,
       opening_ver' = opening_ver,
       running_ver' = running_ver,
       last_fin_ver' = 0,
@@ -181,6 +195,7 @@ module request_spec {
           last_pub_ok' = false,
           last_replaced' = 0,
           last_task' = r.ret,
+          last_gen_ok' = false,
           last_delivery' = m::Delivery_Drop,
           last_fin_ticket' = 0,
           last_dropped' = 0,
@@ -190,6 +205,9 @@ module request_spec {
           last_del_ver' = 0,
           last_del_expired' = false,
           saw_deliver_downgraded' = saw_deliver_downgraded,
+          saw_generate_done' = saw_generate_done,
+          saw_generate_cancelled' = saw_generate_cancelled,
+          saw_generate_late' = saw_generate_late,
           opening_ver' = if (got_open) st.want else opening_ver,
           running_ver' = if (got_score) st.have else running_ver,
           last_fin_ver' = 0,
@@ -202,6 +220,50 @@ module request_spec {
           double_ended' = (double_ended or (got_score and active_ticket != 0)),
           saw_reload_while_open' = saw_reload_while_open,
           saw_second_open' = (saw_second_open or (got_open and saw_reload_while_open)),
+        }
+      }
+    }
+  }
+
+  action do_begin_generate = {
+    all {
+      opening_ver == 0,
+      {
+        val r = m::begin_generate(st)
+        all {
+          st' = if (r.fault) st else r.st,
+          prev' = st,
+          last' = BeginGenerate,
+          faulted' = (faulted or r.fault),
+          steps' = steps + 1,
+          last_pub_ok' = false,
+          last_replaced' = 0,
+          last_task' = m::Task_Wait,
+          last_gen_ok' = r.ret,
+          last_delivery' = m::Delivery_Drop,
+          last_fin_ticket' = 0,
+          last_dropped' = 0,
+          last_inv_ok' = false,
+          last_del_out' = m::Delivery_Drop,
+          last_del_ticket' = 0,
+          last_del_ver' = 0,
+          last_del_expired' = false,
+          saw_deliver_downgraded' = saw_deliver_downgraded,
+          saw_generate_done' = saw_generate_done,
+          saw_generate_cancelled' = saw_generate_cancelled,
+          saw_generate_late' = saw_generate_late,
+          opening_ver' = opening_ver,
+          running_ver' = running_ver,
+          last_fin_ver' = 0,
+          fail_transitions' = fail_transitions,
+          published_count' = published_count,
+          ended_count' = ended_count,
+          taken_count' = taken_count,
+          finished_count' = finished_count,
+          active_ticket' = active_ticket,
+          double_ended' = double_ended,
+          saw_reload_while_open' = saw_reload_while_open,
+          saw_second_open' = saw_second_open,
         }
       }
     }
@@ -230,6 +292,7 @@ module request_spec {
           last_pub_ok' = false,
           last_replaced' = 0,
           last_task' = m::Task_Wait,
+          last_gen_ok' = false,
           last_delivery' = r.ret.delivery,
           last_fin_ticket' = r.ret.ticket,
           last_dropped' = r.ret.dropped,
@@ -239,6 +302,9 @@ module request_spec {
           last_del_ver' = 0,
           last_del_expired' = false,
           saw_deliver_downgraded' = saw_deliver_downgraded,
+          saw_generate_done' = (saw_generate_done or (did_finish and st.generating and status_of(sc) == m::Finish_Status_Done and r.ret.delivery == m::Delivery_Scores)),
+          saw_generate_cancelled' = (saw_generate_cancelled or (did_finish and st.generating and (st.cancel or status_of(sc) == m::Finish_Status_Cancelled) and r.ret.delivery != m::Delivery_Scores)),
+          saw_generate_late' = (saw_generate_late or (did_finish and st.generating and status_of(sc) == m::Finish_Status_Deadline and r.ret.delivery == m::Delivery_Status)),
           opening_ver' = opening_ver,
           running_ver' = if (did_finish) 0 else running_ver,
           last_fin_ver' = if (did_finish) running_ver else 0,
@@ -270,6 +336,7 @@ module request_spec {
       last_pub_ok' = false,
       last_replaced' = 0,
       last_task' = m::Task_Wait,
+      last_gen_ok' = false,
       last_delivery' = m::Delivery_Drop,
       last_fin_ticket' = 0,
       last_dropped' = r.ret,
@@ -279,6 +346,9 @@ module request_spec {
       last_del_ver' = 0,
       last_del_expired' = false,
       saw_deliver_downgraded' = saw_deliver_downgraded,
+      saw_generate_done' = saw_generate_done,
+      saw_generate_cancelled' = saw_generate_cancelled,
+      saw_generate_late' = saw_generate_late,
       opening_ver' = opening_ver,
       running_ver' = running_ver,
       last_fin_ver' = 0,
@@ -314,6 +384,7 @@ module request_spec {
           last_pub_ok' = false,
           last_replaced' = 0,
           last_task' = m::Task_Wait,
+          last_gen_ok' = false,
           last_delivery' = m::Delivery_Drop,
           last_fin_ticket' = 0,
           last_dropped' = r.ret,
@@ -323,6 +394,9 @@ module request_spec {
           last_del_ver' = 0,
           last_del_expired' = false,
           saw_deliver_downgraded' = saw_deliver_downgraded,
+          saw_generate_done' = saw_generate_done,
+          saw_generate_cancelled' = saw_generate_cancelled,
+          saw_generate_late' = saw_generate_late,
           opening_ver' = if (applied) 0 else opening_ver,
           running_ver' = running_ver,
           last_fin_ver' = 0,
@@ -357,6 +431,7 @@ module request_spec {
       last_pub_ok' = false,
       last_replaced' = 0,
       last_task' = m::Task_Wait,
+      last_gen_ok' = false,
       last_delivery' = m::Delivery_Drop,
       last_fin_ticket' = 0,
       last_dropped' = 0,
@@ -366,6 +441,9 @@ module request_spec {
       last_del_ver' = 0,
       last_del_expired' = false,
       saw_deliver_downgraded' = saw_deliver_downgraded,
+      saw_generate_done' = saw_generate_done,
+      saw_generate_cancelled' = saw_generate_cancelled,
+      saw_generate_late' = saw_generate_late,
       opening_ver' = opening_ver,
       running_ver' = running_ver,
       last_fin_ver' = 0,
@@ -401,6 +479,7 @@ module request_spec {
       last_pub_ok' = false,
       last_replaced' = 0,
       last_task' = m::Task_Wait,
+      last_gen_ok' = false,
       last_delivery' = m::Delivery_Drop,
       last_fin_ticket' = 0,
       last_dropped' = 0,
@@ -410,6 +489,9 @@ module request_spec {
       last_del_ver' = ver,
       last_del_expired' = exp,
       saw_deliver_downgraded' = (saw_deliver_downgraded or downgraded),
+      saw_generate_done' = saw_generate_done,
+      saw_generate_cancelled' = saw_generate_cancelled,
+      saw_generate_late' = saw_generate_late,
       opening_ver' = opening_ver,
       running_ver' = running_ver,
       last_fin_ver' = 0,
@@ -442,6 +524,7 @@ module request_spec {
           last_pub_ok' = false,
           last_replaced' = 0,
           last_task' = m::Task_Wait,
+          last_gen_ok' = false,
           last_delivery' = m::Delivery_Drop,
           last_fin_ticket' = 0,
           last_dropped' = r.ret,
@@ -451,6 +534,9 @@ module request_spec {
           last_del_ver' = 0,
           last_del_expired' = false,
           saw_deliver_downgraded' = saw_deliver_downgraded,
+          saw_generate_done' = saw_generate_done,
+          saw_generate_cancelled' = saw_generate_cancelled,
+          saw_generate_late' = saw_generate_late,
           opening_ver' = opening_ver,
           running_ver' = running_ver,
           last_fin_ver' = 0,
@@ -471,6 +557,7 @@ module request_spec {
   action step = any {
     do_publish,
     do_take,
+    do_begin_generate,
     do_finish,
     do_opened,
     any {
@@ -540,6 +627,11 @@ module request_spec {
     (st.waiting != 0 and st.running != 0) implies st.running < st.waiting,
   }
 
+  val generate_safe = and {
+    st.generating implies (st.running != 0 and (st.running_kind == m::Kind_Rank or (st.running_kind == m::Kind_None and st.cancel))),
+    (st.generating and (st.stopping or st.have != st.want or st.running != st.latest or st.latest_invalidated)) implies st.cancel,
+  }
+
   val transition_contract = match last {
     | Init(_) => true
     | Publish(p) => {
@@ -555,8 +647,24 @@ module request_spec {
         if (prev.running != 0) (last_task == m::Task_Wait and st == prev)
         else if (prev.stopping) (last_task == m::Task_Stop and st == prev)
         else if (prev.want != prev.have) (last_task == m::Task_Open and st == prev)
-        else if (prev.model == m::Model_Ready and prev.waiting != 0) (last_task == m::Task_Score and st.running == prev.waiting and st.running_kind == prev.waiting_kind and st.waiting == 0 and st.waiting_kind == m::Kind_None and not(st.cancel))
+        else if (prev.model == m::Model_Ready and prev.waiting != 0) (last_task == m::Task_Score and st.running == prev.waiting and st.running_kind == prev.waiting_kind and st.waiting == 0 and st.waiting_kind == m::Kind_None and not(st.generating) and not(st.cancel))
         else (last_task == m::Task_Wait and st == prev)
+    | BeginGenerate => {
+        val can_gen = prev.running != 0 and prev.running_kind == m::Kind_Rank and not(prev.generating) and not(prev.cancel)
+        if (can_gen) {
+          and {
+            last_gen_ok,
+            prev.running == prev.latest,
+            not(prev.latest_invalidated),
+            not(prev.stopping),
+            prev.model == m::Model_Ready,
+            prev.have == prev.want,
+            st == { ...prev, generating: true },
+          }
+        } else {
+          not(last_gen_ok) and st == prev
+        }
+      }
     | Finish(sc) => {
         if (prev.running == 0) {
           last_delivery == m::Delivery_Drop and last_fin_ticket == 0 and st == prev
@@ -571,6 +679,7 @@ module request_spec {
           and {
             st.running == 0,
             st.running_kind == m::Kind_None,
+            not(st.generating),
             not(st.cancel),
             last_fin_ticket == prev.running,
             last_delivery == expect_del,
@@ -632,6 +741,7 @@ module request_spec {
     ready_is_wanted,
     reload_cancels,
     none_forgotten,
+    generate_safe,
     transition_contract,
   }
 
@@ -648,4 +758,13 @@ module request_spec {
 
   val deliver_downgraded_witness =
     not(saw_deliver_downgraded)
+
+  val generate_done_witness =
+    not(saw_generate_done)
+
+  val generate_cancelled_witness =
+    not(saw_generate_cancelled)
+
+  val generate_late_witness =
+    not(saw_generate_late)
 }

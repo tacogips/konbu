@@ -67,7 +67,7 @@ core/text      core/kana    core/dict     core/lattice   core/segs   core/rank  
 core/compose   core/request core/fix                                                (Quint)
       │  imported only by the packages below; no core package imports another
 dictfile ─ engine ─ worker ─ imk (darwin) ─ app/konbu
-              │        └ model ─ model/zenz ─ model/zenz/metal    model/rwkv ─ model/rwkv/metal    model/gpt2 ─ model/gpt2/metal    model/bpe
+              │        └ model ─ model/gpt2 ─ model/gpt2/metal    model/bpe
               └ correct
 panel (gekko overlay)      app/konbu-ui (gekko window)      cmd/{konbu-dict, konbu-model, konbu-cli, konbu-eval}
 ```
@@ -88,9 +88,9 @@ panel (gekko overlay)      app/konbu-ui (gekko window)      cmd/{konbu-dict, kon
 | `engine` | `init`, `destroy`, `convert`, `candidates`, `build_request`, `apply_scores`, `key`: owns the buffers, composes the core packages, produces display text | `core/*`, `dictfile`, `model` |
 | `correct` | `analyse`, `build_requests`, `findings`: reading recovery and findings | `core/*`, `dictfile`, `engine`, `model` |
 | `model` | Adapter interface, shared context sanitization (`context.odin`), request and score types, `quantize`, the fake adapter, the conformance suite | nothing |
-| `model/zenz`, `model/rwkv`, `model/gpt2` | One specialised engine each, with the CPU path | `model`, `model/bpe`; Accelerate in a `_darwin` file |
+| `model/gpt2` | Parameterised GPT-2 engine (`genmai-90M`, `genmai-310M`), CPU path (Accelerate and plain reference) | `model`, `model/bpe`; Accelerate in a `_darwin` file |
 | `model/bpe` | Encoding of one text with a compiled merge table (8.4) | nothing |
-| `model/zenz/metal`, `model/rwkv/metal`, `model/gpt2/metal` | Shaders and encoding | the parent package, Metal |
+| `model/gpt2/metal` | Metal shaders and command encoding for `model/gpt2` | `model/gpt2`, `model`, Metal |
 | `model/fetch` | Atomic model download, SHA-256 verification, conversion dispatch, and inspection | `model`, `model/bpe`, CPU adapter packages |
 | `worker` | One thread, the slot, cancellation, hand-off to the main queue | `core/request`, `model` |
 | `panel` | Rows to pixels and placement | gekko (`overlay`, `popup`, `scene_paint`, `ui`) |
@@ -104,7 +104,7 @@ panel (gekko overlay)      app/konbu-ui (gekko window)      cmd/{konbu-dict, kon
 | `cmd/konbu-eval` | R10 measurements | the same as `konbu-cli` |
 
 `mise run verify:packages` enforces: `core/*` imports nothing but `raven:spec`; `engine`, `correct`,
-`worker` and `imk` never reach `model/zenz`, `model/rwkv` or `model/gpt2`; the adapters never reach each other;
+`worker` and `imk` never reach concrete engine packages (`model/gpt2`, `model/gpt2/metal`); adapters never reach each other;
 `cmd/*` never reaches `imk` or gekko, so measurements that need the controller are a mode of `app/konbu` (section 16); no product package reaches `vendor/raven`, except the `spec`
 markers, which compile to nothing.
 
@@ -154,24 +154,19 @@ Sum **22.15 MB** (`22,151,168` bytes, `21.12 MiB`, down from `75.51 MB` / `72.02
 ### 4.3 Other formats
 
 - **Romaji rules**: compiled into the same file from `romanji-hiragana.tsv` (input, output, carry).
-- **Weights** (`konbu.weights`): header (magic, adapter name, source SHA-256, tensor table), then
-  sections that start on 16 KB pages. Each backend maps only the sections it uses, without a copy.
+- **Weights** (`konbu.weights`): 48-byte common header (magic `KNBWGHT1`, adapter version/flags, NUL-padded adapter name), followed by model config, tensor table, compiled `model/bpe` table, and 16 KB page-aligned weight sections. Each backend maps `konbu.weights` read-only without copying (`newBufferWithBytesNoCopy` on Metal).
 
-  | Section | zenz | RWKV | Used by |
+  | Section | `genmai-90M` (`gpt2`) | `genmai-310M` (`gpt2`) | Used by |
   |---|---:|---:|---|
-  | N-gram tables (16.8 M values), `f16` | 34 MB | none | both backends |
-  | Matrices, `f16`; for zenz 14.4 M values, with the embedding, which is also the output head | 29 MB | 199 MB | Metal (`half` buffers) |
-  | The same matrices, `f32` | 58 MB | none | Accelerate and plain Odin |
-  | Tokenizer (compiled merge table) | under 1 MB | under 1 MB | both |
+  | Embeddings, layer norms, biases (`f16`) | ~50 MB | ~68 MB | Metal and CPU |
+  | Linear projection matrices (`Q8_G64`: `u8` + `f16` group-64 scales/biases) | ~46 MB | ~267 MB | Metal (`Q8_G64` kernels) and CPU (tiled dequant + Accelerate/plain) |
+  | Tokenizer (compiled `model/bpe` merge table) | under 1 MB | under 1 MB | Metal and CPU |
 
-  Accelerate needs `f32` and Metal should read `half`. Converting when the model opens would cost up to 58 MB of private memory, so the
-  zenz file holds the matrices twice: about 121 MB on disk, 92 MB mapped by the CPU path, 63 MB by the Metal path. Because the measurement of 8.6
-  selected Metal as the default backend, `konbu-model fetch` always writes both sections and verifies both views before installing, and `bpe.open_from_bytes` validates every `byte_to_token` and merge token index against `vocab_size`. The RWKV CPU path
-  is a reference and fallback; it widens `f16` rows into a scratch block while multiplying and is slow by design.
-  BF16 to `f32` is exact. BF16 to `f16` is exact in the normal range of `f16`; smaller values are rounded, and the converter prints how many. A value
-  above the `f16` range fails the conversion.
+  `konbu-model fetch` writes the file atomically and validates both headers and the compiled tokenizer (`bpe.open_from_bytes` verifies every `byte_to_token` and merge token index against `vocab_size`) before moving it into place. For `genmai-90M`, published FP32 linear matrices are locally quantized to `Q8_G64` during conversion; for `genmai-310M`, published `Q8_G64` weights are preserved losslessly. Non-finite values or values exceeding the `f16` range fail conversion.
 - **Settings**: `~/Library/Application Support/konbu/settings.json` with `live` (default true), `model`
-  (`zenz-v3.5-xsmall`, `nagamochi-v1-stage2` or `none`), `context` (default true) and `punctuation`.
+  (`genmai-90M` default, `genmai-310M` for more accuracy with more memory, or `none`), `context` (default true), `context_range` (whole number `1..=200` characters per side or `"line"`, default `40`), and `punctuation`.
+  A settings file naming a retired model (`zenz-v3.5-xsmall` or `nagamochi-v1-stage2`) loads as `genmai-90M` with a note in the settings window, is not overwritten until the user saves, and preserves its other and unknown fields.
+  An invalid `context_range` value (e.g. `0`, `201`, float, boolean, or unknown string) loads as default `40` with a note in the settings window and input menu, is not overwritten until the user saves, and preserves all other fields; `context: false` still sends no surrounding text regardless of `context_range`.
   Saving merges only the changed fields onto the latest readable file on disk, preserves unknown top-level JSON values losslessly (exact raw lexemes, including integers outside signed 64-bit range), and refuses to overwrite an existing file that cannot be read. A broken readable file gives the defaults and a note in the menu; it is not overwritten
   until the user saves.
 - **Paths** come from one procedure. `KONBU_HOME` replaces the Application Support directory in tests.
@@ -297,11 +292,24 @@ stay out until the evaluation shows a need.
 
 - `model.quantize` turns a log-probability into `round(lp * 500)` as `i32`. NaN, infinity or a positive value
   makes the whole response `Failed`.
-- `mix = 10 * lp500 - 7 * cost` in `i64`, which is λ = 0.7 in Mozc's cost scale (1/500 nat).
+- `mix = 10 * lp500 - eff_dict_weight * cost` in `i64`, where `core/rank.effective_dict_weight` selects
+  `context_dict_weight = 0` when non-empty sanitized surrounding context is present (`use_context_weight = true`,
+  checked with `model.sanitize_left` / `model.sanitize_right`) and `dict_weight = 7` otherwise (λ = 0.7 in Mozc's cost scale, 1/500 nat).
 - `admissible` rejects a candidate whose protected spans or fixed segments differ from the base.
 - Name margin: a candidate that replaces a proper-noun node of the dictionary's best path must win by
-  1,500 cost units (3 nats) × 10. λ and the margin are tuned only on the `tune` half of the evaluation set.
+  1,500 cost units (3 nats) × 10. λ, context dictionary weight, and the margin are tuned only on the `tune` half of the evaluation set.
 - Ties keep the dictionary order.
+- **Reading-verified 5-beam generation & long-text conversion (`G2-verified-conversion`)**:
+  - `engine/model_rank.odin` delegates round-2 gating (`core/rank.any_exact_argmax`), 5-beam generation gating
+    (`core/rank.should_run_generation`: full mode only, unconstrained, within deadline, and no exact greedy argmax carrying
+    `>= 80%` KKC probability mass), beam candidate cost (`core/rank.beam_candidate_cost` with `beam_dict_penalty = 1,500`),
+    and candidate verification (`engine/reading_verify.odin` -> `core/verify.verify_reading` and `core/verify.verify_protected_spans`)
+    directly to the Lean-proved core packages with no second copy in `engine/`.
+  - `engine/long_convert.odin` (`convert_and_rank`) partitions readings longer than `lattice.MAX_READING` (64 runes) into
+    `<= 64`-rune chunks exclusively via Lean-proved `core/segs.{find_punctuation_cut,choose_segment_cut,is_protected_codepoint}`,
+    propagates converted left context and trailing POS (`bos_rid`) across chunks, maintains a `Settled_Chunk_Cache` keyed by
+    chunk span and `next_protected` so incremental live typing matches at-once conversion, and enforces **one shared wall-clock
+    deadline** across all chunks and rounds.
 
 ## 7. Live conversion
 
@@ -323,14 +331,15 @@ Compose :: struct {
     undoing: bool,               // two-step undo_begin / undo_done in progress
     pending_insert: u16,         // kana staged for insertion, awaiting client confirmation (0..=64)
     pending_undo: bool,          // true iff pending_insert came from Enter and may enable undo on confirm
+    gen_cands: u8,               // reading-verified generated candidates joined to the active generation (0..=5)
 }
 Effect  :: struct { insert, keep: u16, convert, request, second, apply, accepted, cancel, close_list, pass, show_raw: bool }
 ```
 
 Transitions, each `proc(s: ^Compose, ...) -> Effect`: `type_kana(n)`, `erase`, `enter`, `space`, `choose`,
-`escape`, `finish` (deactivation, mode change, `commitComposition:`), `settle(boundary)` (monotonic settled prefix from `core/segs`), `trim(boundary)` (the cap of 7.3), `commit_done(status)`, `scores(gen, ok, again)`, `pending_edit` (appending or erasing a pending romaji byte without emitting kana), `replace_last` (in-place replacement of the last unsettled editable kana, used by JIS voicing `゛`/`゜`),
+`escape`, `finish` (deactivation, mode change, `commitComposition:`), `settle(boundary)` (monotonic settled prefix from `core/segs`), `trim(boundary)` (the cap of 7.3), `commit_done(status)`, `scores(gen, ok, again)`, `add_generated(gen, count)` (joins `0..=5` reading-verified generated candidates into the active generation's candidate list without mutating an open `Choose` list or applying directly to display), `pending_edit` (appending or erasing a pending romaji byte without emitting kana), `replace_last` (in-place replacement of the last unsettled editable kana, used by JIS voicing `゛`/`゜`),
 `undo_begin`, `undo_done(ok)`, `set_secure(on)`, `set_live(on)`, `cancel_undo` (invalidates saved undo on the first new input including pending romaji bytes), `abort_mark` (discards an active composition whose initial client mark was definitively refused, without dropping a staged `pending_insert`). `insert` says how many kana from the front are
-staged for insertion, `accepted` says whether `scores`, `replace_last`, `undo_begin`, or `undo_done` accepted the transition, and `show_raw` tells the shell to rebuild the raw-kana display when entering classic `Edit`. The shell takes these decisions directly from `Effect` and never repeats them.
+staged for insertion, `accepted` says whether `scores`, `add_generated`, `replace_last`, `undo_begin`, or `undo_done` accepted the transition, and `show_raw` tells the shell to rebuild the raw-kana display when entering classic `Edit`. The shell takes these decisions directly from `Effect` and never repeats them.
 
 `pending_edit` advances `gen`, cancels in-flight scoring, and clears any held/cached model result while composing so results from before a pending key or pending Backspace are stale. Resets keep `gen` monotonic so a retained score from before a reset never matches a new composition.
 
@@ -359,11 +368,12 @@ counters `typed`, `erased`, `inserted`, `unknown_inserted` and `restored`.
 | `secure_silent` | In secure mode: `reading = 0`, `pending_insert = 0`, no request, no conversion, and `pass` is set |
 | `request_current` | A request is always for the generation just created |
 | `undo_once` | Each confirmed `Enter` commit is restored at most once, never before confirmation and never after another edit |
-| `bounded` | `reading <= 64`, `undo <= 64`, `pending_insert <= 64` |
+| `bounded` | `reading <= 64`, `undo <= 64`, `pending_insert <= 64`, `gen_cands <= 5` |
+| `generated_list_safe` | `gen_cands <= 5`; `Empty` implies `gen_cands == 0`; `gen_cands > 0` implies `gen != 0`; `add_generated` never sets `apply` or `second`, is ignored when stale/refined, and never mutates an open `Choose` list |
 | `no_fault` | No checked operation overflows; an edit at the last generation starts a new session |
 
 Witnesses that must be reachable: a restored commit, an ignored stale result, a commit by `trim`, a choice, a second round
-that failed with the first applied, a classic conversion that uses a model result before Space and one after it, a failed commit that later confirms, a commit resolved as `Unknown`, a pending-romaji edit invalidating a held round-1 result, switching live conversion off in `Edit` emitting `show_raw`, a cancelled undo (`cancel_undo`), an aborted refused mark (`abort_mark`), and an in-place last-kana replacement (`replace_last`).
+that failed with the first applied, a classic conversion that uses a model result before Space and one after it, a failed commit that later confirms, a commit resolved as `Unknown`, a pending-romaji edit invalidating a held round-1 result, switching live conversion off in `Edit` emitting `show_raw`, a cancelled undo (`cancel_undo`), an aborted refused mark (`abort_mark`), reading-verified generated candidates joining the list (`add_generated`), `add_generated` being rejected while `Choose` is open, and an in-place last-kana replacement (`replace_last`).
 
 ### 7.2 What the user sees
 
@@ -408,15 +418,15 @@ that failed with the first applied, a classic conversion that uses a model resul
 `models/models.json` is checked in and holds name, adapter, repository, revision, files with size and SHA-256, and the
 licence as published.
 
-| | Default | Opt-in (`rwkv`) | Opt-in (`gpt2`, 90M) | Opt-in (`gpt2`, 310M) |
-|---|---|---|---|---|
-| Name | `zenz-v3.5-xsmall` | `nagamochi-v1-stage2` | `genmai-90M` | `genmai-310M` |
-| Repository, revision | `Miwa-Keita/zenz-v3.5-xsmall`, `d67a9356f6c6fa87c3968598f361ef5b57c585a5` | `Miwa-Keita/nagamochi-v1-stage2`, `bb607baf138d1994462077910f8c1e029ec6a74d` | `subdiox/genmai-90M`, `a82a1eccd66094a394c1922de76df33de2130b8a` | `subdiox/genmai-310M`, `4faabbb5329b66eeb527a4f475e82847fddbf584` |
-| Base model | — | — | `Miwa-Keita/zenz-v3.2-small-gguf` | `Miwa-Keita/zenz-v2.5-medium` |
-| Weights file | `model.safetensors`, 62,409,640 B, `63e6a354...` | `model.safetensors`, 199,313,576 B, `4cd95ae7...` | `model.safetensors`, 361,816,704 B, `1295ecdd...` (locally quantized to `Q8_G64`) | `model-8bit.safetensors`, 335,939,120 B, `19c25202...` (published `Q8_G64`) |
-| Licence | CC BY-SA 4.0 (metadata tag) | Weights Apache-2.0, tokenizer CC BY-SA 4.0 | CC BY-SA 4.0 | CC BY-SA 4.0 |
+| | Default (`gpt2`, 90M) | Opt-in (`gpt2`, 310M; more accuracy, more memory) |
+|---|---|---|
+| Name | `genmai-90M` | `genmai-310M` |
+| Repository, revision | `subdiox/genmai-90M`, `a82a1eccd66094a394c1922de76df33de2130b8a` | `subdiox/genmai-310M`, `4faabbb5329b66eeb527a4f475e82847fddbf584` |
+| Base model | `Miwa-Keita/zenz-v3.2-small-gguf` | `Miwa-Keita/zenz-v2.5-medium` |
+| Weights file | `model.safetensors`, 361,816,704 B, `1295ecdd...` (locally quantized to `Q8_G64`) | `model-8bit.safetensors`, 335,939,120 B, `19c25202...` (published `Q8_G64`) |
+| Licence | CC BY-SA 4.0 | CC BY-SA 4.0 |
 
-`zenz-v3.5-xsmall` stays the default in `settings` until `G3-genmai-default`. Full SHA-256 digests and attributions (including the CC BY-SA 4.0 licence text and local 8-bit conversion notices) are pinned in `models/models.json` and `licenses/MODELS.md`, and bundled under `Konbu.app/Contents/Resources/licenses/`.
+Owner's 2026-12-29 decision: `genmai-90M` is the default model and `genmai-310M` is the opt-in model for more accuracy (with higher memory use). Earlier prototype models (`zenz-v3.5-xsmall` and `nagamochi-v1-stage2`) were removed in `G5-remove-old-models`; historical comparison figures remain in `design-docs/measurements.md` and `design-docs/model-baseline.md`. Full SHA-256 digests and attributions (including the CC BY-SA 4.0 licence text and local 8-bit conversion notices) are pinned in `models/models.json` and `licenses/MODELS.md`, and bundled under `Konbu.app/Contents/Resources/licenses/`.
 
 The hashes are those announced by the server for the pinned revision. `konbu-model fetch NAME [--dir DIR]`
 runs `/usr/bin/curl` with `--proto =https`, writes to a temporary file, checks size and hash, converts the
@@ -451,76 +461,41 @@ Adapter :: struct {
 }
 ```
 
-`open`, `score`, `fits`, `generate` (optional; `nil` for models without generation) and `close` are called only by the worker, one at a time. `fits` checks whether the request (reading, trimmed context, and every candidate) fits within the open model's exact token budget using its compiled tokenizer, performing no inference, state mutation, or GPU work. `rank_deadline_ms` is 60 for zenz and 200 for RWKV and GPT-2 (`genmai-90M` / `genmai-310M`), carried both statically on `Adapter` (so the worker adopts the new model's budget the moment a model change is accepted, before `open` finishes, and validates the opened adapter's `Info` against it) and on `Info`, since the reference
-runs put one rescoring of the second model near 130 ms on the CPU; a common limit of 60 ms would drop its results. Strings are borrowed for the call. `cancel` is read with
-acquire order. `out` is meaningful only for `Done`. Every adapter also re-checks cancellation and the absolute deadline after its last CPU level or GPU completion and before returning `Done`, while keeping valid completed cache/snapshot state intact. Tokens, caches, state, Metal objects and threads do not
-appear in the interface. `diverge_at` is the byte offset in the candidate where the model preferred `wanted`.
+`open`, `score`, `fits`, `generate` (optional; `nil` for models without generation) and `close` are called only by the worker, one at a time. `fits` checks whether the request (reading, trimmed context, and every candidate) fits within the open model's exact token budget using its compiled tokenizer, performing no inference, state mutation, or GPU work. `rank_deadline_ms` is carried both statically on `Adapter` (currently 200 ms for `gpt2`, so the worker adopts the new model's budget the moment a model change is accepted, before `open` finishes, and validates the opened adapter's `Info` against it) and on `Info`. Strings are borrowed for the call. `cancel` is read with acquire order. `out` is meaningful only for `Done`. Every adapter also re-checks cancellation and the absolute deadline after its last CPU level or GPU completion and before returning `Done`, while keeping valid completed cache/snapshot state intact. Tokens, caches, state, Metal objects and threads do not appear in the interface. `diverge_at` is the byte offset in the candidate where the model preferred `wanted`. See [docs/adapters.md](../docs/adapters.md) for the checklist to add another model family.
 
 The **conformance suite** is one test procedure that takes an `Adapter`: repeated calls agree; reused state
 agrees with a fresh handle; candidate order does not matter; a set cancel flag gives `Cancelled` and leaves the handle usable; a passed
 deadline gives `Deadline`; a missing, truncated or wrong-model file gives an error; the empty context, 16 candidates,
-an over-long context and `fits` agreement on valid vs oversized requests work. It runs on the fake adapter, on both adapters with tiny synthetic weights inside `mise run test`,
-and on both with the real weights in `mise run model:conformance`.
+an over-long context and `fits` agreement on valid vs oversized requests work. It runs on the fake adapter, on `model/gpt2` (CPU and Metal) with tiny synthetic weights inside `mise run test`,
+and on the real weights in `mise run model:conformance`.
 
-### 8.3 Prompt
+### 8.3 Prompt and Context
 
-`EE02 left` `EE07 right` `EE00 reading in katakana` `EE01`, with empty parts left out (`zenz` and `rwkv`). Left context: at most 40
-characters in the current paragraph; right: at most 40 up to the end of the sentence. Private-use characters are
-removed from the context, space becomes U+3000, newlines are dropped. These context-cleaning rules live once in
-`model/context.odin` (`sanitize_left`, `sanitize_right`, `has_lexical_right_context`) and are shared by every adapter
-(`model/zenz`, `model/rwkv`, `model/gpt2`). If prompt plus longest candidate exceeds 256
-tokens, the left context is cut from its start, then the right from its end. If the reading alone does not fit, the
-request is not made.
+The surrounding-context range (`context_range`) is configured once in `settings.json` (`1..=200` characters per side or `"line"`, default `40`) and defined once in `model/context.odin` (`DEFAULT_CONTEXT_RANGE = 40`, `MIN_CONTEXT_RANGE = 1`, `MAX_CONTEXT_RANGE = 200`, `LINE_MAX_CONTEXT_RUNES = 256`), then passed as a value through `imk`, `worker`, `model/gpt2`, and `correct`.
 
-### 8.4 zenz engine
+- **Numeric mode (`1..=200`, default `40`)**: left context keeps up to `N` characters before the cursor inside the current paragraph (stopping at `\n`/`\r`); right context keeps up to `N` characters after the cursor up to the end of the sentence (`。`, `！`, `？`, `!`, `?`, `\n`, `\r`). With `40`, all prompts, scores, and evaluation results match the prior fixed-40 implementation identically.
+- **Whole-line mode (`"line"`)**: reads to the line break (`\n` / `\r`) on both sides (crossing sentence-ending punctuation on the right), capped at `LINE_MAX_CONTEXT_RUNES = 256` characters per side so client reads and prompt assembly stay bounded even on very long single-line documents. `"line"` reaches to the line break, not to where the application window wraps text visually.
+- **Sanitization and 256-token budget**: Private-use characters are removed, space becomes U+3000, and newlines are dropped once in `model/context.odin` (`sanitize_left`, `sanitize_right`, `has_lexical_right_context`). Every model pass stays within the 256-token total budget (`MAX_TOTAL_TOKENS = 256`). When left and right context together with the reading and candidates exceed the token budget, characters farthest from the cursor are dropped first across both sides (`select_context_pair`); the reading and candidates are never cut. During an active composition, `imk` reserves `COMPOSITION_RESERVE_TOKENS = 112` tokens for a growing reading and candidates so the kept context prefix is chosen once at the start of composition and stays stable across keystrokes, keeping the prompt KV cache warm without recomputing the long context on each key. If the reading alone does not fit, `fits` returns `false` and the request is not made.
 
-Layers as in research 4.1, with fixed shapes and one source file per part (tokenizer, weights, router, n-gram memory,
-attention, FFN and experts, head). One request:
+### 8.4 Tokenizer (`model/bpe`)
 
-The tokenizer is shared code, `model/bpe`: byte-level BPE inside one character (section 1). It reads only the compiled merge table in
-`konbu.weights`. The two published formats are parsed once, by `konbu-model` during conversion: `vocab.json` with `merges.txt` for zenz,
-`tokenizer.json` for nagamochi. Special tokens come from the same files and are checked against the ids the engine expects.
+The tokenizer is shared code, `model/bpe`: byte-level BPE reading only the compiled merge table embedded in `konbu.weights`. Published `tokenizer.json` files are parsed once by `model/fetch` during `konbu-model fetch`, and special tokens are validated against the expected IDs before installing.
 
-1. Tokenize; keep the longest common token prefix of the cached prompt; run the new prompt tokens.
-2. Merge the candidates into a token trie and process it level by level, one batch of rows per level.
-3. For each candidate add the log-probabilities, including the end token, and note the first divergence.
-
-The key/value cache belongs to the handle: 256 tokens × 8 layers × 128 values × 4 bytes = 1 MB. Candidate rows go to a
-scratch area. Cancel and deadline are checked between levels, so the bound for stopping is one level.
-
-### 8.5 RWKV engine
-
-Metal-first: one command buffer per request with all rows of the trie, half-float weights wrapped without a copy. Reuse is a state
-snapshot of 2.4 MB at the end of the prompt and one before the reading. The CPU path in Odin is the reference and
-the fallback. The only code shared with zenz is `model/bpe`.
-
-### 8.5b GPT-2 / genmai engine (`model/gpt2`, `model/gpt2/metal`)
+### 8.5 GPT-2 / genmai engine (`model/gpt2`, `model/gpt2/metal`)
 
 One parameterised GPT-2 engine serves both `genmai-90M` (12 layers, 768 hidden dim, 12 heads) and `genmai-310M` (24 layers, 1,024 hidden dim, 16 heads) from the `config.json` dimensions stored in `konbu.weights`:
 
 - **8-bit weights (`Q8_G64`)**: linear projection matrices (`c_attn`, `c_proj`, `mlp.c_fc`, `mlp.c_proj`) are stored as unsigned 8-bit group-64 affine quantized weights with FP16 per-group scales and biases (`genmai-310M` preserves its published `genmai-quantized-out-in` 8-bit weights; `genmai-90M` quantizes its published FP32 linear matrices locally during `konbu-model fetch`). Token/position embeddings, layer norms, and biases are stored in FP16. `open` maps `konbu.weights` read-only (`PROT_READ, MAP_PRIVATE`) and wraps the page-aligned weight arena with `newBufferWithBytesNoCopy` (`weights_zero_copy = true`, `open_cbs = 0`).
 - **Scoring, right context, and generation**: KKC prompt `EE02 left` `EE00 reading` `EE01` scores candidates over a shared token trie with prefix KV-cache reuse (stored as FP16/U16 per head). When lexical right context is present (`model.has_lexical_right_context`), a second Self-LM pass scores `left + candidate + right` (causal Bayes Self-LM) so right context disambiguates homophones cleanly. `generate` runs 5-beam autoregressive decoding over the same KV cache on both CPU and Metal.
-- **Backends & safety**: Metal (`model/gpt2/metal`) is the default backend on Apple Silicon, with CPU Accelerate (`cblas_sgemm` over tiled dequantized blocks) and Plain Odin (`#simd[2]f64` tiled reference) always linked as reference and fallback. `model/gpt2` shares only `model` and `model/bpe` and imports neither `model/zenz` nor `model/rwkv`.
+- **Backends & safety**: Metal (`model/gpt2/metal`) is the default backend on Apple Silicon, with CPU Accelerate (`cblas_sgemm` over tiled dequantized blocks) and Plain Odin (`#simd[2]f64` tiled reference) always linked as reference and fallback. `model/gpt2` imports only `model` and `model/bpe`.
 
 ### 8.6 Metal, and how the backend is chosen
 
-Both adapters get a Metal path: shaders with fixed shapes, `simdgroup` matrix products, half floats, shared buffers over the
-`f16` sections of 4.3, prebuilt pipelines and unretained references. The implementer reads Apple's current Metal documentation before writing kernels.
-Whether a read-only file mapping can be wrapped by `newBufferWithBytesNoCopy` is tested first; if it cannot, the weights are read into page-aligned
-memory once and that copy is counted in the memory report.
+Each adapter may provide a Metal path alongside its CPU path: shaders with `simdgroup` matrix products, shared buffers over page-aligned weight sections via `newBufferWithBytesNoCopy`, prebuilt pipelines, and unretained references. Whether a read-only file mapping can be wrapped by `newBufferWithBytesNoCopy` is verified; if it cannot, weights fall back to a page-aligned copy counted in the memory report.
 
-`mise run model:bench` measures **whole requests** from recorded typing: one request per key at 60, 120 and 200 ms spacing,
-prompts of 5 to 60 tokens, 16 candidates, for each backend. It reports cold (first after opening), warm and after 2 s and 10 s idle, with
-GPU keep-awake on and off, and the resource use per 1,000 keys: CPU energy from `ri_energy_nj` in
-`proc_pid_rusage`, and GPU time from `task_gpu_utilisation` in `TASK_POWER_INFO_V2`. GPU energy per process is
-not available without administrator rights, so GPU time stands for it, and the report says so.
+`mise run model:bench` measures **whole requests** from recorded typing (`legacy_27` and `typing_replay`): one request per key at 60, 120 and 200 ms spacing, 16 candidates, across the shipped backends (`metal`, `metal+keep_awake`, and `accelerate`) in alternating order. The slow plain CPU reference backend (`plain`) is omitted by default and measured only with `--include-plain`. The benchmark reports cold (first after opening), warm, 2 s and 10 s idle, and resource use per 1,000 keys: CPU energy from `ri_energy_nj` in `proc_pid_rusage`, and GPU time from `task_gpu_utilisation` in `TASK_POWER_INFO_V2` and Metal command-buffer execution time. GPU energy per process is not available without administrator rights, so GPU time stands for it, and the report says so.
 
-**Rule.** The default backend of an adapter is the one with the lower p95 over the 120 ms run, idle starts included. A difference under
-10 % goes to the one with less energy. The result, date, machine and load go into `design-docs/measurements.md`, and the
-choice is a constant in the adapter. **The CPU path is always linked**, because it is the reference and the fallback of R7, also when Metal wins. Only a
-losing Metal package is left out: if Metal loses for zenz, `model/zenz/metal` stays available to the benchmark but is not linked into the product, and
-`verify:packages` checks that. **Keep-awake** (an empty command buffer every 20 ms from the first key until 300 ms after the last)
-is written for the benchmark and shipped only if it lowers p95 by 20 % or more. No GPU work happens while the user is not typing.
+**Rule.** The default backend of an adapter is the one with the lower p95 over the 120 ms run, idle starts included. A difference under 10 % goes to the one with less energy. The result, date, machine and load go into `design-docs/measurements.md`, and the choice is a constant in the adapter. **The CPU path is always linked**, because it is the reference and the fallback of R7, also when Metal wins. A losing Metal package is not linked into the product, and `verify:packages` enforces package boundaries. **Keep-awake** (an empty command buffer every 20 ms from the first key until 300 ms after the last) is written for the benchmark and shipped only if it lowers p95 by 20 % or more. No GPU work happens while the user is not typing.
 
 ### 8.7 Libraries through FFI
 
@@ -530,16 +505,12 @@ is written for the benchmark and shipped only if it lowers p95 by 20 % or more. 
 | `imk/client_call.m` (konbu's own, about 60 lines of Objective-C) | Client calls can raise exceptions, and Mozc guards them with `@try`; Odin cannot catch them, and an uncaught one ends the input method with the user's text. Each function sends one message inside `@try` and returns false on an exception. No logic | konbu's | about 3 KB | one `clang -c` before `odin build`; clang is already needed for linking |
 | Metal, Foundation, AppKit, InputMethodKit, Carbon | GPU, UI, input method | part of macOS | 0 | Odin's bindings, gekko, a few declarations |
 
-There is no third-party library. llama.cpp is a reference under `.raven` only.
+There is no third-party library linked into konbu.
 
 ### 8.8 Parity
 
-`mise run model:parity` compares with a full-precision reference that runs outside the product. For zenz it is the pinned safetensors converted to GGUF by the
-converter in the pinned llama.cpp tree (`ZenzHCForCausalLM`). For nagamochi it is the published `modeling_rwkv7.py` with `tokenizer.json`, and for `genmai-90M` / `genmai-310M` (`gpt2` adapter) it is `scripts/gpt2_ref.py` (PyTorch/HuggingFace GPT-2 evaluating the published `model.safetensors` or dequantized `model-8bit.safetensors` in FP32 with `tokenizer.json`), run in the isolated Python environment under `.raven/tools/parity-venv` with pinned package hashes.
-The comparison uses 200 checked-in prompts and the whole vocabulary plus OOV characters: token ids equal;
-argmax equal wherever the reference's top two logits differ by more than the tolerance; logits within the tolerance; reused state against fresh; and Accelerate against Plain and Metal. The tolerance is
-the first run's maximum difference doubled, stored in `tests/model/tolerances.json`, and never raised. The cap is `0.05` in logits for models whose converted weights match the published precision (`zenz-v3.5-xsmall`, `nagamochi-v1-stage2`, `genmai-310M`). For a model whose published FP32 weights are locally quantized to 8-bit `Q8_G64` during `model:fetch` (`genmai-90M`), the reference-vs-engine cap is `0.35` to cover the deterministic 8-bit quantization delta in raw logits (with 0 argmax mismatches across all 200 prompts), while engine-to-engine and reuse tolerances (`accelerate_vs_plain`, `accelerate_vs_metal`, `fresh_vs_reused`, `metal_fresh_vs_reuse`) remain tightly bounded well under `0.05`. The Metal path has its own recorded tolerance under the same cap. If the zenz converter cannot run, the published Python model
-code of the same revision is the reference. If no reference runs, parity is reported as not run and the slice is not done. The command is not part of `mise run test`, because it needs downloads.
+`mise run model:parity` compares with a full-precision reference that runs outside the product. For `genmai-90M` and `genmai-310M` (`gpt2` adapter), the reference is `scripts/gpt2_ref.py` (PyTorch/HuggingFace GPT-2 evaluating the published `model.safetensors` or dequantized `model-8bit.safetensors` in FP32 with `tokenizer.json`), run in the isolated Python environment under `.raven/tools/parity-venv` with pinned package hashes.
+The comparison uses 200 checked-in prompts and the whole vocabulary plus OOV characters: token ids equal; argmax equal wherever the reference's top two logits differ by more than the tolerance; logits within the tolerance; reused state against fresh; and Accelerate against Plain and Metal. The tolerance is the first run's maximum difference doubled, stored in `tests/model/tolerances.json`, and never raised. The cap is `0.05` in logits for models whose converted weights match the published precision (`genmai-310M`). For a model whose published FP32 weights are locally quantized to 6-bit `Q6_G64` layers + 8-bit `Q8_G64` embeddings during `model:fetch` (`genmai-90M`), the reference-vs-engine cap is `1.5` to cover the deterministic 6-bit quantization delta in raw logits (`0.7375` max diff, with 0 argmax mismatches across all 200 prompts), while engine-to-engine and reuse tolerances (`accelerate_vs_plain`, `accelerate_vs_metal`, `fresh_vs_reused`, `metal_fresh_vs_reuse`) remain tightly bounded well under `0.05` (`<= 0.00078`). The Metal path has its own recorded tolerance under the same cap. If no reference runs, parity is reported as not run and the slice is not done. The command is not part of `mise run test`, because it needs downloads.
 
 Floating-point inference is **not** covered by Lean or Quint. Parity, conformance and quality measurements cover it.
 
@@ -555,15 +526,17 @@ Kind  :: enum u8 { None, Rank, Check }
 Model :: enum u8 { Off, Loading, Ready }
 Task  :: enum u8 { Wait, Open, Score, Stop }
 Slots :: struct {
-    waiting, running: u32, waiting_kind, running_kind: Kind, latest: u32, latest_invalidated, cancel, stopping: bool,
+    waiting, running: u32, waiting_kind, running_kind: Kind, latest: u32, latest_invalidated, generating, cancel, stopping: bool,
     model: Model, want, have: u32,      // versions of the model configuration
     fails: u8,
 }
 ```
 
 A ticket is a process-wide counter; the job records which session, generation and round, or which check and batch, it belongs to, and the result records the model configuration version that scored it.
-Transitions: `publish(ticket, kind)`, `take() -> Task`, `finish(status)`, `reload`, `opened(version, ok)`, `invalidate(ticket)`, `deliver(ticket, model_version, initial, expired) -> Delivery`, `stop`. The struct is only touched under one
+Transitions: `publish(ticket, kind)`, `take() -> Task`, `begin_generate() -> bool`, `finish(status)`, `reload`, `opened(version, ok)`, `invalidate(ticket)`, `deliver(ticket, model_version, initial, expired) -> Delivery`, `stop`. The struct is only touched under one
 mutex (and mirrored to a ref-counted delivery gate for main-queue callbacks), so every interleaving of the threads is a sequence of these transitions. That sequence is what Quint explores.
+
+- `begin_generate` transitions an active, uncancelled `Rank` request from scoring into candidate generation (setting `generating = true`, cleared on `finish`), refusing non-`Rank`, already-generating, cancelled, or idle states. Cancellation (`publish`, `reload`, `invalidate`, `stop`) and late deadlines (`Deadline`) propagate through the same `cancel` flag and `finish`/`deliver` gates so cancelled or late generated candidates are never delivered.
 
 - `publish` replaces a waiting request and marks a running one for cancellation. `Rank` replaces `Check`; typing wins. With the model `Off` it refuses.
   While it is `Loading`, the latest request waits, and its deadline decides whether it is still useful.
@@ -586,7 +559,8 @@ mutex (and mirrored to a ref-counted delivery gate for main-queue callbacks), so
 | `ready_is_wanted` | `Ready` implies `have = want`; no request starts while the model is `Loading` |
 | `reload_cancels` | After `reload` no scores of the old model are delivered |
 | `none_forgotten` | Every published request ends in exactly one of: superseded or invalidated, returned by `reload`, or a `finish` with `Status` or `Scores` |
-| `reload_lands` | Witness: a `reload` during opening leads to a second `Open` and then to `Ready` with the last version |
+| `generate_safe` | `generating` holds only while a `Rank` request (or an in-flight invalidated request with `cancel = true`) is running; stopping, reload, superseding, or invalidation while generating always sets `cancel` |
+| `reload_lands` | Witness: a `reload` during opening leads to a second `Open` and then to `Ready` with the last version (plus witnesses for `generate_done`, `generate_cancelled`, and `generate_late`) |
 
 ### 9.2 Ownership and hand-off
 
@@ -608,7 +582,7 @@ mutex (and mirrored to a ref-counted delivery gate for main-queue callbacks), so
 
 ### 10.1 Reading recovery
 
-Input: the selected text, at most 2,000 characters, and 40 characters on both sides. `sentence_end` splits it. For each sentence a Viterbi
+Input: the selected text, at most 2,000 characters, and surrounding text on both sides according to `context_range` (default 40 characters per side, or up to the line break capped at 256 characters per side in `"line"` mode). `sentence_end` splits it. For each sentence a Viterbi
 over the surface uses "value → tokens" and the same costs. Runs without an entry are protected. The result is one reading per segment. It is
 a guess, so findings compare only surfaces with the **same** recovered reading.
 
@@ -671,11 +645,11 @@ applied in any order. `revert` restores all applied places the same way, with re
   | Purpose | Accepted |
   |---|---|
   | **Exact**: before and after a replacement, and for undo | Only `actualRange` equal to the requested range and a string of that UTF-16 length with the expected content. Anything else is "no text" |
-  | **Context**: up to 40 Unicode characters before and after the cursor (up to 80 UTF-16 units when supplementary characters are present), never used to write | The part strictly adjacent to the cursor. Right: `actualRange` starts at the requested start, or one unit later or earlier only when a split surrogate pair at the cursor boundary is demonstrated, and may be shorter (end of the document). Left: it ends at the cursor with the same surrogate-demonstrated tolerance and may be shorter. The string's length must match `actualRange`; a broken half pair at either end is cut off and any excess beyond 40 characters is trimmed from the far end. Otherwise that side is empty, and the other side is still used |
+  | **Context**: up to `context_range` Unicode characters before and after the cursor (`1..=200`, default `40`, or `"line"` up to the line break with a fixed cap of `LINE_MAX_CONTEXT_RUNES = 256` characters per side; up to `2×` UTF-16 units when supplementary characters are present), read once at the start of composition and never used to write | The part strictly adjacent to the cursor. Right: `actualRange` starts at the requested start, or one unit later or earlier only when a split surrogate pair at the cursor boundary is demonstrated, and may be shorter (end of the document). Left: it ends at the cursor with the same surrogate-demonstrated tolerance and may be shorter. The string's length must match `actualRange`; a broken half pair at either end is cut off, any text past a line break (`\n`/`\r`) is dropped, and any excess beyond the configured limit is trimmed from the far end. Otherwise that side is empty, and the other side is still used |
 
-  Near the end of a document a request for 40 characters after the cursor is thus answered with fewer, or raises an exception and gives an empty right side. `length` is still not called, because the header warns that it can be expensive.
+  Near the end of a document a request for the configured range after the cursor is thus answered with fewer, or raises an exception and gives an empty right side. `length` is still not called, because the header warns that it can be expensive. Because `"line"` requests at most one fixed-size window per side (256 runes, 1–2 `stringFromRange` calls per side if supplementary pairs are present), a very long single-line document cannot delay a key.
   An exception on one side does not affect the other side, nor later compositions.
-- The exclusion of Word, Excel and PowerPoint is inside the one procedure that calls `selectedRange`. It therefore also holds for context reads at the start of a composition and for undo.
+- The exclusion of Word, Excel and PowerPoint is inside the one procedure that calls `selectedRange`, and secure-input checks happen before any read. Every 10.4 safety rule therefore holds identically for every `context_range` value, including `"line"`.
 
 ### 10.5 Applications without text access
 
@@ -715,12 +689,11 @@ alternative, Return applies, `a` applies all eligible, `z` reverts, Escape close
 
 ### 11.2 `konbu-ui`
 
-A second executable in the same bundle, using gekko's `window.run` and `text_field` as they are. Pages: **settings** (live or classic, model, context,
-download with progress and licence text) and **check** (10.5). The input method starts it with `posix_spawn` and never waits for it:
+A second executable in the same bundle, using gekko's `window.run` and `text_field` as they are. Pages: **settings** (live or classic, model, context on/off, **context range** with `1..=200` per side and `"Whole line"` stating that it reaches to the line break rather than window wrap, punctuation, download with progress and licence text) and **check** (10.5). The input method starts it with `posix_spawn` and never waits for it:
 a `DISPATCH_SOURCE_TYPE_PROC` source with `NOTE_EXIT` on the main queue calls `waitpid` with `WNOHANG`. While it runs, the menu command brings it to the front instead of starting another.
 On its check page the user can apply the proposal of a place, **choose another candidate for that place**, or apply all eligible ones: the same three offers of R5 as in the panel, with the same `core/fix`.
 It writes `settings.json` atomically (merging only the field changed by the user); the input method reads the file again when its modification time changed at `activateServer:`. If the model changed, it calls `reload` (9.1) and goes on.
-Both pages scroll vertically within the window viewport (with a `320×240` minimum content size enforced on the `NSWindow` through `gekko/window`) so every control, status message and model disclosure remains reachable at any window size. The model page reports `Installed` only when lightweight metadata inspection (header, section bounds, tensor layout and compiled tokenizer, without loading weights) agrees with the default adapter, uses distinct control identities for Download and Cancel, and cancels and joins any active download when the window closes or the application is asked to quit. Downloads bound stall time and file size, cache each verified source file immediately, hold `flock` on their staging directory so subsequent runs remove only stale leftovers, and terminate child transfers if the parent is signalled or exits abruptly.
+Both pages scroll vertically within the window viewport (with a `320×240` minimum content size enforced on the `NSWindow` through `gekko/window`) so every control, status message and model disclosure remains reachable at any window size. The model page shows size, base model, licence and source for both `genmai-90M` and `genmai-310M` before download, reports `Installed` only when lightweight metadata inspection (header, section bounds, tensor layout and compiled tokenizer, without loading weights) agrees with the `gpt2` adapter, uses distinct control identities for Download and Cancel, and cancels and joins any active download when the window closes or the application is asked to quit. Downloads bound stall time and file size, cache each verified source file immediately, hold `flock` on their staging directory so subsequent runs remove only stale leftovers, and terminate child transfers if the parent is signalled or exits abruptly.
 This separation is needed because one process cannot run both loops, and it keeps window memory out of the input method.
 
 ## 12. InputMethodKit
@@ -741,10 +714,9 @@ This separation is needed because one process cannot run both loops, and it keep
 - `client` calls are behind a table of procedures (`Client`), so the same code runs against a **fake client**: a text buffer in Odin with switches for
   "no document access", "ignores replacement ranges", "returns a shorter range", "raises an exception past the end", "leaves `actualRange` unwritten", "splits a surrogate pair" and "changes text between calls".
   The fake client is this table and not an Objective-C object: the framework refuses unknown client objects (section 1), so the self-test creates its controllers with server and client `nil`.
-- `Info.plist` as in research 8, bundle identifier `dev.tacogips.inputmethod.konbu`, three input modes (`Japanese` romaji, `Kana` direct JIS kana, and `Roman`), `LSUIElement`.
-- `mise run bundle` builds `bin/Konbu.app` with `konbu`, `konbu-ui`, `konbu-model`, the dictionary, icon and notices, and signs it ad hoc.
-  `mise run bundle:check` verifies plist, signature, linked libraries (system only), notices, that the class answers all selectors, and
-  runs `konbu --self-test`, which drives a real controller object against the fake client in process. It creates no `IMKServer` and registers nothing.
+- `Info.plist` as in research 8, bundle identifier `dev.tacogips.inputmethod.konbu`, three input modes (`Japanese` romaji, `Kana` direct JIS kana, and `Roman`), `LSUIElement`, and `CFBundleLocalizations` (`en`, `ja`). Localized `InfoPlist.strings` under `Contents/Resources/{en,ja}.lproj/` give readable mode names in System Settings and the input menu (`Konbu`, `Konbu Kana`, `Konbu Roman` in English; `Konbu（ローマ字）`, `Konbu（かな）`, `Konbu（英数）` in Japanese).
+- `mise run bundle` builds `bin/Konbu.app` with `konbu`, `konbu-ui`, `konbu-model`, the dictionary, icon, localized `InfoPlist.strings`, and notices, and signs it ad hoc.
+  `mise run bundle:check` verifies `Info.plist`, localized `InfoPlist.strings` for all three modes, signature, linked libraries (system only), notices, that the class answers all selectors, runs `konbu --self-test` (which drives a real controller object against the fake client in process, including real-model settling and in-process model reload/memory release when weights are present), runs `konbu --server-check`, and runs `konbu-ui --smoke`. It registers nothing.
 
 ## 13. Privacy
 
@@ -857,9 +829,9 @@ fake client: key events, the blocked model and memory of the process. Each write
 | File | Content |
 |---|---|
 | `mozc.tsv` | The 307 `Conversion Expected` rows of Mozc's `evaluation.tsv`, BSD-3-Clause, with notice |
-| `context.tsv` | At least 200 cases written for konbu as **pairs**: the same reading in two contexts with two different answers. A converter that ignores context gets at most half. At least 40 cases need the right context |
+| `context.tsv` | 270 cases (135 pairs) written for konbu as **pairs**: the same reading in two contexts with two different answers (including 20 pairs with disambiguating text beyond 40 characters and across sentence boundaries on the same line). A converter that ignores context gets at most half. 90 cases need the right context |
 | `names.tsv`, `mixed.tsv`, `short.tsv` | Names; digits, Latin and symbols; particles and short input |
-| `correct.tsv`, `planted.tsv` | Correct sentences for false alarms; sentences with several planted homophone errors and their positions |
+| `correct.tsv`, `planted.tsv` | 136 correct sentences for false alarms and 116 sentences with 1–3 planted homophone errors and their positions (including 16 multi-sentence single-line rows beyond 40 characters in each file) |
 | `typing.tsv` | Romaji sequences with expected final text, for live conversion |
 
 Every set is split into `tune` and `test` by a hash of the row; pairs stay together. Constants are tuned on `tune` only, and the report shows both. A Mozc baseline is optional: if the owner has a separately
@@ -946,7 +918,7 @@ Notices for Mozc, IPAdic, ICOT and the Okinawa dictionary are in `Resources/lice
 Open, and not hidden by this design:
 
 - Behaviour in real applications, including ad-hoc signing and the run-time class under a real `IMKServer`, is unverified until the owner installs the bundle from slice S05. Later slices do not depend on the answer, but early feedback is worth having.
-- The licence of the default model rests on a metadata tag. That is enough for a download by the user, not for bundling.
+- The default model (`genmai-90M`) and opt-in model (`genmai-310M`) are licensed under CC BY-SA 4.0 (with full licence text and base-model attributions bundled in `Resources/licenses/MODELS.md` and `CC-BY-SA-4.0.txt`). Models are never bundled in `Konbu.app`; the user downloads them explicitly from Settings.
 - The model gain is modest in the data so far, and the context evidence is 18 cases. The pairs in `context.tsv` are the first real test of R3.
 - Recovered readings are guesses. That limits how many planted errors can be found.
 - `mitsume-v1` was not measured. It is a candidate for a third adapter and is not planned.

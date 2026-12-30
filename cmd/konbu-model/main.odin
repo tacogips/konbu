@@ -190,8 +190,8 @@ run_fetch_with_bindings :: proc(bindings: []Adapter_Binding, target: string, bas
 			nm, opts.out_dir, nm, stats.file_bytes, stats.total_tensors,
 		)
 		fmt.printf(
-			"Rounded BF16->F16 values: %d total (engram=%d, matrices=%d)\n",
-			stats.rounded_values, stats.rounded_engram, stats.rounded_matrices,
+			"Rounded/quantized values: %d total (matrices=%d)\n",
+			stats.rounded_values, stats.rounded_matrices,
 		)
 	}
 	return 0
@@ -452,7 +452,7 @@ run_conformance_with_bindings :: proc(
 		}
 	}
 
-	// 5. Optional adapter-specific extra conformance checks (e.g. zenz S07 checks).
+	// 5. Optional adapter-specific extra conformance checks (e.g. gpt2 right-context & 5-beam checks).
 	if binding.extra_conformance != nil {
 		if !binding.extra_conformance(binding, valid_dir, iters) {
 			return 1

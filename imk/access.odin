@@ -5,6 +5,7 @@ import "core:strings"
 import "core:unicode/utf16"
 import "core:unicode/utf8"
 import "konbu:core/text"
+import "konbu:model"
 
 // Context strings read around the cursor (design 10.4). Both strings are owned by the caller's allocator.
 Context_Result :: struct {
@@ -175,7 +176,8 @@ shift_utf16_range :: proc(r: UTF16_Range, edit: UTF16_Range, new_text: string) -
 	return UTF16_Range{location = u64(res.range.start), length = u64(res.range.len)}, true
 }
 
-// Read up to 40 Unicode characters before `left_end` and after `right_start` using the context rule (design 10.4).
+// Read surrounding context before `left_end` and after `right_start` using the context rule (design 10.4)
+// bounded by `context_range` (1..=200 chars or "line" capped at model.LINE_MAX_CONTEXT_RUNES).
 // Caller must already have verified document access and that no marked text is active.
 @(private = "package")
 read_context_around :: proc(
@@ -183,13 +185,14 @@ read_context_around :: proc(
 	left_end: u64,
 	right_start: u64,
 	allocator := context.allocator,
+	context_range: model.Context_Range = {},
 ) -> Context_Result {
 	if client_aborted(c) {
 		return Context_Result{supported = false}
 	}
 	left_str := ""
 	if left_end > 0 {
-		left_str = read_context_side_chars(c, left_end, .Left, allocator)
+		left_str = read_context_side_chars(c, left_end, .Left, context_range, allocator)
 	}
 	if client_aborted(c) {
 		if len(left_str) > 0 {
@@ -200,7 +203,7 @@ read_context_around :: proc(
 
 	right_str := ""
 	if right_start < NOT_FOUND - 1 {
-		right_str = read_context_side_chars(c, right_start, .Right, allocator)
+		right_str = read_context_side_chars(c, right_start, .Right, context_range, allocator)
 	}
 	if client_aborted(c) {
 		if len(left_str) > 0 {
@@ -219,10 +222,14 @@ read_context_around :: proc(
 	}
 }
 
-// Read up to 40 Unicode characters before and after the cursor/selection using the context rule (design 10.4).
+// Read surrounding context before and after the cursor/selection using the context rule (design 10.4).
 // Never reads while marked text exists or when markedRange fails (design 12 & 14). An error or exception
 // on one side leaves that side empty while still reading the other side. Returned strings are owned by `allocator`.
-read_context :: proc(c: ^Client, allocator := context.allocator) -> Context_Result {
+read_context :: proc(
+	c: ^Client,
+	allocator := context.allocator,
+	context_range: model.Context_Range = {},
+) -> Context_Result {
 	sel, supported := document_selection(c, allocator)
 	if client_aborted(c) || !supported || c.string_from_range == nil || c.marked_range == nil {
 		return Context_Result{supported = false}
@@ -234,7 +241,7 @@ read_context :: proc(c: ^Client, allocator := context.allocator) -> Context_Resu
 
 	left_end := sel.location
 	right_start := sel.location + sel.length
-	return read_context_around(c, left_end, right_start, allocator)
+	return read_context_around(c, left_end, right_start, allocator, context_range)
 }
 
 // Read a range strictly under the exact rule of design 10.4:
@@ -704,6 +711,7 @@ undo_commit :: proc(
 	allocator := context.allocator,
 	out_ctx: ^Context_Result = nil,
 	expected_range: UTF16_Range = NOT_FOUND_RANGE,
+	context_range: model.Context_Range = {},
 ) -> Undo_Result {
 	if out_ctx != nil {
 		out_ctx^ = Context_Result{}
@@ -769,7 +777,7 @@ undo_commit :: proc(
 		destroy_context_result(&captured_ctx, allocator)
 	}
 	if out_ctx != nil {
-		captured_ctx = read_context_around(c, target.location, target.location + target.length, allocator)
+		captured_ctx = read_context_around(c, target.location, target.location + target.length, allocator, context_range)
 		if client_aborted(c) {
 			destroy_context_result(&captured_ctx, allocator)
 			return Undo_Result{status = .Pre_Read_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked}
@@ -1195,10 +1203,66 @@ trim_context_chars :: proc(s: string, side: Context_Side, max_chars: int, alloca
 }
 
 @(private = "file")
+has_line_break :: proc(s: string) -> bool {
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '\n' || s[i] == '\r' {
+			return true
+		}
+	}
+	return false
+}
+
+// Trim a valid UTF-8 context string at the nearest line break ('\n' or '\r') away from the cursor.
+@(private = "file")
+trim_context_to_line :: proc(s: string, side: Context_Side, allocator: runtime.Allocator) -> string {
+	if len(s) == 0 {
+		return s
+	}
+	sub := s
+	switch side {
+	case .Left:
+		start := 0
+		for i := len(s) - 1; i >= 0; i -= 1 {
+			if s[i] == '\n' || s[i] == '\r' {
+				start = i + 1
+				break
+			}
+		}
+		if start == 0 {
+			return s
+		}
+		sub = s[start:]
+	case .Right:
+		end := len(s)
+		for i := 0; i < len(s); i += 1 {
+			if s[i] == '\n' || s[i] == '\r' {
+				end = i
+				break
+			}
+		}
+		if end == len(s) {
+			return s
+		}
+		sub = s[:end]
+	}
+	if len(sub) == 0 {
+		delete(s, allocator)
+		return ""
+	}
+	cloned, err := strings.clone(sub, allocator)
+	delete(s, allocator)
+	if err != .None {
+		return ""
+	}
+	return cloned
+}
+
+@(private = "file")
 read_context_side_chars :: proc(
 	c: ^Client,
 	cursor: u64,
 	side: Context_Side,
+	cr: model.Context_Range,
 	allocator: runtime.Allocator,
 ) -> string {
 	if client_aborted(c) {
@@ -1208,7 +1272,9 @@ read_context_side_chars :: proc(
 	if avail == 0 {
 		return ""
 	}
-	want1 := min(avail, u64(CONTEXT_UTF16_UNITS))
+	max_chars := model.context_range_limit(cr)
+	is_line := model.context_range_is_line(cr)
+	want1 := min(avail, u64(max_chars))
 	req1 := UTF16_Range{location = cursor - want1, length = want1} if side == .Left else UTF16_Range{location = cursor, length = want1}
 	s1, chars1, pairs1, ok1 := read_context_side_once(c, req1, side, allocator)
 	if client_aborted(c) {
@@ -1221,12 +1287,12 @@ read_context_side_chars :: proc(
 		return ""
 	}
 
-	// When supplementary characters (2 UTF-16 units each) reduced the character count below 40
-	// and more document units exist on this side, perform one wider bounded read (up to 80 units)
-	// so up to 40 Unicode characters are recovered (LP11). If the wider read fails (e.g. throw_past_end),
-	// retain the already validated first pass.
-	if pairs1 > 0 && chars1 < CONTEXT_MAX_CHARS && avail > want1 && !client_aborted(c) {
-		want2 := min(avail, u64(CONTEXT_MAX_UTF16_UNITS))
+	// When supplementary characters (2 UTF-16 units each) reduced the character count below max_chars
+	// (without already hitting a line break) and more document units exist on this side, perform one
+	// wider bounded read (up to 2 * max_chars UTF-16 units) so up to max_chars Unicode characters are
+	// recovered (LP11). If the wider read fails (e.g. throw_past_end), retain the validated first pass.
+	if pairs1 > 0 && chars1 < max_chars && (!is_line || !has_line_break(s1)) && avail > want1 && !client_aborted(c) {
+		want2 := min(avail, u64(max_chars * 2))
 		req2 := UTF16_Range{location = cursor - want2, length = want2} if side == .Left else UTF16_Range{location = cursor, length = want2}
 		s2, _, _, ok2 := read_context_side_once(c, req2, side, allocator)
 		if client_aborted(c) {
@@ -1242,7 +1308,10 @@ read_context_side_chars :: proc(
 		}
 	}
 
-	return trim_context_chars(s1, side, CONTEXT_MAX_CHARS, allocator)
+	if is_line {
+		s1 = trim_context_to_line(s1, side, allocator)
+	}
+	return trim_context_chars(s1, side, max_chars, allocator)
 }
 
 @(private = "file")

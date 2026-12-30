@@ -215,8 +215,8 @@ write_zero_pad :: proc(fd: posix.FD, pad_bytes: u64) -> bool {
 
 // convert_safetensors converts HuggingFace GPT-2 safetensors (or genmai-quantized-out-in
 // 8-bit safetensors) + compiled BPE table into a page-aligned konbu.weights file.
-// When `quantize_q8` is true on a float safetensors source, layer linear matrices are
-// affine-quantized to Q8_G64 (groups of 64) to cut weight memory nearly in half.
+// `quant_mode` (or legacy `quantize_q8 = true`) controls layer linear matrix quantization
+// (`.F16`, `.Q8_G64`, or `.Q6_G64`); `quantize_wte_q8` quantizes `wte.weight` to `Q8_G64`.
 convert_safetensors :: proc(
 	safetensors_path: string,
 	tok_blob: []u8,
@@ -226,9 +226,15 @@ convert_safetensors :: proc(
 	out_path: string,
 	allocator := context.allocator,
 	quantize_q8 := false,
+	quant_mode := Quant_Mode.None,
+	quantize_wte_q8 := false,
 ) -> (stats: Convert_Stats, err_msg: string, ok: bool) {
 	if !validate_config(cfg) {
 		return {}, fmt.aprintf("invalid gpt2 model config", allocator = allocator), false
+	}
+	eff_qmode := quant_mode
+	if eff_qmode == .None && quantize_q8 {
+		eff_qmode = .Q8_G64
 	}
 
 	sf_data, rerr := os.read_entire_file_from_path(safetensors_path, allocator)
@@ -369,23 +375,66 @@ convert_safetensors :: proc(
 				scales_dtype = sdt, scales_start = ss, scales_end = se,
 				biases_dtype = bdt, biases_start = bs, biases_end = be,
 			}
-			hdr.tensors[idx] = Tensor_Desc{
-				layer      = sp.layer,
-				kind       = sp.kind,
-				dtype      = .Q8_G64,
-				numel      = sp.numel,
-				f16_offset = f16_cursor,
+			if eff_qmode == .Q6_G64 {
+				hdr.tensors[idx] = Tensor_Desc{
+					layer      = sp.layer,
+					kind       = sp.kind,
+					dtype      = .Q6_G64,
+					numel      = sp.numel,
+					f16_offset = f16_cursor,
+				}
+				q_padded := align_up(n_groups * Q6_GROUP_BYTES, 64)
+				sb_padded := align_up(n_groups * 2, 64)
+				f16_cursor += q_padded + sb_padded + sb_padded
+			} else {
+				hdr.tensors[idx] = Tensor_Desc{
+					layer      = sp.layer,
+					kind       = sp.kind,
+					dtype      = .Q8_G64,
+					numel      = sp.numel,
+					f16_offset = f16_cursor,
+				}
+				q_padded := align_up(sp.numel, 64)
+				sb_padded := align_up(n_groups * 2, 64)
+				f16_cursor += q_padded + sb_padded + sb_padded
 			}
-			q_padded := align_up(sp.numel, 64)
-			sb_padded := align_up(n_groups * 2, 64)
-			f16_cursor += q_padded + sb_padded + sb_padded
 		} else {
 			dt, s, e, ok_w := lookup_sf(jobj, u64(len(data_base)), sp.name, sp.numel, false)
 			if !ok_w {
 				return {}, fmt.aprintf("missing or invalid F16/F32/BF16 tensor %q", sp.name, allocator = allocator), false
 			}
 			entries[idx] = Sf_Entry{dtype = dt, start = s, end = e}
-			if quantize_q8 && sp.transpose {
+			if quantize_wte_q8 && sp.kind == .Wte_Weight {
+				if u64(cfg.hidden_size) % Q8_GROUP_SIZE != 0 {
+					return {}, fmt.aprintf("quantize_wte_q8 hidden_size %d not divisible by %d", cfg.hidden_size, Q8_GROUP_SIZE, allocator = allocator), false
+				}
+				n_groups := u64(cfg.vocab_size) * (u64(cfg.hidden_size) / Q8_GROUP_SIZE)
+				hdr.tensors[idx] = Tensor_Desc{
+					layer      = sp.layer,
+					kind       = sp.kind,
+					dtype      = .Q8_G64,
+					numel      = sp.numel,
+					f16_offset = f16_cursor,
+				}
+				q_padded := align_up(sp.numel, 64)
+				sb_padded := align_up(n_groups * 2, 64)
+				f16_cursor += q_padded + sb_padded + sb_padded
+			} else if eff_qmode == .Q6_G64 && sp.transpose {
+				if sp.src_rows % Q6_GROUP_SIZE != 0 {
+					return {}, fmt.aprintf("quantize_q6 in_cols %d not divisible by %d for %q", sp.src_rows, Q6_GROUP_SIZE, sp.name, allocator = allocator), false
+				}
+				n_groups := sp.src_cols * (sp.src_rows / Q6_GROUP_SIZE)
+				hdr.tensors[idx] = Tensor_Desc{
+					layer      = sp.layer,
+					kind       = sp.kind,
+					dtype      = .Q6_G64,
+					numel      = sp.numel,
+					f16_offset = f16_cursor,
+				}
+				q_padded := align_up(n_groups * Q6_GROUP_BYTES, 64)
+				sb_padded := align_up(n_groups * 2, 64)
+				f16_cursor += q_padded + sb_padded + sb_padded
+			} else if eff_qmode == .Q8_G64 && sp.transpose {
 				if sp.src_rows % Q8_GROUP_SIZE != 0 {
 					return {}, fmt.aprintf("quantize_q8 in_cols %d not divisible by %d for %q", sp.src_rows, Q8_GROUP_SIZE, sp.name, allocator = allocator), false
 				}
@@ -479,6 +528,94 @@ convert_safetensors :: proc(
 		ent := entries[idx]
 		if sp.dtype == .Q8_G64 {
 			q_raw := data_base[ent.start:ent.end]
+			n_groups := sp.src_rows * (sp.src_cols / Q8_GROUP_SIZE)
+			sc_raw := data_base[ent.scales_start:ent.scales_end]
+			bi_raw := data_base[ent.biases_start:ent.biases_end]
+
+			if eff_qmode == .Q6_G64 {
+				// Re-quantize pre-quantized 8-bit group-64 tensor [N, K] to Q6_G64.
+				N := int(sp.src_rows)
+				K := int(sp.src_cols)
+				n_groups_row := K / Q6_GROUP_SIZE
+				q_total_bytes := int(n_groups) * Q6_GROUP_BYTES
+				resize(&q8_scratch, q_total_bytes)
+				resize(&sc_scratch, int(n_groups))
+				resize(&bi_scratch, int(n_groups))
+				grp_vals: [Q6_GROUP_SIZE]f32
+				q_vals: [Q6_GROUP_SIZE]u8
+				for n in 0 ..< N {
+					for g in 0 ..< n_groups_row {
+						gi := n * n_groups_row + g
+						s_in, s_ok := read_val(sc_raw, ent.scales_dtype, gi)
+						b_in, b_ok := read_val(bi_raw, ent.biases_dtype, gi)
+						if !s_ok || !b_ok {
+							return {}, fmt.aprintf("non-finite scale/bias in %q", sp.name, allocator = allocator), false
+						}
+						k0 := g * Q6_GROUP_SIZE
+						w_min := f32(0)
+						w_max := f32(0)
+						for j in 0 ..< Q6_GROUP_SIZE {
+							v := f32(q_raw[n * K + k0 + j]) * s_in + b_in
+							grp_vals[j] = v
+							if j == 0 || v < w_min { w_min = v }
+							if j == 0 || v > w_max { w_max = v }
+						}
+						sc_f32 := (w_max - w_min) / 63.0
+						sc_h, _, sc_ok := f32_to_f16_checked(sc_f32)
+						bi_h, _, bi_ok := f32_to_f16_checked(w_min)
+						if !sc_ok || !bi_ok {
+							return {}, fmt.aprintf("out-of-range q6 scale/bias in %q", sp.name, allocator = allocator), false
+						}
+						sc_eff := f32(sc_h)
+						bi_eff := f32(bi_h)
+						sc_scratch[gi] = sc_h
+						bi_scratch[gi] = bi_h
+						for j in 0 ..< Q6_GROUP_SIZE {
+							q := 0
+							if sc_eff > 0 {
+								q = int(math.round(f64((grp_vals[j] - bi_eff) / sc_eff)))
+								q = clamp(q, 0, 63)
+							}
+							q_vals[j] = u8(q)
+							if f32(q) * sc_eff + bi_eff != grp_vals[j] {
+								rounded_total += 1
+							}
+						}
+						pack_q6_group(q_vals, q8_scratch[gi * Q6_GROUP_BYTES : (gi + 1) * Q6_GROUP_BYTES])
+					}
+				}
+				if !write_all_fd(fd, q8_scratch[:q_total_bytes]) {
+					return {}, fmt.aprintf("failed writing quantized q6 tensor %q", sp.name, allocator = allocator), false
+				}
+				written += u64(q_total_bytes)
+				q_pad := align_up(written, 64) - written
+				if !write_zero_pad(fd, q_pad) {
+					return {}, fmt.aprintf("failed padding quantized q6 tensor %q", sp.name, allocator = allocator), false
+				}
+				written += q_pad
+
+				if !write_all_fd(fd, mem.slice_to_bytes(sc_scratch[:int(n_groups)])) {
+					return {}, fmt.aprintf("failed writing quantized q6 scales %q", sp.name, allocator = allocator), false
+				}
+				written += n_groups * 2
+				sc_pad := align_up(written, 64) - written
+				if !write_zero_pad(fd, sc_pad) {
+					return {}, fmt.aprintf("failed padding quantized q6 scales %q", sp.name, allocator = allocator), false
+				}
+				written += sc_pad
+
+				if !write_all_fd(fd, mem.slice_to_bytes(bi_scratch[:int(n_groups)])) {
+					return {}, fmt.aprintf("failed writing quantized q6 biases %q", sp.name, allocator = allocator), false
+				}
+				written += n_groups * 2
+				bi_pad := align_up(written, 64) - written
+				if !write_zero_pad(fd, bi_pad) {
+					return {}, fmt.aprintf("failed padding quantized q6 biases %q", sp.name, allocator = allocator), false
+				}
+				written += bi_pad
+				continue
+			}
+
 			if !write_all_fd(fd, q_raw) {
 				return {}, fmt.aprintf("failed writing q8 tensor %q", sp.name, allocator = allocator), false
 			}
@@ -489,9 +626,7 @@ convert_safetensors :: proc(
 			}
 			written += q_pad
 
-			n_groups := sp.src_rows * (sp.src_cols / Q8_GROUP_SIZE)
 			resize(&f16_scratch, int(n_groups))
-			sc_raw := data_base[ent.scales_start:ent.scales_end]
 			for i in 0 ..< int(n_groups) {
 				v, v_ok := read_val(sc_raw, ent.scales_dtype, i)
 				if !v_ok {
@@ -514,7 +649,6 @@ convert_safetensors :: proc(
 			}
 			written += sc_pad
 
-			bi_raw := data_base[ent.biases_start:ent.biases_end]
 			for i in 0 ..< int(n_groups) {
 				v, v_ok := read_val(bi_raw, ent.biases_dtype, i)
 				if !v_ok {
@@ -540,7 +674,170 @@ convert_safetensors :: proc(
 		}
 
 		raw := data_base[ent.start:ent.end]
-		if quantize_q8 && sp.transpose {
+		if quantize_wte_q8 && sp.kind == .Wte_Weight {
+			// Affine-quantize Wte_Weight [V, C] along C into Q8_G64 (groups of 64).
+			N := int(cfg.vocab_size)
+			K := int(cfg.hidden_size)
+			n_groups_row := K / Q8_GROUP_SIZE
+			n_groups := N * n_groups_row
+			resize(&q8_scratch, N * K)
+			resize(&sc_scratch, n_groups)
+			resize(&bi_scratch, n_groups)
+			grp_vals: [Q8_GROUP_SIZE]f32
+			for n in 0 ..< N {
+				for g in 0 ..< n_groups_row {
+					k0 := g * Q8_GROUP_SIZE
+					w_min := f32(0)
+					w_max := f32(0)
+					for j in 0 ..< Q8_GROUP_SIZE {
+						v, v_ok := read_val(raw, ent.dtype, n * K + k0 + j)
+						if !v_ok {
+							return {}, fmt.aprintf("non-finite value in tensor %q", sp.name, allocator = allocator), false
+						}
+						grp_vals[j] = v
+						if j == 0 || v < w_min { w_min = v }
+						if j == 0 || v > w_max { w_max = v }
+					}
+					sc_f32 := (w_max - w_min) / 255.0
+					sc_h, _, sc_ok := f32_to_f16_checked(sc_f32)
+					bi_h, _, bi_ok := f32_to_f16_checked(w_min)
+					if !sc_ok || !bi_ok {
+						return {}, fmt.aprintf("out-of-range q8 wte scale/bias in %q", sp.name, allocator = allocator), false
+					}
+					sc_eff := f32(sc_h)
+					bi_eff := f32(bi_h)
+					sc_scratch[n * n_groups_row + g] = sc_h
+					bi_scratch[n * n_groups_row + g] = bi_h
+					for j in 0 ..< Q8_GROUP_SIZE {
+						q := 0
+						if sc_eff > 0 {
+							q = int(math.round(f64((grp_vals[j] - bi_eff) / sc_eff)))
+							q = clamp(q, 0, 255)
+						}
+						q8_scratch[n * K + k0 + j] = u8(q)
+						if f32(q) * sc_eff + bi_eff != grp_vals[j] {
+							rounded_total += 1
+						}
+					}
+				}
+			}
+			if !write_all_fd(fd, q8_scratch[:N * K]) {
+				return {}, fmt.aprintf("failed writing quantized q8 wte %q", sp.name, allocator = allocator), false
+			}
+			written += u64(N * K)
+			q_pad := align_up(written, 64) - written
+			if !write_zero_pad(fd, q_pad) {
+				return {}, fmt.aprintf("failed padding quantized q8 wte %q", sp.name, allocator = allocator), false
+			}
+			written += q_pad
+
+			if !write_all_fd(fd, mem.slice_to_bytes(sc_scratch[:n_groups])) {
+				return {}, fmt.aprintf("failed writing quantized wte scales %q", sp.name, allocator = allocator), false
+			}
+			written += u64(n_groups * 2)
+			sc_pad := align_up(written, 64) - written
+			if !write_zero_pad(fd, sc_pad) {
+				return {}, fmt.aprintf("failed padding quantized wte scales %q", sp.name, allocator = allocator), false
+			}
+			written += sc_pad
+
+			if !write_all_fd(fd, mem.slice_to_bytes(bi_scratch[:n_groups])) {
+				return {}, fmt.aprintf("failed writing quantized wte biases %q", sp.name, allocator = allocator), false
+			}
+			written += u64(n_groups * 2)
+			bi_pad := align_up(written, 64) - written
+			if !write_zero_pad(fd, bi_pad) {
+				return {}, fmt.aprintf("failed padding quantized wte biases %q", sp.name, allocator = allocator), false
+			}
+			written += bi_pad
+			continue
+		}
+
+		if eff_qmode == .Q6_G64 && sp.transpose {
+			// Transpose [in_cols=src_rows, out_rows=src_cols] -> [N=src_cols, K=src_rows] and
+			// affine-quantize each group of 64 elements to split 4+2-bit Q6_G64 + f16 scale + f16 bias.
+			K := int(sp.src_rows)
+			N := int(sp.src_cols)
+			n_groups_row := K / Q6_GROUP_SIZE
+			n_groups := N * n_groups_row
+			q_total_bytes := n_groups * Q6_GROUP_BYTES
+			resize(&q8_scratch, q_total_bytes)
+			resize(&sc_scratch, n_groups)
+			resize(&bi_scratch, n_groups)
+			grp_vals: [Q6_GROUP_SIZE]f32
+			q_vals: [Q6_GROUP_SIZE]u8
+			for n in 0 ..< N {
+				for g in 0 ..< n_groups_row {
+					k0 := g * Q6_GROUP_SIZE
+					w_min := f32(0)
+					w_max := f32(0)
+					for j in 0 ..< Q6_GROUP_SIZE {
+						v, v_ok := read_val(raw, ent.dtype, (k0 + j) * N + n)
+						if !v_ok {
+							return {}, fmt.aprintf("non-finite value in tensor %q", sp.name, allocator = allocator), false
+						}
+						grp_vals[j] = v
+						if j == 0 || v < w_min { w_min = v }
+						if j == 0 || v > w_max { w_max = v }
+					}
+					sc_f32 := (w_max - w_min) / 63.0
+					sc_h, _, sc_ok := f32_to_f16_checked(sc_f32)
+					bi_h, _, bi_ok := f32_to_f16_checked(w_min)
+					if !sc_ok || !bi_ok {
+						return {}, fmt.aprintf("out-of-range q6 scale/bias in %q", sp.name, allocator = allocator), false
+					}
+					sc_eff := f32(sc_h)
+					bi_eff := f32(bi_h)
+					gi := n * n_groups_row + g
+					sc_scratch[gi] = sc_h
+					bi_scratch[gi] = bi_h
+					for j in 0 ..< Q6_GROUP_SIZE {
+						q := 0
+						if sc_eff > 0 {
+							q = int(math.round(f64((grp_vals[j] - bi_eff) / sc_eff)))
+							q = clamp(q, 0, 63)
+						}
+						q_vals[j] = u8(q)
+						if f32(q) * sc_eff + bi_eff != grp_vals[j] {
+							rounded_total += 1
+						}
+					}
+					pack_q6_group(q_vals, q8_scratch[gi * Q6_GROUP_BYTES : (gi + 1) * Q6_GROUP_BYTES])
+				}
+			}
+			if !write_all_fd(fd, q8_scratch[:q_total_bytes]) {
+				return {}, fmt.aprintf("failed writing quantized q6 tensor %q", sp.name, allocator = allocator), false
+			}
+			written += u64(q_total_bytes)
+			q_pad := align_up(written, 64) - written
+			if !write_zero_pad(fd, q_pad) {
+				return {}, fmt.aprintf("failed padding quantized q6 tensor %q", sp.name, allocator = allocator), false
+			}
+			written += q_pad
+
+			if !write_all_fd(fd, mem.slice_to_bytes(sc_scratch[:n_groups])) {
+				return {}, fmt.aprintf("failed writing quantized q6 scales %q", sp.name, allocator = allocator), false
+			}
+			written += u64(n_groups * 2)
+			sc_pad := align_up(written, 64) - written
+			if !write_zero_pad(fd, sc_pad) {
+				return {}, fmt.aprintf("failed padding quantized q6 scales %q", sp.name, allocator = allocator), false
+			}
+			written += sc_pad
+
+			if !write_all_fd(fd, mem.slice_to_bytes(bi_scratch[:n_groups])) {
+				return {}, fmt.aprintf("failed writing quantized q6 biases %q", sp.name, allocator = allocator), false
+			}
+			written += u64(n_groups * 2)
+			bi_pad := align_up(written, 64) - written
+			if !write_zero_pad(fd, bi_pad) {
+				return {}, fmt.aprintf("failed padding quantized q6 biases %q", sp.name, allocator = allocator), false
+			}
+			written += bi_pad
+			continue
+		}
+
+		if eff_qmode == .Q8_G64 && sp.transpose {
 			// Transpose [in_cols=src_rows, out_rows=src_cols] -> [N=src_cols, K=src_rows] and
 			// affine-quantize each group of 64 elements to u8 + f16 scale + f16 bias.
 			K := int(sp.src_rows)

@@ -1,0 +1,77 @@
+{
+  "destination": ".raven/downloads/external",
+  "notes": [
+    "External benchmarks are fetched under .raven/downloads/external/ for reporting only. No row, word, threshold, or ranking constant in konbu is chosen from these files.",
+    "Nothing downloaded under .raven/ is tracked by Git."
+  ],
+  "benchmarks": [
+    {
+      "id": "ajimee",
+      "name": "AJIMEE-Bench (JWTD_v2/v1)",
+      "repository": "https://github.com/azooKey/AJIMEE-Bench",
+      "revision": "401666cd56d1a570c2021798b64b6da4396bfd45",
+      "expected_rows": 200,
+      "licence": "CC-BY-SA 3.0 (benchmark data derived from Japanese Wikipedia Input Error Dataset v2 / JWTD v2); CC0 1.0 Universal (evaluation helper code)",
+      "files": [
+        {
+          "path": "ajimee/README.md",
+          "url": "https://raw.githubusercontent.com/azooKey/AJIMEE-Bench/401666cd56d1a570c2021798b64b6da4396bfd45/README.md",
+          "revision": "401666cd56d1a570c2021798b64b6da4396bfd45",
+          "size": 2561,
+          "sha256": "4ca749b3bbd907cca9de26fadcc3e2bfbb6f247d310ac9a2c6acc72fa636d79b",
+          "licence": "CC-BY-SA 3.0"
+        },
+        {
+          "path": "ajimee/evaluation_items.json",
+          "url": "https://raw.githubusercontent.com/azooKey/AJIMEE-Bench/401666cd56d1a570c2021798b64b6da4396bfd45/JWTD_v2/v1/evaluation_items.json",
+          "revision": "401666cd56d1a570c2021798b64b6da4396bfd45",
+          "size": 132231,
+          "sha256": "e9eb668fd6aa14b1e26436f429b5550108af0a1dfd443b8cea0bcb3ab3028fca",
+          "licence": "CC-BY-SA 3.0"
+        }
+      ]
+    },
+    {
+      "id": "afh400",
+      "name": "KanaKanji-HardBench AFH-400 v3.3",
+      "repository": "https://github.com/fangquinlan/KanaKanji-HardBench",
+      "revision": "efc8e5e6497c5e28f151a8373b0fe5944432ee91",
+      "expected_rows": 400,
+      "licence": "No explicit LICENSE file published in upstream repository at revision efc8e5e6497c5e28f151a8373b0fe5944432ee91; public benchmark data downloaded under .raven for local evaluation reporting only and never redistributed",
+      "files": [
+        {
+          "path": "afh400/README.md",
+          "url": "https://raw.githubusercontent.com/fangquinlan/KanaKanji-HardBench/efc8e5e6497c5e28f151a8373b0fe5944432ee91/README.md",
+          "revision": "efc8e5e6497c5e28f151a8373b0fe5944432ee91",
+          "size": 17657,
+          "sha256": "788510b13ca33dddb037b23954a31334b13d0af60bb8e257082310f8b02629b0",
+          "licence": "Public repository (no explicit LICENSE file at pinned revision)"
+        },
+        {
+          "path": "afh400/questions.jsonl",
+          "url": "https://raw.githubusercontent.com/fangquinlan/KanaKanji-HardBench/efc8e5e6497c5e28f151a8373b0fe5944432ee91/data/questions.jsonl",
+          "revision": "efc8e5e6497c5e28f151a8373b0fe5944432ee91",
+          "size": 54690,
+          "sha256": "d1a16c3584ba5d5ddebd95f6f86070b59dcc51457983fe47445de92ef579ed48",
+          "licence": "Public repository (no explicit LICENSE file at pinned revision)"
+        },
+        {
+          "path": "afh400/answer_key.jsonl",
+          "url": "https://raw.githubusercontent.com/fangquinlan/KanaKanji-HardBench/efc8e5e6497c5e28f151a8373b0fe5944432ee91/data/answer_key.jsonl",
+          "revision": "efc8e5e6497c5e28f151a8373b0fe5944432ee91",
+          "size": 34320,
+          "sha256": "ef313e41f3911b2f250b5c1051400739a6ca8c7e4d759169f63ad6cb8d6a1abc",
+          "licence": "Public repository (no explicit LICENSE file at pinned revision)"
+        },
+        {
+          "path": "afh400/release_manifest.json",
+          "url": "https://raw.githubusercontent.com/fangquinlan/KanaKanji-HardBench/efc8e5e6497c5e28f151a8373b0fe5944432ee91/methodology/release_manifest.json",
+          "revision": "efc8e5e6497c5e28f151a8373b0fe5944432ee91",
+          "size": 15981,
+          "sha256": "000095ea9839cff5d37542ae9419d3e94c65c16e15e35f54dcc62249c839567c",
+          "licence": "Public repository (no explicit LICENSE file at pinned revision)"
+        }
+      ]
+    }
+  ]
+}

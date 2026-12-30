@@ -1,9 +1,9 @@
 // raven-ir extract-quint (raven-ir/1 quint)
 // GENERATED from Odin source. Do not edit; regenerate with `raven-ir extract-quint`.
 // source: core/request
-// source-file: request.odin sha256=b6bf28240311d8529d4d99bfdfcb0a6158e2d7710b5dd76b44797ed49ffca235
+// source-file: request.odin sha256=37f0e2779f1a6cf545833507ea7544b54b4e2fb347e7b9be3535ccf360260ffe
 // overflow-default: wrap
-// body-sha256: 1822c23e2fa7612bfee47320c54d9e0fb9e8abc491ccd09e0478e021abb9e538
+// body-sha256: 88dfbc028dc30609d396f1f1b8279e3fc62dbaf9152c0f74b7310c6db7c441d6
 module request {
   // ---- fixed-width integer primitives (Quint `int` is unbounded) ----
   pure def in_u8(x: int): bool = x >= 0 and x <= 255
@@ -26,11 +26,11 @@ module request {
   // request.odin:48:1
   type Finish_Result = { delivery: Delivery, ticket: int, dropped: int }
   // request.odin:54:1
-  type Slots = { waiting: int, running: int, waiting_kind: Kind, running_kind: Kind, latest: int, latest_invalidated: bool, cancel: bool, stopping: bool, model: Model, want: int, have: int, fails: int }
+  type Slots = { waiting: int, running: int, waiting_kind: Kind, running_kind: Kind, latest: int, latest_invalidated: bool, generating: bool, cancel: bool, stopping: bool, model: Model, want: int, have: int, fails: int }
   pure val MAX_FAILS = 3
   pure val MAX_WANT = 4294967295
   
-  // request.odin:75:1
+  // request.odin:76:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def publish(state_in: Slots, ticket: int, kind: Kind): { st: Slots, ret: Publish_Result, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { outcome: Publish_Outcome_Refused, replaced: 0 }, l2_prev: 0 }
@@ -99,7 +99,7 @@ module request {
     { st: if (f23.fault) state_in else f23.st, ret: f23.ret, fault: f23.fault }
   }
   
-  // request.odin:100:1
+  // request.odin:101:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def take(state_in: Slots): { st: Slots, ret: Task, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: Task_Wait }
@@ -148,7 +148,28 @@ module request {
     { st: if (f17.fault) state_in else f17.st, ret: f17.ret, fault: f17.fault }
   }
   
-  // request.odin:124:1
+  // request.odin:126:1
+  // overflow mode: checked (arithmetic that leaves the type range sets fault)
+  pure def begin_generate(state_in: Slots): { st: Slots, ret: bool, fault: bool } = {
+    val f0 = { st: state_in, done: false, fault: false, ret: false }
+    val f1 = if (((((f0.st.running == 0) or (f0.st.running_kind != Kind_Rank)) or f0.st.generating) or f0.st.cancel)) {
+      val f2 = { ...f0, ret: false, done: true }
+      f2
+    } else {
+      f0
+    }
+    val f3 = if (f1.done) f1 else {
+      val f4 = { ...f1, st: { ...f1.st, generating: true } }
+      f4
+    }
+    val f5 = if (f3.done) f3 else {
+      val f6 = { ...f3, ret: true, done: true }
+      f6
+    }
+    { st: if (f5.fault) state_in else f5.st, ret: f5.ret, fault: f5.fault }
+  }
+  
+  // request.odin:137:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def finish(state_in: Slots, status: Finish_Status): { st: Slots, ret: Finish_Result, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: { delivery: Delivery_Drop, ticket: 0, dropped: 0 }, l1_ticket: 0, l2_kind: Kind_None, l3_was_cancel: false, l4_dropped: 0 }
@@ -179,73 +200,77 @@ module request {
       f12
     }
     val f13 = if (f11.done) f11 else {
-      val f14 = { ...f11, st: { ...f11.st, cancel: false } }
+      val f14 = { ...f11, st: { ...f11.st, generating: false } }
       f14
     }
     val f15 = if (f13.done) f13 else {
-      val f16 = { ...f13, l4_dropped: 0 }
+      val f16 = { ...f13, st: { ...f13.st, cancel: false } }
       f16
     }
     val f17 = if (f15.done) f15 else {
-      val f18 = if ((f15.st.model == Model_Ready)) {
-        val f19 = if ((status == Finish_Status_Failed)) {
-          val t20 = (f15.st.fails + 1)
-          val e21 = not(in_u8(t20))
-          val f22 = if (e21) { ...f15, done: true, fault: true } else { ...f15, st: { ...f15.st, fails: t20 } }
-          val f23 = if (f22.done) f22 else {
-            val f24 = if ((f22.st.fails >= MAX_FAILS)) {
-              val f25 = { ...f22, st: { ...f22.st, model: Model_Off } }
-              val f26 = { ...f25, l4_dropped: f25.st.waiting }
-              val f27 = { ...f26, st: { ...f26.st, waiting: 0 } }
-              val f28 = { ...f27, st: { ...f27.st, waiting_kind: Kind_None } }
-              f28
-            } else {
-              f22
-            }
-            f24
-          }
-          f23
-        } else {
-          val f29 = if ((status == Finish_Status_Done)) {
-            val f30 = { ...f15, st: { ...f15.st, fails: 0 } }
-            f30
-          } else {
-            f15
-          }
-          f29
-        }
-        f19
-      } else {
-        f15
-      }
+      val f18 = { ...f15, l4_dropped: 0 }
       f18
     }
-    val f31 = if (f17.done) f17 else {
-      val f32 = if (((f17.l1_ticket != f17.st.latest) or (f17.l2_kind == Kind_None))) {
-        val f33 = { ...f17, ret: { delivery: Delivery_Drop, ticket: f17.l1_ticket, dropped: f17.l4_dropped }, done: true }
-        f33
+    val f19 = if (f17.done) f17 else {
+      val f20 = if ((f17.st.model == Model_Ready)) {
+        val f21 = if ((status == Finish_Status_Failed)) {
+          val t22 = (f17.st.fails + 1)
+          val e23 = not(in_u8(t22))
+          val f24 = if (e23) { ...f17, done: true, fault: true } else { ...f17, st: { ...f17.st, fails: t22 } }
+          val f25 = if (f24.done) f24 else {
+            val f26 = if ((f24.st.fails >= MAX_FAILS)) {
+              val f27 = { ...f24, st: { ...f24.st, model: Model_Off } }
+              val f28 = { ...f27, l4_dropped: f27.st.waiting }
+              val f29 = { ...f28, st: { ...f28.st, waiting: 0 } }
+              val f30 = { ...f29, st: { ...f29.st, waiting_kind: Kind_None } }
+              f30
+            } else {
+              f24
+            }
+            f26
+          }
+          f25
+        } else {
+          val f31 = if ((status == Finish_Status_Done)) {
+            val f32 = { ...f17, st: { ...f17.st, fails: 0 } }
+            f32
+          } else {
+            f17
+          }
+          f31
+        }
+        f21
       } else {
         f17
       }
-      f32
+      f20
     }
-    val f34 = if (f31.done) f31 else {
-      val f35 = if ((((((status != Finish_Status_Done) or f31.l3_was_cancel) or (f31.st.model != Model_Ready)) or (f31.st.have != f31.st.want)) or f31.st.stopping)) {
-        val f36 = { ...f31, ret: { delivery: Delivery_Status, ticket: f31.l1_ticket, dropped: f31.l4_dropped }, done: true }
-        f36
+    val f33 = if (f19.done) f19 else {
+      val f34 = if (((f19.l1_ticket != f19.st.latest) or (f19.l2_kind == Kind_None))) {
+        val f35 = { ...f19, ret: { delivery: Delivery_Drop, ticket: f19.l1_ticket, dropped: f19.l4_dropped }, done: true }
+        f35
       } else {
-        f31
+        f19
       }
-      f35
+      f34
     }
-    val f37 = if (f34.done) f34 else {
-      val f38 = { ...f34, ret: { delivery: Delivery_Scores, ticket: f34.l1_ticket, dropped: f34.l4_dropped }, done: true }
-      f38
+    val f36 = if (f33.done) f33 else {
+      val f37 = if ((((((status != Finish_Status_Done) or f33.l3_was_cancel) or (f33.st.model != Model_Ready)) or (f33.st.have != f33.st.want)) or f33.st.stopping)) {
+        val f38 = { ...f33, ret: { delivery: Delivery_Status, ticket: f33.l1_ticket, dropped: f33.l4_dropped }, done: true }
+        f38
+      } else {
+        f33
+      }
+      f37
     }
-    { st: if (f37.fault) state_in else f37.st, ret: f37.ret, fault: f37.fault }
+    val f39 = if (f36.done) f36 else {
+      val f40 = { ...f36, ret: { delivery: Delivery_Scores, ticket: f36.l1_ticket, dropped: f36.l4_dropped }, done: true }
+      f40
+    }
+    { st: if (f39.fault) state_in else f39.st, ret: f39.ret, fault: f39.fault }
   }
   
-  // request.odin:162:1
+  // request.odin:176:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def reload(state_in: Slots): { st: Slots, ret: int, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: 0, l0_dropped: 0 }
@@ -297,7 +322,7 @@ module request {
     { st: if (f20.fault) state_in else f20.st, ret: f20.ret, fault: f20.fault }
   }
   
-  // request.odin:181:1
+  // request.odin:195:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def opened(state_in: Slots, version: int, ok: bool): { st: Slots, ret: int, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: 0, l2_dropped: 0 }
@@ -355,7 +380,7 @@ module request {
     { st: if (f22.fault) state_in else f22.st, ret: f22.ret, fault: f22.fault }
   }
   
-  // request.odin:204:1
+  // request.odin:218:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def invalidate(state_in: Slots, ticket: int): { st: Slots, ret: bool, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: false }
@@ -406,7 +431,7 @@ module request {
     { st: if (f19.fault) state_in else f19.st, ret: f19.ret, fault: f19.fault }
   }
   
-  // request.odin:232:1
+  // request.odin:246:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def deliver(state_in: Slots, ticket: int, model_version: int, initial: Delivery, expired: bool): { st: Slots, ret: Delivery, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: Delivery_Drop }
@@ -441,7 +466,7 @@ module request {
     { st: if (f9.fault) state_in else f9.st, ret: f9.ret, fault: f9.fault }
   }
   
-  // request.odin:253:1
+  // request.odin:267:1
   // overflow mode: checked (arithmetic that leaves the type range sets fault)
   pure def stop(state_in: Slots): { st: Slots, ret: int, fault: bool } = {
     val f0 = { st: state_in, done: false, fault: false, ret: 0, l0_dropped: 0 }

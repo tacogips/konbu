@@ -7,9 +7,9 @@ import "core:unicode/utf8"
 import "konbu:core/dict"
 import "konbu:core/text"
 import "konbu:dictfile"
+import "konbu:model"
 
 MAX_SELECTION_RUNES          :: 2000
-MAX_CONTEXT_RUNES            :: 40
 MAX_SURFACE_RUNES            :: 32
 MAX_RECOVERY_TOKENS_PER_SPAN :: 64
 MAX_ALTS_PER_SEG             :: 4
@@ -28,7 +28,7 @@ Recovered_Segment :: struct {
 	// `surface` borrows from `selected`; `reading` is owned by the analysis.
 	surface:         string,
 	reading:         string,
-	enc_key:         []u8, // borrowed from dict.key_bytes when has_key is true
+	enc_key:         []u8, // reserved (nil); key bytes are read via dictfile.read_key_bytes
 	key_idx:         u32,
 	has_key:         bool,
 	lid:             u16,
@@ -220,6 +220,7 @@ analyse_sentence :: proc(
 	thresholds: Thresholds,
 	allocator := context.allocator,
 	work: ^Work_Counters = nil,
+	context_range: model.Context_Range = {},
 ) -> (Sentence_Analysis, Error) {
 	if !dict_view_usable(v) {
 		return Sentence_Analysis{}, .Bad_Dict
@@ -240,12 +241,12 @@ analyse_sentence :: proc(
 		sentence_analysis_destroy(&a)
 	}
 
-	// Trim sentence-local left and right context.
-	lctx, lerr := build_trimmed_left_context(left_ctx, selected[:part.byte_start], allocator, work)
+	// Trim sentence-local left and right context according to `context_range`.
+	lctx, lerr := build_trimmed_left_context(left_ctx, selected[:part.byte_start], allocator, work, context_range)
 	if lerr != .None do return Sentence_Analysis{}, .Out_Of_Memory
 	a.left_ctx = lctx
 
-	rctx, rerr := build_trimmed_right_context(selected[part.byte_end:], right_ctx, allocator)
+	rctx, rerr := build_trimmed_right_context(selected[part.byte_end:], right_ctx, allocator, context_range)
 	if rerr != .None do return Sentence_Analysis{}, .Out_Of_Memory
 	a.right_ctx = rctx
 

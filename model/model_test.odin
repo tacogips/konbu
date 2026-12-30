@@ -88,7 +88,7 @@ test_fake_conformance :: proc(t: ^testing.T) {
 
 @(test)
 test_sanitize_context :: proc(t: ^testing.T) {
-	buf: [MAX_CONTEXT_RUNES]rune
+	buf: [LINE_MAX_CONTEXT_RUNES]rune
 
 	// Paragraph boundaries discard previous/next lines.
 	testing.expect_value(t, sanitize_left("前の段落です。\n", buf[:]), 0)
@@ -107,10 +107,47 @@ test_sanitize_context :: proc(t: ^testing.T) {
 	testing.expect_value(t, buf[2], rune('の'))
 	testing.expect_value(t, buf[3], rune('文'))
 
-	// Right context stops after sentence-ending punctuation.
+	// Right context stops after sentence-ending punctuation (including halfwidth U+FF61) in numeric mode.
 	n_r := sanitize_right("。次の文", buf[:])
 	testing.expect_value(t, n_r, 1)
 	testing.expect_value(t, buf[0], rune('。'))
+
+	n_rhw := sanitize_right("前の文｡後ろの文", buf[:])
+	testing.expect_value(t, n_rhw, 4)
+	testing.expect_value(t, buf[3], rune('｡'))
+
+	// Numeric range honors explicit 1..200 limits on both sides.
+	cr5, ok5 := context_range_chars(5)
+	testing.expect(t, ok5)
+	testing.expect_value(t, sanitize_left("あいうえおかきくけこ", buf[:], cr5), 5)
+	testing.expect_value(t, buf[0], rune('か'))
+	testing.expect_value(t, buf[4], rune('こ'))
+	testing.expect_value(t, sanitize_right("あいうえおかきくけこ", buf[:], cr5), 5)
+	testing.expect_value(t, buf[0], rune('あ'))
+	testing.expect_value(t, buf[4], rune('お'))
+
+	// "line" mode crosses sentence-ending punctuation up to '\n'/'\r' and is bounded by LINE_MAX_CONTEXT_RUNES.
+	cr_line := context_range_line()
+	n_line_r := sanitize_right("。次の文。さらに続く\n改行後", buf[:], cr_line)
+	testing.expect_value(t, n_line_r, 10)
+	testing.expect_value(t, buf[0], rune('。'))
+	testing.expect_value(t, buf[9], rune('く'))
+	testing.expect(t, has_lexical_right_context("。次の文", cr_line), "line mode sees lexical text after sentence end")
+	testing.expect(t, !has_lexical_right_context("。次の文", default_context_range()), "numeric mode stops at sentence end")
+
+	// Parsing context range strings.
+	p_line, ok_pl := parse_context_range("line")
+	testing.expect(t, ok_pl && p_line.kind == .Line)
+	p_1, ok_p1 := parse_context_range("1")
+	testing.expect(t, ok_p1 && p_1.kind == .Chars && p_1.chars == 1)
+	p_200, ok_p200 := parse_context_range("200")
+	testing.expect(t, ok_p200 && p_200.kind == .Chars && p_200.chars == 200)
+	_, bad0 := parse_context_range("0")
+	_, bad201 := parse_context_range("201")
+	_, badlead := parse_context_range("040")
+	_, badneg := parse_context_range("-5")
+	_, badstr := parse_context_range("word")
+	testing.expect(t, !bad0 && !bad201 && !badlead && !badneg && !badstr)
 
 	// Lexical right context detection ignores newlines, PUA, spaces, and punctuation-only text.
 	testing.expect(t, !has_lexical_right_context(""), "empty right")
@@ -146,7 +183,7 @@ test_trace_recording_and_cap :: proc(t: ^testing.T) {
 
 	// Exceeding MAX_TRACE_PASSES increments dropped_passes while still accumulating GPU totals.
 	for _ in 0 ..< MAX_TRACE_PASSES {
-		trace_record_pass(&tr, "nagamochi-v1-stage2", .RWKV_Score, 100, 50, 25, 1, 3, 4, 2)
+		trace_record_pass(&tr, "genmai-90M", .GPT2_Self_LM, 100, 50, 25, 1, 3, 4, 2)
 	}
 	testing.expect_value(t, tr.pass_count, MAX_TRACE_PASSES)
 	testing.expect_value(t, tr.dropped_passes, u32(2))

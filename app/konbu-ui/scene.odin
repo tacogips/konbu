@@ -41,10 +41,19 @@ ID_TAB_SETTINGS         :: ui.ID(1)
 ID_TAB_MODELS           :: ui.ID(2)
 ID_TAB_CHECK            :: ui.ID(3)
 ID_TOGGLE_LIVE          :: ui.ID(10)
-ID_MODEL_ZENZ           :: ui.ID(20)
-ID_MODEL_NAGAMOCHI      :: ui.ID(21)
+ID_MODEL_GENMAI_90M     :: ui.ID(20)
+ID_MODEL_GENMAI_310M    :: ui.ID(21)
 ID_MODEL_NONE           :: ui.ID(22)
 ID_TOGGLE_CONTEXT       :: ui.ID(30)
+ID_CTX_RANGE_20         :: ui.ID(31)
+ID_CTX_RANGE_40         :: ui.ID(32)
+ID_CTX_RANGE_80         :: ui.ID(33)
+ID_CTX_RANGE_200        :: ui.ID(34)
+ID_CTX_RANGE_LINE       :: ui.ID(35)
+ID_CTX_RANGE_DEC10      :: ui.ID(36)
+ID_CTX_RANGE_DEC1       :: ui.ID(37)
+ID_CTX_RANGE_INC1       :: ui.ID(38)
+ID_CTX_RANGE_INC10      :: ui.ID(39)
 ID_PUNCT_KUTEN_TOUTEN   :: ui.ID(40)
 ID_PUNCT_COMMA_PERIOD   :: ui.ID(41)
 ID_PUNCT_KUTEN_PERIOD   :: ui.ID(42)
@@ -114,9 +123,11 @@ App :: struct {
 	config:             App_Config,
 	paths:              settings.Paths,
 	page:               Page,
-	cfg:                settings.Settings,
-	load_status:        settings.Load_Status,
-	save_error:         settings.Error,
+	cfg:                   settings.Settings,
+	load_status:           settings.Load_Status,
+	legacy_model:          settings.Legacy_Model,
+	invalid_context_range: bool,
+	save_error:            settings.Error,
 	status_msg:         string,
 	manifest_error:     bool,
 	models:             [MAX_MODELS]Model_View,
@@ -351,32 +362,49 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 		return false
 	}
 
-	// Load settings without overwriting broken files.
+	// Load settings without overwriting broken, legacy-model, or invalid-context_range files.
 	lr := settings.load(app.paths.settings_file, allocator)
 	app.cfg = lr.settings
 	app.load_status = lr.status
+	app.legacy_model = lr.legacy_model
+	app.invalid_context_range = lr.invalid_context_range
 	switch lr.status {
 	case .Ok:
-		set_status(app, "Settings loaded")
+		if lr.legacy_model != .None && lr.invalid_context_range {
+			set_status(app, "Previous model replaced by genmai-90M and invalid context_range reset to 40 (not saved yet)")
+		} else if lr.legacy_model != .None {
+			set_status(app, "Previous model replaced by genmai-90M (not saved yet)")
+		} else if lr.invalid_context_range {
+			set_status(app, "Invalid context_range in settings.json: using default 40 (not saved yet)")
+		} else {
+			set_status(app, "Settings loaded")
+		}
 	case .Not_Found:
 		set_status(app, "Using defaults")
 	case .Broken:
 		set_status(app, "Broken settings.json: using defaults (not overwritten)")
 	}
 
-	// Load model catalogue from models.json.
+	// Load model catalogue from models.json, hiding retired legacy models from the Models page
+	// while keeping synthetic test manifests intact.
 	entries, mok := model_fetch.load_all_models(app.config.manifest_path, allocator)
 	if mok {
-		count := min(len(entries), MAX_MODELS)
-		for i in 0 ..< count {
-			app.models[i] = Model_View{
-				entry = entries[i],
-				size  = model_fetch.total_download_size(entries[i]),
-				url   = model_fetch.source_url(entries[i], app.config.base_url, allocator),
+		count := 0
+		for i in 0 ..< len(entries) {
+			if _, is_legacy := settings.parse_legacy_model(entries[i].name); is_legacy {
+				model_fetch.destroy_model_entry(&entries[i], allocator)
+				continue
 			}
-		}
-		for i in count ..< len(entries) {
-			model_fetch.destroy_model_entry(&entries[i], allocator)
+			if count < MAX_MODELS {
+				app.models[count] = Model_View{
+					entry = entries[i],
+					size  = model_fetch.total_download_size(entries[i]),
+					url   = model_fetch.source_url(entries[i], app.config.base_url, allocator),
+				}
+				count += 1
+			} else {
+				model_fetch.destroy_model_entry(&entries[i], allocator)
+			}
 		}
 		delete(entries, allocator)
 		app.model_count = count
@@ -511,6 +539,8 @@ save_settings :: proc(app: ^App, want: settings.Settings, changed: settings.Fiel
 	if err == .None {
 		app.cfg = merged
 		app.load_status = .Ok
+		app.legacy_model = .None
+		app.invalid_context_range = false
 		set_status(app, "Saved to settings.json")
 	} else {
 		set_status(app, "Failed to save settings.json")
@@ -590,15 +620,15 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want.live = !want.live
 		save_settings(app, want, {.Live})
 		app.dirty = true
-	case ID_MODEL_ZENZ:
+	case ID_MODEL_GENMAI_90M:
 		want := app.cfg
-		want.model = .Zenz_V3_5_XSmall
+		want.model = .Genmai_90M
 		save_settings(app, want, {.Model})
 		check_sync_model(app)
 		app.dirty = true
-	case ID_MODEL_NAGAMOCHI:
+	case ID_MODEL_GENMAI_310M:
 		want := app.cfg
-		want.model = .Nagamochi_V1_Stage2
+		want.model = .Genmai_310M
 		save_settings(app, want, {.Model})
 		check_sync_model(app)
 		app.dirty = true
@@ -612,6 +642,12 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want := app.cfg
 		want.use_context = !want.use_context
 		save_settings(app, want, {.Context})
+		app.dirty = true
+	case ID_CTX_RANGE_20, ID_CTX_RANGE_40, ID_CTX_RANGE_80, ID_CTX_RANGE_200,
+	     ID_CTX_RANGE_LINE, ID_CTX_RANGE_DEC10, ID_CTX_RANGE_DEC1, ID_CTX_RANGE_INC1, ID_CTX_RANGE_INC10:
+		want := app.cfg
+		want.context_range = next_context_range_for_control(app.cfg.context_range, id)
+		save_settings(app, want, {.Context_Range})
 		app.dirty = true
 	case ID_PUNCT_KUTEN_TOUTEN:
 		want := app.cfg

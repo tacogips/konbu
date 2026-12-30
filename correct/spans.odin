@@ -3,6 +3,7 @@ package correct
 import "base:runtime"
 import "core:unicode/utf8"
 import "konbu:core/text"
+import "konbu:model"
 
 Part_Span :: struct {
 	byte_start:  u32,
@@ -156,16 +157,18 @@ build_trimmed_left_context :: proc(
 	sel_prefix: string,
 	allocator: runtime.Allocator,
 	work: ^Work_Counters = nil,
+	context_range: model.Context_Range = {},
 ) -> (string, runtime.Allocator_Error) {
-	// Decode backwards up to MAX_CONTEXT_RUNES runes or the nearest paragraph boundary (\n/\r)
+	// Decode backwards up to `limit` runes or the nearest line/paragraph boundary (\n/\r)
 	// so work per part is O(1) rather than scanning from byte 0 (LT16).
-	rev: [MAX_CONTEXT_RUNES]rune
+	limit := min(model.context_range_limit(context_range), model.LINE_MAX_CONTEXT_RUNES)
+	rev: [model.LINE_MAX_CONTEXT_RUNES]rune
 	count := 0
 	hit_para := false
 
-	scan_back :: proc(s: string, rev: ^[MAX_CONTEXT_RUNES]rune, count: ^int, hit_para: ^bool, work: ^Work_Counters) {
+	scan_back :: proc(s: string, rev: ^[model.LINE_MAX_CONTEXT_RUNES]rune, limit: int, count: ^int, hit_para: ^bool, work: ^Work_Counters) {
 		end := len(s)
-		for end > 0 && count^ < MAX_CONTEXT_RUNES && !hit_para^ {
+		for end > 0 && count^ < limit && !hit_para^ {
 			r, w := utf8.decode_last_rune_in_string(s[:end])
 			if w <= 0 {
 				break
@@ -183,9 +186,9 @@ build_trimmed_left_context :: proc(
 		}
 	}
 
-	scan_back(sel_prefix, &rev, &count, &hit_para, work)
-	if !hit_para && count < MAX_CONTEXT_RUNES {
-		scan_back(left_ctx, &rev, &count, &hit_para, work)
+	scan_back(sel_prefix, &rev, limit, &count, &hit_para, work)
+	if !hit_para && count < limit {
+		scan_back(left_ctx, &rev, limit, &count, &hit_para, work)
 	}
 
 	if count == 0 {
@@ -213,20 +216,24 @@ build_trimmed_right_context :: proc(
 	sel_suffix: string,
 	right_ctx: string,
 	allocator: runtime.Allocator,
+	context_range: model.Context_Range = {},
 ) -> (string, runtime.Allocator_Error) {
-	// Keep up to MAX_CONTEXT_RUNES runes from the start, stopping at newline or sentence end.
-	buf := make([dynamic]u8, 0, MAX_CONTEXT_RUNES * 3, allocator)
+	// Keep up to `limit` runes from the start, stopping at newline and (in numeric mode)
+	// at sentence end. In "line" mode, crosses sentence boundaries until '\n'/'\r'.
+	limit := min(model.context_range_limit(context_range), model.LINE_MAX_CONTEXT_RUNES)
+	stop_sentence := !model.context_range_is_line(context_range)
+	buf := make([dynamic]u8, 0, min(limit, 64) * 3, allocator)
 	defer delete(buf)
 	count := 0
 	stopped := false
-	feed :: proc(s: string, buf: ^[dynamic]u8, count: ^int, stopped: ^bool) -> runtime.Allocator_Error {
-		if stopped^ || count^ >= MAX_CONTEXT_RUNES {
+	feed :: proc(s: string, buf: ^[dynamic]u8, limit: int, stop_sentence: bool, count: ^int, stopped: ^bool) -> runtime.Allocator_Error {
+		if stopped^ || count^ >= limit {
 			return .None
 		}
 		raw := transmute([]u8)s
 		n := len(raw)
 		i := 0
-		for i < n && count^ < MAX_CONTEXT_RUNES {
+		for i < n && count^ < limit {
 			r, w := utf8.decode_rune_in_string(s[i:])
 			if w <= 0 {
 				break
@@ -240,19 +247,21 @@ build_trimmed_right_context :: proc(
 				return err
 			}
 			count^ += 1
-			se := text.sentence_end(raw, u32(i)) if n <= int(text.MAX_TEXT_BYTES) else u32(0)
-			if se > 0 {
-				stopped^ = true
-				break
+			if stop_sentence {
+				se := text.sentence_end(raw, u32(i)) if n <= int(text.MAX_TEXT_BYTES) else u32(0)
+				if se > 0 {
+					stopped^ = true
+					break
+				}
 			}
 			i += w
 		}
 		return .None
 	}
-	if err := feed(sel_suffix, &buf, &count, &stopped); err != .None {
+	if err := feed(sel_suffix, &buf, limit, stop_sentence, &count, &stopped); err != .None {
 		return "", err
 	}
-	if err := feed(right_ctx, &buf, &count, &stopped); err != .None {
+	if err := feed(right_ctx, &buf, limit, stop_sentence, &count, &stopped); err != .None {
 		return "", err
 	}
 	if len(buf) == 0 {

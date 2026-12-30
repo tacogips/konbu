@@ -30,10 +30,12 @@ Result_Status :: enum u8 {
 // Job_Meta identifies the owner of a request strictly by session id and generation
 // (plus rank round or check batch), never by a controller pointer (design 9.2).
 Job_Meta :: struct {
-	session_id: u64,
-	gen:        u32,
-	round:      u8,
-	batch:      u16,
+	session_id:     u64,
+	gen:            u32,
+	round:          u8,
+	batch:          u16,
+	allow_generate: bool,
+	num_beams:      u8,
 }
 
 // Job owns deep copies of all strings and candidate slices for one scoring request,
@@ -43,16 +45,19 @@ Job_Meta :: struct {
 // and Result returns it for main to free via `free_result`.
 // Each Job is freed via `free_job` exactly once.
 Job :: struct {
-	allocator:  runtime.Allocator,
-	ticket:     u32,
-	kind:       request.Kind,
-	meta:       Job_Meta,
-	left:       string,
-	right:      string,
-	reading:    string,
-	candidates: []string,
-	deadline:   time.Tick,
-	_result:    ^Result,
+	allocator:          runtime.Allocator,
+	ticket:             u32,
+	kind:               request.Kind,
+	meta:               Job_Meta,
+	left:                   string,
+	right:                  string,
+	reading:                string,
+	candidates:             []string,
+	deadline:               time.Tick,
+	allow_self_lm_skip:     bool,
+	context_range:          model.Context_Range,
+	context_reserve_tokens: u16,
+	_result:                ^Result,
 }
 
 // Delivery_Gate holds the shared protocol snapshot used to re-check queued results on the
@@ -109,9 +114,12 @@ Result :: struct {
 	model_version:   u32,
 	delivery:        request.Delivery,
 	status:          Result_Status,
-	scores:          [model.MAX_CANDIDATES]model.Score,
-	score_count:     int,
-	job:             ^Job,
+	scores:           [model.MAX_CANDIDATES]model.Score,
+	score_count:      int,
+	generated:        [model.MAX_BEAMS]model.Generated_Candidate,
+	generated_count:  int,
+	generated_status: model.Status,
+	job:              ^Job,
 	_allocator:      runtime.Allocator,
 	_on_result:      Result_Proc,
 	_sink_ctx:       rawptr,
@@ -147,6 +155,9 @@ make_job :: proc(
 	building.kind = kind
 	building.meta = meta
 	building.deadline = req.deadline
+	building.allow_self_lm_skip = req.allow_self_lm_skip
+	building.context_range = req.context_range
+	building.context_reserve_tokens = req.context_reserve_tokens
 
 	published := false
 	defer if !published {
@@ -239,6 +250,11 @@ free_result :: proc(res: ^Result) {
 		return
 	}
 	alloc := res._allocator
+	if res.generated_count > 0 {
+		n := min(res.generated_count, model.MAX_BEAMS)
+		model.free_generated_candidates(res.generated[:n], alloc)
+		res.generated_count = 0
+	}
 	if res._gate != nil {
 		g := res._gate
 		res._gate = nil
@@ -258,6 +274,15 @@ result_scores :: proc(res: ^Result) -> []model.Score {
 		return nil
 	}
 	return res.scores[:res.score_count]
+}
+
+// result_generated returns generated candidates borrowed from `res` (empty unless `res.delivery == .Scores`).
+// Valid until `free_result(res)` is called.
+result_generated :: proc(res: ^Result) -> []model.Generated_Candidate {
+	if res == nil || res.generated_count <= 0 || res.generated_count > model.MAX_BEAMS {
+		return nil
+	}
+	return res.generated[:res.generated_count]
 }
 
 // prepare_result populates the Result pre-reserved inside `job` and transfers ownership

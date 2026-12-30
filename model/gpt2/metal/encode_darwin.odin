@@ -68,6 +68,11 @@ Summary_Params :: struct {
 }
 
 @(private)
+Beam_TopK_Params :: struct {
+	B, V, top_k, unk_id, pad_id, bos_id: u32,
+}
+
+@(private)
 check_stop :: proc(cancel: ^u32, deadline: time.Tick) -> model.Status {
 	if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
 		return .Cancelled
@@ -195,6 +200,49 @@ encode_linear_matrix :: proc(
 			enc->setBytes_length_atIndex(&params, size_of(params), 6)
 			enc->dispatchThreadgroups({NS.UInteger((N + 63) / 64), NS.UInteger((M + 63) / 64), 1}, {128, 1, 1})
 		}
+	case .Q6_G64:
+		params := Linear_Params{M = u32(M), N = u32(N), K = u32(K), epilogue = epilogue}
+		if M <= 8 {
+			enc->setComputePipelineState(eng.pso_linear_narrow_q6)
+			enc->setBuffer_offset_atIndex(x_buf, NS.UInteger(x_off), 0)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.q6_off), 1)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.scales_off), 2)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.biases_off), 3)
+			enc->setBuffer_offset_atIndex(out_buf, NS.UInteger(out_off), 4)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(ep_bias_off), 5)
+			enc->setBytes_length_atIndex(&params, size_of(params), 6)
+			enc->dispatchThreadgroups({NS.UInteger((N + 7) / 8), 1, 1}, {128, 1, 1})
+		} else if M <= 16 {
+			enc->setComputePipelineState(eng.pso_linear_m16_q6)
+			enc->setBuffer_offset_atIndex(x_buf, NS.UInteger(x_off), 0)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.q6_off), 1)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.scales_off), 2)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.biases_off), 3)
+			enc->setBuffer_offset_atIndex(out_buf, NS.UInteger(out_off), 4)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(ep_bias_off), 5)
+			enc->setBytes_length_atIndex(&params, size_of(params), 6)
+			enc->dispatchThreadgroups({NS.UInteger((N + 63) / 64), NS.UInteger((M + 15) / 16), 1}, {128, 1, 1})
+		} else if M <= 32 {
+			enc->setComputePipelineState(eng.pso_linear_simd_q6)
+			enc->setBuffer_offset_atIndex(x_buf, NS.UInteger(x_off), 0)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.q6_off), 1)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.scales_off), 2)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.biases_off), 3)
+			enc->setBuffer_offset_atIndex(out_buf, NS.UInteger(out_off), 4)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(ep_bias_off), 5)
+			enc->setBytes_length_atIndex(&params, size_of(params), 6)
+			enc->dispatchThreadgroups({NS.UInteger((N + 63) / 64), NS.UInteger((M + 31) / 32), 1}, {128, 1, 1})
+		} else {
+			enc->setComputePipelineState(eng.pso_linear_simd_m64_q6)
+			enc->setBuffer_offset_atIndex(x_buf, NS.UInteger(x_off), 0)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.q6_off), 1)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.scales_off), 2)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(w.biases_off), 3)
+			enc->setBuffer_offset_atIndex(out_buf, NS.UInteger(out_off), 4)
+			enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(ep_bias_off), 5)
+			enc->setBytes_length_atIndex(&params, size_of(params), 6)
+			enc->dispatchThreadgroups({NS.UInteger((N + 63) / 64), NS.UInteger((M + 63) / 64), 1}, {128, 1, 1})
+		}
 	}
 }
 
@@ -228,39 +276,65 @@ encode_gpt2_layers :: proc(
 	start_pos: int,
 	prompt_len: int,
 	trie_node_offset := 0,
+	single_layer_trie := false,
 ) {
 	if B_total == 0 {
 		return
 	}
 	cfg := eng.w.config
+	nl := int(cfg.num_layers)
 	C := int(cfg.hidden_size)
 	I := int(cfg.intermediate_size)
 	nh := int(cfg.num_heads)
 	hd := int(cfg.head_dim)
 	prompt_stride := cache.cap * C
-	trie_stride := eng.trie_cap * C
+	trie_stride := eng.trie_kv_cap * C
 	prompt_scale_stride := cache.cap * nh
-	trie_scale_stride := eng.trie_cap * nh
+	trie_scale_stride := eng.trie_kv_cap * nh
+	eff_trie_cap := (eng.trie_kv_cap * nl) if single_layer_trie else eng.trie_kv_cap
 	scale := f32(1.0 / math.sqrt(f64(hd)))
 
 	// 1. Token + positional embedding -> hidden [B_total, C].
 	ep := Embed_Pos_Params{B = u32(B_total), C = u32(C)}
-	enc->setComputePipelineState(eng.pso_embed_pos)
-	enc->setBuffer_offset_atIndex(eng.batch_tokens_buf, 0, 0)
-	enc->setBuffer_offset_atIndex(eng.batch_pos_buf, 0, 1)
-	enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_off), 2)
-	enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wpe_off), 3)
-	enc->setBuffer_offset_atIndex(eng.hidden_buf, 0, 4)
-	enc->setBytes_length_atIndex(&ep, size_of(ep), 5)
+	switch eng.w.wte_mat.dtype {
+	case .F16:
+		enc->setComputePipelineState(eng.pso_embed_pos)
+		enc->setBuffer_offset_atIndex(eng.batch_tokens_buf, 0, 0)
+		enc->setBuffer_offset_atIndex(eng.batch_pos_buf, 0, 1)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.f16_off), 2)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wpe_off), 3)
+		enc->setBuffer_offset_atIndex(eng.hidden_buf, 0, 4)
+		enc->setBytes_length_atIndex(&ep, size_of(ep), 5)
+	case .Q8_G64:
+		enc->setComputePipelineState(eng.pso_embed_pos_q8)
+		enc->setBuffer_offset_atIndex(eng.batch_tokens_buf, 0, 0)
+		enc->setBuffer_offset_atIndex(eng.batch_pos_buf, 0, 1)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.q8_off), 2)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.scales_off), 3)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.biases_off), 4)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wpe_off), 5)
+		enc->setBuffer_offset_atIndex(eng.hidden_buf, 0, 6)
+		enc->setBytes_length_atIndex(&ep, size_of(ep), 7)
+	case .Q6_G64:
+		enc->setComputePipelineState(eng.pso_embed_pos_q6)
+		enc->setBuffer_offset_atIndex(eng.batch_tokens_buf, 0, 0)
+		enc->setBuffer_offset_atIndex(eng.batch_pos_buf, 0, 1)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.q6_off), 2)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.scales_off), 3)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wte_mat.biases_off), 4)
+		enc->setBuffer_offset_atIndex(eng.matrices_buf, NS.UInteger(eng.w.wpe_off), 5)
+		enc->setBuffer_offset_atIndex(eng.hidden_buf, 0, 6)
+		enc->setBytes_length_atIndex(&ep, size_of(ep), 7)
+	}
 	enc->dispatchThreadgroups({NS.UInteger((C + 63) / 64), NS.UInteger(B_total), 1}, {64, 1, 1})
 
 	// 2. Transformer layers.
-	for l in 0 ..< int(cfg.num_layers) {
+	for l in 0 ..< nl {
 		lw := &eng.w.layers[l]
 		p_off := u32(l * prompt_stride)
 		ps_off := u32(l * prompt_scale_stride)
-		t_off := u32(l * trie_stride)
-		ts_off := u32(l * trie_scale_stride)
+		t_off := u32(0) if single_layer_trie else u32(l * trie_stride)
+		ts_off := u32(0) if single_layer_trie else u32(l * trie_scale_stride)
 
 		// 2a. Pre-attention LayerNorm + fused QKV projection (qkv at scratch_buf offset 0).
 		encode_layer_norm(eng, enc, eng.hidden_buf, lw.ln1_w_off, lw.ln1_b_off, eng.normed_buf, 0, B_total, C, cfg.norm_eps)
@@ -274,7 +348,7 @@ encode_gpt2_layers :: proc(
 			b_prompt               = u32(b_prompt),
 			start_pos              = u32(start_pos),
 			prompt_cap             = u32(cache.cap),
-			trie_cap               = u32(eng.trie_cap),
+			trie_cap               = u32(eff_trie_cap),
 			prompt_layer_off       = p_off,
 			prompt_scale_layer_off = ps_off,
 			trie_layer_off         = t_off,
@@ -293,7 +367,7 @@ encode_gpt2_layers :: proc(
 		enc->setBytes_length_atIndex(&qp, size_of(qp), 8)
 		enc->dispatchThreadgroups({NS.UInteger(nh), NS.UInteger(B_total), 1}, {32, 1, 1})
 
-		// 2c. Unified causal/tree MHA (reads qkv from scratch_buf, writes attn_out_buf).
+		// 2c. Unified causal/tree MHA (reads qkv from scratch_buf, writes disjoint normed_buf).
 		ap := Attn_Params{
 			B                      = u32(B_total),
 			nh                     = u32(nh),
@@ -302,7 +376,7 @@ encode_gpt2_layers :: proc(
 			start_pos              = u32(start_pos),
 			prompt_len             = u32(prompt_len),
 			prompt_cap             = u32(cache.cap),
-			trie_cap               = u32(eng.trie_cap),
+			trie_cap               = u32(eff_trie_cap),
 			prompt_layer_off       = p_off,
 			prompt_scale_layer_off = ps_off,
 			trie_layer_off         = t_off,
@@ -321,12 +395,12 @@ encode_gpt2_layers :: proc(
 		enc->setBuffer_offset_atIndex(eng.trie_ancestors_buf, 0, 7)
 		enc->setBuffer_offset_atIndex(eng.trie_anc_offs_buf, 0, 8)
 		enc->setBuffer_offset_atIndex(eng.trie_depths_buf, 0, 9)
-		enc->setBuffer_offset_atIndex(eng.attn_out_buf, 0, 10)
+		enc->setBuffer_offset_atIndex(eng.normed_buf, 0, 10)
 		enc->setBytes_length_atIndex(&ap, size_of(ap), 11)
 		enc->dispatchThreadgroups({NS.UInteger(nh), NS.UInteger(B_total), 1}, {32, 1, 1})
 
 		// 2d. Fused output projection + bias + residual into hidden_buf.
-		encode_linear_matrix(eng, enc, eng.attn_out_buf, lw.c_proj_w, eng.hidden_buf, B_total, C, C, 1, lw.c_proj_b_off)
+		encode_linear_matrix(eng, enc, eng.normed_buf, lw.c_proj_w, eng.hidden_buf, B_total, C, C, 1, lw.c_proj_b_off)
 
 		// 2e. Pre-MLP LayerNorm + fused MLP (ffn_inner aliases scratch_buf at offset 0).
 		encode_layer_norm(eng, enc, eng.hidden_buf, lw.ln2_w_off, lw.ln2_b_off, eng.normed_buf, 0, B_total, C, cfg.norm_eps)
@@ -348,7 +422,7 @@ encode_final_head :: proc(
 	V := int(cfg.vocab_size)
 	// Reuse normed_buf (disjoint lifetime from layer norms) for final LayerNorm output.
 	encode_layer_norm(eng, enc, eng.hidden_buf, eng.w.ln_f_w_off, eng.w.ln_f_b_off, eng.normed_buf, row_offset, B_out, C, cfg.norm_eps)
-	encode_linear(eng, enc, eng.normed_buf, eng.w.wte_off, out_logits_buf, B_out, V, C)
+	encode_linear_matrix(eng, enc, eng.normed_buf, eng.w.wte_mat, out_logits_buf, B_out, V, C)
 }
 
 forward_raw_tokens :: proc(h: model.Handle, tokens: []u32, reuse_cache: bool, out_logits: []f32) -> bool {
@@ -392,7 +466,7 @@ forward_raw_tokens :: proc(h: model.Handle, tokens: []u32, reuse_cache: bool, ou
 	if !ensure_batch_buffers(eng, B_prompt) || eng.batch_tokens_buf == nil || eng.batch_pos_buf == nil {
 		return false
 	}
-	if !ensure_trie_buffers(eng, 1) || !ensure_anc_buffers(eng, 1) {
+	if !ensure_trie_buffers_single_layer(eng, 1) || !ensure_anc_buffers(eng, 1) {
 		return false
 	}
 	b_toks := mem.slice_ptr((^u32)(eng.batch_tokens_buf->contents()), eng.batch_cap)
@@ -514,8 +588,8 @@ score_trie_pass :: proc(
 		if !ensure_batch_buffers(eng, B_total) || eng.batch_tokens_buf == nil || eng.batch_pos_buf == nil {
 			return .Failed
 		}
-		if !ensure_trie_buffers(eng, max(1, n_nodes)) || eng.trie_k_buf == nil || eng.trie_v_buf == nil ||
-		   eng.trie_depths_buf == nil || eng.trie_anc_offs_buf == nil || eng.trie_summaries_buf == nil {
+		if !ensure_trie_buffers_single_layer(eng, max(1, n_nodes)) || eng.trie_k_buf == nil || eng.trie_v_buf == nil ||
+		   eng.trie_kv_scales_buf == nil || eng.trie_depths_buf == nil || eng.trie_anc_offs_buf == nil || eng.trie_summaries_buf == nil {
 			return .Failed
 		}
 	}
@@ -566,8 +640,8 @@ score_trie_pass :: proc(
 	}
 
 	if n_nodes > 0 {
-		t_depths := mem.slice_ptr((^u32)(eng.trie_depths_buf->contents()), eng.trie_cap)
-		t_offs := mem.slice_ptr((^u32)(eng.trie_anc_offs_buf->contents()), eng.trie_cap)
+		t_depths := mem.slice_ptr((^u32)(eng.trie_depths_buf->contents()), eng.trie_meta_cap)
+		t_offs := mem.slice_ptr((^u32)(eng.trie_anc_offs_buf->contents()), eng.trie_meta_cap)
 		t_anc := mem.slice_ptr((^u32)(eng.trie_ancestors_buf->contents()), eng.trie_anc_cap)
 		anc_cursor := 0
 		chain: [256]u32
@@ -639,7 +713,7 @@ score_trie_pass :: proc(
 		enc := cb->computeCommandEncoder()
 		if enc == nil { return .Failed }
 
-		encode_gpt2_layers(eng, enc, cache, B_total, B_prompt, start_pos, len(prompt_tokens))
+		encode_gpt2_layers(eng, enc, cache, B_total, B_prompt, start_pos, len(prompt_tokens), 0, true)
 
 		need_prompt := B_prompt > 0
 		fused_prompt := need_prompt && n_nodes > 0 && n_nodes < HEAD_CHUNK_ROWS
@@ -729,6 +803,12 @@ score_trie_pass :: proc(
 			cache.len = len(prompt_tokens)
 			cache.last_logits_valid = true
 		}
+		if eng.on_gpu_complete != nil {
+			eng.on_gpu_complete(eng.on_gpu_complete_data)
+		}
+		if st := check_stop(cancel, deadline); st != .Done {
+			return st
+		}
 	}
 
 	// Assemble candidate log-probabilities and divergence offsets.
@@ -740,8 +820,8 @@ score_trie_pass :: proc(
 		return .Failed
 	}
 	summaries: []Logit_Summary
-	if eng.trie_summaries_buf != nil && eng.trie_cap > 0 {
-		summaries = mem.slice_ptr((^Logit_Summary)(eng.trie_summaries_buf->contents()), eng.trie_cap)
+	if eng.trie_summaries_buf != nil && eng.trie_meta_cap > 0 {
+		summaries = mem.slice_ptr((^Logit_Summary)(eng.trie_summaries_buf->contents()), eng.trie_meta_cap)
 	}
 	g_out: []f32
 	if eng.gather_out_buf != nil && eng.gather_queries_cap > 0 {
@@ -859,45 +939,86 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 		}
 	}
 
-	// 2. Build KKC prompt.
+	// 2. Build KKC prompt and check if precomputed KKC log-probabilities from `generate`
+	//    match the exact cached KKC prompt tokens (guaranteeing identical prompt & score scale).
+	total_cap := gpt2.effective_total_tokens(max_seq)
 	kkc_prompt_buf: [gpt2.MAX_ACTIVE_PROMPT]u32
 	n_kkc, p_ok := gpt2.build_kkc_prompt(
-		&eng.w.tok, r.left, r.reading, max_cand_tokens, eng.kkc_cache.cap, max_seq, kkc_prompt_buf[:],
+		&eng.w.tok, r.left, r.reading, max_cand_tokens, eng.kkc_cache.cap, total_cap, kkc_prompt_buf[:],
+		r.right, r.context_range, r.context_reserve_tokens,
 	)
 	if !p_ok || n_kkc == 0 {
 		return .Failed
 	}
 
-	if _, trie_ok := gpt2.build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
-		return .Failed
+	use_known_kkc := len(r.known_kkc_log_probs) == n_cands && eng.kkc_cache.last_logits_valid && eng.kkc_cache.len == n_kkc
+	if use_known_kkc {
+		for pi in 0 ..< n_kkc {
+			if eng.kkc_cache.tokens[pi] != kkc_prompt_buf[pi] {
+				use_known_kkc = false
+				break
+			}
+		}
 	}
-	cand_trie_nodes := len(eng.trie_nodes)
+	if use_known_kkc {
+		for i in 0 ..< n_cands {
+			lp := r.known_kkc_log_probs[i]
+			if math.is_nan(lp) || math.is_inf(lp, 0) || lp > 0 {
+				use_known_kkc = false
+				break
+			}
+		}
+	}
 
-	// 3. Score KKC pass.
-	st1 := score_trie_pass(
-		eng, &eng.kkc_cache, kkc_prompt_buf[:n_kkc],
-		cands[:n_cands], r.candidates, true, true,
-		cancel, r.deadline, out[:n_cands],
-		trace = r.trace, pass_kind = .GPT2_KKC, t_start = t_kkc,
-	)
-	if st1 != .Done {
-		return st1
-	}
-	for i in 0 ..< n_cands {
-		out[i].kkc_log_prob = out[i].log_prob
-		out[i].has_kkc_log_prob = true
+	cand_trie_nodes := 0
+	if use_known_kkc {
+		for i in 0 ..< n_cands {
+			lp := r.known_kkc_log_probs[i]
+			out[i] = model.Score{
+				log_prob         = lp,
+				kkc_log_prob     = lp,
+				diverge_at       = 0, // divergence was not computed; do not claim exact greedy argmax
+				has_kkc_log_prob = true,
+			}
+		}
+		if eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0 {
+			if _, trie_ok := gpt2.build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
+				return .Failed
+			}
+			cand_trie_nodes = len(eng.trie_nodes)
+		}
+	} else {
+		if _, trie_ok := gpt2.build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
+			return .Failed
+		}
+		cand_trie_nodes = len(eng.trie_nodes)
+
+		// 3. Score KKC pass.
+		st1 := score_trie_pass(
+			eng, &eng.kkc_cache, kkc_prompt_buf[:n_kkc],
+			cands[:n_cands], r.candidates, true, true,
+			cancel, r.deadline, out[:n_cands],
+			trace = r.trace, pass_kind = .GPT2_KKC, t_start = t_kkc,
+		)
+		if st1 != .Done {
+			return st1
+		}
+		for i in 0 ..< n_cands {
+			out[i].kkc_log_prob = out[i].log_prob
+			out[i].has_kkc_log_prob = true
+		}
 	}
 
 	// 4. Optional Self-LM reranking pass:
 	// s' = s + self_lm_weight * log P_LM(cand | left) + self_lm_right_weight * log P_LM(right | left, cand).
-	has_lex_right := eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right) && min_cand_tokens > 0
+	has_lex_right := eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0
 	if eng.self_lm_weight > 0 || has_lex_right {
 		kept_indices: [model.MAX_CANDIDATES]int
 		n_kept, skip_lm := gpt2.select_self_lm_candidates(
 			out[:n_cands],
 			has_lex_right,
 			kept_indices[:n_cands],
-			allow_skip = r.allow_self_lm_skip,
+			allow_skip = r.allow_self_lm_skip && !use_known_kkc,
 		)
 		if !skip_lm && n_kept > 0 {
 			t_lm := time.tick_now() if r.trace != nil else time.Tick{}
@@ -906,18 +1027,27 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 			}
 			lm_prompt_buf: [gpt2.MAX_LM_PROMPT]u32
 			n_lm, lm_ok := gpt2.build_self_lm_prompt(
-				&eng.w.tok, r.left, max_cand_runes, max_cand_tokens, eng.lm_cache.cap, max_seq, lm_prompt_buf[:],
+				&eng.w.tok, r.left, max_cand_runes, max_cand_tokens, eng.lm_cache.cap, total_cap, lm_prompt_buf[:],
+				r.right, r.context_range, r.context_reserve_tokens,
 			)
 			if lm_ok && n_lm > 0 {
 				r_tok_len := 0
-				right_toks: [256]u32
+				right_toks: [1024]u32
 				if has_lex_right {
-					right_rune_ends: [gpt2.MAX_SELF_LM_RIGHT_RUNES]int
-					n_rt, n_rr, rt_ok := gpt2.encode_right_context(&eng.w.tok, r.right, right_toks[:], right_rune_ends[:])
+					right_rune_ends: [model.LINE_MAX_CONTEXT_RUNES]int
+					tag_left_ids: [4]u32
+					tag_left_len, _ := bpe.encode(&eng.w.tok, gpt2.TAG_LEFT, tag_left_ids[:])
+					eff_reserve := min(int(r.context_reserve_tokens), total_cap / 2)
+					lm_ctx_budget := max(0, total_cap - max(1 + tag_left_len + max_cand_tokens, eff_reserve))
+					n_rt, n_rr, rt_ok := gpt2.encode_right_context(
+						&eng.w.tok, r.right, right_toks[:], right_rune_ends[:],
+						r.context_range, r.left, lm_ctx_budget,
+					)
 					if rt_ok && n_rt > 0 {
 						r_tok_len = gpt2.choose_right_token_count(
-							right_rune_ends[:n_rr], max_cand_tokens, n_lm, max_seq,
-							len(cands[0].ids), n_cands, cand_trie_nodes,
+							right_rune_ends[:n_rr], max_cand_tokens, n_lm, total_cap,
+							len(cands[0].ids), n_kept, cand_trie_nodes,
+							gpt2.self_lm_trie_node_budget(r.context_range),
 						)
 					}
 				}

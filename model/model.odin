@@ -22,7 +22,6 @@ Trace_Pass_Kind :: enum u8 {
 	GPT2_Self_LM,
 	GPT2_Beam_Prompt,
 	GPT2_Beam_Decode,
-	RWKV_Score,
 }
 
 Pass_Trace :: struct {
@@ -120,7 +119,6 @@ trace_pass_kind_name :: proc(k: Trace_Pass_Kind) -> string {
 	case .GPT2_Self_LM:     return "self_lm"
 	case .GPT2_Beam_Prompt: return "beam_prompt"
 	case .GPT2_Beam_Decode: return "beam_decode"
-	case .RWKV_Score:       return "rwkv"
 	}
 	return "unknown"
 }
@@ -152,16 +150,26 @@ Info :: struct {
 }
 
 Request :: struct {
-	left:               string,
-	right:              string,
-	reading:            string,
-	candidates:         []string,
-	deadline:           time.Tick,
-	trace:              ^Trace,
+	left:                   string,
+	right:                  string,
+	reading:                string,
+	candidates:             []string,
+	deadline:               time.Tick,
+	trace:                  ^Trace,
 	// Caller opt-in: allow skipping a constant-offset single-survivor Self-LM pass
 	// when no cross-call score comparison (e.g., Round 2 or beam rescoring) can follow.
 	// Defaults to false so Adapter.score keeps one consistent scale across calls.
-	allow_self_lm_skip: bool,
+	allow_self_lm_skip:     bool,
+	// Optional precomputed KKC log-probabilities from a preceding `generate` call for the
+	// exact same prompt (len == len(candidates), finite <= 0). When present and the cached
+	// KKC prompt tokens match exactly, adapters may skip the redundant KKC forward pass and
+	// run only Self-LM / right-context scoring on the exact same score scale.
+	known_kkc_log_probs:    []f32,
+	// Context range controlling how much left/right text is retained and whether right stops at sentence end.
+	context_range:          Context_Range,
+	// Minimum token room reserved for reading + candidates when trimming long context across keystrokes
+	// in a composition so the cached prompt prefix stays stable (0 = use current request's length only).
+	context_reserve_tokens: u16,
 }
 
 Score :: struct {
@@ -174,18 +182,26 @@ Score :: struct {
 }
 
 Generate_Request :: struct {
-	left:           string,
-	right:          string,
-	reading:        string,
-	num_beams:      int,
-	max_new_tokens: int,
-	deadline:       time.Tick,
-	trace:          ^Trace,
+	left:                   string,
+	right:                  string,
+	reading:                string,
+	num_beams:              int,
+	max_new_tokens:         int,
+	deadline:               time.Tick,
+	trace:                  ^Trace,
+	// Optional lattice-top surface used as an exact speculative decoding draft hint
+	// (never alters the mathematical beam search output).
+	draft_surface:          string,
+	context_range:          Context_Range,
+	context_reserve_tokens: u16,
 }
 
 Generated_Candidate :: struct {
-	surface:  string,
-	log_prob: f32,
+	surface:             string,
+	log_prob:            f32,
+	// True iff `encode_candidate(surface)` reproduces the exact generated token sequence
+	// whose KKC log-probability is `log_prob`, allowing `Request.known_kkc_log_probs` reuse.
+	exact_canonical_kkc: bool,
 }
 
 free_generated_candidates :: proc(cands: []Generated_Candidate, allocator := context.allocator) {

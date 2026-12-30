@@ -1,11 +1,11 @@
 -- raven-ir extract-lean (raven-ir/1 lean)
 -- GENERATED from Odin source. Do not edit; regenerate with `raven-ir extract-lean`.
 -- source: core/rank
--- source-file: rank.odin sha256=00ccbec92e29a437c5bab32e7bbd1909e8423d84b7e736e97ffd7796766c250c
+-- source-file: rank.odin sha256=ef9a4a38b3276f1850c3a3a5b0c5b3efa5a6649dd0be0c8bcf0cc6d82677a178
 -- overflow-default: wrap
 -- fragment: advanced
 -- check-invariants: false
--- body-sha256: 00533d4b86df30ee906fe2be66f5c5ee1aeb3dacaefaba6c550135f42c3cb293
+-- body-sha256: 001f9ef78f2243c5ff4fcf62dcde3956714982fe347218394a7db2c2243dcc13
 set_option linter.unusedVariables false
 namespace Rank
 
@@ -486,5 +486,17 @@ def should_run_generation (live : Bool) (has_generator : Bool) (has_constraints 
   return (decide (mass < (raven_ofint_u64 (mass_threshold_ppm.toNat : Int))))
 -- proof obligation: a call of should_run_generation does not fault
 def should_run_generation_no_fault (live : Bool) (has_generator : Bool) (has_constraints : Bool) (has_deadline : Bool) (remaining_ms : UInt32) (scores : (Array Kkc_Score)) (mass_threshold_ppm : UInt32) : Prop := (_root_.Rank.should_run_generation live has_generator has_constraints has_deadline remaining_ms scores mass_threshold_ppm).toBool = true
+
+-- rank.odin:267:1
+-- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
+def should_run_live_generation (has_generator : Bool) (has_constraints : Bool) (has_deadline : Bool) (remaining_ms : UInt32) (scores : (Array Kkc_Score)) : Except RavenFault Bool := do
+  if ((!has_generator) || has_constraints) then
+    return false
+  if (has_deadline && (decide (remaining_ms < (60 : UInt32)))) then
+    return false
+  let t2 ← (do let x1 ← (_root_.Rank.any_exact_argmax scores); pure (!x1))
+  return t2
+-- proof obligation: a call of should_run_live_generation does not fault
+def should_run_live_generation_no_fault (has_generator : Bool) (has_constraints : Bool) (has_deadline : Bool) (remaining_ms : UInt32) (scores : (Array Kkc_Score)) : Prop := (_root_.Rank.should_run_live_generation has_generator has_constraints has_deadline remaining_ms scores).toBool = true
 
 end Rank

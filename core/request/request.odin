@@ -58,6 +58,7 @@ Slots :: struct {
 	running_kind:       Kind,
 	latest:             u32,
 	latest_invalidated: bool,
+	generating:         bool,
 	cancel:             bool,
 	stopping:           bool,
 	model:              Model,
@@ -118,7 +119,19 @@ take :: proc(s: ^Slots) -> Task {
 	return .Wait
 }
 
-// Worker finishes the running scoring request.
+// Transition a running Rank request from scoring into candidate generation.
+// Allowed only while the running request is an uncancelled, non-generating Rank request
+// (which by protocol invariants is the latest live ticket on a Ready model).
+@(raven_checked)
+begin_generate :: proc(s: ^Slots) -> bool {
+	if s.running == 0 || s.running_kind != .Rank || s.generating || s.cancel {
+		return false
+	}
+	s.generating = true
+	return true
+}
+
+// Worker finishes the running scoring (or score-then-generate) request.
 // Returns Drop if superseded or invalidated, Status if failed/late/cancelled/reloaded, Scores otherwise.
 @(raven_checked)
 finish :: proc(s: ^Slots, status: Finish_Status) -> Finish_Result {
@@ -130,6 +143,7 @@ finish :: proc(s: ^Slots, status: Finish_Status) -> Finish_Result {
 	was_cancel := s.cancel
 	s.running = 0
 	s.running_kind = .None
+	s.generating = false
 	s.cancel = false
 
 	dropped: u32 = 0

@@ -138,3 +138,55 @@ linear_q8_accelerate :: proc(
 		)
 	}
 }
+
+linear_q6_accelerate :: proc(
+	x: []f32,
+	q6: []u8,
+	scales: []f16,
+	biases: []f16,
+	out: []f32,
+	w_scratch: []f32,
+	M, N, K: int,
+) {
+	max_rows := min(SGEMM_BLOCK_N, len(w_scratch) / K)
+	if max_rows <= 0 {
+		return
+	}
+	n_groups := K / Q6_GROUP_SIZE
+	for n0 := 0; n0 < N; n0 += max_rows {
+		nb := min(max_rows, N - n0)
+		dst := w_scratch[:nb * K]
+		for r in 0 ..< nb {
+			rn := n0 + r
+			s_row := scales[rn * n_groups : (rn + 1) * n_groups]
+			b_row := biases[rn * n_groups : (rn + 1) * n_groups]
+			d_row := dst[r * K : (r + 1) * K]
+			for g in 0 ..< n_groups {
+				sc := f32(s_row[g])
+				bi := f32(b_row[g])
+				grp_off := (rn * n_groups + g) * Q6_GROUP_BYTES
+				grp := q6[grp_off : grp_off + Q6_GROUP_BYTES]
+				k0 := g * Q6_GROUP_SIZE
+				for j in 0 ..< Q6_GROUP_SIZE {
+					d_row[k0 + j] = f32(unpack_q6_val(grp, j)) * sc + bi
+				}
+			}
+		}
+		cblas_sgemm(
+			CBLAS_ROW_MAJOR,
+			CBLAS_NO_TRANS,
+			CBLAS_TRANS,
+			c.int(M),
+			c.int(nb),
+			c.int(K),
+			1.0,
+			raw_data(x),
+			c.int(K),
+			raw_data(dst),
+			c.int(K),
+			0.0,
+			&out[n0],
+			c.int(N),
+		)
+	}
+}

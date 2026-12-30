@@ -2,7 +2,7 @@ package konbu_model
 
 // Adapter registry and checked backend/parity open helpers for `cmd/konbu-model`.
 // Every supported model family is bound in one table (`default_adapters`) with
-// one implementation file per family (`adapter_zenz.odin`, `adapter_rwkv.odin`).
+// one implementation file per family (currently `adapter_gpt2.odin`).
 // Shared CLI commands (`fetch`, `conformance`, `parity-eval`, `tokenize`, `bench`)
 // operate strictly through `Adapter_Binding` with zero family branches.
 
@@ -108,15 +108,13 @@ Adapter_Binding :: struct {
 }
 
 @(private = "file")
-g_default_adapters: [3]Adapter_Binding
+g_default_adapters: [1]Adapter_Binding
 @(private = "file")
 g_default_adapters_once: sync.Once
 
 @(private = "file")
 init_default_adapters :: proc() {
-	g_default_adapters = [3]Adapter_Binding{
-		zenz_binding(),
-		rwkv_binding(),
+	g_default_adapters = [1]Adapter_Binding{
 		gpt2_binding(),
 	}
 }

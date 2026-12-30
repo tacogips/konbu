@@ -109,14 +109,14 @@ python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR']
 '''
 
 [tasks."eval:context"]
-description = "Evaluate default model context ranking on eval/context.tsv and eval/mozc.tsv, live vs classic equivalence, and model typing stability"
+description = "Evaluate default model (genmai-90M) context ranking on eval/context.tsv and eval/mozc.tsv, live vs classic equivalence, and model typing stability"
 depends = ["dict:build", "model:fetch", "build:eval"]
 run = '''
 set -eu
 RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
 export RAVEN_OUTPUT_DIR
 python -B tests/test_eval_context.py
-"$RAVEN_OUTPUT_DIR"/konbu-eval context --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/zenz-v3.5-xsmall --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/context.json
+"$RAVEN_OUTPUT_DIR"/konbu-eval context --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-90M --adapter gpt2 --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/context.json
 python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/context.json')); assert r['gates']['all_passed'], r['gates']"
 '''
 
@@ -131,7 +131,7 @@ mkdir -p "$RAVEN_OUTPUT_DIR"/eval
 bin/Konbu.app/Contents/MacOS/konbu --self-test --bench \
   --dict "$RAVEN_OUTPUT_DIR"/konbu.dict \
   --typing eval/typing.tsv \
-  --model-dir "$RAVEN_OUTPUT_DIR"/models/zenz-v3.5-xsmall \
+  --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-90M \
   --out "$RAVEN_OUTPUT_DIR"/eval/keys.json
 python -B -c "
 import json, os, pathlib
@@ -154,15 +154,105 @@ tmp.replace(rep_path)
 '''
 
 [tasks."eval:check"]
-description = "Evaluate range correction false-alarm, auto-correction, planted recall, 2000-char timing, and special checks against real dict and default model"
+description = "Evaluate range correction false-alarm, auto-correction, planted recall, 2000-char timing, and special checks against real dict and default model (genmai-90M)"
 depends = ["dict:build", "model:fetch", "build:eval"]
 run = '''
 set -eu
 RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
 export RAVEN_OUTPUT_DIR
 python -B tests/test_eval_check.py
-"$RAVEN_OUTPUT_DIR"/konbu-eval check --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/zenz-v3.5-xsmall --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/check.json
+"$RAVEN_OUTPUT_DIR"/konbu-eval check --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-90M --adapter gpt2 --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/check.json
 python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/check.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks."eval:second"]
+description = "Evaluate second model (genmai-310M) on mozc, context, names, mixed, short, live vs classic, and 120ms spacing"
+depends = ["dict:build", "build:eval"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+mise run model:fetch genmai-310M
+python -B tests/test_eval_context.py
+"$RAVEN_OUTPUT_DIR"/konbu-eval context --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-310M --adapter gpt2 --eval-dir eval --second-model --include-extra-sets --measure-120ms --out "$RAVEN_OUTPUT_DIR"/eval/second.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/second.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks."eval:long"]
+description = "Evaluate chunked long-reading conversion (>64 runes) on eval/long.tsv with default model (genmai-90M)"
+depends = ["dict:build", "model:fetch", "build:eval"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+python -B tests/test_eval_long.py
+"$RAVEN_OUTPUT_DIR"/konbu-eval long --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-90M --adapter gpt2 --eval-dir eval --out "$RAVEN_OUTPUT_DIR"/eval/long.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/long.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks.eval]
+description = "Run full Design 16 evaluation (dictionary, default model, second model, typing, check, long, and controller bench) and merge into .raven/eval/report.json"
+depends = ["dict:build", "build:eval", "bundle"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+mise run model:fetch all
+python -B scripts/eval_all.py --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --eval-dir eval --models-dir "$RAVEN_OUTPUT_DIR"/models --eval-bin "$RAVEN_OUTPUT_DIR"/konbu-eval --konbu-bin bin/Konbu.app/Contents/MacOS/konbu --out "$RAVEN_OUTPUT_DIR"/eval/report.json
+'''
+
+[tasks."eval:external"]
+description = "Fetch AJIMEE-Bench (200) and KanaKanji-HardBench AFH-400 v3.3 (400) under .raven with SHA-256 verification and report dict, genmai-90M, and genmai-310M (reporting only)"
+depends = ["dict:build", "build:eval"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+mise run model:fetch all
+python -B scripts/eval_external.py --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --eval-bin "$RAVEN_OUTPUT_DIR"/konbu-eval --models-dir "$RAVEN_OUTPUT_DIR"/models --out "$RAVEN_OUTPUT_DIR"/eval/external/report.json
+'''
+
+[tasks.soak]
+description = "Run 200,000-key controller soak test with real model, undo, checks, and focus changes verifying stable footprint and zero lost text"
+depends = ["dict:build", "model:fetch", "bundle"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+mkdir -p "$RAVEN_OUTPUT_DIR"/eval
+bin/Konbu.app/Contents/MacOS/konbu --self-test --soak --soak-keys 200000 \
+  --dict "$RAVEN_OUTPUT_DIR"/konbu.dict \
+  --typing eval/typing.tsv \
+  --model-dir "$RAVEN_OUTPUT_DIR"/models/genmai-90M \
+  --out "$RAVEN_OUTPUT_DIR"/eval/soak.json
+python -B -c "import json, os; r = json.load(open(os.environ['RAVEN_OUTPUT_DIR'] + '/eval/soak.json')); assert r['gates']['all_passed'], r['gates']"
+'''
+
+[tasks."verify:sanitizers"]
+description = "Run sanitizer test suites across worker (ASan+TSan), engine (ASan), imk (ASan), and panel (ASan)"
+depends = ["builds:prepare"]
+run = '''
+set -eu
+python -B -c "
+import os, subprocess, sys
+sys.path.insert(0, 'scripts')
+import odin_flags
+flags = odin_flags.test_flags('.')
+asan_env = dict(os.environ, ASAN_OPTIONS='detect_stack_use_after_return=1')
+runs = [
+    ('worker ASan', [sys.executable, '-B', 'scripts/odin-build.py', 'test', 'worker', *flags, '-debug', '-sanitize:address', '-define:ODIN_TEST_INLINE=true'], asan_env),
+    ('worker TSan', [sys.executable, '-B', 'scripts/odin-build.py', 'test', 'worker', *flags, '-debug', '-sanitize:thread', '-define:ODIN_TEST_INLINE=true'], os.environ),
+    ('engine ASan', [sys.executable, '-B', 'scripts/odin-build.py', 'test', 'engine', *flags, '-debug', '-sanitize:address', '-define:KONBU_ASAN_SHIM=true'], asan_env),
+    ('panel ASan', [sys.executable, '-B', 'scripts/odin-build.py', 'test', 'panel', *flags, '-debug', '-sanitize:address', '-define:KONBU_ASAN_SHIM=true', '-define:ODIN_TEST_INLINE=true'], asan_env),
+    ('imk (debug + ASan + release)', [sys.executable, '-B', 'tests/test_imk_client.py'], os.environ),
+]
+for label, cmd, env in runs:
+    print(f'=== sanitizer: {label} ===', flush=True)
+    r = subprocess.run(cmd, env=env)
+    if r.returncode != 0:
+        sys.exit(r.returncode)
+print('All sanitizer suites passed (worker ASan/TSan, engine ASan, panel ASan, imk ASan).')
+"
 '''
 
 [tasks.bundle]
@@ -189,7 +279,6 @@ run = [{ task = "test:product" }, { task = "test:coverage-tool" }]
 [tasks."test:product"]
 description = "Run the packages, safety, unit and harness tests"
 depends = ["build:ir"]
-# The two checks below each use one heavy slot.
 run = '''
 set -eu
 mise run -j 2 verify:packages ::: verify:safety
@@ -200,6 +289,8 @@ python -B tests/test_fetch.py
 python -B tests/test_parity.py
 python -B tests/test_eval_context.py
 python -B tests/test_eval_check.py
+python -B tests/test_eval_long.py
+python -B tests/test_eval_external.py
 python -B tests/test_build_eval.py
 python -B tests/test_packages.py
 python -B tests/test_tool_identity.py
@@ -214,19 +305,26 @@ description = "Run the negative suite of the coverage tool"
 depends = ["build:ir"]
 run = "python -B tests/coverage_negative.py"
 
-[tasks."model:fetch"]
-description = "Fetch, verify SHA-256 and convert a model (default zenz-v3.5-xsmall, or 'all') into .raven/models"
+[tasks."build:model"]
+description = "Build .raven/konbu-model with release flags via the shared stamped helper"
 depends = ["builds:prepare"]
-usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
 run = '''
 set -eu
 RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
 export RAVEN_OUTPUT_DIR
-target="${usage_model:-zenz-v3.5-xsmall}"
-rflags=$(python -B scripts/odin_flags.py release)
-# shellcheck disable=SC2086
-python -B scripts/odin-build.py build cmd/konbu-model $rflags
-bin_path=$(python -B -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from odin_paths import build_dir; print(build_dir(Path('cmd/konbu-model')) / 'konbu-model')")
+python -B scripts/stamped_build.py --pkg cmd/konbu-model --out "$RAVEN_OUTPUT_DIR"/konbu-model --mode release
+'''
+
+[tasks."model:fetch"]
+description = "Fetch, verify SHA-256 and convert a model (default genmai-90M, or 'all') into .raven/models"
+depends = ["build:model"]
+usage = 'arg "[model]" default="genmai-90M"'
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+target="${usage_model:-genmai-90M}"
+bin_path="$RAVEN_OUTPUT_DIR"/konbu-model
 if [ "$target" = "all" ]; then
   models=$("$bin_path" list --manifest models/models.json)
 else
@@ -238,18 +336,15 @@ done
 '''
 
 [tasks."model:conformance"]
-description = "Run adapter conformance on real weights (default zenz-v3.5-xsmall, or 'all')"
-depends = ["builds:prepare"]
-usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+description = "Run adapter conformance on real weights (default genmai-90M, or 'all')"
+depends = ["build:model"]
+usage = 'arg "[model]" default="genmai-90M"'
 run = '''
 set -eu
 RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
 export RAVEN_OUTPUT_DIR
-target="${usage_model:-zenz-v3.5-xsmall}"
-rflags=$(python -B scripts/odin_flags.py release)
-# shellcheck disable=SC2086
-python -B scripts/odin-build.py build cmd/konbu-model $rflags
-bin_path=$(python -B -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from odin_paths import build_dir; print(build_dir(Path('cmd/konbu-model')) / 'konbu-model')")
+target="${usage_model:-genmai-90M}"
+bin_path="$RAVEN_OUTPUT_DIR"/konbu-model
 if [ "$target" = "all" ]; then
   models=$("$bin_path" list --manifest models/models.json)
 else
@@ -261,40 +356,42 @@ done
 '''
 
 [tasks."model:parity"]
-description = "Verify token ids, argmax and full-precision logits on 200 prompts and full vocabulary against reference (default zenz-v3.5-xsmall, or 'all')"
-depends = ["builds:prepare"]
-usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+description = "Verify token ids, argmax and full-precision logits on 200 prompts and full vocabulary against reference (default genmai-90M, or 'all')"
+depends = ["build:model"]
+usage = 'arg "[model]" default="genmai-90M"'
 run = '''
 set -eu
 RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
 export RAVEN_OUTPUT_DIR
-target="${usage_model:-zenz-v3.5-xsmall}"
-rflags=$(python -B scripts/odin_flags.py release)
-# shellcheck disable=SC2086
-python -B scripts/odin-build.py build cmd/konbu-model $rflags
-python -B scripts/parity.py --model "$target" --dir "$RAVEN_OUTPUT_DIR"/models
+target="${usage_model:-genmai-90M}"
+python -B scripts/parity.py --model "$target" --dir "$RAVEN_OUTPUT_DIR"/models --konbu-model-bin "$RAVEN_OUTPUT_DIR"/konbu-model
 '''
 
 [tasks."model:bench"]
-description = "Measure whole-request latency (cold, warm, 2s/10s idle, 60/120/200ms spacing, keep-awake) and energy/GPU time (default zenz-v3.5-xsmall, or 'all')"
-depends = ["builds:prepare"]
-usage = 'arg "[model]" default="zenz-v3.5-xsmall"'
+description = "Measure whole-request latency and energy/GPU time on shipped backends (default genmai-90M, or 'all'; pass --include-plain for plain CPU reference)"
+depends = ["build:model"]
+usage = '''
+arg "[model]" default="genmai-90M"
+flag "--include-plain" help="Also measure the plain CPU reference backend"
+'''
 run = '''
 set -eu
 RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
 export RAVEN_OUTPUT_DIR
-target="${usage_model:-zenz-v3.5-xsmall}"
-rflags=$(python -B scripts/odin_flags.py release)
-# shellcheck disable=SC2086
-python -B scripts/odin-build.py build cmd/konbu-model $rflags
-bin_path=$(python -B -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from odin_paths import build_dir; print(build_dir(Path('cmd/konbu-model')) / 'konbu-model')")
+target="${usage_model:-genmai-90M}"
+plain_flag=""
+if [ "${usage_include_plain:-}" = "true" ]; then
+  plain_flag="--include-plain"
+fi
+bin_path="$RAVEN_OUTPUT_DIR"/konbu-model
 if [ "$target" = "all" ]; then
   models=$("$bin_path" list --manifest models/models.json)
 else
   models="$target"
 fi
 for m in $models; do
-  "$bin_path" bench "$m" --dir "$RAVEN_OUTPUT_DIR"/models --out "$RAVEN_OUTPUT_DIR/bench/$m.json"
+  # shellcheck disable=SC2086
+  "$bin_path" bench "$m" --dir "$RAVEN_OUTPUT_DIR"/models --out "$RAVEN_OUTPUT_DIR/bench/$m.json" $plain_flag
 done
 '''
 

@@ -394,7 +394,7 @@ test_controller_selectors_and_menu :: proc(t: ^testing.T) {
 	}
 	runtime_table().on_open_settings_user = &slog
 
-	testing.expect(t, session_table_set_model_status(runtime_table(), .Ready, "zenz-v3.5-xsmall"))
+	testing.expect(t, session_table_set_model_status(runtime_table(), .Ready, "genmai-90M"))
 
 	menu_obj := controller_menu(ctrl)
 	testing.expect(t, menu_obj != nil)
@@ -416,7 +416,15 @@ test_controller_selectors_and_menu :: proc(t: ^testing.T) {
 	m_title_buf: [128]u8
 	m_title, m_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(model_item), "title"), m_title_buf[:])
 	testing.expect(t, m_ok)
-	testing.expect_value(t, m_title, "Model: zenz-v3.5-xsmall (ready)")
+	testing.expect_value(t, m_title, "Model: genmai-90M (ready)")
+	testing.expect(t, session_table_set_model_status(runtime_table(), .Missing, "genmai-90M"))
+	menu_missing := controller_menu(ctrl)
+	testing.expect(t, menu_missing != nil)
+	ms_missing := intrinsics.objc_send(rawptr, (^NS.Object)(menu_missing), "itemWithTag:", NS.Integer(Menu_Tag.Model_Status))
+	testing.expect(t, ms_missing != nil)
+	mm_title, mm_ok := copy_nsstring_utf8(intrinsics.objc_send(rawptr, (^NS.Object)(ms_missing), "title"), m_title_buf[:])
+	testing.expect(t, mm_ok)
+	testing.expect_value(t, mm_title, "Model: genmai-90M not installed (dictionary only)")
 	testing.expect(t, !intrinsics.objc_send(bool, (^NS.Object)(commit_item), "isEnabled"))
 	testing.expect(t, intrinsics.objc_send(bool, (^NS.Object)(settings_item), "isEnabled"))
 
@@ -4940,4 +4948,47 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 	kz_norm, ok_zn := translate_nsevent(ev_z_fix, kana_mode = true, choose_digits = false, fix_showing = false)
 	testing.expect(t, ok_an && ka_norm.r == 'ち')
 	testing.expect(t, ok_zn && kz_norm.r == 'つ')
+
+	// 8. K1 low finding #1: when the selection was moved outside while the findings panel
+	//    shows in Kana mode, physical 'a' (0x00) and 'z' (0x06) close the findings flow and
+	//    type JIS kana ち and つ (never leaking ASCII 'a'/'z' into romaji typing).
+	controller_set_mode(ctrl, INPUT_MODE_KANA)
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}) || !fc.has_marked)
+	doc_before_k1 := strings.clone(fake_client_text(&fc))
+	defer delete(doc_before_k1)
+	entry_fx, ok_fx := session_table_lookup(runtime_table(), id)
+	testing.expect(t, ok_fx && entry_fx != nil)
+	if ok_fx && entry_fx != nil {
+		// Enter Showing phase with expected selection [0, 2), then externally move selection to end.
+		end_u16, _ := utf16_len_of_utf8(fake_client_text(&fc))
+		entry_fx.fix_state.sm.phase = .Showing
+		entry_fx.fix_state.sm.count = 1
+		entry_fx.fix_state.expected_sel = UTF16_Range{location = 0, length = 2}
+		fc.sel_start_u16 = end_u16
+		fc.sel_len_u16 = 0
+
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("a", KEYCODE_A)))
+		testing.expect(t, entry_fx.fix_state.sm.phase == .Idle)
+		testing.expect(t, fc.has_marked)
+		want_a := strings.concatenate({doc_before_k1, "ち"})
+		defer delete(want_a)
+		testing.expect_value(t, fake_client_text(&fc), want_a)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+
+		// Repeat for physical 'z' (KEYCODE_Z = 0x06) -> must type つ, never pending romaji 'z'.
+		end_u16_2, _ := utf16_len_of_utf8(fake_client_text(&fc))
+		entry_fx.fix_state.sm.phase = .Showing
+		entry_fx.fix_state.sm.count = 1
+		entry_fx.fix_state.expected_sel = UTF16_Range{location = 0, length = 2}
+		fc.sel_start_u16 = end_u16_2
+		fc.sel_len_u16 = 0
+
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("z", KEYCODE_Z)))
+		testing.expect(t, entry_fx.fix_state.sm.phase == .Idle)
+		testing.expect(t, fc.has_marked)
+		want_az := strings.concatenate({want_a, "つ"})
+		defer delete(want_az)
+		testing.expect_value(t, fake_client_text(&fc), want_az)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	}
 }

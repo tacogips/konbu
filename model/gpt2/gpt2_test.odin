@@ -8,6 +8,7 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -186,7 +187,7 @@ test_gpt2_convert_conformance_and_backends :: proc(t: ^testing.T) {
 	copy(wrong_buf, raw_w)
 	hdr := (^Weights_Header)(raw_data(wrong_buf))
 	hdr.adapter_name = {}
-	copy(hdr.adapter_name[:], "rwkv7")
+	copy(hdr.adapter_name[:], "other-adapter")
 	_ = os.write_entire_file(wrong_path, wrong_buf)
 
 	ccfg := model.Conformance_Config{
@@ -707,7 +708,7 @@ test_gpt2_right_context_self_lm_and_helpers :: proc(t: ^testing.T) {
 		n_c, ok_c := encode_candidate(&eng_p.w.tok, cands[ci], c_ids[:], c_offs[:])
 		testing.expect(t, ok_c, "encode_candidate")
 		r_ids: [32]u32
-		r_ends: [MAX_SELF_LM_RIGHT_RUNES]int
+		r_ends: [model.LINE_MAX_CONTEXT_RUNES]int
 		n_r, _, ok_r := encode_right_context(&eng_p.w.tok, req_mr.right, r_ids[:], r_ends[:])
 		testing.expect(t, ok_r && n_r > 0, "encode_right_context")
 
@@ -1456,5 +1457,587 @@ test_gpt2_fits_and_failed_allocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, adp.score(h, req_ok, nil, out_rec[:]), model.Status.Done)
 	for i in 0 ..< 2 {
 		testing.expectf(t, math.abs(out_rec[i].log_prob - out_ref[i].log_prob) < 1e-5, "recovered score[%d] matches ref", i)
+	}
+}
+
+// LM3: deadline or cancellation triggered during the last CPU layer
+// must return .Deadline / .Cancelled (never .Done) and leave the handle usable and consistent.
+@(test)
+test_gpt2_lm3_cpu_last_layer_deadline_and_cancel :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-lm3-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	cfg := tiny_gpt2_config()
+	sf_path, _ := filepath.join({tmp_dir, "tiny.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({tmp_dir, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "vocab")
+	defer delete(tok_blob)
+	sha: [32]u8
+	_, cmsg, cok := convert_safetensors(sf_path, tok_blob, cfg, "tiny-lm3", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	adp := accelerate_adapter()
+	h, err := adp.open(tmp_dir, context.allocator)
+	testing.expect_value(t, err, model.Error.None)
+	defer adp.close(h)
+	hf, err_f := adp.open(tmp_dir, context.allocator)
+	testing.expect_value(t, err_f, model.Error.None)
+	defer adp.close(hf)
+
+	eng := (^Engine)(h)
+	last_layer := int(cfg.num_layers) - 1
+	cands := []string{"京都", "今日と"}
+	cancel: u32 = 0
+
+	// 1. Deadline expires during the last transformer layer -> must return .Deadline.
+	Layer_Sleep :: struct {
+		target_layer: int,
+		ms:           int,
+	}
+	sleep_layer :: proc(layer: int, userdata: rawptr) {
+		ctx := (^Layer_Sleep)(userdata)
+		if layer == ctx.target_layer {
+			time.sleep(time.Duration(ctx.ms) * time.Millisecond)
+		}
+	}
+	ls := Layer_Sleep{target_layer = last_layer, ms = 40}
+	eng.on_layer_done = sleep_layer
+	eng.on_layer_done_data = &ls
+
+	req_dl := model.Request{
+		left       = "来月から",
+		right      = "",
+		reading    = "きょうと",
+		candidates = cands,
+		deadline   = time.tick_add(time.tick_now(), 20 * time.Millisecond),
+	}
+	out_dl: [2]model.Score
+	testing.expect_value(t, adp.score(h, req_dl, &cancel, out_dl[:]), model.Status.Deadline)
+
+	// 2. Cancellation asserted during the last transformer layer -> must return .Cancelled.
+	Layer_Cancel :: struct {
+		target_layer: int,
+		cancel:       ^u32,
+	}
+	cancel_layer :: proc(layer: int, userdata: rawptr) {
+		ctx := (^Layer_Cancel)(userdata)
+		if layer == ctx.target_layer {
+			sync.atomic_store_explicit(ctx.cancel, 1, .Release)
+		}
+	}
+	lc := Layer_Cancel{target_layer = last_layer, cancel = &cancel}
+	eng.on_layer_done = cancel_layer
+	eng.on_layer_done_data = &lc
+
+	req_can := model.Request{
+		left       = "来月から",
+		right      = "予定です。",
+		reading    = "きょうと",
+		candidates = cands,
+		deadline   = time.tick_add(time.tick_now(), 10 * time.Second),
+	}
+	out_can: [2]model.Score
+	testing.expect_value(t, adp.score(h, req_can, &cancel, out_can[:]), model.Status.Cancelled)
+
+	// 3. Handle remains usable and agrees with a fresh handle.
+	eng.on_layer_done = nil
+	eng.on_layer_done_data = nil
+	sync.atomic_store_explicit(&cancel, 0, .Release)
+
+	req_ok := model.Request{
+		left       = "来月から",
+		right      = "予定です。",
+		reading    = "きょうと",
+		candidates = cands,
+		deadline   = time.tick_add(time.tick_now(), 10 * time.Second),
+	}
+	out_reused, out_fresh: [2]model.Score
+	testing.expect_value(t, adp.score(h, req_ok, &cancel, out_reused[:]), model.Status.Done)
+	testing.expect_value(t, adp.score(hf, req_ok, &cancel, out_fresh[:]), model.Status.Done)
+	for i in 0 ..< 2 {
+		testing.expect(t, math.abs(out_reused[i].log_prob - out_fresh[i].log_prob) < 1e-4, "gpt2 cpu reused matches fresh")
+	}
+}
+
+// Exact fits() boundaries (max_seq-1, max_seq, max_seq+1) and reading sanitization.
+@(test)
+test_gpt2_fits_exact_max_seq_boundaries :: proc(t: ^testing.T) {
+	// Reading sanitization (hiragana -> katakana, ASCII space -> U+3000, newline dropped).
+	rbuf: [64]u8
+	rn, rok := sanitize_reading("きょうと で\nはたらく", rbuf[:])
+	testing.expect(t, rok, "sanitize_reading ok")
+	testing.expect_value(t, string(rbuf[:rn]), "キョウト\u3000デハタラク")
+
+	// With byte-level tiny BPE (1 token per byte) and max_seq = 128:
+	//   BOS (1) + TAG_INPUT (\uEE00, 3) + reading "a" (1) + TAG_OUTPUT (\uEE01, 3) = 8 mandatory prompt tokens.
+	//   Candidate of 119 'x' -> 8 + 119 = 127 <= 128 (fits & scores Done)
+	//   Candidate of 120 'x' -> 8 + 120 = 128 == 128 (fits & scores Done, trimming left context to 0)
+	//   Candidate of 121 'x' -> 8 + 121 = 129 > 128 (!fits & scores Failed)
+	cfg := tiny_gpt2_config()
+	cfg.max_seq = 128
+	dir, derr := os.make_directory_temp("", "konbu-gpt2-fits-*", context.allocator)
+	testing.expect(t, derr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	sf_path, _ := filepath.join({dir, "model.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({dir, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "vocab")
+	defer delete(tok_blob)
+	sha: [32]u8
+	_, cmsg, cok := convert_safetensors(sf_path, tok_blob, cfg, "tiny-fits", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	adp := accelerate_adapter()
+	h, err := adp.open(dir, context.allocator)
+	testing.expect_value(t, err, model.Error.None)
+	defer adp.close(h)
+
+	c119 := strings.repeat("x", 119)
+	defer delete(c119)
+	c120 := strings.repeat("x", 120)
+	defer delete(c120)
+	c121 := strings.repeat("x", 121)
+	defer delete(c121)
+
+	cancel: u32 = 0
+	out: [2]model.Score
+	fut := time.tick_add(time.tick_now(), 30 * time.Second)
+
+	req127 := model.Request{left = "left context", right = "", reading = "a", candidates = []string{"a", c119}, deadline = fut}
+	req128 := model.Request{left = "left context", right = "", reading = "a", candidates = []string{"a", c120}, deadline = fut}
+	req129 := model.Request{left = "left context", right = "", reading = "a", candidates = []string{"a", c121}, deadline = fut}
+
+	testing.expect(t, adp.fits(h, req127), "127 tokens (max_seq-1) must fit")
+	testing.expect_value(t, adp.score(h, req127, &cancel, out[:]), model.Status.Done)
+
+	testing.expect(t, adp.fits(h, req128), "128 tokens (max_seq) must fit with context trimmed")
+	testing.expect_value(t, adp.score(h, req128, &cancel, out[:]), model.Status.Done)
+
+	testing.expect(t, !adp.fits(h, req129), "129 tokens (max_seq+1) must not fit")
+	testing.expect_value(t, adp.score(h, req129, &cancel, out[:]), model.Status.Failed)
+}
+
+@(test)
+test_s08c_256_token_budget_farthest_trim_and_long_line_cache_reuse :: proc(t: ^testing.T) {
+	// Build a synthetic GPT-2 with max_seq = 512 so effective_total_tokens == 256 is exercised.
+	cfg := tiny_gpt2_config()
+	cfg.max_seq = 512
+	dir, derr := os.make_directory_temp("", "konbu-gpt2-s08c-*", context.allocator)
+	testing.expect(t, derr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	sf_path, _ := filepath.join({dir, "model.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({dir, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "vocab")
+	defer delete(tok_blob)
+	sha: [32]u8
+	_, cmsg, cok := convert_safetensors(sf_path, tok_blob, cfg, "tiny-s08c", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	adp := accelerate_adapter()
+	h, err := adp.open(dir, context.allocator)
+	testing.expect_value(t, err, model.Error.None)
+	defer adp.close(h)
+	eng := (^Engine)(h)
+
+	// 1. Model reports 256-token active budget in all.
+	testing.expect_value(t, adp.info(h).max_tokens, MAX_TOTAL_TOKENS)
+
+	// 2. Symmetric farthest-first trimming drops farthest runes on both sides, keeping closest text.
+	sel, sok := select_context_pair(&eng.w.tok, "ABCDEFGH", "12345678", model.context_range_line(), 6)
+	testing.expect(t, sok, "select_context_pair ok")
+	testing.expect_value(t, sel.left_len, 3)
+	testing.expect_value(t, sel.right_len, 3)
+	testing.expect_value(t, sel.left_runes[0], rune('F'))
+	testing.expect_value(t, sel.left_runes[2], rune('H'))
+	testing.expect_value(t, sel.right_runes[0], rune('1'))
+	testing.expect_value(t, sel.right_runes[2], rune('3'))
+
+	// Asymmetric: long left (12) + short right (2) with budget 6 -> right untouched, left trimmed from start.
+	sel2, sok2 := select_context_pair(&eng.w.tok, "ABCDEFGHIJKL", "12", model.context_range_line(), 6)
+	testing.expect(t, sok2)
+	testing.expect_value(t, sel2.left_len, 4)
+	testing.expect_value(t, sel2.right_len, 2)
+	testing.expect_value(t, sel2.left_runes[0], rune('I'))
+	testing.expect_value(t, sel2.right_runes[0], rune('1'))
+	testing.expect_value(t, sel2.right_runes[1], rune('2'))
+
+	// 3. Reading + candidates are never cut: 256 total fits, 257 fails even with max_seq = 512.
+	c248 := strings.repeat("x", 248)
+	defer delete(c248)
+	c249 := strings.repeat("x", 249)
+	defer delete(c249)
+	fut := time.tick_add(time.tick_now(), 30 * time.Second)
+	cancel: u32 = 0
+	out2: [2]model.Score
+	// Mandatory KKC: BOS(1) + EE00(3) + "a"(1) + EE01(3) = 8 tokens. 8 + 248 = 256 fits, 8 + 249 = 257 fails.
+	r256 := model.Request{left = "long left", right = "long right", reading = "a", candidates = []string{"a", c248}, deadline = fut, context_range = model.context_range_line()}
+	r257 := model.Request{left = "long left", right = "long right", reading = "a", candidates = []string{"a", c249}, deadline = fut, context_range = model.context_range_line()}
+	testing.expect(t, adp.fits(h, r256), "256 tokens total must fit")
+	testing.expect_value(t, adp.score(h, r256, &cancel, out2[:]), model.Status.Done)
+	testing.expect(t, !adp.fits(h, r257), "257 tokens total must not fit")
+	testing.expect_value(t, adp.score(h, r257, &cancel, out2[:]), model.Status.Failed)
+
+	// 4. Long-line composition KV-cache stability: count prompt tokens computed per key across 10 keys.
+	// With a 200-char left line + 200-char right line and context_reserve_tokens = COMPOSITION_RESERVE_TOKENS,
+	// key 1 computes the kept prompt once; keys 2..10 compute ONLY the newly appended reading token + TAG_OUTPUT
+	// in KKC (b_prompt <= 4) and 0 prompt tokens in Self-LM (b_prompt == 0).
+	long_left := strings.repeat("abcdefghij", 20)
+	defer delete(long_left)
+	long_right := strings.repeat("0123456789", 20)
+	defer delete(long_right)
+	full_reading := "abcdefghij"
+	cands_k: [2]string
+
+	key1_kkc_prompt := u32(0)
+	key1_lm_prompt := u32(0)
+	for step in 1 ..= len(full_reading) {
+		rd := full_reading[:step]
+		cands_k = {rd, "Z"}
+		tr: model.Trace
+		req := model.Request{
+			left                   = long_left,
+			right                  = long_right,
+			reading                = rd,
+			candidates             = cands_k[:],
+			deadline               = fut,
+			trace                  = &tr,
+			context_range          = model.context_range_line(),
+			context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
+		}
+		testing.expect_value(t, adp.score(h, req, &cancel, out2[:]), model.Status.Done)
+
+		kkc_bp := u32(0)
+		lm_bp := u32(0)
+		saw_kkc := false
+		saw_lm := false
+		for pi in 0 ..< tr.pass_count {
+			pt := tr.passes[pi]
+			if pt.kind == .GPT2_KKC {
+				kkc_bp = pt.b_prompt
+				saw_kkc = true
+			} else if pt.kind == .GPT2_Self_LM {
+				lm_bp = pt.b_prompt
+				saw_lm = true
+			}
+		}
+		testing.expect(t, saw_kkc && saw_lm, "both KKC and Self-LM passes traced")
+		if step == 1 {
+			key1_kkc_prompt = kkc_bp
+			key1_lm_prompt = lm_bp
+			testing.expect(t, key1_kkc_prompt >= 60, "key 1 computes initial long-line KKC prompt")
+			testing.expect(t, key1_lm_prompt >= 60, "key 1 computes initial long-line Self-LM prompt")
+		} else {
+			// TAG_OUTPUT is 3 bytes in synthetic byte vocab + 1 new reading byte = 4 tokens.
+			testing.expectf(t, kkc_bp <= 4, "step %d recomputed %d KKC prompt tokens (expected <= 4)", step, kkc_bp)
+			testing.expectf(t, lm_bp == 0, "step %d recomputed %d Self-LM prompt tokens (expected 0)", step, lm_bp)
+		}
+	}
+}
+
+@(test)
+test_speculative_beam_helpers_and_cpu_draft_parity :: proc(t: ^testing.T) {
+	// 1. Pure anchor search and adaptive lookahead depth checks.
+	draft := [?]u32{10, 20, 30, 40, 20, 50, 60}
+	testing.expect_value(t, find_draft_anchor(draft[:], 20, 1), 1)
+	testing.expect_value(t, find_draft_anchor(draft[:], 20, 4), 4)
+	testing.expect_value(t, find_draft_anchor(draft[:], 99, 2), -1)
+	testing.expect_value(t, find_draft_anchor(nil, 20, 1), -1)
+
+	testing.expect_value(t, speculative_lookahead_depth(1, 1, false), 1)
+	testing.expect_value(t, speculative_lookahead_depth(1, 1, true), SPEC_MAX_LOOKAHEAD)
+	testing.expect_value(t, speculative_lookahead_depth(5, 5, true, 2), 3)
+	testing.expect_value(t, speculative_lookahead_depth(5, 5, true, 0), 1)
+	testing.expect_value(t, next_spec_max_extra(1, 32, 4, 1), SPEC_MAX_LOOKAHEAD)
+	testing.expect_value(t, next_spec_max_extra(5, 2, 3, 1), 0)
+	testing.expect_value(t, next_spec_max_extra(5, 0, 1, 1), 1)
+	testing.expect_value(t, next_spec_max_extra(5, 2, 3, 3), 4)
+
+	// 2. compute_beam_topk_row determinism (lower-tid tie-break, forbidden skip, NaN reject).
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "compile byte vocab")
+	defer delete(tok_blob)
+	tok, open_ok := bpe.open_from_bytes(tok_blob)
+	testing.expect(t, open_ok, "open byte vocab")
+
+	logits: [260]f32
+	for i in 0 ..< len(logits) { logits[i] = -5.0 }
+	logits[tok.hdr.bos_id] = 100.0 // forbidden: must be excluded from top-k while included in lse
+	logits[70] = 3.0
+	logits[65] = 3.0 // tie with 70 -> 65 must precede 70
+	logits[80] = 2.0
+	tk, ok_tk := compute_beam_topk_row(&tok, logits[:], 4)
+	testing.expect(t, ok_tk, "topk ok")
+	testing.expect_value(t, tk.has_error, u32(0))
+	testing.expect_value(t, tk.count, u32(4))
+	testing.expect_value(t, tk.ids[0], u32(65))
+	testing.expect_value(t, tk.ids[1], u32(70))
+	testing.expect_value(t, tk.ids[2], u32(80))
+	testing.expect(t, tk.lse > 99.0, "lse includes full vocab including forbidden tokens")
+
+	logits[90] = math.nan_f32()
+	_, ok_nan := compute_beam_topk_row(&tok, logits[:], 4)
+	testing.expect(t, !ok_nan, "NaN non-forbidden logit rejected")
+
+	// 3. CPU generate parity: drafted (exact, partial, mismatched) == undrafted for K=1 and K=5,
+	//    plus known_kkc_log_probs score reuse matches full KKC+Self-LM scoring.
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-spec-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	valid_dir, _ := filepath.join({tmp_dir, "valid"})
+	sf_path, _ := filepath.join({tmp_dir, "model.safetensors"})
+	out_path, _ := filepath.join({valid_dir, "konbu.weights"})
+	defer { delete(valid_dir); delete(sf_path); delete(out_path) }
+	_ = os.make_directory(valid_dir)
+
+	cfg := Model_Config{
+		vocab_size        = 260,
+		hidden_size       = 64,
+		intermediate_size = 128,
+		num_layers        = 2,
+		num_heads         = 2,
+		head_dim          = 32,
+		max_seq           = 128,
+		norm_eps          = 1e-5,
+	}
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write synthetic safetensors")
+	sha: [32]u8
+	_, emsg, cok := convert_safetensors(sf_path, tok_blob, cfg, "tiny-spec", sha, out_path)
+	defer delete(emsg)
+	testing.expectf(t, cok, "convert: %s", emsg)
+
+	h, herr := accelerate_adapter().open(valid_dir, context.allocator)
+	testing.expect_value(t, herr, model.Error.None)
+	defer accelerate_adapter().close(h)
+
+	for nb in ([2]int{1, 5}) {
+		g_base: [model.MAX_BEAMS]model.Generated_Candidate
+		n_base, st_base := accelerate_adapter().generate(h, model.Generate_Request{
+			left = "ctx", reading = "ab", num_beams = nb, max_new_tokens = 14,
+		}, nil, g_base[:], context.allocator)
+		defer model.free_generated_candidates(g_base[:n_base], context.allocator)
+		testing.expect_value(t, st_base, model.Status.Done)
+
+		// Test exact draft (if non-empty), partial draft, and totally mismatched draft.
+		drafts := [3]string{
+			g_base[0].surface if n_base > 0 else "abcd",
+			"abxy",
+			"zzzzzzzz",
+		}
+		for dr in drafts {
+			g_spec: [model.MAX_BEAMS]model.Generated_Candidate
+			n_spec, st_spec := accelerate_adapter().generate(h, model.Generate_Request{
+				left = "ctx", reading = "ab", num_beams = nb, max_new_tokens = 14, draft_surface = dr,
+			}, nil, g_spec[:], context.allocator)
+			defer model.free_generated_candidates(g_spec[:n_spec], context.allocator)
+			testing.expect_value(t, st_spec, model.Status.Done)
+			testing.expect_value(t, n_spec, n_base)
+			for i in 0 ..< n_base {
+				testing.expect_value(t, g_spec[i].surface, g_base[i].surface)
+				testing.expectf(t, math.abs(g_spec[i].log_prob - g_base[i].log_prob) < 1e-4, "cpu spec nb=%d i=%d", nb, i)
+			}
+		}
+	}
+
+	// Verify known_kkc_log_probs reuse skips KKC pass, sets diverge_at = 0 (not exact argmax),
+	// and produces identical total scores.
+	cands := []string{"ab", "cd", "efg"}
+	tr_full, tr_known: model.Trace
+	s_full, s_known: [3]model.Score
+	testing.expect_value(t, accelerate_adapter().score(h, model.Request{left = "ctx", reading = "ab", candidates = cands, trace = &tr_full}, nil, s_full[:]), model.Status.Done)
+	known := [3]f32{s_full[0].kkc_log_prob, s_full[1].kkc_log_prob, s_full[2].kkc_log_prob}
+	testing.expect_value(t, accelerate_adapter().score(h, model.Request{left = "ctx", reading = "ab", candidates = cands, trace = &tr_known, known_kkc_log_probs = known[:]}, nil, s_known[:]), model.Status.Done)
+	testing.expect_value(t, tr_full.pass_count, 2)
+	testing.expect_value(t, tr_known.pass_count, 1)
+	testing.expect_value(t, tr_known.passes[0].kind, model.Trace_Pass_Kind.GPT2_Self_LM)
+	for i in 0 ..< 3 {
+		testing.expect_value(t, s_known[i].diverge_at, i32(0))
+		testing.expectf(t, math.abs(s_known[i].log_prob - s_full[i].log_prob) < 1e-5, "known_kkc cand %d", i)
+	}
+
+	// Mismatched cached prompt forces fallback to full KKC scoring.
+	tr_mis: model.Trace
+	s_mis: [3]model.Score
+	testing.expect_value(t, accelerate_adapter().score(h, model.Request{left = "other", reading = "ab", candidates = cands, trace = &tr_mis, known_kkc_log_probs = known[:]}, nil, s_mis[:]), model.Status.Done)
+	testing.expect_value(t, tr_mis.pass_count, 2)
+}
+
+@(test)
+test_q6_pack_unpack_and_linear_parity :: proc(t: ^testing.T) {
+	// 1. Exhaustive pack/unpack bijection across all 64 positions and all 6-bit values 0..63.
+	for shift in 0 ..< 64 {
+		q_in: [Q6_GROUP_SIZE]u8
+		for j in 0 ..< Q6_GROUP_SIZE {
+			q_in[j] = u8((j + shift) & 63)
+		}
+		packed: [Q6_GROUP_BYTES]u8
+		pack_q6_group(q_in, packed[:])
+		for j in 0 ..< Q6_GROUP_SIZE {
+			testing.expect_value(t, unpack_q6_val(packed[:], j), q_in[j])
+		}
+	}
+
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-q6-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "make vocab")
+	defer delete(tok_blob)
+
+	// 2. Test both C=64 (K%128==64) and C=128 (K%128==0) with Q6_G64 layers + Q8_G64 wte.
+	for C_val in ([2]u32{64, 128}) {
+		sub_dir := fmt.aprintf("%s/c%d", tmp_dir, C_val)
+		defer delete(sub_dir)
+		_ = os.make_directory(sub_dir)
+		sf_path, _ := filepath.join({sub_dir, "model.safetensors"})
+		w_path, _ := filepath.join({sub_dir, "konbu.weights"})
+		defer { delete(sf_path); delete(w_path) }
+
+		cfg := Model_Config{
+			vocab_size        = 260,
+			hidden_size       = C_val,
+			intermediate_size = C_val * 2,
+			num_layers        = 2,
+			num_heads         = C_val / 32,
+			head_dim          = 32,
+			max_seq           = 128,
+			norm_eps          = 1e-5,
+		}
+		testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write synthetic sf")
+		sha: [32]u8
+		stats, emsg, cok := convert_safetensors(
+			sf_path, tok_blob, cfg, "synth-q6", sha, w_path, context.allocator,
+			quant_mode = .Q6_G64, quantize_wte_q8 = true,
+		)
+		defer delete(emsg)
+		testing.expectf(t, cok, "convert Q6_G64 failed: %s", emsg)
+		testing.expect(t, stats.file_bytes > PAGE_SIZE, "weights size > header")
+		testing.expect_value(t, inspect_weights(sub_dir), model.Error.None)
+
+		mw, werr := open_weights(sub_dir)
+		testing.expect_value(t, werr, model.Error.None)
+		testing.expect_value(t, mw.wte_mat.dtype, Storage_Dtype.Q8_G64)
+		testing.expect_value(t, mw.layers[0].c_attn_w.dtype, Storage_Dtype.Q6_G64)
+		testing.expect_value(t, mw.layers[0].mlp_fc_w.dtype, Storage_Dtype.Q6_G64)
+		close_weights(&mw)
+
+		hp, ep := plain_adapter().open(sub_dir, context.allocator)
+		ha, ea := accelerate_adapter().open(sub_dir, context.allocator)
+		testing.expect_value(t, ep, model.Error.None)
+		testing.expect_value(t, ea, model.Error.None)
+		defer plain_adapter().close(hp)
+		defer accelerate_adapter().close(ha)
+
+		toks := [6]u32{2, 4 + 'a', 4 + 'b', 4 + 'c', 4 + 'd', 4 + 'e'}
+		lp := make([]f32, int(cfg.vocab_size))
+		la := make([]f32, int(cfg.vocab_size))
+		defer { delete(lp); delete(la) }
+		testing.expect(t, forward_raw_tokens((^Engine)(hp), toks[:], false, lp), "plain raw")
+		testing.expect(t, forward_raw_tokens((^Engine)(ha), toks[:], false, la), "accel raw")
+		max_d := f32(0)
+		for i in 0 ..< int(cfg.vocab_size) {
+			d := math.abs(lp[i] - la[i])
+			if d > max_d { max_d = d }
+		}
+		testing.expectf(t, max_d < 1e-3, "Q6 plain vs accel raw logits diff=%v (C=%d)", max_d, C_val)
+
+		cands := []string{"ab", "cd", "efg"}
+		req := model.Request{left = "xy", reading = "ab", candidates = cands}
+		sp, sa: [3]model.Score
+		testing.expect_value(t, plain_adapter().score(hp, req, nil, sp[:]), model.Status.Done)
+		testing.expect_value(t, accelerate_adapter().score(ha, req, nil, sa[:]), model.Status.Done)
+		for i in 0 ..< 3 {
+			testing.expectf(t, math.abs(sp[i].log_prob - sa[i].log_prob) < 1e-3, "Q6 score cand %d diff=%v (plain=%v accel=%v, C=%d)", i, math.abs(sp[i].log_prob - sa[i].log_prob), sp[i].log_prob, sa[i].log_prob, C_val)
+		}
+
+		// Truncated Q6 weights file must be rejected cleanly by both open_weights and inspect_weights.
+		if C_val == 64 {
+			raw_w, rerr := os.read_entire_file_from_path(w_path, context.allocator)
+			testing.expect(t, rerr == nil, "read weights")
+			defer delete(raw_w)
+			bad_dir := fmt.aprintf("%s/trunc", tmp_dir)
+			defer delete(bad_dir)
+			_ = os.make_directory(bad_dir)
+			bad_path, _ := filepath.join({bad_dir, "konbu.weights"})
+			defer delete(bad_path)
+			_ = os.write_entire_file(bad_path, raw_w[:int(PAGE_SIZE) + 1024])
+			testing.expect_value(t, inspect_weights(bad_dir), model.Error.Bad_Format)
+			bad_mw, berr := open_weights(bad_dir)
+			if berr == .None {
+				close_weights(&bad_mw)
+			}
+			testing.expect_value(t, berr, model.Error.Bad_Format)
+		}
+	}
+
+	// 3. Re-quantizing an 8-bit safetensors checkpoint (is_q8_format == true) to Q6_G64 + Q8_G64 wte.
+	{
+		rq_dir := fmt.aprintf("%s/req8_to_q6", tmp_dir)
+		defer delete(rq_dir)
+		_ = os.make_directory(rq_dir)
+		sf_q8_path, _ := filepath.join({rq_dir, "model_q8.safetensors"})
+		w_q6_path, _ := filepath.join({rq_dir, "konbu.weights"})
+		defer { delete(sf_q8_path); delete(w_q6_path) }
+
+		cfg := Model_Config{
+			vocab_size        = 260,
+			hidden_size       = 64,
+			intermediate_size = 128,
+			num_layers        = 2,
+			num_heads         = 2,
+			head_dim          = 32,
+			max_seq           = 128,
+			norm_eps          = 1e-5,
+		}
+		testing.expect(t, write_synthetic_q8_safetensors(sf_q8_path, cfg), "write synthetic q8 sf")
+		sha: [32]u8
+		_, emsg, cok := convert_safetensors(
+			sf_q8_path, tok_blob, cfg, "synth-req6", sha, w_q6_path, context.allocator,
+			quant_mode = .Q6_G64, quantize_wte_q8 = true,
+		)
+		defer delete(emsg)
+		testing.expectf(t, cok, "re-quantize Q8 sf to Q6 failed: %s", emsg)
+
+		hp, ep := plain_adapter().open(rq_dir, context.allocator)
+		ha, ea := accelerate_adapter().open(rq_dir, context.allocator)
+		testing.expect_value(t, ep, model.Error.None)
+		testing.expect_value(t, ea, model.Error.None)
+		defer plain_adapter().close(hp)
+		defer accelerate_adapter().close(ha)
+
+		cands := []string{"ab", "cd", "ef"}
+		req := model.Request{left = "xy", reading = "ab", candidates = cands}
+		sp, sa: [3]model.Score
+		testing.expect_value(t, plain_adapter().score(hp, req, nil, sp[:]), model.Status.Done)
+		testing.expect_value(t, accelerate_adapter().score(ha, req, nil, sa[:]), model.Status.Done)
+		for i in 0 ..< 3 {
+			testing.expectf(t, math.abs(sp[i].log_prob - sa[i].log_prob) < 1e-3, "re-quant Q6 cand %d diff", i)
+		}
 	}
 }

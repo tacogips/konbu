@@ -42,13 +42,12 @@ linear_f16_bias :: proc(
 	add_bias_f16_inplace(out, bias_f16, M, N)
 }
 
-// linear_matrix_bias computes out[M, N] = x[M, K] @ w[N, K]^T + bias_f16[N]
-// for either F16 or Q8_G64 affine-quantized weight matrices.
-linear_matrix_bias :: proc(
+// linear_matrix computes out[M, N] = x[M, K] @ w[N, K]^T
+// for F16, Q8_G64, or Q6_G64 affine-quantized weight matrices.
+linear_matrix :: proc(
 	backend: Backend,
 	x: []f32,
 	w: Matrix_Weight,
-	bias_f16: []f16,
 	out: []f32,
 	w_scratch: []f32,
 	M, N, K: int,
@@ -66,7 +65,31 @@ linear_matrix_bias :: proc(
 		} else {
 			linear_q8_plain(x, w.q8_data, w.q8_scales, w.q8_biases, out, M, N, K, x64_scratch)
 		}
+	case .Q6_G64:
+		if backend == .Accelerate && HAS_ACCELERATE && len(w_scratch) >= K {
+			linear_q6_accelerate(x, w.q6_data, w.q8_scales, w.q8_biases, out, w_scratch, M, N, K)
+		} else {
+			linear_q6_plain(x, w.q6_data, w.q8_scales, w.q8_biases, out, M, N, K, x64_scratch)
+		}
 	}
+}
+
+// linear_matrix_bias computes out[M, N] = x[M, K] @ w[N, K]^T + bias_f16[N]
+// for F16, Q8_G64, or Q6_G64 affine-quantized weight matrices.
+linear_matrix_bias :: proc(
+	backend: Backend,
+	x: []f32,
+	w: Matrix_Weight,
+	bias_f16: []f16,
+	out: []f32,
+	w_scratch: []f32,
+	M, N, K: int,
+	x64_scratch: []#simd[2]f64 = nil,
+) {
+	if M == 0 || N == 0 || K == 0 {
+		return
+	}
+	linear_matrix(backend, x, w, out, w_scratch, M, N, K, x64_scratch)
 	add_bias_f16_inplace(out, bias_f16, M, N)
 }
 
@@ -376,6 +399,119 @@ linear_q8_plain :: proc(x: []f32, q8: []u8, scales, biases: []f16, out: []f32, M
 				}
 				dd := transmute([2]f64)vv
 				acc += (dd[0] + dd[1]) * sc + xs * bi
+			}
+			out_row[n] = f32(acc)
+		}
+	}
+}
+
+@(private = "file")
+linear_q6_plain :: proc(x: []f32, q6: []u8, scales, biases: []f16, out: []f32, M, N, K: int, x64_scratch: []#simd[2]f64) {
+	n_groups := K / Q6_GROUP_SIZE
+	half_K := K / 2
+	has_x64 := len(x64_scratch) >= 4 * half_K
+	m := 0
+	for ; m + 3 < M; m += 4 {
+		x0 := x[(m + 0) * K : (m + 1) * K]
+		x1 := x[(m + 1) * K : (m + 2) * K]
+		x2 := x[(m + 2) * K : (m + 3) * K]
+		x3 := x[(m + 3) * K : (m + 4) * K]
+		o0 := out[(m + 0) * N : (m + 1) * N]
+		o1 := out[(m + 1) * N : (m + 2) * N]
+		o2 := out[(m + 2) * N : (m + 3) * N]
+		o3 := out[(m + 3) * N : (m + 4) * N]
+
+		xsum: [4][MAX_STACK_Q8_GROUPS]f64
+		if has_x64 && n_groups <= MAX_STACK_Q8_GROUPS {
+			w0 := x64_scratch[0 * half_K : 1 * half_K]
+			w1 := x64_scratch[1 * half_K : 2 * half_K]
+			w2 := x64_scratch[2 * half_K : 3 * half_K]
+			w3 := x64_scratch[3 * half_K : 4 * half_K]
+			for g in 0 ..< n_groups {
+				g2 := g * (Q6_GROUP_SIZE / 2)
+				s0, s1, s2, s3: f64
+				for j2 in 0 ..< Q6_GROUP_SIZE / 2 {
+					idx2 := g2 + j2
+					k := idx2 * 2
+					a0, b0 := f64(x0[k]), f64(x0[k + 1]); w0[idx2] = {a0, b0}; s0 += a0 + b0
+					a1, b1 := f64(x1[k]), f64(x1[k + 1]); w1[idx2] = {a1, b1}; s1 += a1 + b1
+					a2, b2 := f64(x2[k]), f64(x2[k + 1]); w2[idx2] = {a2, b2}; s2 += a2 + b2
+					a3, b3 := f64(x3[k]), f64(x3[k + 1]); w3[idx2] = {a3, b3}; s3 += a3 + b3
+				}
+				xsum[0][g] = s0; xsum[1][g] = s1; xsum[2][g] = s2; xsum[3][g] = s3
+			}
+			for n in 0 ..< N {
+				s_row := scales[n * n_groups : (n + 1) * n_groups]
+				b_row := biases[n * n_groups : (n + 1) * n_groups]
+				acc0, acc1, acc2, acc3: f64
+				for g in 0 ..< n_groups {
+					sc := f64(f32(s_row[g]))
+					bi := f64(f32(b_row[g]))
+					grp_off := (n * n_groups + g) * Q6_GROUP_BYTES
+					grp := q6[grp_off : grp_off + Q6_GROUP_BYTES]
+					g2 := g * (Q6_GROUP_SIZE / 2)
+					v0, v1, v2, v3: #simd[2]f64
+					for j2 in 0 ..< Q6_GROUP_SIZE / 2 {
+						idx2 := g2 + j2
+						ql := grp[j2]
+						qh := grp[32 + (j2 >> 1)]
+						shift := uint((j2 & 1) * 4)
+						q0 := (ql & 0xF) | (((qh >> shift) & 0x3) << 4)
+						q1 := (ql >> 4) | (((qh >> (shift + 2)) & 0x3) << 4)
+						qv := #simd[2]f64{f64(q0), f64(q1)}
+						v0 = simd.fused_mul_add(w0[idx2], qv, v0)
+						v1 = simd.fused_mul_add(w1[idx2], qv, v1)
+						v2 = simd.fused_mul_add(w2[idx2], qv, v2)
+						v3 = simd.fused_mul_add(w3[idx2], qv, v3)
+					}
+					d0 := transmute([2]f64)v0; d1 := transmute([2]f64)v1
+					d2 := transmute([2]f64)v2; d3 := transmute([2]f64)v3
+					acc0 += (d0[0] + d0[1]) * sc + xsum[0][g] * bi
+					acc1 += (d1[0] + d1[1]) * sc + xsum[1][g] * bi
+					acc2 += (d2[0] + d2[1]) * sc + xsum[2][g] * bi
+					acc3 += (d3[0] + d3[1]) * sc + xsum[3][g] * bi
+				}
+				o0[n] = f32(acc0); o1[n] = f32(acc1); o2[n] = f32(acc2); o3[n] = f32(acc3)
+			}
+			continue
+		}
+		for n in 0 ..< N {
+			s_row := scales[n * n_groups : (n + 1) * n_groups]
+			b_row := biases[n * n_groups : (n + 1) * n_groups]
+			acc0, acc1, acc2, acc3: f64
+			for g in 0 ..< n_groups {
+				sc := f64(f32(s_row[g]))
+				bi := f64(f32(b_row[g]))
+				grp_off := (n * n_groups + g) * Q6_GROUP_BYTES
+				grp := q6[grp_off : grp_off + Q6_GROUP_BYTES]
+				k0 := g * Q6_GROUP_SIZE
+				for j in 0 ..< Q6_GROUP_SIZE {
+					wf := f64(unpack_q6_val(grp, j)) * sc + bi
+					acc0 += f64(x0[k0 + j]) * wf
+					acc1 += f64(x1[k0 + j]) * wf
+					acc2 += f64(x2[k0 + j]) * wf
+					acc3 += f64(x3[k0 + j]) * wf
+				}
+			}
+			o0[n] = f32(acc0); o1[n] = f32(acc1); o2[n] = f32(acc2); o3[n] = f32(acc3)
+		}
+	}
+	for ; m < M; m += 1 {
+		x_row := x[m * K : (m + 1) * K]
+		out_row := out[m * N : (m + 1) * N]
+		for n in 0 ..< N {
+			s_row := scales[n * n_groups : (n + 1) * n_groups]
+			b_row := biases[n * n_groups : (n + 1) * n_groups]
+			acc: f64
+			for g in 0 ..< n_groups {
+				sc := f64(f32(s_row[g]))
+				bi := f64(f32(b_row[g]))
+				grp_off := (n * n_groups + g) * Q6_GROUP_BYTES
+				grp := q6[grp_off : grp_off + Q6_GROUP_BYTES]
+				k0 := g * Q6_GROUP_SIZE
+				for j in 0 ..< Q6_GROUP_SIZE {
+					acc += f64(x_row[k0 + j]) * (f64(unpack_q6_val(grp, j)) * sc + bi)
+				}
 			}
 			out_row[n] = f32(acc)
 		}

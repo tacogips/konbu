@@ -26,7 +26,7 @@ import "konbu:core/dict"
 import "konbu:dictfile"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
-import "konbu:model/zenz"
+import "konbu:model/gpt2"
 import "konbu:settings"
 import "konbu:worker"
 
@@ -703,39 +703,108 @@ test_s11a_l3_pointer_leave_and_background_clears_hover_and_redraws :: proc(t: ^t
 	testing.expect(t, app.generation > gen2, "L3: .Leave incremented scene generation")
 }
 
-// H2 regression: Check page discovers and opens an installed `zenz-v3.5-xsmall` model under
-// KONBU_HOME/models using `zenz.ADAPTER_NAME` without `has_check_adapter` or `check_model_dir`.
+// G3 / H2 regression: Check page discovers and opens an installed `genmai-90M` model under
+// KONBU_HOME/models using `gpt2.ADAPTER_NAME` without `has_check_adapter` or `check_model_dir`.
 @(test)
-test_s11_check_page_discovers_installed_zenz_without_overrides :: proc(t: ^testing.T) {
-	fx := setup_tiny_fixture(t)
-	defer teardown_tiny_fixture(&fx)
+test_s11_check_page_discovers_installed_genmai_without_overrides :: proc(t: ^testing.T) {
+	tmp_root, terr := os.make_directory_temp("", "konbu-g3-check-discover-*", context.allocator)
+	testing.expect_value(t, terr, os.ERROR_NONE)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root)
+	}
+	konbu_home, _ := filepath.join({tmp_root, "konbu_home"}, context.allocator)
+	repo_dir, _ := filepath.join({tmp_root, "repo"}, context.allocator)
+	models_dir, _ := filepath.join({konbu_home, "models"}, context.allocator)
+	manifest_path, _ := filepath.join({tmp_root, "manifest_genmai.json"}, context.allocator)
+	sf_path, _ := filepath.join({repo_dir, "model.safetensors"}, context.allocator)
+	cfg_path, _ := filepath.join({repo_dir, "config.json"}, context.allocator)
+	tok_path, _ := filepath.join({repo_dir, "tokenizer.json"}, context.allocator)
+	defer {
+		delete(konbu_home); delete(repo_dir); delete(models_dir); delete(manifest_path)
+		delete(sf_path); delete(cfg_path); delete(tok_path)
+	}
+	testing.expect_value(t, os.make_directory(konbu_home), os.ERROR_NONE)
+	testing.expect_value(t, os.make_directory(repo_dir), os.ERROR_NONE)
+	testing.expect_value(t, os.make_directory(models_dir), os.ERROR_NONE)
 
-	guard := set_temp_konbu_home(fx.konbu_home)
+	guard := set_temp_konbu_home(konbu_home)
 	defer restore_konbu_home(&guard)
 
-	// Rewrite fixture manifest with production model name `zenz-v3.5-xsmall` and install via model_fetch.
-	raw_ok, rerr := os.read_entire_file_from_path(fx.manifest_ok, context.allocator)
-	testing.expect_value(t, rerr, os.ERROR_NONE)
-	defer delete(raw_ok)
-	zenz_manifest_str, zenz_manifest_alloc := strings.replace_all(string(raw_ok), `"tiny-zenz"`, `"zenz-v3.5-xsmall"`, context.allocator)
-	defer if zenz_manifest_alloc { delete(zenz_manifest_str) }
-	zenz_manifest_path, _ := filepath.join({fx.root, "manifest_zenz.json"}, context.allocator)
-	defer delete(zenz_manifest_path)
-	testing.expect_value(t, os.write_entire_file(zenz_manifest_path, transmute([]u8)zenz_manifest_str), os.ERROR_NONE)
+	// Tiny synthetic GPT-2 safetensors + config + tokenizer for offline genmai-90M installation.
+	cfg_json := `{"vocab_size":8,"n_embd":64,"n_inner":128,"n_layer":1,"n_head":2,"n_positions":64,"layer_norm_epsilon":1e-5}`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_json), os.ERROR_NONE)
+	tok_json := `{"version":"1.0","added_tokens":[{"id":0,"content":"[UNK]","special":true},{"id":1,"content":"[PAD]","special":true},{"id":2,"content":"<s>","special":true},{"id":3,"content":"</s>","special":true}],"model":{"type":"BPE","vocab":{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"a":4,"b":5,"c":6,"d":7},"merges":[]}}`
+	testing.expect_value(t, os.write_entire_file(tok_path, transmute([]u8)tok_json), os.ERROR_NONE)
 
-	models_dir, _ := filepath.join({fx.konbu_home, "models"}, context.allocator)
-	defer delete(models_dir)
+	C := u64(64)
+	I := u64(128)
+	V := u64(8)
+	M := u64(64)
+	Sf_Spec :: struct { name: string, numel: u64 }
+	specs := []Sf_Spec{
+		{"transformer.wte.weight", V * C},
+		{"transformer.wpe.weight", M * C},
+		{"transformer.ln_f.weight", C},
+		{"transformer.ln_f.bias", C},
+		{"transformer.h.0.ln_1.weight", C},
+		{"transformer.h.0.ln_1.bias", C},
+		{"transformer.h.0.attn.c_attn.weight", C * (3 * C)},
+		{"transformer.h.0.attn.c_attn.bias", 3 * C},
+		{"transformer.h.0.attn.c_proj.weight", C * C},
+		{"transformer.h.0.attn.c_proj.bias", C},
+		{"transformer.h.0.ln_2.weight", C},
+		{"transformer.h.0.ln_2.bias", C},
+		{"transformer.h.0.mlp.c_fc.weight", C * I},
+		{"transformer.h.0.mlp.c_fc.bias", I},
+		{"transformer.h.0.mlp.c_proj.weight", I * C},
+		{"transformer.h.0.mlp.c_proj.bias", C},
+	}
+	hdr_b := strings.builder_make(0, 2048)
+	defer strings.builder_destroy(&hdr_b)
+	strings.write_byte(&hdr_b, '{')
+	cursor := u64(0)
+	for sp, idx in specs {
+		if idx > 0 { strings.write_byte(&hdr_b, ',') }
+		blen := sp.numel * 2
+		fmt.sbprintf(&hdr_b, `"%s":{{"dtype":"BF16","shape":[%d],"data_offsets":[%d,%d]}}`, sp.name, sp.numel, cursor, cursor + blen)
+		cursor += blen
+	}
+	strings.write_byte(&hdr_b, '}')
+	hdr_str := strings.to_string(hdr_b)
+	sf_buf := make([]u8, 8 + len(hdr_str) + int(cursor))
+	defer delete(sf_buf)
+	(^u64)(raw_data(sf_buf))^ = u64(len(hdr_str))
+	copy(sf_buf[8:8 + len(hdr_str)], transmute([]u8)hdr_str)
+	testing.expect_value(t, os.write_entire_file(sf_path, sf_buf), os.ERROR_NONE)
+
+	sf_sha := sha256_hex(sf_buf)
+	cfg_sha := sha256_hex(transmute([]u8)cfg_json)
+	tok_sha := sha256_hex(transmute([]u8)tok_json)
+	defer { delete(sf_sha); delete(cfg_sha); delete(tok_sha) }
+
+	manifest_str := fmt.aprintf(
+		`{{"models":[{{"name":"genmai-90M","adapter":"gpt2","repository":"example/genmai-90M","revision":"rev1","base_model":"example/base","licence":"CC BY-SA 4.0","files":[{{"name":"model.safetensors","size":%d,"sha256":"%s"}},{{"name":"config.json","size":%d,"sha256":"%s"}},{{"name":"tokenizer.json","size":%d,"sha256":"%s"}}]}}]}}`,
+		len(sf_buf), sf_sha, len(cfg_json), cfg_sha, len(tok_json), tok_sha,
+	)
+	defer delete(manifest_str)
+	testing.expect_value(t, os.write_entire_file(manifest_path, transmute([]u8)manifest_str), os.ERROR_NONE)
+
+	encoded_repo, was_alloc := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if was_alloc { delete(encoded_repo) }
+	base_url := fmt.aprintf("file://%s", encoded_repo)
+	defer delete(base_url)
+
 	rf := model_fetch.fetch_model(model_fetch.Fetch_Options{
-		manifest_path   = zenz_manifest_path,
-		model_name      = "zenz-v3.5-xsmall",
-		out_dir         = models_dir,
-		base_url        = fx.base_url,
-		config_override = &fx.cfg,
+		manifest_path = manifest_path,
+		model_name    = "genmai-90M",
+		out_dir       = models_dir,
+		base_url      = base_url,
 	})
 	defer delete(rf.err_msg)
 	testing.expect(t, rf.ok, rf.err_msg)
 
-	inst, ierr := model_fetch.inspect_model(models_dir, "zenz-v3.5-xsmall", zenz.ADAPTER_NAME, context.allocator)
+	inst, ierr := model_fetch.inspect_model(models_dir, "genmai-90M", gpt2.ADAPTER_NAME, context.allocator)
 	testing.expect_value(t, inst, model_fetch.Install_State.Installed)
 	testing.expect_value(t, ierr, model.Error.None)
 
@@ -746,11 +815,11 @@ test_s11_check_page_discovers_installed_zenz_without_overrides :: proc(t: ^testi
 	defer fake_clip_destroy(&clip)
 	fake_clip_set(&clip, "橋と石。")
 
-	// Default settings select zenz-v3.5-xsmall; NO has_check_adapter and NO check_model_dir.
+	// Default settings select genmai-90M; NO has_check_adapter and NO check_model_dir.
 	app: App
 	testing.expect(t, app_init(&app, App_Config{
 		initial_page       = .Check,
-		manifest_path      = zenz_manifest_path,
+		manifest_path      = manifest_path,
 		unattended         = true,
 		has_clipboard      = true,
 		clipboard          = tf.Clipboard{user = &clip, read = fake_clip_read, write = fake_clip_write},
@@ -759,10 +828,10 @@ test_s11_check_page_discovers_installed_zenz_without_overrides :: proc(t: ^testi
 	}))
 	defer app_destroy(&app)
 
-	testing.expect_value(t, app.cfg.model, settings.Model_Choice.Zenz_V3_5_XSmall)
+	testing.expect_value(t, app.cfg.model, settings.Model_Choice.Genmai_90M)
 	testing.expect(t, app_click_control(&app, ID_CHECK_PASTE))
 	testing.expect(t, app_click_control(&app, ID_CHECK_RUN))
-	testing.expect(t, app.check.worker != nil, "H2: Check page resolved and started real zenz worker")
+	testing.expect(t, app.check.worker != nil, "H2: Check page resolved and started real genmai worker")
 	testing.expect(t, !app.check.last_stats.no_model, "H2: must not fail with no_model")
 
 	completed := false
@@ -774,10 +843,10 @@ test_s11_check_page_discovers_installed_zenz_without_overrides :: proc(t: ^testi
 		}
 		time.sleep(5 * time.Millisecond)
 	}
-	testing.expect(t, completed, "H2: Check completed using discovered zenz-v3.5-xsmall model")
+	testing.expect(t, completed, "H2: Check completed using discovered genmai-90M model")
 	snap := worker.snapshot(app.check.worker)
 	testing.expect(t, snap.model_state == .Ready, "H2: worker model_state == .Ready")
-	testing.expect(t, app.check.last_stats.batches_done >= 1, "H2: real zenz adapter scored at least one batch")
+	testing.expect(t, app.check.last_stats.batches_done >= 1, "H2: real gpt2 adapter scored at least one batch")
 	testing.expect(t, !app.check.last_stats.no_model, "H2: stats.no_model remains false")
 	testing.expect(t, !app_has_label_containing(&app, "No model available"), "H2: no 'No model available' error shown")
 }

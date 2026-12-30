@@ -7,6 +7,7 @@ import "konbu:core/dict"
 import "konbu:core/lattice"
 import "konbu:core/rank"
 import "konbu:core/segs"
+import "konbu:core/verify"
 import "konbu:dictfile"
 
 MAX_CANDIDATES        :: rank.MAX_CANDIDATES // 16
@@ -174,6 +175,9 @@ Engine :: struct {
 	local_conns_stride:         u32,
 	local_pos_count:            u32,
 	local_bos_rid:              u16,
+
+	// Settled non-final chunk cache for live > 64-rune typing (`engine/long_convert.odin`).
+	settled_cache:              Settled_Chunk_Cache,
 }
 
 // Initialize a conversion engine over a borrowed `dictfile.View`.
@@ -274,6 +278,7 @@ destroy :: proc(e: ^Engine) {
 	if e.states != nil do delete(e.states, e.allocator)
 	if e.seen_bytes != nil do delete(e.seen_bytes, e.allocator)
 	if e.local_conns != nil do delete(e.local_conns, e.allocator)
+	clear_settled_chunk_cache(e)
 	e^ = Engine{}
 }
 
@@ -397,7 +402,7 @@ active_lattice_tables :: proc(e: ^Engine) -> (conns: []i16, penalties: []u16, po
 	return e.local_conns[:s * s], e.local_penalties[:s * 2], s, e.local_bos_rid
 }
 
-reset :: proc(e: ^Engine) {
+reset_lattice :: proc(e: ^Engine) {
 	reset_local_pos(e)
 	e.lattice_epoch += 1
 	e.has_lattice = false
@@ -411,6 +416,11 @@ reset :: proc(e: ^Engine) {
 	e.last_seen_count = 0
 	e.last_seen_len = 0
 	e.last_constraint_count = 0
+}
+
+reset :: proc(e: ^Engine) {
+	reset_lattice(e)
+	clear_settled_chunk_cache(e)
 }
 
 // Free a `Candidate_Output` and its owned allocations.
@@ -448,52 +458,64 @@ free_seg_candidates :: proc(cands: []Seg_Candidate, allocator := context.allocat
 }
 
 // Verify that every maximal contiguous run of protected runes (ASCII digits, Latin, ASCII symbols)
-// in `reading` appears verbatim, in order, in `surface`, and that protected boundary prefixes/suffixes
-// match so adjacent nodes cannot split or alter a contiguous protected run.
+// in `reading` appears verbatim, in order, in `surface`, delegating directly to the Lean-proved
+// `core/verify.verify_protected_spans`.
 verify_protected_spans :: proc(reading: string, surface: string) -> bool {
-	// Fast check: scan maximal protected runs in `reading` and match them in order in `surface`.
-	surf_pos := 0
-	i := 0
-	for i < len(reading) {
+	if len(reading) == 0 {
+		return true
+	}
+	r_stack: [256]u32
+	s_stack: [256]u32
+	r_dyn: [dynamic]u32
+	s_dyn: [dynamic]u32
+	defer delete(r_dyn)
+	defer delete(s_dyn)
+
+	r_slice: []u32
+	r_cnt := 0
+	use_r_dyn := false
+	for i := 0; i < len(reading); {
 		r, w := utf8.decode_rune_in_string(reading[i:])
-		if w <= 0 {
+		if w <= 0 || (r == utf8.RUNE_ERROR && w == 1) {
 			return false
 		}
-		if !is_protected_rune(r) {
-			i += w
-			continue
-		}
-		run_start := i
-		i += w
-		for i < len(reading) {
-			r2, w2 := utf8.decode_rune_in_string(reading[i:])
-			if w2 <= 0 || !is_protected_rune(r2) {
-				break
-			}
-			i += w2
-		}
-		run := reading[run_start:i]
-		// If the run starts at byte 0 of reading, it must match at byte 0 of surface.
-		if run_start == 0 {
-			if !strings.has_prefix(surface, run) {
-				return false
-			}
-			surf_pos = len(run)
+		if !use_r_dyn && r_cnt < len(r_stack) {
+			r_stack[r_cnt] = u32(r)
+			r_cnt += 1
 		} else {
-			idx := strings.index(surface[surf_pos:], run)
-			if idx < 0 {
-				return false
+			if !use_r_dyn {
+				if _, err := append(&r_dyn, ..r_stack[:r_cnt]); err != .None do return false
+				use_r_dyn = true
 			}
-			surf_pos += idx + len(run)
+			if _, err := append(&r_dyn, u32(r)); err != .None do return false
 		}
-		// If the run reaches the end of reading, it must reach the end of surface.
-		if i == len(reading) && surf_pos != len(surface) {
-			if !strings.has_suffix(surface, run) {
-				return false
-			}
-		}
+		i += w
 	}
-	return true
+	r_slice = r_dyn[:] if use_r_dyn else r_stack[:r_cnt]
+
+	s_slice: []u32
+	s_cnt := 0
+	use_s_dyn := false
+	for i := 0; i < len(surface); {
+		r, w := utf8.decode_rune_in_string(surface[i:])
+		if w <= 0 || (r == utf8.RUNE_ERROR && w == 1) {
+			return false
+		}
+		if !use_s_dyn && s_cnt < len(s_stack) {
+			s_stack[s_cnt] = u32(r)
+			s_cnt += 1
+		} else {
+			if !use_s_dyn {
+				if _, err := append(&s_dyn, ..s_stack[:s_cnt]); err != .None do return false
+				use_s_dyn = true
+			}
+			if _, err := append(&s_dyn, u32(r)); err != .None do return false
+		}
+		i += w
+	}
+	s_slice = s_dyn[:] if use_s_dyn else s_stack[:s_cnt]
+
+	return verify.verify_protected_spans(r_slice, s_slice)
 }
 
 @(private = "file")
@@ -2090,20 +2112,30 @@ candidate_replaces_proper_noun :: proc(best: Candidate_Output, cand: Candidate_O
 	return false
 }
 
-// Rerank candidates using the verified `core/rank` mixer and selector (design 6).
-rerank_candidates :: proc(
+// Score and rerank round-1 candidates using the verified `core/rank` mixer and selector,
+// optionally recording each candidate's effective score and admissibility (design 6).
+@(private = "package")
+score_candidates_round1 :: proc(
 	cands: []Candidate_Output,
 	lp500s: []i32,
 	reading: string,
-	constraints: []Constraint = nil,
-	lm_weight := rank.DEFAULT_LM_WEIGHT,
-	dict_weight := rank.DEFAULT_DICT_WEIGHT,
-	name_margin := rank.DEFAULT_NAME_MARGIN,
-) -> rank.Choice {
+	constraints: []Constraint,
+	lm_weight: i32,
+	dict_weight: i32,
+	name_margin: i64,
+	out_scores: []i64,
+	out_admissible: []bool,
+) -> (int, rank.Choice) {
 	n := min(len(cands), len(lp500s))
 	n = min(n, int(rank.MAX_CANDIDATES))
+	if len(out_scores) > 0 {
+		n = min(n, len(out_scores))
+	}
+	if len(out_admissible) > 0 {
+		n = min(n, len(out_admissible))
+	}
 	if n == 0 {
-		return rank.Choice{}
+		return 0, rank.Choice{}
 	}
 	clamped_lm := clamp(lm_weight, -rank.MAX_WEIGHT, rank.MAX_WEIGHT)
 	clamped_dict := clamp(dict_weight, -rank.MAX_WEIGHT, rank.MAX_WEIGHT)
@@ -2118,25 +2150,69 @@ rerank_candidates :: proc(
 			admissible    = admis,
 			replaces_name = replaces_name,
 		}
+		if len(out_scores) > 0 {
+			s := rank.mix(lp500s[i], cands[i].cost, clamped_lm, clamped_dict)
+			if replaces_name {
+				s -= clamped_margin
+			}
+			out_scores[i] = s
+		}
+		if len(out_admissible) > 0 {
+			out_admissible[i] = admis
+		}
 	}
-	return rank.choose(items[:n], clamped_lm, clamped_dict, clamped_margin)
+	return n, rank.choose(items[:n], clamped_lm, clamped_dict, clamped_margin)
 }
 
-// Rerank a round-2 candidate batch against `base` (dictionary best from round 1) for proper-noun margin checking (design 5.3, 6).
-rerank_extra_candidates :: proc(
+// Rerank candidates using the verified `core/rank` mixer and selector (design 6).
+rerank_candidates :: proc(
 	cands: []Candidate_Output,
 	lp500s: []i32,
 	reading: string,
-	base: ^Candidate_Output,
 	constraints: []Constraint = nil,
 	lm_weight := rank.DEFAULT_LM_WEIGHT,
 	dict_weight := rank.DEFAULT_DICT_WEIGHT,
 	name_margin := rank.DEFAULT_NAME_MARGIN,
 ) -> rank.Choice {
+	_, ch := score_candidates_round1(
+		cands,
+		lp500s,
+		reading,
+		constraints,
+		lm_weight,
+		dict_weight,
+		name_margin,
+		nil,
+		nil,
+	)
+	return ch
+}
+
+// Score and rerank an extra candidate batch against `base` (dictionary best from round 1),
+// optionally recording each candidate's effective score and admissibility.
+@(private = "package")
+score_extra_candidates :: proc(
+	cands: []Candidate_Output,
+	lp500s: []i32,
+	reading: string,
+	base: ^Candidate_Output,
+	constraints: []Constraint,
+	lm_weight: i32,
+	dict_weight: i32,
+	name_margin: i64,
+	out_scores: []i64,
+	out_admissible: []bool,
+) -> (int, rank.Choice) {
 	n := min(len(cands), len(lp500s))
 	n = min(n, int(rank.MAX_CANDIDATES))
+	if len(out_scores) > 0 {
+		n = min(n, len(out_scores))
+	}
+	if len(out_admissible) > 0 {
+		n = min(n, len(out_admissible))
+	}
 	if n == 0 {
-		return rank.Choice{}
+		return 0, rank.Choice{}
 	}
 	clamped_lm := clamp(lm_weight, -rank.MAX_WEIGHT, rank.MAX_WEIGHT)
 	clamped_dict := clamp(dict_weight, -rank.MAX_WEIGHT, rank.MAX_WEIGHT)
@@ -2151,8 +2227,44 @@ rerank_extra_candidates :: proc(
 			admissible    = admis,
 			replaces_name = replaces_name,
 		}
+		if len(out_scores) > 0 {
+			s := rank.mix(lp500s[i], cands[i].cost, clamped_lm, clamped_dict)
+			if replaces_name {
+				s -= clamped_margin
+			}
+			out_scores[i] = s
+		}
+		if len(out_admissible) > 0 {
+			out_admissible[i] = admis
+		}
 	}
-	return rank.choose(items[:n], clamped_lm, clamped_dict, clamped_margin)
+	return n, rank.choose(items[:n], clamped_lm, clamped_dict, clamped_margin)
+}
+
+// Rerank a round-2 candidate batch against `base` (dictionary best from round 1) for proper-noun margin checking (design 5.3, 6).
+rerank_extra_candidates :: proc(
+	cands: []Candidate_Output,
+	lp500s: []i32,
+	reading: string,
+	base: ^Candidate_Output,
+	constraints: []Constraint = nil,
+	lm_weight := rank.DEFAULT_LM_WEIGHT,
+	dict_weight := rank.DEFAULT_DICT_WEIGHT,
+	name_margin := rank.DEFAULT_NAME_MARGIN,
+) -> rank.Choice {
+	_, ch := score_extra_candidates(
+		cands,
+		lp500s,
+		reading,
+		base,
+		constraints,
+		lm_weight,
+		dict_weight,
+		name_margin,
+		nil,
+		nil,
+	)
+	return ch
 }
 
 // Helper to verify that segment readings concatenate back to `reading` identically.

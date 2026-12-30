@@ -76,36 +76,29 @@ test_compile_and_encode :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_parse_gpt2_files :: proc(t: ^testing.T) {
-	// Byte 0xE3 -> 'ã' (U+00E3), 0x81 -> 'ģ' (U+0123), 0x82 -> 'Ĥ' (U+0124)
-	vocab_json := `{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"x":4,"y":5,"ã":6,"ģ":7,"Ĥ":8,"ãģ":9,"ãģĤ":10}`
-	merges_txt := "#version: 0.2\nã ģ\nãģ Ĥ\n"
-
-	blob, ok := parse_gpt2_files(transmute([]u8)vocab_json, transmute([]u8)merges_txt, 11)
-	testing.expect(t, ok, "parse_gpt2_files")
-	defer delete(blob)
-
-	tbl, open_ok := open_from_bytes(blob)
-	testing.expect(t, open_ok, "open parsed blob")
-
-	ids: [8]u32
-	n, enc_ok := encode(&tbl, "xyあ", ids[:])
-	testing.expect(t, enc_ok && n == 3 && ids[0] == 4 && ids[1] == 5 && ids[2] == 10, "encode xyあ")
-}
-
-@(test)
 test_parse_tokenizer_json_equivalence :: proc(t: ^testing.T) {
-	vocab_json := `{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"x":4,"y":5,"ã":6,"ģ":7,"Ĥ":8,"ãģ":9,"ãģĤ":10}`
-	merges_txt := "#version: 0.2\nã ģ\nãģ Ĥ\n"
+	// Byte 0xE3 -> 'ã' (U+00E3), 0x81 -> 'ģ' (U+0123), 0x82 -> 'Ĥ' (U+0124)
+	pieces := [11][]u8{
+		nil, nil, nil, nil,
+		{'x'},
+		{'y'},
+		{0xE3},
+		{0x81},
+		{0x82},
+		{0xE3, 0x81},
+		{0xE3, 0x81, 0x82},
+	}
+	merges_l := []u32{6, 9}
+	merges_r := []u32{7, 8}
+	merges_o := []u32{9, 10}
+	blob_direct, ok1 := compile_to_bytes(pieces[:], {0, 1, 2, 3}, merges_l, merges_r, merges_o)
+	testing.expect(t, ok1, "compile_to_bytes")
+	defer delete(blob_direct)
 
-	// Format 1: merges as 2-element string arrays (as in nagamochi-v1-stage2/tokenizer.json).
+	// Format 1: merges as 2-element string arrays (as in genmai-90M / genmai-310M tokenizer.json).
 	tok_json_arr := `{"version":"1.0","added_tokens":[{"id":0,"content":"[UNK]","special":true},{"id":1,"content":"[PAD]","special":true},{"id":2,"content":"<s>","special":true},{"id":3,"content":"</s>","special":true}],"model":{"type":"BPE","vocab":{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"x":4,"y":5,"ã":6,"ģ":7,"Ĥ":8,"ãģ":9,"ãģĤ":10},"merges":[["ã","ģ"],["ãģ","Ĥ"]]}}`
 	// Format 2: merges as space-separated strings.
 	tok_json_str := `{"version":"1.0","model":{"type":"BPE","vocab":{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"x":4,"y":5,"ã":6,"ģ":7,"Ĥ":8,"ãģ":9,"ãģĤ":10},"merges":["ã ģ","ãģ Ĥ"]}}`
-
-	blob_gpt2, ok1 := parse_gpt2_files(transmute([]u8)vocab_json, transmute([]u8)merges_txt, 11)
-	testing.expect(t, ok1, "parse_gpt2_files")
-	defer delete(blob_gpt2)
 
 	blob_arr, ok2 := parse_tokenizer_json(transmute([]u8)tok_json_arr, 11)
 	testing.expect(t, ok2, "parse_tokenizer_json array merges")
@@ -116,11 +109,11 @@ test_parse_tokenizer_json_equivalence :: proc(t: ^testing.T) {
 	defer delete(blob_str)
 
 	// Compiled binary tables must be byte-for-byte identical.
-	testing.expect_value(t, len(blob_arr), len(blob_gpt2))
-	testing.expect_value(t, len(blob_str), len(blob_gpt2))
-	for i in 0 ..< len(blob_gpt2) {
-		testing.expect_value(t, blob_arr[i], blob_gpt2[i])
-		testing.expect_value(t, blob_str[i], blob_gpt2[i])
+	testing.expect_value(t, len(blob_arr), len(blob_direct))
+	testing.expect_value(t, len(blob_str), len(blob_direct))
+	for i in 0 ..< len(blob_direct) {
+		testing.expect_value(t, blob_arr[i], blob_direct[i])
+		testing.expect_value(t, blob_str[i], blob_direct[i])
 	}
 
 	tbl, open_ok := open_from_bytes(blob_arr)
@@ -134,7 +127,7 @@ test_parse_tokenizer_json_equivalence :: proc(t: ^testing.T) {
 	_, bad_ok := parse_tokenizer_json(transmute([]u8)bad_special, 5)
 	testing.expect(t, !bad_ok, "mismatched added_tokens rejected")
 
-	// model.unk_token == null drops missing bytes (matching HF tokenizer.json for nagamochi).
+	// model.unk_token == null drops missing bytes (matching HF tokenizer.json for genmai).
 	tok_json_null_unk := `{"version":"1.0","added_tokens":[{"id":0,"content":"[UNK]","special":true},{"id":1,"content":"[PAD]","special":true},{"id":2,"content":"<s>","special":true},{"id":3,"content":"</s>","special":true}],"model":{"type":"BPE","unk_token":null,"vocab":{"[UNK]":0,"[PAD]":1,"<s>":2,"</s>":3,"x":4,"y":5},"merges":[]}}`
 	blob_null, ok_null := parse_tokenizer_json(transmute([]u8)tok_json_null_unk, 6)
 	testing.expect(t, ok_null, "parse_tokenizer_json with null unk_token")

@@ -22,10 +22,26 @@ import "konbu:correct"
 import "konbu:dictfile"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
-import "konbu:model/rwkv"
-import "konbu:model/zenz"
+import "konbu:model/gpt2"
+import gpt2_metal "konbu:model/gpt2/metal"
 import "konbu:settings"
 import "konbu:worker"
+
+#assert(int(settings.DEFAULT_CONTEXT_RANGE) == model.DEFAULT_CONTEXT_RANGE)
+#assert(int(settings.MIN_CONTEXT_RANGE) == model.MIN_CONTEXT_RANGE)
+#assert(int(settings.MAX_CONTEXT_RANGE) == model.MAX_CONTEXT_RANGE)
+
+@(private = "file")
+model_context_range :: proc "contextless" (cr: settings.Context_Range) -> model.Context_Range {
+	switch cr.kind {
+	case .Line:
+		return model.context_range_line()
+	case .Chars:
+		mcr, _ := model.context_range_chars(int(cr.chars))
+		return mcr
+	}
+	return model.default_context_range()
+}
 
 MAX_CHECK_FINDINGS         :: int(fix.MAX_FINDINGS) // 32
 MAX_CHECK_ALTS_PER_FINDING :: 4
@@ -322,22 +338,13 @@ resolve_check_model_config :: proc(app: ^App, dir_buf: []u8) -> (cfg: worker.Mod
 	}
 
 	switch app.cfg.model {
-	case .Zenz_V3_5_XSmall:
-		inst, _ := model_fetch.inspect_model(app.paths.models_dir, model_name, zenz.ADAPTER_NAME, app.allocator)
+	case .Genmai_90M, .Genmai_310M:
+		inst, _ := model_fetch.inspect_model(app.paths.models_dir, model_name, gpt2.ADAPTER_NAME, app.allocator)
 		if inst != .Installed && len(app.config.check_model_dir) == 0 {
 			return worker.Model_Config{}, false
 		}
 		return worker.Model_Config{
-			adapter = zenz.adapter(),
-			dir     = dir,
-		}, true
-	case .Nagamochi_V1_Stage2:
-		inst, _ := model_fetch.inspect_model(app.paths.models_dir, model_name, rwkv.ADAPTER_NAME, app.allocator)
-		if inst != .Installed && len(app.config.check_model_dir) == 0 {
-			return worker.Model_Config{}, false
-		}
-		return worker.Model_Config{
-			adapter = rwkv.adapter(),
+			adapter = gpt2_metal.adapter(),
 			dir     = dir,
 		}, true
 	case .None:
@@ -554,6 +561,7 @@ check_start_run :: proc(app: ^App) {
 		max_tokens = max_toks,
 		thresholds = thr,
 		allocator = st.allocator,
+		context_range = model_context_range(app.cfg.context_range),
 	)
 	if ierr != .None {
 		st.last_stats = st.checker.stats

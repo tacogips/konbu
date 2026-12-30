@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from raven_output import output as raven_output
 import build_eval  # noqa: E402
+import stamped_build  # noqa: E402
 
 
 class BuildEvalStampTests(unittest.TestCase):
@@ -126,6 +127,91 @@ class BuildEvalStampTests(unittest.TestCase):
         self.assertNotIn("skipping rebuild", out4)
         stamp4 = json.loads(stamp_path.read_text(encoding="utf-8"))
         self.assertEqual(stamp4.get("schema_version"), build_eval.STAMP_SCHEMA_VERSION)
+
+    def test_02_source_flag_compiler_rebuild_and_unrelated_skips(self):
+        proj, _, out_bin, stamp_path = self._make_fixture()
+        main_odin = proj / "cmd" / "sample" / "main.odin"
+        unrelated = proj / "README_UNRELATED.txt"
+        unrelated.write_text("v1", encoding="utf-8")
+
+        def run_stamped(flags: list[str], *, odin_ver_override: str | None = None) -> tuple[int, str]:
+            buf = io.StringIO()
+            orig_ver = stamped_build.odin_version
+            if odin_ver_override is not None:
+                stamped_build.odin_version = lambda _exe=None: odin_ver_override
+            try:
+                with contextlib.redirect_stdout(buf):
+                    rc = stamped_build.build_stamped(
+                        pkg="cmd/sample",
+                        out_bin=out_bin,
+                        stamp_path=stamp_path,
+                        flags=flags,
+                        repo_root=proj,
+                        label="sample-model",
+                    )
+            finally:
+                stamped_build.odin_version = orig_ver
+            return rc, buf.getvalue()
+
+        base_flags = ["-vet", "-o:none"]
+
+        # 1. Cold build.
+        rc0, out0 = run_stamped(base_flags)
+        self.assertEqual(rc0, 0, out0)
+        self.assertNotIn("skipping rebuild", out0)
+        st0 = out_bin.stat()
+
+        # 2. Unchanged repeat + unrelated file edit + new unrelated file -> MUST skip rebuild.
+        unrelated.write_text("v2-changed-unrelated", encoding="utf-8")
+        (proj / "assets" / "ignored.txt").write_text("not loaded", encoding="utf-8")
+        rc_skip, out_skip = run_stamped(base_flags)
+        self.assertEqual(rc_skip, 0)
+        self.assertIn("skipping rebuild", out_skip)
+        self.assertEqual(out_bin.stat().st_ino, st0.st_ino)
+        self.assertEqual(out_bin.stat().st_mtime_ns, st0.st_mtime_ns)
+
+        # 3. Changed `.odin` source file -> MUST rebuild.
+        main_odin.write_text(
+            'package main\n\n'
+            'import "core:fmt"\n\n'
+            'EMBEDDED :: #load("../../assets/payload.txt", string)\n\n'
+            'main :: proc() {\n'
+            '\tfmt.printf("v2:%s", EMBEDDED)\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        rc_src, out_src = run_stamped(base_flags)
+        self.assertEqual(rc_src, 0, out_src)
+        self.assertNotIn("skipping rebuild", out_src)
+        st_src = out_bin.stat()
+        self.assertNotEqual(st_src.st_ino, st0.st_ino)
+        self.assertEqual(subprocess.check_output([str(out_bin)], text=True), "v2:shader-v1")
+
+        # 4. Unchanged after source rebuild -> skips again.
+        rc_skip2, out_skip2 = run_stamped(base_flags)
+        self.assertEqual(rc_skip2, 0)
+        self.assertIn("skipping rebuild", out_skip2)
+        self.assertEqual(out_bin.stat().st_ino, st_src.st_ino)
+
+        # 5. Changed compiler flag -> MUST rebuild.
+        rc_flag, out_flag = run_stamped(["-vet", "-o:none", "-define:SAMPLE_FLAG=1"])
+        self.assertEqual(rc_flag, 0, out_flag)
+        self.assertNotIn("skipping rebuild", out_flag)
+        st_flag = out_bin.stat()
+        self.assertNotEqual(st_flag.st_ino, st_src.st_ino)
+
+        # 6. Changed compiler version -> MUST rebuild.
+        rc_comp, out_comp = run_stamped(["-vet", "-o:none", "-define:SAMPLE_FLAG=1"], odin_ver_override="odin version dev-2026-12-upgraded")
+        self.assertEqual(rc_comp, 0, out_comp)
+        self.assertNotIn("skipping rebuild", out_comp)
+        st_comp = out_bin.stat()
+        self.assertNotEqual(st_comp.st_ino, st_flag.st_ino)
+
+        # 7. Same upgraded compiler version + same flags -> skips again.
+        rc_skip3, out_skip3 = run_stamped(["-vet", "-o:none", "-define:SAMPLE_FLAG=1"], odin_ver_override="odin version dev-2026-12-upgraded")
+        self.assertEqual(rc_skip3, 0)
+        self.assertIn("skipping rebuild", out_skip3)
+        self.assertEqual(out_bin.stat().st_ino, st_comp.st_ino)
 
 
 if __name__ == "__main__":

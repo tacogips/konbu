@@ -15,7 +15,7 @@ import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:imk"
 import "konbu:model"
-import zenz_metal "konbu:model/zenz/metal"
+import gpt2_metal "konbu:model/gpt2/metal"
 import "konbu:worker"
 
 foreign import libc "system:c"
@@ -46,7 +46,7 @@ BENCH_KEYS_PER_RUN :: 300
 @(private = "file")
 BENCH_ALTERNATING_PAIRS :: 4
 
-@(private = "file")
+@(private = "package")
 Proc_Metrics :: struct {
 	phys_footprint_bytes: u64,
 	rss_bytes:            u64,
@@ -56,7 +56,7 @@ Proc_Metrics :: struct {
 	ok:                   bool,
 }
 
-@(private = "file")
+@(private = "package")
 read_proc_metrics :: proc() -> Proc_Metrics {
 	out := Proc_Metrics{}
 	buf: [512]u8
@@ -356,50 +356,73 @@ write_json_escaped_string :: proc(b: ^strings.Builder, s: string) {
 }
 
 @(private = "file")
+Real_Model_Bench :: struct {
+	measured:             bool,
+	model_name:           string,
+	backend:              string,
+	live_reqs:            int,
+	live_p50_ms:          f64,
+	live_p95_ms:          f64,
+	live_p99_ms:          f64,
+	pause_reqs:           int,
+	pause_p50_ms:         f64,
+	pause_p95_ms:         f64,
+	pause_p99_ms:         f64,
+	metrics:              Proc_Metrics,
+	peak_phys_bytes:      u64,
+	peak_rss_bytes:       u64,
+}
+
+@(private = "file")
 measure_footprint_with_real_model :: proc(
 	eng: ^engine.Engine,
 	keys: []engine.Key,
 	model_dir: string,
-) -> (metrics: Proc_Metrics, measured: bool) {
+) -> (res: Real_Model_Bench) {
 	if len(model_dir) == 0 {
-		return {}, false
+		return {}
 	}
 	wpath, jerr := filepath.join({model_dir, "konbu.weights"}, context.allocator)
 	if jerr != .None {
-		return {}, false
+		return {}
 	}
 	defer delete(wpath)
 	if !os.exists(wpath) {
-		return {}, false
+		return {}
 	}
 
 	if !imk.runtime_init(eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true) {
-		return {}, false
+		return {}
 	}
 	defer imk.runtime_destroy()
+
+	base_name := filepath.base(strings.trim_right(model_dir, "/"))
+	if len(base_name) == 0 {
+		base_name = "genmai-90M"
+	}
 
 	if !imk.session_table_configure_model(imk.runtime_table(), imk.Model_Host_Config{
 		enabled = true,
 		initial_model = worker.Model_Config{
-			adapter = zenz_metal.adapter(),
+			adapter = gpt2_metal.adapter(),
 			dir     = model_dir,
 		},
-		initial_model_name = "zenz-v3.5-xsmall",
+		initial_model_name = base_name,
 		use_context        = true,
 	}) {
-		return {}, false
+		return {}
 	}
 
 	fc: imk.Fake_Client
 	if !imk.fake_client_init(&fc, "", imk.Fake_Client_Config{bundle_id = "com.apple.TextEdit"}) {
-		return {}, false
+		return {}
 	}
 	defer imk.fake_client_destroy(&fc)
 	c := imk.fake_client_table(&fc)
 
 	ctrl := imk.create_controller_for_test()
 	if ctrl == nil {
-		return {}, false
+		return {}
 	}
 	defer imk.release_controller(ctrl)
 
@@ -409,12 +432,15 @@ measure_footprint_with_real_model :: proc(
 
 	w := imk.session_table_worker(imk.runtime_table())
 	if w == nil {
-		return {}, false
+		return {}
 	}
-	snap, rok := worker.wait_for_have(w, 1, 10 * time.Second)
+	snap, rok := worker.wait_for_have(w, 1, 20 * time.Second)
 	if !rok || snap.model_state != .Ready {
-		return {}, false
+		return {}
 	}
+
+	res.model_name = strings.clone(worker.snapshot_model_name(&snap)) if len(worker.snapshot_model_name(&snap)) > 0 else strings.clone(base_name)
+	res.backend = strings.clone(worker.snapshot_backend(&snap)) if len(worker.snapshot_backend(&snap)) > 0 else strings.clone("metal")
 
 	// Type 1,000+ keys (4 × 300 = 1,200 keys) with the real default model active,
 	// pumping the main run loop periodically so real model results are delivered and applied,
@@ -429,9 +455,158 @@ measure_footprint_with_real_model :: proc(
 		}
 		imk.controller_commit(ctrl)
 		imk.pump_main_runloop(0.02)
+		cur := read_proc_metrics()
+		if cur.ok {
+			if cur.phys_footprint_bytes > res.peak_phys_bytes {
+				res.peak_phys_bytes = cur.phys_footprint_bytes
+			}
+			if cur.rss_bytes > res.peak_rss_bytes {
+				res.peak_rss_bytes = cur.rss_bytes
+			}
+		}
+	}
+	res.metrics = read_proc_metrics()
+	if res.metrics.ok {
+		if res.metrics.phys_footprint_bytes > res.peak_phys_bytes {
+			res.peak_phys_bytes = res.metrics.phys_footprint_bytes
+		}
+		if res.metrics.rss_bytes > res.peak_rss_bytes {
+			res.peak_rss_bytes = res.metrics.rss_bytes
+		}
 	}
 
-	return read_proc_metrics(), true
+	// Shut down controller/worker before opening a standalone handle for clean whole-request
+	// typed-key (live=true) vs pause (live=false) timing (never holding two handles at once).
+	imk.controller_will_close(ctrl)
+	imk.runtime_destroy()
+
+	adp := gpt2_metal.adapter()
+	handle, herr := adp.open(model_dir, context.allocator)
+	if herr == .None && handle != nil {
+		defer adp.close(handle)
+
+		// 16 representative Japanese readings spanning short (10 kana), medium (20 kana),
+		// long (40 kana), and multi-chunk (~65-80 kana) inputs for typed-key vs pause timing.
+		readings := [16]string{
+			"きょうはいいてんき",
+			"はしをわたってえきへ",
+			"かみをみじかくきった",
+			"きかいがあればあいたい",
+			"ていねいにてがみをかくことがすきです",
+			"りょこうさきできねんしゃしんをとるよてい",
+			"たいおんけいでねつをはかってやすむことにした",
+			"しゅうまつにたかいやまへのぼるけいかくをたてる",
+			"あめがはげしくふってきたのでかさをさしてえきまであるいていくことにしました",
+			"かわがはんらんしてしゅうへんのどうろがかんすいしたためこうつうきせいがはじまった",
+			"ないかのいしがかんじゃをみるびょういんへいってけんさけっかをきいてくるよていです",
+			"かんきのためにまどをあけてくうきをいれかえてからかいぎをはじめることにしましょう",
+			"ながいぶんしょうをながれのままにゅうりょくしているととちゅうからかくていされていくしくみになっているのでそのままつづけてうてます",
+			"きょねんのなつにかぞくでほっかいどうへりょこうにいっておいしいらーめんやかいせんどんをたくさんたべたことがいまでもよいおもいでです",
+			"あたらしいぷろじぇくとのせつめいかいをらいしゅうのげつようびのぜんごにひらいてたんとうしゃどうしですけじゅーるをかくにんします",
+			"としょかんでかりたほんをきげんまでにかえしにいってからえきまえのしょてんでしんかんのしょうせつをかってかえるつもりです",
+		}
+
+		// Warmup one request so one-time shader setup is excluded.
+		engine.reset(eng)
+		warm_res, werr := engine.convert_and_rank(
+			eng,
+			adp,
+			handle,
+			"",
+			"",
+			"きょうはいいてんき",
+			engine.MAX_CANDIDATES,
+			engine.default_rank_params(),
+			0,
+			check_feas = false,
+			live = true,
+		)
+		if werr == .None {
+			engine.free_convert_and_rank_result(&warm_res)
+		}
+
+		live_ns := make([dynamic]i64, 0, 256)
+		defer delete(live_ns)
+		pause_ns := make([dynamic]i64, 0, 32)
+		defer delete(pause_ns)
+
+		params := engine.default_rank_params()
+		for rd in readings {
+			// Pause (full conversion: Pass 1 + Round 2 + 5-beam generation when needed).
+			engine.reset(eng)
+			tp0 := time.tick_now()
+			pr, perr := engine.convert_and_rank(
+				eng,
+				adp,
+				handle,
+				"",
+				"",
+				rd,
+				engine.MAX_CANDIDATES,
+				params,
+				0,
+				check_feas = false,
+				live = false,
+			)
+			pdt := time.duration_nanoseconds(time.tick_since(tp0))
+			if perr == .None {
+				engine.free_convert_and_rank_result(&pr)
+				append(&pause_ns, pdt)
+			}
+
+			// Typed keys (live=true): sample prefixes every 4 runes to reflect live incremental keystrokes.
+			engine.reset(eng)
+			off := 0
+			rune_i := 0
+			for off < len(rd) {
+				b := rd[off]
+				step := 1
+				if b >= 0xF0 { step = 4 } else if b >= 0xE0 { step = 3 } else if b >= 0xC0 { step = 2 }
+				if off + step > len(rd) { break }
+				off += step
+				rune_i += 1
+				if rune_i >= 4 && (rune_i % 4 == 0 || off == len(rd)) {
+					tl0 := time.tick_now()
+					lr, lerr := engine.convert_and_rank(
+						eng,
+						adp,
+						handle,
+						"",
+						"",
+						rd[:off],
+						engine.MAX_CANDIDATES,
+						params,
+						0,
+						check_feas = false,
+						live = true,
+					)
+					ldt := time.duration_nanoseconds(time.tick_since(tl0))
+					if lerr == .None {
+						engine.free_convert_and_rank_result(&lr)
+						append(&live_ns, ldt)
+					}
+				}
+			}
+
+			cur := read_proc_metrics()
+			if cur.ok {
+				if cur.phys_footprint_bytes > res.peak_phys_bytes {
+					res.peak_phys_bytes = cur.phys_footprint_bytes
+				}
+				if cur.rss_bytes > res.peak_rss_bytes {
+					res.peak_rss_bytes = cur.rss_bytes
+				}
+			}
+		}
+
+		res.live_reqs = len(live_ns)
+		res.live_p50_ms, res.live_p95_ms, res.live_p99_ms, _ = percentiles_ms(live_ns[:])
+		res.pause_reqs = len(pause_ns)
+		res.pause_p50_ms, res.pause_p95_ms, res.pause_p99_ms, _ = percentiles_ms(pause_ns[:])
+	}
+
+	res.measured = true
+	return res
 }
 
 @(private = "file")
@@ -555,9 +730,15 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 	no_model_fp_gate := mem_no_model.ok && mem_no_model.phys_footprint_bytes <= DICT_FOOTPRINT_GATE_BYTES
 	no_model_fp_target := mem_no_model.ok && mem_no_model.phys_footprint_bytes <= DICT_FOOTPRINT_TARGET_BYTES
 
-	// Read process memory with real default model loaded when `model_dir` is specified.
+	// Read process memory and whole-request times (typed keys & pause) with real model loaded when `model_dir` is specified.
 	// Per design 16 / P4, if `model_dir` is non-empty and loading or measuring fails, the gate fails.
-	mem_with_model, with_model_measured := measure_footprint_with_real_model(eng, keys[:], model_dir)
+	rm_bench := measure_footprint_with_real_model(eng, keys[:], model_dir)
+	defer {
+		delete(rm_bench.model_name)
+		delete(rm_bench.backend)
+	}
+	mem_with_model := rm_bench.metrics
+	with_model_measured := rm_bench.measured
 	with_model_required := len(model_dir) > 0
 	with_model_fp_gate := (!with_model_required) || (with_model_measured && mem_with_model.ok && mem_with_model.phys_footprint_bytes <= MODEL_FOOTPRINT_GATE_BYTES)
 	with_model_fp_target := with_model_measured && mem_with_model.ok && mem_with_model.phys_footprint_bytes <= MODEL_FOOTPRINT_TARGET_BYTES
@@ -634,8 +815,31 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 		fmt.sbprintf(&jb, "    \"available\": %v,\n", with_model_measured && mem_with_model.ok)
 		fmt.sbprintf(&jb, "    \"phys_footprint_bytes\": %d,\n", mem_with_model.phys_footprint_bytes)
 		fmt.sbprintf(&jb, "    \"phys_footprint_mb\": %.2f,\n", f64(mem_with_model.phys_footprint_bytes) / f64(DECIMAL_MB_BYTES))
+		fmt.sbprintf(&jb, "    \"peak_phys_footprint_bytes\": %d,\n", rm_bench.peak_phys_bytes)
+		fmt.sbprintf(&jb, "    \"peak_phys_footprint_mb\": %.2f,\n", f64(rm_bench.peak_phys_bytes) / f64(DECIMAL_MB_BYTES))
 		fmt.sbprintf(&jb, "    \"rss_bytes\": %d,\n", mem_with_model.rss_bytes)
-		fmt.sbprintf(&jb, "    \"rss_mb\": %.2f\n", f64(mem_with_model.rss_bytes) / f64(DECIMAL_MB_BYTES))
+		fmt.sbprintf(&jb, "    \"rss_mb\": %.2f,\n", f64(mem_with_model.rss_bytes) / f64(DECIMAL_MB_BYTES))
+		fmt.sbprintf(&jb, "    \"peak_rss_bytes\": %d,\n", rm_bench.peak_rss_bytes)
+		fmt.sbprintf(&jb, "    \"peak_rss_mb\": %.2f\n", f64(rm_bench.peak_rss_bytes) / f64(DECIMAL_MB_BYTES))
+		fmt.sbprintln(&jb, "  },")
+		fmt.sbprintln(&jb, "  \"real_model_requests\": {")
+		strings.write_string(&jb, "    \"model\": ")
+		write_json_escaped_string(&jb, rm_bench.model_name)
+		strings.write_string(&jb, ",\n    \"backend\": ")
+		write_json_escaped_string(&jb, rm_bench.backend)
+		strings.write_string(&jb, ",\n")
+		fmt.sbprintf(&jb, "    \"live_requests\": %d,\n", rm_bench.live_reqs)
+		fmt.sbprintf(&jb, "    \"live_p50_ms\": %.3f,\n", rm_bench.live_p50_ms)
+		fmt.sbprintf(&jb, "    \"live_p95_ms\": %.3f,\n", rm_bench.live_p95_ms)
+		fmt.sbprintf(&jb, "    \"live_p99_ms\": %.3f,\n", rm_bench.live_p99_ms)
+		fmt.sbprintf(&jb, "    \"live_p50_target_20ms\": \"%s\",\n", "met" if (rm_bench.live_reqs > 0 && rm_bench.live_p50_ms <= 20.0) else "missed")
+		fmt.sbprintf(&jb, "    \"live_p95_target_60ms\": \"%s\",\n", "met" if (rm_bench.live_reqs > 0 && rm_bench.live_p95_ms <= 60.0) else "missed")
+		fmt.sbprintf(&jb, "    \"pause_requests\": %d,\n", rm_bench.pause_reqs)
+		fmt.sbprintf(&jb, "    \"pause_p50_ms\": %.3f,\n", rm_bench.pause_p50_ms)
+		fmt.sbprintf(&jb, "    \"pause_p95_ms\": %.3f,\n", rm_bench.pause_p95_ms)
+		fmt.sbprintf(&jb, "    \"pause_p99_ms\": %.3f,\n", rm_bench.pause_p99_ms)
+		fmt.sbprintf(&jb, "    \"pause_p50_target_50ms\": \"%s\",\n", "met" if (rm_bench.pause_reqs > 0 && rm_bench.pause_p50_ms <= 50.0) else "missed")
+		fmt.sbprintf(&jb, "    \"pause_p95_target_150ms\": \"%s\"\n", "met" if (rm_bench.pause_reqs > 0 && rm_bench.pause_p95_ms <= 150.0) else "missed")
 		fmt.sbprintln(&jb, "  },")
 		fmt.sbprintln(&jb, "  \"load\": {")
 		fmt.sbprintf(&jb, "    \"load_avg_1m\": %.2f,\n", mem_no_model.load_1m)
@@ -668,7 +872,7 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 	}
 
 	fmt.printf(
-		"eval:keys %s: no_model(p50=%.4fms p99=%.4fms) blocked(p50=%.4fms<=%.4fms p99=%.4fms finished=%d/300 text_match=%v) path_ok_fail=%d footprint_no_model=%.2fMB(rss=%.2fMB) footprint_with_model=%.2fMB(rss=%.2fMB) load=%.2f/%.2f/%.2f\n",
+		"eval:keys %s: no_model(p50=%.4fms p99=%.4fms) blocked(p50=%.4fms<=%.4fms p99=%.4fms finished=%d/300 text_match=%v) path_ok_fail=%d footprint_no_model=%.2fMB(rss=%.2fMB) footprint_with_model=%.2fMB(peak=%.2fMB rss=%.2fMB) real_reqs(%s live=%.2f/%.2fms pause=%.2f/%.2fms) load=%.2f/%.2f/%.2f\n",
 		"PASS" if all_passed else "FAIL",
 		no_p50, no_p99,
 		blk_p50, p50_limit, blk_p99,
@@ -677,7 +881,11 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 		f64(mem_no_model.phys_footprint_bytes) / f64(DECIMAL_MB_BYTES),
 		f64(mem_no_model.rss_bytes) / f64(DECIMAL_MB_BYTES),
 		f64(mem_with_model.phys_footprint_bytes) / f64(DECIMAL_MB_BYTES),
+		f64(rm_bench.peak_phys_bytes) / f64(DECIMAL_MB_BYTES),
 		f64(mem_with_model.rss_bytes) / f64(DECIMAL_MB_BYTES),
+		rm_bench.model_name,
+		rm_bench.live_p50_ms, rm_bench.live_p95_ms,
+		rm_bench.pause_p50_ms, rm_bench.pause_p95_ms,
 		mem_no_model.load_1m, mem_no_model.load_5m, mem_no_model.load_15m,
 	)
 	return all_passed

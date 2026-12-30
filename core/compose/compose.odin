@@ -4,8 +4,9 @@ package compose
 // Every transition updates `Compose` and returns an `Effect` telling the shell
 // how many kana to insert or keep, and which UI/model actions to take.
 
-MAX_READING :: u16(64)
-MAX_GEN     :: u32(0xFFFF_FFFF)
+MAX_READING   :: u16(64)
+MAX_GEN       :: u32(0xFFFF_FFFF)
+MAX_GEN_CANDS :: u8(5)
 
 Mode :: enum u8 {
 	Empty,
@@ -35,6 +36,7 @@ Compose :: struct {
 	undoing:        bool, // two-step undo_begin / undo_done in progress
 	pending_insert: u16,  // kana staged for insertion, awaiting client confirmation (0..=64)
 	pending_undo:   bool, // true iff pending_insert came from Enter and may enable undo on confirm
+	gen_cands:      u8,   // reading-verified generated candidates that joined the list for gen (0..=MAX_GEN_CANDS)
 }
 
 Effect :: struct {
@@ -91,6 +93,7 @@ type_kana :: proc(s: ^Compose, n: u16) -> Effect {
 	s.refined = 0
 	s.held = false
 	s.has_result = false
+	s.gen_cands = 0
 	eff.keep = s.reading
 	eff.convert = s.live && s.reading >= 2
 	eff.request = s.reading >= 2
@@ -114,6 +117,7 @@ erase :: proc(s: ^Compose) -> Effect {
 	s.escaped = false
 	s.held = false
 	s.has_result = false
+	s.gen_cands = 0
 	if s.reading == 0 {
 		s.mode = .Empty
 		s.refined = s.gen
@@ -154,6 +158,7 @@ enter :: proc(s: ^Compose) -> Effect {
 	s.held = false
 	s.has_result = false
 	s.escaped = false
+	s.gen_cands = 0
 	return eff
 }
 
@@ -256,6 +261,7 @@ escape :: proc(s: ^Compose) -> Effect {
 		s.held = false
 		s.has_result = false
 		s.escaped = true
+		s.gen_cands = 0
 		return Effect{
 			keep   = s.reading,
 			cancel = true,
@@ -267,6 +273,7 @@ escape :: proc(s: ^Compose) -> Effect {
 		s.refined = s.gen
 		s.held = false
 		s.has_result = false
+		s.gen_cands = 0
 		return Effect{
 			keep   = s.reading,
 			cancel = true,
@@ -279,6 +286,7 @@ escape :: proc(s: ^Compose) -> Effect {
 	s.held = false
 	s.has_result = false
 	s.escaped = false
+	s.gen_cands = 0
 	return Effect{cancel = true}
 }
 
@@ -308,6 +316,7 @@ finish :: proc(s: ^Compose) -> Effect {
 	s.held = false
 	s.has_result = false
 	s.escaped = false
+	s.gen_cands = 0
 	return eff
 }
 
@@ -350,6 +359,7 @@ trim :: proc(s: ^Compose, boundary: u16) -> Effect {
 	s.held = false
 	s.has_result = false
 	s.escaped = false
+	s.gen_cands = 0
 	if s.reading == 0 {
 		s.mode = .Empty
 		s.refined = s.gen
@@ -422,6 +432,27 @@ scores :: proc(s: ^Compose, gen: u32, ok: bool, again: bool) -> Effect {
 	}
 }
 
+// Record `count` reading-verified generated candidates joining the candidate list for generation `gen`.
+// Rejected in secure mode, Empty, Choose (list frozen), stale/finalized generations, out-of-range counts,
+// or if generated candidates already joined this generation.
+@(raven_checked)
+add_generated :: proc(s: ^Compose, gen: u32, count: u8) -> Effect {
+	if s.secure {
+		return Effect{pass = true}
+	}
+	if s.mode == .Empty || s.mode == .Choose || gen == 0 || gen != s.gen || s.refined == s.gen {
+		return Effect{keep = s.reading}
+	}
+	if count == 0 || count > MAX_GEN_CANDS || s.gen_cands > 0 {
+		return Effect{keep = s.reading}
+	}
+	s.gen_cands = count
+	return Effect{
+		keep     = s.reading,
+		accepted = true,
+	}
+}
+
 // Record a pending-romaji edit (appending or erasing a pending byte without emitting kana).
 // When composing, advances `gen` and drops held/cached model results so results from before
 // the edit become stale (design 7.1, LT5).
@@ -441,6 +472,7 @@ pending_edit :: proc(s: ^Compose) -> Effect {
 	s.refined = 0
 	s.held = false
 	s.has_result = false
+	s.gen_cands = 0
 	return Effect{
 		keep   = s.reading,
 		cancel = true,
@@ -467,6 +499,7 @@ replace_last :: proc(s: ^Compose) -> Effect {
 	s.refined = 0
 	s.held = false
 	s.has_result = false
+	s.gen_cands = 0
 	return Effect{
 		keep     = s.reading,
 		convert  = s.live && s.reading >= 2,
@@ -544,6 +577,7 @@ set_secure :: proc(s: ^Compose, on: bool) -> Effect {
 			s.held = false
 			s.has_result = false
 			s.escaped = false
+			s.gen_cands = 0
 		}
 		s.undo = 0
 		s.undoing = false
@@ -628,5 +662,6 @@ abort_mark :: proc(s: ^Compose) -> Effect {
 	s.held = false
 	s.has_result = false
 	s.escaped = false
+	s.gen_cands = 0
 	return eff
 }

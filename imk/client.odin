@@ -8,15 +8,6 @@ NOT_FOUND :: u64(0x7FFF_FFFF_FFFF_FFFF)
 // Carbon HIToolbox kTSMDocumentSupportDocumentAccessPropertyTag ('dapy').
 TSM_DOCUMENT_SUPPORT_DOCUMENT_ACCESS :: u32(0x64617079)
 
-// Maximum Unicode scalar values (characters) returned per side for context (design 10.4).
-CONTEXT_MAX_CHARS :: 40
-
-// Initial UTF-16 code-unit window requested on each side of the cursor for context (design 10.4).
-CONTEXT_UTF16_UNITS :: u32(CONTEXT_MAX_CHARS)
-
-// Maximum UTF-16 code units requested per side when supplementary characters are present (2 * 40).
-CONTEXT_MAX_UTF16_UNITS :: u32(CONTEXT_MAX_CHARS * 2)
-
 // UTF-16 range matching macOS NSRange layout (location, length in UTF-16 code units).
 UTF16_Range :: struct {
 	location: u64,

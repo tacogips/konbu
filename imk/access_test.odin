@@ -2,9 +2,13 @@
 package imk
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:time"
+import "core:unicode/utf8"
 import "konbu:core/text"
+import "konbu:model"
 
 @(private = "file")
 make_repeated :: proc(unit: string, count: int) -> string {
@@ -1744,5 +1748,182 @@ test_lp11_context_adjacency_and_40_chars :: proc(t: ^testing.T) {
 		testing.expect_value(t, ctx_bad.left, "")
 		testing.expect_value(t, ctx_bad.right, "")
 		destroy_context_result(&ctx_bad)
+	}
+}
+
+@(test)
+test_s08c_bounded_context_range_line_long_doc_and_rules :: proc(t: ^testing.T) {
+	// 1. Numeric ranges (1, 20, 40, 80, 200) and "line" mode stop at line breaks on both sides
+	//    while "line" crosses sentence-ending punctuation on the right.
+	{
+		doc := "前の行です。\n現在の行の左半分。さらに左側の文字"
+		right_part := "。同じ行の二文目。同じ行の三文目\n次の行です。"
+		full := strings.concatenate({doc, right_part})
+		defer delete(full)
+
+		fc: Fake_Client
+		fake_client_init(&fc, full)
+		defer fake_client_destroy(&fc)
+		cursor_u16, _ := utf16_len_of_utf8(doc)
+		fc.sel_start_u16 = cursor_u16
+		fc.sel_len_u16 = 0
+		c := fake_client_table(&fc)
+
+		cr_line := model.context_range_line()
+		ctx_line := read_context(&c, context.allocator, cr_line)
+		defer destroy_context_result(&ctx_line)
+		testing.expect(t, ctx_line.supported)
+		testing.expect_value(t, ctx_line.left, "現在の行の左半分。さらに左側の文字")
+		testing.expect_value(t, ctx_line.right, "。同じ行の二文目。同じ行の三文目")
+
+		cr5, _ := model.context_range_chars(5)
+		ctx5 := read_context(&c, context.allocator, cr5)
+		defer destroy_context_result(&ctx5)
+		testing.expect(t, ctx5.supported)
+		testing.expect_value(t, ctx5.left, "左側の文字")
+		testing.expect_value(t, ctx5.right, "。同じ行の")
+	}
+
+	// 2. Very long single-line document (50,000 chars left + 50,000 chars right):
+	//    bounded to LINE_MAX_CONTEXT_RUNES (256) per side, 2 stringFromRange calls total (1/side),
+	//    never calls length, completes well within a key budget (< 5 ms).
+	{
+		half := make_repeated("あ", 50_000)
+		defer delete(half)
+		huge := strings.concatenate({half, half})
+		defer delete(huge)
+
+		fc: Fake_Client
+		fake_client_init(&fc, huge)
+		defer fake_client_destroy(&fc)
+		fc.sel_start_u16 = 50_000
+		fc.sel_len_u16 = 0
+		c := fake_client_table(&fc)
+
+		calls_before := fc.string_from_calls
+		t0 := time.tick_now()
+		ctx_huge := read_context(&c, context.allocator, model.context_range_line())
+		elapsed := time.tick_since(t0)
+		defer destroy_context_result(&ctx_huge)
+
+		testing.expect(t, ctx_huge.supported)
+		testing.expect_value(t, utf8.rune_count_in_string(ctx_huge.left), model.LINE_MAX_CONTEXT_RUNES)
+		testing.expect_value(t, utf8.rune_count_in_string(ctx_huge.right), model.LINE_MAX_CONTEXT_RUNES)
+		testing.expect_value(t, fc.string_from_calls - calls_before, 2)
+		testing.expect(t, time.duration_milliseconds(elapsed) < 100.0, "bounded line read must be fast on 100k-char line")
+
+		// Measure 200 repeated bounded "line" reads against an O(1) UTF-16 backing store of
+		// 100,000 chars (modeling NSString substringWithRange without Fake_Client's O(N) UTF-8 scan).
+		O1_Doc :: struct {
+			units:      []u16,
+			cursor:     u64,
+			str_calls:  int,
+			max_req_u16: u64,
+		}
+		o1_units := make([]u16, 100_000)
+		defer delete(o1_units)
+		for idx in 0 ..< len(o1_units) {
+			o1_units[idx] = 0x3042 // 'あ'
+		}
+		o1 := O1_Doc{units = o1_units, cursor = 50_000}
+		o1_client := Client{
+			data = &o1,
+			supports_property = proc(data: rawptr, prop: u32) -> (bool, bool) {
+				_ = data
+				return prop == TSM_DOCUMENT_SUPPORT_DOCUMENT_ACCESS, true
+			},
+			bundle_identifier = proc(data: rawptr, allocator: runtime.Allocator) -> (string, bool) {
+				_ = data
+				s, err := strings.clone("com.apple.TextEdit", allocator)
+				return s, err == .None
+			},
+			selected_range = proc(data: rawptr) -> (UTF16_Range, bool) {
+				d := (^O1_Doc)(data)
+				return UTF16_Range{location = d.cursor, length = 0}, true
+			},
+			marked_range = proc(data: rawptr) -> (UTF16_Range, bool) {
+				_ = data
+				return NOT_FOUND_RANGE, true
+			},
+			string_from_range = proc(data: rawptr, req: UTF16_Range, allocator: runtime.Allocator) -> (String_Result, bool) {
+				d := (^O1_Doc)(data)
+				d.str_calls += 1
+				if req.length > d.max_req_u16 {
+					d.max_req_u16 = req.length
+				}
+				doc_len := u64(len(d.units))
+				s := min(req.location, doc_len)
+				e := min(req.location + req.length, doc_len)
+				n := int(e - s)
+				buf, err := make([]u16, n, allocator)
+				if err != .None {
+					return String_Result{actual = NOT_FOUND_RANGE}, false
+				}
+				copy(buf, d.units[s:e])
+				return String_Result{units = buf, actual = UTF16_Range{location = s, length = u64(n)}}, true
+			},
+		}
+
+		N_ITERS :: 200
+		lat_ns: [N_ITERS]i64
+		for it in 0 ..< N_ITERS {
+			tb := time.tick_now()
+			tmp := read_context(&o1_client, context.allocator, model.context_range_line())
+			lat_ns[it] = time.duration_nanoseconds(time.tick_since(tb))
+			testing.expect_value(t, utf8.rune_count_in_string(tmp.left), model.LINE_MAX_CONTEXT_RUNES)
+			testing.expect_value(t, utf8.rune_count_in_string(tmp.right), model.LINE_MAX_CONTEXT_RUNES)
+			destroy_context_result(&tmp)
+		}
+		testing.expect_value(t, o1.str_calls, N_ITERS * 2)
+		testing.expect_value(t, o1.max_req_u16, u64(model.LINE_MAX_CONTEXT_RUNES))
+		for a in 1 ..< N_ITERS {
+			key := lat_ns[a]
+			b := a - 1
+			for b >= 0 && lat_ns[b] > key {
+				lat_ns[b + 1] = lat_ns[b]
+				b -= 1
+			}
+			lat_ns[b + 1] = key
+		}
+		p50_us := f64(lat_ns[N_ITERS / 2]) / 1e3
+		p95_us := f64(lat_ns[(N_ITERS * 95) / 100]) / 1e3
+		testing.expect(t, p95_us < 5_000.0, "100k-char single-line bounded read p95 must stay well under 5 ms")
+		fmt.printf("s08c_line_read_100k: p50=%.2f us p95=%.2f us calls_per_read=2 max_req_u16=%d\n", p50_us, p95_us, o1.max_req_u16)
+	}
+
+	// 3. Excluded Office apps (Word/Excel/PowerPoint) and unsupported clients hold for EVERY range value.
+	ranges := [?]model.Context_Range{
+		{kind = .Chars, chars = 20},
+		model.default_context_range(),
+		{kind = .Chars, chars = 200},
+		model.context_range_line(),
+	}
+	for bid in ([3]string{"com.microsoft.Word", "com.microsoft.Excel", "com.microsoft.Powerpoint"}) {
+		for cr in ranges {
+			fc: Fake_Client
+			fake_client_init(&fc, "長い一行のテキストです", Fake_Client_Config{bundle_id = bid})
+			defer fake_client_destroy(&fc)
+			fc.sel_start_u16 = 5
+			fc.sel_len_u16 = 0
+			c := fake_client_table(&fc)
+
+			ctx := read_context(&c, context.allocator, cr)
+			defer destroy_context_result(&ctx)
+			testing.expect(t, !ctx.supported, "excluded app must report unsupported")
+			testing.expect_value(t, fc.selected_range_calls, 0)
+			testing.expect_value(t, fc.string_from_calls, 0)
+		}
+	}
+	for cr in ranges {
+		fc: Fake_Client
+		fake_client_init(&fc, "長い一行のテキストです", Fake_Client_Config{no_document_access = true})
+		defer fake_client_destroy(&fc)
+		fc.sel_start_u16 = 5
+		fc.sel_len_u16 = 0
+		c := fake_client_table(&fc)
+		ctx := read_context(&c, context.allocator, cr)
+		defer destroy_context_result(&ctx)
+		testing.expect(t, !ctx.supported)
+		testing.expect_value(t, fc.string_from_calls, 0)
 	}
 }

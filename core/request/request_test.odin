@@ -110,3 +110,51 @@ test_deliver_boundary_and_queued_invalidation :: proc(t: ^testing.T) {
 	_ = stop(&s)
 	testing.expect_value(t, deliver(&s, 3, 2, .Scores, false), Delivery.Status)
 }
+
+@(test)
+test_score_then_generate_cancel_and_late :: proc(t: ^testing.T) {
+	s := Slots{model = .Ready, want = 1, have = 1}
+
+	// Cannot begin generation while idle.
+	testing.expect(t, !begin_generate(&s))
+
+	// Check requests cannot enter generation.
+	testing.expect_value(t, publish(&s, 1, .Check).outcome, Publish_Outcome.Queued)
+	testing.expect_value(t, take(&s), Task.Score)
+	testing.expect(t, !begin_generate(&s))
+	testing.expect_value(t, finish(&s, .Done).delivery, Delivery.Scores)
+
+	// Rank request scores, enters generation once, and finishes with Scores.
+	testing.expect_value(t, publish(&s, 2, .Rank).outcome, Publish_Outcome.Queued)
+	testing.expect_value(t, take(&s), Task.Score)
+	testing.expect(t, begin_generate(&s))
+	testing.expect_value(t, s.generating, true)
+	testing.expect(t, !begin_generate(&s)) // second call rejected
+	f2 := finish(&s, .Done)
+	testing.expect_value(t, f2.delivery, Delivery.Scores)
+	testing.expect_value(t, s.generating, false)
+
+	// Cancelled during scoring -> begin_generate refused.
+	testing.expect_value(t, publish(&s, 3, .Rank).outcome, Publish_Outcome.Queued)
+	testing.expect_value(t, take(&s), Task.Score)
+	testing.expect_value(t, publish(&s, 4, .Rank).outcome, Publish_Outcome.Queued)
+	testing.expect(t, s.cancel)
+	testing.expect(t, !begin_generate(&s))
+	testing.expect_value(t, finish(&s, .Cancelled).delivery, Delivery.Drop)
+
+	// Cancelled during generation by newer publish -> finish drops superseded ticket.
+	testing.expect_value(t, take(&s), Task.Score)
+	testing.expect(t, begin_generate(&s))
+	testing.expect_value(t, publish(&s, 5, .Rank).outcome, Publish_Outcome.Queued)
+	testing.expect(t, s.cancel)
+	testing.expect_value(t, finish(&s, .Cancelled).delivery, Delivery.Drop)
+	testing.expect_value(t, s.generating, false)
+
+	// Late generation (Deadline) -> finish delivers Status, not Scores.
+	testing.expect_value(t, take(&s), Task.Score)
+	testing.expect(t, begin_generate(&s))
+	f5 := finish(&s, .Deadline)
+	testing.expect_value(t, f5.delivery, Delivery.Status)
+	testing.expect_value(t, s.generating, false)
+	testing.expect_value(t, s.fails, u8(0))
+}

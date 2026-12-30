@@ -20,12 +20,15 @@ revisions, byte sizes, and SHA-256 digests.
 - **Local conversion note (CC BY-SA 4.0 indication of modifications)**:
   When the user runs `konbu-model fetch genmai-90M`, konbu locally converts the
   downloaded floating-point `model.safetensors` weights into a page-aligned
-  `konbu.weights` file on the user's machine: transformer linear projection matrices
-  (`c_attn`, `c_proj`, `mlp.c_fc`, `mlp.c_proj`) are affine-quantized in groups of
-  64 weights to 8-bit unsigned integers (`Q8_G64`) with FP16 per-group scales and
-  biases, embeddings and layer-norm parameters are stored as FP16, and `tokenizer.json`
-  is compiled into konbu's binary BPE table. The locally converted `konbu.weights`
-  derivative remains subject to CC BY-SA 4.0 and is never redistributed by konbu.
+  `konbu.weights` file (`76,054,528` bytes / `72.53 MiB`) on the user's machine:
+  transformer linear projection matrices (`c_attn`, `c_proj`, `mlp.c_fc`,
+  `mlp.c_proj`) are affine-quantized in groups of 64 weights to 6-bit unsigned
+  integers (`Q6_G64`) with FP16 per-group scales and biases, token embeddings
+  (`wte.weight`) are affine-quantized in groups of 64 weights to 8-bit unsigned
+  integers (`Q8_G64`) with FP16 per-group scales and biases, positional embeddings
+  and layer-norm parameters are stored as FP16, and `tokenizer.json` is compiled
+  into konbu's binary BPE table. The locally converted `konbu.weights` derivative
+  remains subject to CC BY-SA 4.0 and is never redistributed by konbu.
 
 ## `subdiox/genmai-310M` (v0.1.1)
 
@@ -47,15 +50,3 @@ revisions, byte sizes, and SHA-256 digests.
   parameters to FP16, and compiling `tokenizer.json` into konbu's binary BPE table).
   The locally repacked `konbu.weights` file remains subject to CC BY-SA 4.0 and is
   never redistributed by konbu.
-
-## `Miwa-Keita/zenz-v3.5-xsmall`
-
-- **Source**: <https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall>
-- **Pinned revision**: `d67a9356f6c6fa87c3968598f361ef5b57c585a5`
-- **Licence**: CC BY-SA 4.0 (repository metadata tag; no `LICENSE` file in upstream repository) — see [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt)
-
-## `Miwa-Keita/nagamochi-v1-stage2`
-
-- **Source**: <https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2>
-- **Pinned revision**: `bb607baf138d1994462077910f8c1e029ec6a74d`
-- **Licence**: Weights & RWKV-7 code Apache-2.0; Tokenizer CC BY-SA 4.0 (see upstream `LICENSE` and [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt))

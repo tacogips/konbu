@@ -496,7 +496,15 @@ imp_handle_event :: proc "c" (
 		}
 		return false
 	}
-	return session_handle_key(&g_session_table, id, client, key)
+	fb_key: engine.Key
+	fb_ptr: ^engine.Key = nil
+	if use_kana && fix_showing {
+		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false); fk_ok {
+			fb_key = fk
+			fb_ptr = &fb_key
+		}
+	}
+	return session_handle_key(&g_session_table, id, client, key, fb_ptr)
 }
 
 @(private = "file")
@@ -699,6 +707,15 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	if g_session_table.settings_broken {
 		rows[n] = native_menu.Row{
 			title   = "Settings file invalid (using defaults)",
+			tag     = int(Menu_Tag.Settings_Broken),
+			enabled = false,
+		}
+		n += 1
+		rows[n] = native_menu.Row{separator = true}
+		n += 1
+	} else if g_session_table.settings_invalid_context_range {
+		rows[n] = native_menu.Row{
+			title   = "Settings note: invalid context_range (using 40)",
 			tag     = int(Menu_Tag.Settings_Broken),
 			enabled = false,
 		}

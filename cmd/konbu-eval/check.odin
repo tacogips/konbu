@@ -12,7 +12,7 @@ import "konbu:core/dict"
 import "konbu:core/text"
 import "konbu:dictfile"
 import "konbu:model"
-import zenz_metal "konbu:model/zenz/metal"
+import gpt2_metal "konbu:model/gpt2/metal"
 
 Correct_Row :: struct {
 	id:      string,
@@ -491,6 +491,32 @@ per_1k :: proc(count: int, chars: int) -> f64 {
 	return (f64(count) * 1000.0) / f64(chars)
 }
 
+@(private = "file")
+Timed_Check_Adapter :: struct {
+	inner:        model.Adapter,
+	inner_handle: model.Handle,
+	request_ns:   [dynamic]i64,
+}
+
+@(private = "file")
+timed_check_adapter :: proc() -> model.Adapter {
+	return model.Adapter{
+		name = "timed-check",
+		info = proc(h: model.Handle) -> model.Info {
+			tc := (^Timed_Check_Adapter)(h)
+			return tc.inner.info(tc.inner_handle)
+		},
+		score = proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+			tc := (^Timed_Check_Adapter)(h)
+			t0 := time.tick_now()
+			st := tc.inner.score(tc.inner_handle, r, cancel, out)
+			dt := time.tick_since(t0)
+			_, _ = append(&tc.request_ns, time.duration_nanoseconds(dt))
+			return st
+		},
+	}
+}
+
 @(private)
 evaluate_correct_set :: proc(
 	v: dictfile.View,
@@ -500,13 +526,14 @@ evaluate_correct_set :: proc(
 	thr: correct.Thresholds,
 	only_tune: bool,
 	verbose: bool,
+	context_range: model.Context_Range = {},
 ) -> Correct_Eval_Stats {
 	st := init_expected_correct_stats(rows)
 	for row in rows {
 		if only_tune && row.is_test {
 			continue
 		}
-		res, err := correct.run_sync(v, adp, handle, row.text, "", "", thr, false)
+		res, err := correct.run_sync(v, adp, handle, row.text, "", "", thr, false, context.allocator, context_range)
 		defer correct.free_result(&res)
 		if err != .None {
 			st.row_errors += 1
@@ -526,13 +553,14 @@ evaluate_planted_set :: proc(
 	thr: correct.Thresholds,
 	only_tune: bool,
 	verbose: bool,
+	context_range: model.Context_Range = {},
 ) -> Planted_Eval_Stats {
 	st := init_expected_planted_stats(rows)
 	for row in rows {
 		if only_tune && row.is_test {
 			continue
 		}
-		res, err := correct.run_sync(v, adp, handle, row.text, "", "", thr, false)
+		res, err := correct.run_sync(v, adp, handle, row.text, "", "", thr, false, context.allocator, context_range)
 		defer correct.free_result(&res)
 		if err != .None {
 			st.row_errors += 1
@@ -568,6 +596,12 @@ build_2000_char_doc :: proc(rows: []Correct_Row, allocator := context.allocator)
 Check_Eval_Summary :: struct {
 	cs:                    Correct_Eval_Stats,
 	ps:                    Planted_Eval_Stats,
+	context_range:         model.Context_Range,
+	requests_measured:     int,
+	req_p50_ms:            f64,
+	req_p95_ms:            f64,
+	req_p99_ms:            f64,
+	req_mean_ms:           f64,
 	doc2k_runes:           int,
 	doc2k_stats:           correct.Check_Stats,
 	doc2k_findings:        int,
@@ -603,16 +637,27 @@ evaluate_check_all :: proc(
 	thr: correct.Thresholds,
 	verbose: bool,
 	canonical_corpus: bool = false,
+	context_range: model.Context_Range = {},
 ) -> Check_Eval_Summary {
-	cs := evaluate_correct_set(v, adp, handle, c_rows, thr, false, verbose)
-	ps := evaluate_planted_set(v, adp, handle, p_rows, thr, false, verbose)
+	tc := Timed_Check_Adapter{
+		inner        = adp,
+		inner_handle = handle,
+		request_ns   = make([dynamic]i64, 0, 512),
+	}
+	defer delete(tc.request_ns)
+	t_adp := timed_check_adapter()
+	t_handle := model.Handle(&tc)
+
+	cs := evaluate_correct_set(v, t_adp, t_handle, c_rows, thr, false, verbose, context_range)
+	ps := evaluate_planted_set(v, t_adp, t_handle, p_rows, thr, false, verbose, context_range)
+	req_p50, req_p95, req_p99, req_mean := percentiles_ms(tc.request_ns[:])
 
 	// 2. Benchmark 2,000-character document check with real dict and model (design 16, LE1).
 	doc2k := build_2000_char_doc(c_rows)
 	defer delete(doc2k)
 	doc2k_runes := utf8.rune_count_in_string(doc2k)
 	t2k_0 := time.tick_now()
-	res2k, err2k := correct.run_sync(v, adp, handle, doc2k, "", "", thr, true)
+	res2k, err2k := correct.run_sync(v, adp, handle, doc2k, "", "", thr, true, context.allocator, context_range)
 	doc2k_ms := f64(time.duration_nanoseconds(time.tick_since(t2k_0))) / 1e6
 	defer correct.free_result(&res2k)
 	doc2k_ok := (err2k == .None &&
@@ -716,6 +761,12 @@ evaluate_check_all :: proc(
 	return Check_Eval_Summary{
 		cs                    = cs,
 		ps                    = ps,
+		context_range         = context_range,
+		requests_measured     = len(tc.request_ns),
+		req_p50_ms            = req_p50,
+		req_p95_ms            = req_p95,
+		req_p99_ms            = req_p99,
+		req_mean_ms           = req_mean,
 		doc2k_runes           = doc2k_runes,
 		doc2k_stats           = res2k.stats,
 		doc2k_findings        = len(res2k.findings),
@@ -755,8 +806,52 @@ run_check_eval_with_adapter :: proc(
 	tune_sweep: bool,
 	verbose: bool,
 	canonical_corpus: bool,
+	context_range: model.Context_Range = {},
+	tune_only: bool = false,
 ) -> int {
 	minfo := adp.info(handle)
+	cr_buf: [16]u8
+	cr_label := format_context_range_label(context_range, cr_buf[:])
+
+	// Tune-only mode (NEVER evaluates test rows; used for S08c context_range comparison).
+	if tune_only {
+		tc := Timed_Check_Adapter{
+			inner        = adp,
+			inner_handle = handle,
+			request_ns   = make([dynamic]i64, 0, 512),
+		}
+		defer delete(tc.request_ns)
+		t_adp := timed_check_adapter()
+		t_handle := model.Handle(&tc)
+
+		cs := evaluate_correct_set(v, t_adp, t_handle, c_rows, thr, true, verbose, context_range)
+		ps := evaluate_planted_set(v, t_adp, t_handle, p_rows, thr, true, verbose, context_range)
+		c_ok := correct_set_complete(cs, true, false)
+		p_ok := planted_set_complete(ps, true, false)
+		req_p50, req_p95, req_p99, req_mean := percentiles_ms(tc.request_ns[:])
+		metrics := read_process_metrics()
+
+		fmt.printf(
+			"TUNE ONLY context_range=%s model=%s backend=%s\n",
+			cr_label, minfo.name, minfo.backend,
+		)
+		fmt.printf(
+			"  correct_tune: %d/%d chars (%.3f/1k; auto=%d; batches=%d/%d fail=%d complete=%v)\n",
+			cs.tune_false_alarms, cs.tune_chars, per_1k(cs.tune_false_alarms, cs.tune_chars),
+			cs.tune_auto_corrections, cs.batches_done, cs.batches_built, cs.batches_failed, c_ok,
+		)
+		fmt.printf(
+			"  planted_tune: %d/%d (%.2f%%; auto=%d; alt=%d; batches=%d/%d fail=%d complete=%v)\n",
+			ps.tune_suggested, ps.tune_errors, pct(ps.tune_suggested, ps.tune_errors),
+			ps.tune_auto, ps.alt_hits, ps.batches_done, ps.batches_built, ps.batches_failed, p_ok,
+		)
+		fmt.printf(
+			"  timing (%d reqs): p50=%.3f ms p95=%.3f ms p99=%.3f ms mean=%.3f ms load=%.2f/%.2f/%.2f\n",
+			len(tc.request_ns), req_p50, req_p95, req_p99, req_mean,
+			metrics.load_1m, metrics.load_5m, metrics.load_15m,
+		)
+		return 0 if (c_ok && p_ok) else 1
+	}
 
 	// Tune-half sweep mode: NEVER evaluates test rows, groups by preparation settings (LE14).
 	if tune_sweep {
@@ -789,7 +884,7 @@ run_check_eval_with_adapter :: proc(
 		return 0 if all_complete else 1
 	}
 
-	sum := evaluate_check_all(v, adp, handle, c_rows, p_rows, thr, verbose, canonical_corpus)
+	sum := evaluate_check_all(v, adp, handle, c_rows, p_rows, thr, verbose, canonical_corpus, context_range)
 	metrics := read_process_metrics()
 	if !write_check_report_json(out_path, dict_path, minfo, thr, sum, metrics, canonical_corpus) {
 		return 1
@@ -800,13 +895,16 @@ run_check_eval_with_adapter :: proc(
 
 run_check_eval :: proc(args: []string) {
 	dict_path := ".raven/konbu.dict"
-	model_dir := ".raven/models/zenz-v3.5-xsmall"
+	model_dir := ".raven/models/genmai-90M"
+	adapter_kind := "gpt2"
 	eval_dir := "eval"
 	out_path := ".raven/eval/check.json"
 	tune_sweep := false
+	tune_only := false
 	verbose := false
 	experimental := false
 	thr := correct.default_thresholds()
+	context_range := model.default_context_range()
 
 	i := 0
 	for i < len(args) {
@@ -819,6 +917,14 @@ run_check_eval :: proc(args: []string) {
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			model_dir = args[i + 1]
 			i += 2
+		case "--adapter":
+			if i + 1 >= len(args) { print_usage(); os.exit(2) }
+			adapter_kind = args[i + 1]
+			if adapter_kind != "gpt2" {
+				fmt.eprintf("error: --adapter must be gpt2, got %q\n", adapter_kind)
+				os.exit(2)
+			}
+			i += 2
 		case "--eval-dir":
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			eval_dir = args[i + 1]
@@ -827,6 +933,18 @@ run_check_eval :: proc(args: []string) {
 			if i + 1 >= len(args) { print_usage(); os.exit(2) }
 			out_path = args[i + 1]
 			i += 2
+		case "--context-range":
+			if i + 1 >= len(args) { print_usage(); os.exit(2) }
+			cr, cr_ok := model.parse_context_range(args[i + 1])
+			if !cr_ok {
+				fmt.eprintf("error: --context-range must be 1..200 or line, got %q\n", args[i + 1])
+				os.exit(2)
+			}
+			context_range = cr
+			i += 2
+		case "--tune-only":
+			tune_only = true
+			i += 1
 		case "--tune-sweep":
 			tune_sweep = true
 			i += 1
@@ -925,13 +1043,20 @@ run_check_eval :: proc(args: []string) {
 	}
 	defer dictfile.close(&df)
 
-	adp := zenz_metal.adapter()
+	adp := gpt2_metal.adapter()
 	handle, merr := adp.open(model_dir, context.allocator)
 	if merr != .None {
 		fmt.eprintf("failed to open model %s: %v\n", model_dir, merr)
 		os.exit(1)
 	}
 	defer adp.close(handle)
+
+	// Warm up adapter once so cold Metal pipeline compilation does not skew the first timed request.
+	{
+		warm_cands := [1]string{"今日"}
+		warm_scores: [1]model.Score
+		_ = adp.score(handle, model.Request{reading = "きょう", candidates = warm_cands[:], context_range = context_range}, nil, warm_scores[:])
+	}
 
 	code := run_check_eval_with_adapter(
 		df.v,
@@ -945,6 +1070,8 @@ run_check_eval :: proc(args: []string) {
 		tune_sweep,
 		verbose,
 		!experimental,
+		context_range,
+		tune_only,
 	)
 	if code != 0 {
 		os.exit(code)

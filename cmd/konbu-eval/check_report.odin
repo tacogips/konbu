@@ -40,11 +40,14 @@ write_check_report_json :: proc(
 	defer strings.builder_destroy(&jb)
 
 	dataset_mode := "canonical" if canonical_corpus else "experimental"
+	cr_buf: [16]u8
+	cr_label := format_context_range_label(sum.context_range, cr_buf[:])
 	fmt.sbprintln(&jb, "{")
 	fmt.sbprintf(&jb, "  \"dataset_mode\": \"%s\",\n", dataset_mode)
 	fmt.sbprintf(&jb, "  \"dict_path\": \"%s\",\n", dict_path)
 	fmt.sbprintf(&jb, "  \"model_name\": \"%s\",\n", minfo.name)
 	fmt.sbprintf(&jb, "  \"model_backend\": \"%s\",\n", minfo.backend)
+	fmt.sbprintf(&jb, "  \"context_range\": \"%s\",\n", cr_label)
 	fmt.sbprintln(&jb, "  \"thresholds\": {")
 	fmt.sbprintf(&jb, "    \"lm_weight\": %d,\n", thr.lm_weight)
 	fmt.sbprintf(&jb, "    \"dict_weight\": %d,\n", thr.dict_weight)
@@ -143,6 +146,13 @@ write_check_report_json :: proc(
 	fmt.sbprintf(&jb, "    \"emoji_non_bmp_ok\": %v,\n", sum.emoji_ok)
 	fmt.sbprintf(&jb, "    \"emoji_findings\": %d\n", sum.emoji_findings)
 	fmt.sbprintln(&jb, "  },")
+	fmt.sbprintln(&jb, "  \"timing\": {")
+	fmt.sbprintf(&jb, "    \"requests_measured\": %d,\n", sum.requests_measured)
+	fmt.sbprintf(&jb, "    \"p50_ms\": %.4f,\n", sum.req_p50_ms)
+	fmt.sbprintf(&jb, "    \"p95_ms\": %.4f,\n", sum.req_p95_ms)
+	fmt.sbprintf(&jb, "    \"p99_ms\": %.4f,\n", sum.req_p99_ms)
+	fmt.sbprintf(&jb, "    \"mean_ms\": %.4f\n", sum.req_mean_ms)
+	fmt.sbprintln(&jb, "  },")
 	fmt.sbprintln(&jb, "  \"system\": {")
 	fmt.sbprintf(&jb, "    \"load_avg_1m\": %.2f,\n", metrics.load_1m)
 	fmt.sbprintf(&jb, "    \"load_avg_5m\": %.2f,\n", metrics.load_5m)
@@ -199,8 +209,10 @@ print_check_summary :: proc(
 	planted_tune_pct := pct(ps.tune_suggested, ps.tune_errors)
 	planted_test_pct := pct(ps.test_suggested, ps.test_errors)
 	dataset_mode := "canonical" if canonical_corpus else "experimental"
+	cr_buf: [16]u8
+	cr_label := format_context_range_label(sum.context_range, cr_buf[:])
 
-	fmt.printf("model: %s (%s, max_tokens=%d, dataset_mode=%s)\n", minfo.name, minfo.backend, minfo.max_tokens, dataset_mode)
+	fmt.printf("model: %s (%s, context_range=%s, max_tokens=%d, dataset_mode=%s)\n", minfo.name, minfo.backend, cr_label, minfo.max_tokens, dataset_mode)
 	fmt.printf(
 		"thresholds: lm=%d dict=%d suggest=%d (%.2f nats) auto=%d (%.2f nats) auto_dict=%d alt_limit=%d name_margin=%d pure_hira=%v\n",
 		thr.lm_weight, thr.dict_weight,
@@ -234,6 +246,10 @@ print_check_summary :: proc(
 		sum.doc2k_runes, sum.doc2k_stats.parts_checked, sum.doc2k_stats.parts_total,
 		sum.doc2k_stats.batches_done, sum.doc2k_stats.batches_built, sum.doc2k_stats.batches_failed,
 		sum.doc2k_ms, "met" if sum.target_2k_5s else "missed", sum.doc2k_findings, sum.doc2k_ok,
+	)
+	fmt.printf(
+		"timing requests (%d reqs): p50=%.3f ms p95=%.3f ms p99=%.3f ms mean=%.3f ms\n",
+		sum.requests_measured, sum.req_p50_ms, sum.req_p95_ms, sum.req_p99_ms, sum.req_mean_ms,
 	)
 	if fp.available {
 		fmt.printf(

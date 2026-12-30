@@ -987,8 +987,8 @@ test_lt16_linear_utf16_and_left_context_work :: proc(t: ^testing.T) {
 	testing.expect(t, u16_500 <= u64(bytes_500) * 2, "500 parts UTF-16 work linear")
 	testing.expect(t, u16_1000 <= u64(bytes_1000) * 2, "1000 parts UTF-16 work linear")
 	testing.expect(t, u16_2000 <= u64(bytes_2000) * 2, "2000 parts UTF-16 work linear")
-	testing.expect(t, lctx_500 <= u64(500 * MAX_CONTEXT_RUNES), "500 parts left context work linear")
-	testing.expect(t, lctx_2000 <= u64(2000 * MAX_CONTEXT_RUNES), "2000 parts left context work linear")
+	testing.expect(t, lctx_500 <= u64(500 * model.DEFAULT_CONTEXT_RANGE), "500 parts left context work linear")
+	testing.expect(t, lctx_2000 <= u64(2000 * model.DEFAULT_CONTEXT_RANGE), "2000 parts left context work linear")
 	// Scaling check from 1000 -> 2000 parts: linear is <= 2.2x, quadratic is ~4.0x.
 	testing.expect(t, u16_1000 > 0 && u16_2000 * 10 <= u16_1000 * 22, "UTF-16 work must scale linearly from 1000 to 2000 parts")
 	testing.expect(t, lctx_1000 > 0 && lctx_2000 * 10 <= lctx_1000 * 22, "left context work must scale linearly from 1000 to 2000 parts")
@@ -1132,4 +1132,58 @@ test_lm3_run_sync_rejects_late_batch_returning_done :: proc(t: ^testing.T) {
 	testing.expect_value(t, res.stats.batches_done, u32(0))
 	testing.expect_value(t, res.stats.batches_failed, u32(1))
 	testing.expect_value(t, len(res.findings), 0)
+}
+
+@(test)
+test_s08c_correct_context_range_numeric_and_line :: proc(t: ^testing.T) {
+	entries := []Mock_Entry{
+		{"きかい", "機械", 3, 3, 4000},
+		{"きかい", "機会", 3, 3, 4100},
+		{"。", "。", 5, 5, 500},
+	}
+	md := build_mock_dict(8, entries)
+	defer mock_dict_destroy(&md)
+
+	left_long := strings.repeat("あ", 70)
+	defer delete(left_long)
+	right_multi := "前の文です。次の文に続く。\n改行後。"
+
+	// Numeric 20: left capped at 20 runes, right stops at first sentence end.
+	cr20, _ := model.context_range_chars(20)
+	l20, err1 := build_trimmed_left_context(left_long, "", context.allocator, nil, cr20)
+	defer delete(l20)
+	testing.expect_value(t, err1, runtime.Allocator_Error.None)
+	testing.expect_value(t, utf8.rune_count_in_string(l20), 20)
+	r20, err2 := build_trimmed_right_context("", right_multi, context.allocator, cr20)
+	defer delete(r20)
+	testing.expect_value(t, err2, runtime.Allocator_Error.None)
+	testing.expect_value(t, r20, "前の文です。")
+
+	// Numeric 80: left keeps all 70 runes, right still stops at sentence end.
+	cr80, _ := model.context_range_chars(80)
+	l80, _ := build_trimmed_left_context(left_long, "", context.allocator, nil, cr80)
+	defer delete(l80)
+	testing.expect_value(t, utf8.rune_count_in_string(l80), 70)
+	r80, _ := build_trimmed_right_context("", right_multi, context.allocator, cr80)
+	defer delete(r80)
+	testing.expect_value(t, r80, "前の文です。")
+
+	// Line mode: right crosses sentence end up to '\n', and batch_request propagates context_range.
+	cr_line := model.context_range_line()
+	r_line, _ := build_trimmed_right_context("", right_multi, context.allocator, cr_line)
+	defer delete(r_line)
+	testing.expect_value(t, r_line, "前の文です。次の文に続く。")
+
+	chk: Checker
+	ierr := checker_init(&chk, md.view, "機械。", left_long, right_multi, true, 256, default_thresholds(), context.allocator, nil, nil, false, cr_line)
+	defer checker_destroy(&chk)
+	testing.expect_value(t, ierr, Error.None)
+	b, ok := next_batch(&chk)
+	testing.expect(t, ok && b != nil)
+	if ok && b != nil {
+		req := batch_request(b, time.Tick{})
+		testing.expect_value(t, req.context_range, cr_line)
+		testing.expect_value(t, utf8.rune_count_in_string(req.left), 70)
+		testing.expect_value(t, req.right, "前の文です。次の文に続く。")
+	}
 }

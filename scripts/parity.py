@@ -23,14 +23,7 @@ PLAIN_SHARDS = 6
 EVAL_WORKERS = 6
 TOLERANCES_PATH = ROOT / "tests" / "model" / "tolerances.json"
 PARITY_REQS_PATH = ROOT / "tests" / "model" / "parity-requirements.txt"
-LLAMA_BUILD_REQS_PATH = ROOT / "tests" / "model" / "llama-build-requirements.txt"
-LLAMA_REF_SRC = ROOT / "tests" / "model" / "llama_ref.cpp"
-RWKV_REF_SCRIPT = ROOT / "scripts" / "rwkv_ref.py"
 GPT2_REF_SCRIPT = ROOT / "scripts" / "gpt2_ref.py"
-LLAMA_REPO = raven_output(ROOT) / "downloads" / "llama.cpp-azookey"
-LLAMA_BUILD = raven_output(ROOT) / "tools" / "llama-ref-build"
-LLAMA_BIN = raven_output(ROOT) / "tools" / "llama-ref-eval"
-LLAMA_BUILD_VENV = raven_output(ROOT) / "tools" / "llama-build-venv"
 PARITY_VENV = raven_output(ROOT) / "tools" / "parity-venv"
 PARITY_DIR = raven_output(ROOT) / "parity"
 VOCAB_SIZE = 6000
@@ -65,41 +58,6 @@ def manifest_adapter_for_model(model_name: str, manifest_path: Path = MANIFEST_P
     raise RuntimeError(f"Model {model_name!r} not found in manifest {manifest_path}")
 
 
-def _prepare_zenz_reference(
-    model_root: Path,
-    source_dir: Path,
-    out_dir: Path,
-    ref_bin: Path,
-) -> tuple[dict[str, int], Path, Path, Path, list[str]]:
-    ref_gguf = model_root / "ref-f32.gguf"
-    ensure_llama_reference(source_dir, ref_gguf)
-    run([str(LLAMA_BIN), "eval", str(ref_gguf), str(PROMPTS_PATH), str(ref_bin)])
-    vocab = json.loads((source_dir / "vocab.json").read_text(encoding="utf-8"))
-    chars_in = out_dir / "chars.txt"
-    ref_chars_out = out_dir / "ref_chars.txt"
-    odin_chars_out = out_dir / "odin_chars.txt"
-    ref_tok_cmd = [str(LLAMA_BIN), "tokenize", str(ref_gguf), str(chars_in), str(ref_chars_out)]
-    return vocab, chars_in, ref_chars_out, odin_chars_out, ref_tok_cmd
-
-
-def _prepare_rwkv_reference(
-    model_root: Path,
-    source_dir: Path,
-    out_dir: Path,
-    ref_bin: Path,
-) -> tuple[dict[str, int], Path, Path, Path, list[str]]:
-    _ = model_root
-    py = ensure_parity_venv()
-    if not ref_bin.exists():
-        run([str(py), str(RWKV_REF_SCRIPT), "eval", str(source_dir), str(PROMPTS_PATH), str(ref_bin)])
-    vocab = json.loads((source_dir / "tokenizer.json").read_text(encoding="utf-8"))["model"]["vocab"]
-    chars_in = out_dir / "chars.txt"
-    ref_chars_out = out_dir / "ref_chars.txt"
-    odin_chars_out = out_dir / "odin_chars.txt"
-    ref_tok_cmd = [str(py), str(RWKV_REF_SCRIPT), "tokenize", str(source_dir), str(chars_in), str(ref_chars_out)]
-    return vocab, chars_in, ref_chars_out, odin_chars_out, ref_tok_cmd
-
-
 def _prepare_gpt2_reference(
     model_root: Path,
     source_dir: Path,
@@ -119,8 +77,6 @@ def _prepare_gpt2_reference(
 
 
 REFERENCE_HANDLERS = {
-    "zenz-hc4": _prepare_zenz_reference,
-    "rwkv7": _prepare_rwkv_reference,
     "gpt2": _prepare_gpt2_reference,
 }
 
@@ -186,101 +142,6 @@ def ensure_parity_venv() -> Path:
     ])
     stamp.write_text(lock_sha + "\n", encoding="utf-8")
     return py
-
-
-def ensure_llama_build_tools(
-    *,
-    venv_dir: Path | None = None,
-    reqs_path: Path | None = None,
-) -> tuple[str, str | None]:
-    """Return (cmake_bin, ninja_bin), provisioning a hash-pinned venv under .raven/tools if needed."""
-    vdir = LLAMA_BUILD_VENV if venv_dir is None else venv_dir
-    rpath = LLAMA_BUILD_REQS_PATH if reqs_path is None else reqs_path
-    if not rpath.exists():
-        raise RuntimeError(f"Missing pinned llama build requirements file: {rpath}")
-
-    lock_sha = hashlib.sha256(rpath.read_bytes()).hexdigest()
-    cmake = vdir / "bin" / "cmake"
-    ninja = vdir / "bin" / "ninja"
-    py = vdir / "bin" / "python"
-    stamp = vdir / ".lock.sha256"
-
-    if cmake.exists() and stamp.exists() and stamp.read_text(encoding="utf-8").strip() == lock_sha:
-        return str(cmake), (str(ninja) if ninja.exists() else None)
-
-    sys_cmake = shutil.which("cmake")
-    if sys_cmake:
-        return sys_cmake, shutil.which("ninja")
-
-    uv = shutil.which("uv")
-    if not uv:
-        raise RuntimeError("cmake is not on PATH and uv is unavailable to provision .raven/tools/llama-build-venv")
-    vdir.parent.mkdir(parents=True, exist_ok=True)
-    if not py.exists():
-        run([uv, "venv", str(vdir), "--python", "3.13"])
-    run([
-        uv, "pip", "sync",
-        "--python", str(py),
-        "--require-hashes",
-        str(rpath),
-    ])
-    if not cmake.exists():
-        raise RuntimeError(f"Provisioned {vdir} did not provide cmake")
-    stamp.write_text(lock_sha + "\n", encoding="utf-8")
-    return str(cmake), (str(ninja) if ninja.exists() else None)
-
-
-def ensure_llama_reference(model_source_dir: Path, ref_gguf: Path) -> None:
-    if not LLAMA_REPO.exists():
-        raise RuntimeError(f"Pinned llama.cpp-azookey missing at {LLAMA_REPO}")
-
-    required_libs = [
-        LLAMA_BUILD / "src" / "libllama.a",
-        LLAMA_BUILD / "ggml" / "src" / "libggml.a",
-        LLAMA_BUILD / "ggml" / "src" / "libggml-cpu.a",
-        LLAMA_BUILD / "ggml" / "src" / "ggml-blas" / "libggml-blas.a",
-        LLAMA_BUILD / "ggml" / "src" / "libggml-base.a",
-    ]
-    if not all(p.exists() for p in required_libs):
-        cmake_bin, ninja_bin = ensure_llama_build_tools()
-        LLAMA_BUILD.parent.mkdir(parents=True, exist_ok=True)
-        gen_args = ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja_bin}"] if ninja_bin else []
-        run([
-            cmake_bin, "-S", str(LLAMA_REPO), "-B", str(LLAMA_BUILD),
-            *gen_args,
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DBUILD_SHARED_LIBS=OFF",
-            "-DGGML_METAL=OFF",
-            "-DLLAMA_BUILD_TESTS=OFF",
-            "-DLLAMA_BUILD_EXAMPLES=OFF",
-            "-DLLAMA_BUILD_SERVER=OFF",
-            "-DLLAMA_BUILD_COMMON=OFF",
-        ])
-        run([cmake_bin, "--build", str(LLAMA_BUILD), "--target", "llama", "-j", "4"])
-
-    if not LLAMA_BIN.exists() or LLAMA_BIN.stat().st_mtime < LLAMA_REF_SRC.stat().st_mtime:
-        LLAMA_BIN.parent.mkdir(parents=True, exist_ok=True)
-        tmp_bin = LLAMA_BIN.with_suffix(".tmp")
-        run([
-            "clang++", "-O2", "-std=c++17", str(LLAMA_REF_SRC),
-            f"-I{LLAMA_REPO / 'include'}",
-            f"-I{LLAMA_REPO / 'ggml' / 'include'}",
-            *(str(p) for p in required_libs),
-            "-framework", "Accelerate", "-lpthread",
-            "-o", str(tmp_bin),
-        ])
-        tmp_bin.replace(LLAMA_BIN)
-
-    if not ref_gguf.exists():
-        py = ensure_parity_venv()
-        tmp_gguf = ref_gguf.with_suffix(".gguf.tmp")
-        run([
-            str(py), str(LLAMA_REPO / "convert_hf_to_gguf.py"),
-            str(model_source_dir),
-            "--outtype", "f32",
-            "--outfile", str(tmp_gguf),
-        ])
-        tmp_gguf.rename(ref_gguf)
 
 
 def load_eval_bin(
@@ -578,8 +439,8 @@ def _prepare_model_parity(
     )
     w_size = weights_path.stat().st_size
     plain_fresh_shards = write_prompt_shards(prompts, out_dir, "plain_fresh")
-    # The gpt2 engine reuses only the state of the previous prompt. rwkv7 also keeps an older snapshot, so the
-    # other families stay one run (they are small).
+    # The gpt2 engine reuses only the state of the previous prompt, so lead=1 evaluates every
+    # prompt-to-prompt transition across parallel shards.
     plain_reuse_shards = (
         write_prompt_shards(prompts, out_dir, "plain_reuse", lead=1)
         if adapter_name == "gpt2" else [(PROMPTS_PATH, plain_reuse_bin, 0)]
@@ -747,15 +608,26 @@ def run_model_parity(
     return _finalize_model_parity(prep, libs, default_model_name=default_model_name)
 
 
+def default_manifest_model_name(all_manifest_names: list[str]) -> str:
+    if "genmai-90M" in all_manifest_names:
+        return "genmai-90M"
+    return all_manifest_names[0]
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="zenz-v3.5-xsmall")
+    parser.add_argument("--model", default="genmai-90M")
     parser.add_argument("--dir", type=Path, default=raven_output(ROOT) / "models")
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    parser.add_argument("--konbu-model-bin", type=Path, default=None)
     parser.add_argument("--record-first-run", action="store_true", help="Measure first-run max diffs against cap 0.05 without requiring tolerances.json entry")
     args = parser.parse_args(argv)
 
-    konbu_model_bin = build_dir(ROOT / "cmd" / "konbu-model") / "konbu-model"
+    if args.konbu_model_bin is not None:
+        konbu_model_bin = args.konbu_model_bin if args.konbu_model_bin.is_absolute() else (ROOT / args.konbu_model_bin)
+    else:
+        stamped_bin = raven_output(ROOT) / "konbu-model"
+        konbu_model_bin = stamped_bin if stamped_bin.exists() else (build_dir(ROOT / "cmd" / "konbu-model") / "konbu-model")
     if not konbu_model_bin.exists():
         print(f"Missing {konbu_model_bin}; build cmd/konbu-model first.", file=sys.stderr)
         return 1
@@ -765,7 +637,7 @@ def main(argv: list[str]) -> int:
 
     tols_all = json.loads(TOLERANCES_PATH.read_text(encoding="utf-8"))
     all_manifest_names = manifest_model_names(args.manifest)
-    default_model_name = all_manifest_names[0]
+    default_model_name = default_manifest_model_name(all_manifest_names)
     models = resolve_models_arg(args.model, args.manifest)
 
     prepped: list[dict] = []

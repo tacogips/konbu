@@ -8,6 +8,7 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -200,7 +201,7 @@ test_gpt2_metal_parity_conformance_and_fallback :: proc(t: ^testing.T) {
 	copy(wrong_buf, raw_w)
 	hdr := (^gpt2.Weights_Header)(raw_data(wrong_buf))
 	hdr.adapter_name = {}
-	copy(hdr.adapter_name[:], "rwkv7")
+	copy(hdr.adapter_name[:], "other-adapter")
 	_ = os.write_entire_file(wrong_path, wrong_buf)
 
 	ccfg := model.Conformance_Config{
@@ -945,7 +946,8 @@ test_gpt2_metal_chunked_head_boundaries_and_scratch_shrink :: proc(t: ^testing.T
 	eng := (^Metal_Engine)(hm)
 	if !eng.using_fallback {
 		testing.expect_value(t, eng.batch_cap, INITIAL_BATCH_CAP)
-		testing.expect_value(t, eng.trie_cap, INITIAL_TRIE_CAP)
+		testing.expect_value(t, eng.trie_kv_cap, INITIAL_TRIE_CAP)
+		testing.expect_value(t, eng.trie_meta_cap, INITIAL_TRIE_CAP)
 	}
 
 	// Construct distinct-first-byte candidate sets hitting exact HEAD_CHUNK_ROWS (64) boundaries:
@@ -1003,7 +1005,7 @@ test_gpt2_metal_chunked_head_boundaries_and_scratch_shrink :: proc(t: ^testing.T
 			}
 			if !eng.using_fallback && targets[ti] == 416 {
 				// After > SHRINK_TRIE_TRIGGER / SHRINK_BATCH_TRIGGER request, scratch shrinks while prompt caches survive.
-				testing.expect_value(t, eng.trie_cap, SHRINK_TRIE_CAP)
+				testing.expect_value(t, eng.trie_kv_cap, SHRINK_TRIE_CAP)
 				testing.expect_value(t, eng.batch_cap, SHRINK_BATCH_CAP)
 				testing.expect(t, eng.kkc_cache.last_logits_valid && eng.kkc_cache.len > 0, "kkc_cache preserved after shrink")
 			}
@@ -1066,13 +1068,14 @@ test_gpt2_metal_beam_lazy_trie_growth_across_cap :: proc(t: ^testing.T) {
 		testing.expectf(t, math.abs(gm1[i].log_prob - gc1[i].log_prob) < 1e-3, "lazy beam %d metal=%f cpu=%f", i, gm1[i].log_prob, gc1[i].log_prob)
 	}
 	if !eng.using_fallback {
-		expected_cap := ((max(len(eng.trie_nodes), INITIAL_TRIE_CAP) + 63) / 64) * 64
-		if expected_cap > SHRINK_TRIE_TRIGGER {
-			expected_cap = SHRINK_TRIE_CAP
+		expected_kv := ((max(len(eng.trie_nodes), INITIAL_TRIE_CAP) + 63) / 64) * 64
+		if expected_kv > SHRINK_TRIE_TRIGGER {
+			expected_kv = SHRINK_TRIE_CAP
 		}
 		testing.expectf(t, len(eng.trie_nodes) > INITIAL_TRIE_CAP, "expected beam to expand past initial cap %d (got %d)", INITIAL_TRIE_CAP, len(eng.trie_nodes))
-		testing.expectf(t, eng.trie_cap == expected_cap && eng.trie_cap < 448,
-			"expected lazy trie_cap == %d (< eager 448), got %d (nodes=%d)", expected_cap, eng.trie_cap, len(eng.trie_nodes))
+		testing.expectf(t, eng.trie_kv_cap == expected_kv && eng.trie_kv_cap < 448,
+			"expected lazy trie_kv_cap == %d (< eager 448), got %d (nodes=%d)", expected_kv, eng.trie_kv_cap, len(eng.trie_nodes))
+		testing.expectf(t, eng.trie_meta_cap >= len(eng.trie_nodes), "trie_meta_cap=%d < nodes=%d", eng.trie_meta_cap, len(eng.trie_nodes))
 	}
 
 	// 2. Force mid-beam trie_cap growth past INITIAL_TRIE_CAP (64) using a model with no EOS bias (unbiased weights)
@@ -1109,8 +1112,9 @@ test_gpt2_metal_beam_lazy_trie_growth_across_cap :: proc(t: ^testing.T) {
 		testing.expectf(t, math.abs(gm2[i].log_prob - gc2[i].log_prob) < 1e-3, "grown beam %d metal=%f cpu=%f", i, gm2[i].log_prob, gc2[i].log_prob)
 	}
 	if !eng2.using_fallback {
-		testing.expectf(t, len(eng2.trie_nodes) > INITIAL_TRIE_CAP && eng2.trie_cap >= len(eng2.trie_nodes),
-			"expected beam to grow trie past %d nodes (got nodes=%d cap=%d)", INITIAL_TRIE_CAP, len(eng2.trie_nodes), eng2.trie_cap)
+		testing.expectf(t, len(eng2.trie_nodes) > INITIAL_TRIE_CAP && eng2.trie_meta_cap >= len(eng2.trie_nodes),
+			"expected beam to grow trie past %d nodes (got nodes=%d meta_cap=%d)", INITIAL_TRIE_CAP, len(eng2.trie_nodes), eng2.trie_meta_cap)
+		testing.expect_value(t, eng2.trie_kv_cap, SHRINK_TRIE_CAP)
 	}
 }
 
@@ -1581,6 +1585,576 @@ test_gpt2_metal_fault_injection_gpu_alloc_and_keep_awake :: proc(t: ^testing.T) 
 			for i in 0 ..< 2 {
 				testing.expectf(t, math.abs(rec_sc[i].log_prob - ref_scores[i].log_prob) < 1e-4, "post-trie-oom metal score[%d]", i)
 			}
+		}
+	}
+}
+
+// LM3: deadline or cancellation asserted during Metal GPU work
+// must return .Deadline / .Cancelled (never .Done) and leave the handle usable and consistent.
+@(test)
+test_gpt2_metal_lm3_post_gpu_deadline_and_cancel :: proc(t: ^testing.T) {
+	when ODIN_OS != .Darwin {
+		return
+	}
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-mtl-lm3-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	cfg := tiny_gpt2_config()
+	sf_path, _ := filepath.join({tmp_dir, "tiny.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({tmp_dir, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "vocab")
+	defer delete(tok_blob)
+	sha: [32]u8
+	_, cmsg, cok := gpt2.convert_safetensors(sf_path, tok_blob, cfg, "tiny-mtl-lm3", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	hm, em := adapter().open(tmp_dir, context.allocator)
+	testing.expect_value(t, em, model.Error.None)
+	defer adapter().close(hm)
+	hf, ef := adapter().open(tmp_dir, context.allocator)
+	testing.expect_value(t, ef, model.Error.None)
+	defer adapter().close(hf)
+
+	eng := (^Metal_Engine)(hm)
+	if eng.using_fallback {
+		return
+	}
+
+	cands := []string{"京都", "今日と"}
+	cancel: u32 = 0
+
+	// 1. Deadline expires during GPU work -> must return .Deadline (not .Done).
+	Sleep_Ctx :: struct {
+		ms: int,
+	}
+	sleep_cb :: proc(userdata: rawptr) {
+		ctx := (^Sleep_Ctx)(userdata)
+		time.sleep(time.Duration(ctx.ms) * time.Millisecond)
+	}
+	sctx := Sleep_Ctx{ms = 40}
+	eng.on_gpu_complete = sleep_cb
+	eng.on_gpu_complete_data = &sctx
+
+	req_dl := model.Request{
+		left       = "来月から",
+		right      = "",
+		reading    = "きょうと",
+		candidates = cands,
+		deadline   = time.tick_add(time.tick_now(), 20 * time.Millisecond),
+	}
+	out_dl: [2]model.Score
+	testing.expect_value(t, adapter().score(hm, req_dl, &cancel, out_dl[:]), model.Status.Deadline)
+
+	// 2. Cancellation asserted during GPU work -> must return .Cancelled (not .Done).
+	cancel_cb :: proc(userdata: rawptr) {
+		c := (^u32)(userdata)
+		sync.atomic_store_explicit(c, 1, .Release)
+	}
+	eng.on_gpu_complete = cancel_cb
+	eng.on_gpu_complete_data = &cancel
+
+	req_can := model.Request{
+		left       = "来月から",
+		right      = "予定です。",
+		reading    = "きょうと",
+		candidates = cands,
+		deadline   = time.tick_add(time.tick_now(), 10 * time.Second),
+	}
+	out_can: [2]model.Score
+	testing.expect_value(t, adapter().score(hm, req_can, &cancel, out_can[:]), model.Status.Cancelled)
+
+	// 3. Handle remains usable and agrees with a fresh handle.
+	eng.on_gpu_complete = nil
+	eng.on_gpu_complete_data = nil
+	sync.atomic_store_explicit(&cancel, 0, .Release)
+
+	req_ok := model.Request{
+		left       = "来月から",
+		right      = "予定です。",
+		reading    = "きょうと",
+		candidates = cands,
+		deadline   = time.tick_add(time.tick_now(), 10 * time.Second),
+	}
+	out_reused, out_fresh: [2]model.Score
+	testing.expect_value(t, adapter().score(hm, req_ok, &cancel, out_reused[:]), model.Status.Done)
+	testing.expect_value(t, adapter().score(hf, req_ok, &cancel, out_fresh[:]), model.Status.Done)
+	for i in 0 ..< 2 {
+		testing.expect(t, math.abs(out_reused[i].log_prob - out_fresh[i].log_prob) < 1e-4, "gpt2 metal reused matches fresh")
+	}
+}
+
+// LL8: out-of-range BPE token IDs inside konbu.weights are refused
+// by inspect_weights and every backend (plain, accelerate, metal).
+@(test)
+test_gpt2_metal_ll8_oob_token_ids_refused_by_all_backends :: proc(t: ^testing.T) {
+	tmp, terr := os.make_directory_temp("", "konbu-gpt2-ll8-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp)
+	}
+
+	cfg := tiny_gpt2_config()
+	sf_path, _ := filepath.join({tmp, "model.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({tmp, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+
+	pieces := make([][]u8, int(cfg.vocab_size))
+	defer {
+		for p in pieces { if p != nil { delete(p) } }
+		delete(pieces)
+	}
+	for b in 0 ..< 255 {
+		buf := make([]u8, 1)
+		buf[0] = u8(b)
+		pieces[4 + b] = buf
+	}
+	merged_p := make([]u8, 2)
+	merged_p[0] = 'a'
+	merged_p[1] = 'b'
+	pieces[259] = merged_p
+	ml := []u32{4 + u32('a')}
+	mr := []u32{4 + u32('b')}
+	mo := []u32{259}
+
+	tok_blob, tok_ok := bpe.compile_to_bytes(pieces, {0, 1, 2, 3}, ml, mr, mo)
+	testing.expect(t, tok_ok, "compile bpe with merge")
+	defer delete(tok_blob)
+
+	sha: [32]u8
+	_, cmsg, cok := gpt2.convert_safetensors(sf_path, tok_blob, cfg, "tiny-gpt2-ll8", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	testing.expect_value(t, gpt2.inspect_weights(tmp), model.Error.None)
+	for ad in ([3]model.Adapter{gpt2.plain_adapter(), gpt2.accelerate_adapter(), adapter()}) {
+		h, err := ad.open(tmp, context.allocator)
+		testing.expect_value(t, err, model.Error.None)
+		if err == .None { ad.close(h) }
+	}
+
+	orig, rerr := os.read_entire_file_from_path(w_path, context.allocator)
+	testing.expect(t, rerr == nil, "read weights")
+	defer delete(orig)
+
+	hdr := (^gpt2.Weights_Header)(raw_data(orig))
+	tok_off := int(hdr.sections[gpt2.SECTION_TOKENIZER].offset)
+	thdr_orig := (^bpe.Header)(&orig[tok_off])
+	merges_base := tok_off + size_of(bpe.Header)
+	slot := -1
+	for i in 0 ..< int(thdr_orig.merge_cap) {
+		e := (^bpe.Merge_Entry)(&orig[merges_base + i * size_of(bpe.Merge_Entry)])
+		if e.rank != bpe.NO_TOKEN {
+			slot = i
+			break
+		}
+	}
+	testing.expect(t, slot >= 0, "found merge slot")
+	if slot < 0 { return }
+
+	check_refused :: proc(t: ^testing.T, dir: string, label: string) {
+		testing.expect_value(t, gpt2.inspect_weights(dir), model.Error.Bad_Format)
+		for ad in ([3]model.Adapter{gpt2.plain_adapter(), gpt2.accelerate_adapter(), adapter()}) {
+			h, err := ad.open(dir, context.allocator)
+			testing.expect_value(t, err, model.Error.Bad_Format)
+			if err == .None {
+				ad.close(h)
+				testing.expect(t, false, label)
+			}
+		}
+	}
+
+	patched := make([]u8, len(orig))
+	defer delete(patched)
+
+	copy(patched, orig)
+	(^bpe.Header)(&patched[tok_off]).byte_to_token['a'] = 5_000_000
+	testing.expect(t, os.write_entire_file(w_path, patched) == nil, "write byte_to_token oob")
+	check_refused(t, tmp, "gpt2 byte_to_token oob")
+
+	copy(patched, orig)
+	(^bpe.Merge_Entry)(&patched[merges_base + slot * size_of(bpe.Merge_Entry)]).left = cfg.vocab_size
+	testing.expect(t, os.write_entire_file(w_path, patched) == nil, "write merge.left oob")
+	check_refused(t, tmp, "gpt2 merge.left oob")
+
+	copy(patched, orig)
+	(^bpe.Merge_Entry)(&patched[merges_base + slot * size_of(bpe.Merge_Entry)]).right = cfg.vocab_size + 1
+	testing.expect(t, os.write_entire_file(w_path, patched) == nil, "write merge.right oob")
+	check_refused(t, tmp, "gpt2 merge.right oob")
+
+	copy(patched, orig)
+	(^bpe.Merge_Entry)(&patched[merges_base + slot * size_of(bpe.Merge_Entry)]).merged = 5_000_000
+	testing.expect(t, os.write_entire_file(w_path, patched) == nil, "write merge.merged oob")
+	check_refused(t, tmp, "gpt2 merge.merged oob")
+}
+
+// Metal submits 0 GPU work on open / while idle, runs keep-awake
+// only during an active typing burst, and returns to 0 GPU work after the burst ends.
+@(test)
+test_gpt2_metal_no_gpu_on_open_and_quiet_after_burst :: proc(t: ^testing.T) {
+	when ODIN_OS != .Darwin {
+		return
+	}
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-mtl-ka-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	cfg := tiny_gpt2_config()
+	sf_path, _ := filepath.join({tmp_dir, "tiny.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({tmp_dir, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "vocab")
+	defer delete(tok_blob)
+	sha: [32]u8
+	_, cmsg, cok := gpt2.convert_safetensors(sf_path, tok_blob, cfg, "tiny-mtl-ka", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	h, err := open_with_options(tmp_dir, Open_Options{enable_keep_awake = true}, context.allocator)
+	testing.expect_value(t, err, model.Error.None)
+	defer adapter().close(h)
+	if (^Metal_Engine)(h).using_fallback {
+		return
+	}
+
+	// Zero GPU work on open and while idle.
+	testing.expect_value(t, command_buffers_submitted(h), u64(0))
+	time.sleep(80 * time.Millisecond)
+	testing.expect_value(t, command_buffers_submitted(h), u64(0))
+
+	// Score one request (starts typing burst).
+	req := model.Request{
+		left       = "",
+		right      = "",
+		reading    = "あ",
+		candidates = []string{"あ", "亜"},
+		deadline   = time.tick_add(time.tick_now(), 10 * time.Second),
+	}
+	cancel: u32 = 0
+	out: [2]model.Score
+	testing.expect_value(t, adapter().score(h, req, &cancel, out[:]), model.Status.Done)
+	cbs_after_score := command_buffers_submitted(h)
+	testing.expect(t, cbs_after_score >= 1, "at least 1 CB submitted for score")
+
+	// Wait past the 300 ms burst tail so keep-awake stops.
+	time.sleep(420 * time.Millisecond)
+	cbs_after_burst := command_buffers_submitted(h)
+	testing.expect(t, cbs_after_burst > cbs_after_score, "keep-awake submitted CBs during burst tail")
+
+	// Confirm zero GPU work after the burst ends.
+	time.sleep(150 * time.Millisecond)
+	cbs_quiet := command_buffers_submitted(h)
+	testing.expect_value(t, cbs_quiet, cbs_after_burst)
+}
+
+@(test)
+test_s08c_metal_long_line_prompt_cache_reuse_and_parity :: proc(t: ^testing.T) {
+	cfg := tiny_gpt2_config()
+	cfg.max_seq = 512
+	tmp, terr := os.make_directory_temp("", "konbu-metal-s08c-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp)
+	}
+	sf_path, _ := filepath.join({tmp, "model.safetensors"}, context.allocator)
+	w_path, _ := filepath.join({tmp, "konbu.weights"}, context.allocator)
+	defer { delete(sf_path); delete(w_path) }
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg), "write sf")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "vocab")
+	defer delete(tok_blob)
+	sha: [32]u8
+	_, cmsg, cok := gpt2.convert_safetensors(sf_path, tok_blob, cfg, "tiny-metal-s08c", sha, w_path)
+	defer delete(cmsg)
+	testing.expectf(t, cok, "convert: %s", cmsg)
+
+	hm, merr := adapter().open(tmp, context.allocator)
+	testing.expect_value(t, merr, model.Error.None)
+	defer adapter().close(hm)
+	hc, cerr := gpt2.accelerate_adapter().open(tmp, context.allocator)
+	testing.expect_value(t, cerr, model.Error.None)
+	defer gpt2.accelerate_adapter().close(hc)
+
+	testing.expect_value(t, adapter().info(hm).max_tokens, gpt2.MAX_TOTAL_TOKENS)
+
+	long_left := strings.repeat("abcdefghij", 20)
+	defer delete(long_left)
+	long_right := strings.repeat("0123456789", 20)
+	defer delete(long_right)
+	full_reading := "abcdefgh"
+	fut := time.tick_add(time.tick_now(), 30 * time.Second)
+	cancel: u32 = 0
+	out_m: [2]model.Score
+	out_c: [2]model.Score
+
+	for step in 1 ..= len(full_reading) {
+		rd := full_reading[:step]
+		cands := [2]string{rd, "Z"}
+		tr_m: model.Trace
+		req_m := model.Request{
+			left                   = long_left,
+			right                  = long_right,
+			reading                = rd,
+			candidates             = cands[:],
+			deadline               = fut,
+			trace                  = &tr_m,
+			context_range          = model.context_range_line(),
+			context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
+		}
+		req_c := req_m
+		req_c.trace = nil
+
+		testing.expect_value(t, adapter().score(hm, req_m, &cancel, out_m[:]), model.Status.Done)
+		testing.expect_value(t, gpt2.accelerate_adapter().score(hc, req_c, &cancel, out_c[:]), model.Status.Done)
+		for ci in 0 ..< 2 {
+			testing.expectf(t, math.abs(out_m[ci].log_prob - out_c[ci].log_prob) < 5e-3,
+				"step %d cand %d metal=%f cpu=%f", step, ci, out_m[ci].log_prob, out_c[ci].log_prob)
+		}
+
+		kkc_bp := u32(0)
+		lm_bp := u32(0)
+		for pi in 0 ..< tr_m.pass_count {
+			pt := tr_m.passes[pi]
+			if pt.kind == .GPT2_KKC { kkc_bp = pt.b_prompt }
+			if pt.kind == .GPT2_Self_LM { lm_bp = pt.b_prompt }
+		}
+		if step == 1 {
+			testing.expect(t, kkc_bp >= 60, "Metal key 1 computes initial long-line KKC prompt")
+			testing.expect(t, lm_bp >= 60, "Metal key 1 computes initial long-line Self-LM prompt")
+		} else {
+			testing.expectf(t, kkc_bp <= 4, "Metal step %d recomputed %d KKC prompt tokens", step, kkc_bp)
+			testing.expectf(t, lm_bp == 0, "Metal step %d recomputed %d Self-LM prompt tokens", step, lm_bp)
+		}
+	}
+}
+
+@(test)
+test_gpt2_metal_speculative_beam_parity_and_known_kkc_reuse :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-metal-spec-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	valid_dir, _ := filepath.join({tmp_dir, "valid"})
+	sf_path, _ := filepath.join({tmp_dir, "model.safetensors"})
+	out_path, _ := filepath.join({valid_dir, "konbu.weights"})
+	defer { delete(valid_dir); delete(sf_path); delete(out_path) }
+	_ = os.make_directory(valid_dir)
+
+	cfg := tiny_gpt2_config()
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg, context.allocator, bias_eos_and_ascii = true), "write synthetic safetensors")
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "compile byte vocab")
+	defer delete(tok_blob)
+
+	sha: [32]u8
+	_, emsg, cok := gpt2.convert_safetensors(sf_path, tok_blob, cfg, "tiny-metal-spec", sha, out_path)
+	defer delete(emsg)
+	testing.expectf(t, cok, "convert: %s", emsg)
+
+	hm, em := adapter().open(valid_dir, context.allocator)
+	hc, ec := gpt2.accelerate_adapter().open(valid_dir, context.allocator)
+	testing.expect(t, em == .None && ec == .None, "open engines")
+	defer adapter().close(hm)
+	defer gpt2.accelerate_adapter().close(hc)
+	eng := (^Metal_Engine)(hm)
+
+	// 1. Exact parity between undrafted Metal, drafted Metal (exact/partial/mismatched), and CPU Accelerate
+	//    across both greedy (K=1) and 5-beam (K=5), plus CB reduction on exact draft.
+	for nb in ([2]int{1, 5}) {
+		tr_undraft: model.Trace
+		gm_base: [model.MAX_BEAMS]model.Generated_Candidate
+		gc_base: [model.MAX_BEAMS]model.Generated_Candidate
+		nm_b, stm_b := adapter().generate(hm, model.Generate_Request{
+			left = "ctx", reading = "ab", num_beams = nb, max_new_tokens = 20, trace = &tr_undraft,
+		}, nil, gm_base[:], context.allocator)
+		nc_b, stc_b := gpt2.accelerate_adapter().generate(hc, model.Generate_Request{
+			left = "ctx", reading = "ab", num_beams = nb, max_new_tokens = 20,
+		}, nil, gc_base[:], context.allocator)
+		defer model.free_generated_candidates(gm_base[:nm_b], context.allocator)
+		defer model.free_generated_candidates(gc_base[:nc_b], context.allocator)
+		testing.expect_value(t, stm_b, model.Status.Done)
+		testing.expect_value(t, stc_b, model.Status.Done)
+		testing.expect(t, nm_b >= 1, "beam produces >= 1 candidate")
+		testing.expect_value(t, nm_b, nc_b)
+		for i in 0 ..< nm_b {
+			testing.expect_value(t, gm_base[i].surface, gc_base[i].surface)
+			testing.expect(t, gm_base[i].exact_canonical_kkc, "canonical KKC flag set")
+			testing.expectf(t, math.abs(gm_base[i].log_prob - gc_base[i].log_prob) < 1e-3, "undrafted nb=%d i=%d", nb, i)
+		}
+
+		// Exact draft must match undrafted output identically and use fewer CBs when length >= 3.
+		tr_draft: model.Trace
+		gm_exact: [model.MAX_BEAMS]model.Generated_Candidate
+		nm_e, stm_e := adapter().generate(hm, model.Generate_Request{
+			left = "ctx", reading = "ab", num_beams = nb, max_new_tokens = 20,
+			draft_surface = gm_base[0].surface, trace = &tr_draft,
+		}, nil, gm_exact[:], context.allocator)
+		defer model.free_generated_candidates(gm_exact[:nm_e], context.allocator)
+		testing.expect_value(t, stm_e, model.Status.Done)
+		testing.expect_value(t, nm_e, nm_b)
+		for i in 0 ..< nm_b {
+			testing.expect_value(t, gm_exact[i].surface, gm_base[i].surface)
+			testing.expectf(t, math.abs(gm_exact[i].log_prob - gm_base[i].log_prob) < 1e-4, "exact-draft nb=%d i=%d", nb, i)
+		}
+		if !eng.using_fallback && nb == 1 && len(gm_base[0].surface) >= 3 {
+			testing.expectf(t, tr_draft.total_gpu_cbs < tr_undraft.total_gpu_cbs,
+				"speculative greedy exact draft should cut CBs (%d < %d)", tr_draft.total_gpu_cbs, tr_undraft.total_gpu_cbs)
+		}
+
+		// Mismatched draft must also produce exact undrafted output.
+		gm_mis: [model.MAX_BEAMS]model.Generated_Candidate
+		nm_m, stm_m := adapter().generate(hm, model.Generate_Request{
+			left = "ctx", reading = "ab", num_beams = nb, max_new_tokens = 20, draft_surface = "zzzzzz",
+		}, nil, gm_mis[:], context.allocator)
+		defer model.free_generated_candidates(gm_mis[:nm_m], context.allocator)
+		testing.expect_value(t, stm_m, model.Status.Done)
+		testing.expect_value(t, nm_m, nm_b)
+		for i in 0 ..< nm_b {
+			testing.expect_value(t, gm_mis[i].surface, gm_base[i].surface)
+			testing.expectf(t, math.abs(gm_mis[i].log_prob - gm_base[i].log_prob) < 1e-4, "mismatch-draft nb=%d i=%d", nb, i)
+		}
+	}
+
+	// 2. Metal known_kkc_log_probs reuse skips KKC pass (1 CB Self-LM only), sets diverge_at = 0
+	//    (never claiming exact greedy argmax), and matches full scoring, while allow_self_lm_skip safely
+	//    preserves full Self-LM scale.
+	cands := []string{"a", "b", "cd", "ef", "gh"}
+	tr_full, tr_known: model.Trace
+	sm_full, sm_known: [5]model.Score
+	testing.expect_value(t, adapter().score(hm, model.Request{left = "ctx", reading = "ab", candidates = cands, trace = &tr_full}, nil, sm_full[:]), model.Status.Done)
+	known := [5]f32{sm_full[0].kkc_log_prob, sm_full[1].kkc_log_prob, sm_full[2].kkc_log_prob, sm_full[3].kkc_log_prob, sm_full[4].kkc_log_prob}
+	testing.expect_value(t, adapter().score(hm, model.Request{
+		left = "ctx", reading = "ab", candidates = cands, trace = &tr_known,
+		known_kkc_log_probs = known[:], allow_self_lm_skip = true,
+	}, nil, sm_known[:]), model.Status.Done)
+	testing.expect_value(t, tr_full.pass_count, 2)
+	testing.expect_value(t, tr_known.pass_count, 1)
+	testing.expect_value(t, tr_known.passes[0].kind, model.Trace_Pass_Kind.GPT2_Self_LM)
+	for i in 0 ..< 5 {
+		testing.expect_value(t, sm_known[i].diverge_at, i32(0))
+		testing.expectf(t, math.abs(sm_known[i].log_prob - sm_full[i].log_prob) < 1e-4, "metal known_kkc cand %d", i)
+	}
+}
+
+@(test)
+test_gpt2_metal_q6_and_wte_q8_parity :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-metal-q6-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "make vocab")
+	defer delete(tok_blob)
+
+	// Exercise both C=64 (K%128==64 tail unpack_q6_2) and C=128 (unpack_q6_4 main loop)
+	// across all 4 Metal linear GEMM batch sizes (m8, m16, m32, m64), scoring, and beam generation.
+	for C_val in ([2]u32{64, 128}) {
+		sub_dir := fmt.aprintf("%s/c%d", tmp_dir, C_val)
+		defer delete(sub_dir)
+		_ = os.make_directory(sub_dir)
+		sf_path, _ := filepath.join({sub_dir, "model.safetensors"})
+		w_path, _ := filepath.join({sub_dir, "konbu.weights"})
+		defer { delete(sf_path); delete(w_path) }
+
+		cfg := gpt2.Model_Config{
+			vocab_size        = 260,
+			hidden_size       = C_val,
+			intermediate_size = C_val * 2,
+			num_layers        = 2,
+			num_heads         = C_val / 64,
+			head_dim          = 64,
+			max_seq           = 128,
+			norm_eps          = 1e-5,
+		}
+		testing.expect(t, write_synthetic_safetensors(sf_path, cfg, bias_eos_and_ascii = true), "write sf")
+		sha: [32]u8
+		_, emsg, cok := gpt2.convert_safetensors(
+			sf_path, tok_blob, cfg, "synth-metal-q6", sha, w_path, context.allocator,
+			quant_mode = .Q6_G64, quantize_wte_q8 = true,
+		)
+		defer delete(emsg)
+		testing.expectf(t, cok, "convert Q6_G64 failed: %s", emsg)
+
+		hm, em := adapter().open(sub_dir, context.allocator)
+		ha, ea := gpt2.accelerate_adapter().open(sub_dir, context.allocator)
+		testing.expect_value(t, em, model.Error.None)
+		testing.expect_value(t, ea, model.Error.None)
+		defer adapter().close(hm)
+		defer gpt2.accelerate_adapter().close(ha)
+
+		// Verify dtype-gated PSO compilation: Q6 layers + Q8 wte must NOT compile F16 or Q6-embed PSOs.
+		eng_m := (^Metal_Engine)(hm)
+		if !eng_m.using_fallback {
+			testing.expect(t, eng_m.pso_embed_pos == nil, "unused F16 embed PSO must be nil")
+			testing.expect(t, eng_m.pso_embed_pos_q6 == nil, "unused Q6 embed PSO must be nil")
+			testing.expect(t, eng_m.pso_embed_pos_q8 != nil, "Q8 embed PSO must be compiled")
+			testing.expect(t, eng_m.pso_linear_narrow == nil, "unused F16 linear PSO must be nil")
+			testing.expect(t, eng_m.pso_linear_narrow_q8 != nil, "Q8 linear PSO must be compiled for wte head")
+			testing.expect(t, eng_m.pso_linear_narrow_q6 != nil, "Q6 linear PSO must be compiled for layers")
+		}
+
+		// Exercise M=4 (m8), M=12 (m16), M=24 (m32), and M=40 (m64) via forward_raw_tokens.
+		lm := make([]f32, int(cfg.vocab_size))
+		la := make([]f32, int(cfg.vocab_size))
+		defer { delete(lm); delete(la) }
+		for seq_len in ([4]int{4, 12, 24, 40}) {
+			toks := make([]u32, seq_len)
+			defer delete(toks)
+			toks[0] = 2
+			for i in 1 ..< seq_len {
+				toks[i] = u32(4 + 'a' + (i % 20))
+			}
+			testing.expect(t, forward_raw_tokens(hm, toks, false, lm), "metal raw")
+			testing.expect(t, gpt2.forward_raw_tokens((^gpt2.Engine)(ha), toks, false, la), "accel raw")
+			max_d := f32(0)
+			for i in 0 ..< int(cfg.vocab_size) {
+				d := math.abs(lm[i] - la[i])
+				if d > max_d { max_d = d }
+			}
+			testing.expectf(t, max_d < 1e-4, "Metal vs Accel Q6+wteQ8 diff=%v (C=%d, M=%d)", max_d, C_val, seq_len)
+		}
+
+		// Score parity (KKC + Self-LM + Right-LM) and speculative beam generation parity.
+		cands := []string{"ab", "cd", "efg", "abcd", "bcde"}
+		req := model.Request{left = "xy", right = "zz", reading = "ab", candidates = cands}
+		sm, sa: [5]model.Score
+		testing.expect_value(t, adapter().score(hm, req, nil, sm[:]), model.Status.Done)
+		testing.expect_value(t, gpt2.accelerate_adapter().score(ha, req, nil, sa[:]), model.Status.Done)
+		for i in 0 ..< 5 {
+			testing.expectf(t, math.abs(sm[i].log_prob - sa[i].log_prob) < 1e-3, "Q6 score cand %d diff=%v (metal=%v accel=%v, C=%d)", i, math.abs(sm[i].log_prob - sa[i].log_prob), sm[i].log_prob, sa[i].log_prob, C_val)
+		}
+
+		gm, ga: [5]model.Generated_Candidate
+		greq := model.Generate_Request{left = "xy", reading = "ab", num_beams = 3, max_new_tokens = 8, draft_surface = "abcd"}
+		nm, stm := adapter().generate(hm, greq, nil, gm[:], context.allocator)
+		na, sta := gpt2.accelerate_adapter().generate(ha, greq, nil, ga[:], context.allocator)
+		defer model.free_generated_candidates(gm[:nm], context.allocator)
+		defer model.free_generated_candidates(ga[:na], context.allocator)
+		testing.expect_value(t, stm, model.Status.Done)
+		testing.expect_value(t, sta, model.Status.Done)
+		testing.expect_value(t, nm, na)
+		for i in 0 ..< min(nm, na) {
+			testing.expect_value(t, gm[i].surface, ga[i].surface)
+			testing.expectf(t, math.abs(gm[i].log_prob - ga[i].log_prob) < 1e-4, "Q6 beam %d (C=%d)", i, C_val)
 		}
 	}
 }

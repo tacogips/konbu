@@ -64,7 +64,7 @@ ensure_kkc_prompt_cached :: proc(
 	if !ensure_batch_buffers(eng, B_prompt) || eng.batch_tokens_buf == nil || eng.batch_pos_buf == nil {
 		return .Failed
 	}
-	if !ensure_trie_buffers(eng, 1) || !ensure_anc_buffers(eng, 1) {
+	if !ensure_trie_buffers_single_layer(eng, 1) || !ensure_anc_buffers(eng, 1) {
 		return .Failed
 	}
 	b_toks := mem.slice_ptr((^u32)(eng.batch_tokens_buf->contents()), eng.batch_cap)
@@ -155,14 +155,16 @@ generate_handle :: proc(
 	num_beams := clamp(r.num_beams if r.num_beams > 0 else model.MAX_BEAMS, 1, model.MAX_BEAMS)
 	max_new := gpt2.default_beam_max_new_tokens(r.reading, r.max_new_tokens)
 
+	total_cap := gpt2.effective_total_tokens(max_seq)
 	kkc_prompt_buf: [gpt2.MAX_ACTIVE_PROMPT]u32
 	n_kkc, p_ok := gpt2.build_kkc_prompt(
-		&eng.w.tok, r.left, r.reading, max_new, eng.kkc_cache.cap, max_seq, kkc_prompt_buf[:],
+		&eng.w.tok, r.left, r.reading, max_new, eng.kkc_cache.cap, total_cap, kkc_prompt_buf[:],
+		r.right, r.context_range, r.context_reserve_tokens,
 	)
 	if !p_ok || n_kkc == 0 {
 		return 0, .Failed
 	}
-	avail := max_seq - n_kkc
+	avail := total_cap - n_kkc
 	if avail < 2 {
 		return 0, .Done
 	}
@@ -190,9 +192,24 @@ generate_handle :: proc(
 		)
 	}
 
-	// 2. Ensure modest initial trie/batch scratch and grow lazily while preserving earlier steps,
-	// avoiding eager num_beams * max_new (up to 560-node) allocation when beam stops early.
-	if !ensure_batch_buffers(eng, num_beams) || eng.batch_tokens_buf == nil || eng.batch_pos_buf == nil {
+	// 2. Tokenize optional speculative draft surface and ensure batch scratch.
+	draft_ids_buf: [256]u32
+	draft_offs_buf: [256]i32
+	draft_n := 0
+	if len(r.draft_surface) > 0 {
+		if dn, dok := gpt2.encode_candidate(&eng.w.tok, r.draft_surface, draft_ids_buf[:], draft_offs_buf[:]); dok && dn > 0 {
+			draft_n = dn
+		}
+	}
+	draft_ids := draft_ids_buf[:draft_n]
+	// Release oversized batch buffers before beam trie KV grows so their peaks never overlap.
+	if eng.batch_cap > INITIAL_BATCH_CAP {
+		if !alloc_batch_buffers_exact(eng, INITIAL_BATCH_CAP) {
+			return 0, .Failed
+		}
+	}
+	max_batch := gpt2.SPEC_MAX_BATCH_ROWS if draft_n > 0 else num_beams
+	if !ensure_batch_buffers(eng, max_batch) || eng.batch_tokens_buf == nil || eng.batch_pos_buf == nil {
 		return 0, .Failed
 	}
 	clear(&eng.trie_nodes)
@@ -213,48 +230,65 @@ generate_handle :: proc(
 		return 0, .Failed
 	}
 
-	// 4. Decode steps 1 .. max_new - 1 (1 CB per step, M = new_count <= MAX_BEAMS).
-	beam_logits := mem.slice_ptr((^f32)(eng.beam_logits_buf->contents()), model.MAX_BEAMS * V)
+	// 4. Speculative level-major decode steps 1 .. max_new - 1 (1 CB per batch, GPU top-K + LSE).
+	top_k := gpt2.beam_top_k_for_width(num_beams)
+	beam_topk := mem.slice_ptr((^gpt2.Beam_TopK_Row)(eng.beam_topk_buf->contents()), gpt2.SPEC_MAX_BATCH_ROWS)
 
 	anc_cursor := 0
+	anc_after_level: [gpt2.SPEC_MAX_LOOKAHEAD]int
 	chain: [256]u32
-	for step := 1; step < max_new && new_count > 0; step += 1 {
+	spec_extra := gpt2.SPEC_MAX_LOOKAHEAD if num_beams <= 1 else 2
+	steps_done := 1
+	for steps_done < max_new && new_count > 0 {
 		if st = check_stop(cancel, r.deadline); st != .Done {
 			return 0, st
 		}
-		if !ensure_trie_buffers_preserving(eng, new_base + new_count, new_base) ||
-		   eng.trie_depths_buf == nil || eng.trie_anc_offs_buf == nil || eng.trie_k_buf == nil || eng.trie_v_buf == nil {
+		batch, bok := gpt2.build_speculative_draft_batch(&state, &eng.w.tok, draft_ids, new_base, &eng.trie_nodes, spec_extra)
+		if !bok {
+			return 0, .Failed
+		}
+		if !ensure_batch_buffers(eng, batch.batch_len) || eng.batch_tokens_buf == nil || eng.batch_pos_buf == nil {
+			return 0, .Failed
+		}
+		if !ensure_trie_buffers_preserving(eng, batch.root_base + batch.batch_len, batch.root_base) ||
+		   eng.trie_depths_buf == nil || eng.trie_anc_offs_buf == nil ||
+		   eng.trie_k_buf == nil || eng.trie_v_buf == nil || eng.trie_kv_scales_buf == nil {
 			return 0, .Failed
 		}
 		step_anc := 0
-		for b in 0 ..< new_count {
-			step_anc += int(eng.trie_nodes[new_base + b].depth) + 1
+		for b in 0 ..< batch.batch_len {
+			step_anc += int(eng.trie_nodes[batch.root_base + b].depth) + 1
 		}
 		if !ensure_anc_buffers(eng, anc_cursor + step_anc, anc_cursor) || eng.trie_ancestors_buf == nil {
 			return 0, .Failed
 		}
-		t_depths := mem.slice_ptr((^u32)(eng.trie_depths_buf->contents()), eng.trie_cap)
-		t_offs := mem.slice_ptr((^u32)(eng.trie_anc_offs_buf->contents()), eng.trie_cap)
+		t_depths := mem.slice_ptr((^u32)(eng.trie_depths_buf->contents()), eng.trie_meta_cap)
+		t_offs := mem.slice_ptr((^u32)(eng.trie_anc_offs_buf->contents()), eng.trie_meta_cap)
 		t_anc := mem.slice_ptr((^u32)(eng.trie_ancestors_buf->contents()), eng.trie_anc_cap)
 		b_toks := mem.slice_ptr((^u32)(eng.batch_tokens_buf->contents()), eng.batch_cap)
 		b_pos := mem.slice_ptr((^u32)(eng.batch_pos_buf->contents()), eng.batch_cap)
-		for b in 0 ..< new_count {
-			nid := new_base + b
-			b_toks[b] = eng.trie_nodes[nid].token_id
-			b_pos[b] = u32(n_kkc + int(eng.trie_nodes[nid].depth))
-			t_depths[nid] = u32(eng.trie_nodes[nid].depth)
-			t_offs[nid] = u32(anc_cursor)
-			cur := i32(nid)
-			cnt := 0
-			for cur >= 0 && cnt < len(chain) {
-				chain[cnt] = u32(cur)
-				cnt += 1
-				cur = eng.trie_nodes[cur].parent
+		for d in 0 ..< batch.num_levels {
+			l_start := batch.level_start[d]
+			l_end := l_start + batch.level_count[d]
+			for b in l_start ..< l_end {
+				nid := batch.root_base + b
+				b_toks[b] = eng.trie_nodes[nid].token_id
+				b_pos[b] = u32(n_kkc + int(eng.trie_nodes[nid].depth))
+				t_depths[nid] = u32(eng.trie_nodes[nid].depth)
+				t_offs[nid] = u32(anc_cursor)
+				cur := i32(nid)
+				cnt := 0
+				for cur >= 0 && cnt < len(chain) {
+					chain[cnt] = u32(cur)
+					cnt += 1
+					cur = eng.trie_nodes[cur].parent
+				}
+				for k := cnt - 1; k >= 0; k -= 1 {
+					t_anc[anc_cursor] = chain[k]
+					anc_cursor += 1
+				}
 			}
-			for k := cnt - 1; k >= 0; k -= 1 {
-				t_anc[anc_cursor] = chain[k]
-				anc_cursor += 1
-			}
+			anc_after_level[d] = anc_cursor
 		}
 
 		NS.scoped_autoreleasepool()
@@ -263,8 +297,21 @@ generate_handle :: proc(
 		enc := cb->computeCommandEncoder()
 		if enc == nil { return 0, .Failed }
 
-		encode_gpt2_layers(eng, enc, &eng.kkc_cache, new_count, 0, n_kkc, n_kkc, new_base)
-		encode_final_head(eng, enc, 0, new_count, eng.beam_logits_buf)
+		encode_gpt2_layers(eng, enc, &eng.kkc_cache, batch.batch_len, 0, n_kkc, n_kkc, batch.root_base)
+		encode_final_head(eng, enc, 0, batch.batch_len, eng.level_logits_buf)
+		tkp := Beam_TopK_Params{
+			B      = u32(batch.batch_len),
+			V      = u32(V),
+			top_k  = u32(top_k),
+			unk_id = eng.w.tok.hdr.unk_id,
+			pad_id = eng.w.tok.hdr.pad_id,
+			bos_id = eng.w.tok.hdr.bos_id,
+		}
+		enc->setComputePipelineState(eng.pso_beam_topk)
+		enc->setBuffer_offset_atIndex(eng.level_logits_buf, 0, 0)
+		enc->setBuffer_offset_atIndex(eng.beam_topk_buf, 0, 1)
+		enc->setBytes_length_atIndex(&tkp, size_of(tkp), 2)
+		enc->dispatchThreadgroups({NS.UInteger(batch.batch_len), 1, 1}, {256, 1, 1})
 		enc->endEncoding()
 
 		if st = check_stop(cancel, r.deadline); st != .Done {
@@ -279,7 +326,7 @@ generate_handle :: proc(
 		if r.trace != nil {
 			dec_gpu_wait += time.duration_nanoseconds(time.tick_since(t_wait))
 			dec_cbs += 1
-			dec_nodes += u32(new_count)
+			dec_nodes += u32(batch.batch_len)
 		}
 		if cb->status() != .Completed || consume_gpu_error_injection(eng) {
 			eng.kkc_cache.len = 0
@@ -294,13 +341,24 @@ generate_handle :: proc(
 				dec_gpu_exec += i64(gpu_ns)
 			}
 		}
+		if eng.on_gpu_complete != nil {
+			eng.on_gpu_complete(eng.on_gpu_complete_data)
+		}
+		if st = check_stop(cancel, r.deadline); st != .Done {
+			return 0, st
+		}
 
-		new_base, new_count, step_ok = gpt2.beam_expand_step(
-			&state, &eng.w.tok, beam_logits[:new_count * V], new_count, V, &eng.trie_nodes,
+		committed_level: int
+		advanced: int
+		new_base, new_count, committed_level, advanced, step_ok = gpt2.verify_speculative_beam_levels(
+			&state, &eng.w.tok, &batch, beam_topk[:batch.batch_len], &eng.trie_nodes,
 		)
 		if !step_ok {
 			return 0, .Failed
 		}
+		anc_cursor = anc_after_level[committed_level]
+		spec_extra = gpt2.next_spec_max_extra(num_beams, spec_extra, batch.num_levels, advanced)
+		steps_done += advanced
 	}
 
 	if st = check_stop(cancel, r.deadline); st != .Done {

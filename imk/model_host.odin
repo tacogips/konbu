@@ -30,6 +30,19 @@ Model_Host_Config :: struct {
 	handoff:            worker.Handoff_Proc, // nil -> worker.dispatch_to_main_queue
 	rank_params:        engine.Rank_Params,  // zero -> engine.default_rank_params()
 	use_context:        bool,                // initial context flag (default true unless overridden by settings)
+	context_range:      model.Context_Range, // initial context range (zero -> default 40 chars)
+}
+
+#assert(int(settings.DEFAULT_CONTEXT_RANGE) == model.DEFAULT_CONTEXT_RANGE)
+#assert(int(settings.MIN_CONTEXT_RANGE) == model.MIN_CONTEXT_RANGE)
+#assert(int(settings.MAX_CONTEXT_RANGE) == model.MAX_CONTEXT_RANGE)
+
+model_context_range :: proc "contextless" (sr: settings.Context_Range) -> model.Context_Range {
+	if sr.kind == .Line {
+		return model.context_range_line()
+	}
+	cr, ok := model.context_range_chars(int(sr.chars))
+	return cr if ok else model.default_context_range()
 }
 
 @(private = "package")
@@ -190,6 +203,7 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 		handoff       = cfg.handoff,
 		rank_params   = cfg.rank_params,
 		use_context   = cfg.use_context,
+		context_range = model.resolve_context_range(cfg.context_range),
 	}
 
 	ok := false
@@ -224,14 +238,24 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 	st.model_host = next
 	st.rank_params = cfg.rank_params if (cfg.rank_params.lm_weight != 0 || cfg.rank_params.dict_weight != 0 || cfg.rank_params.name_margin != 0) else engine.default_rank_params()
 	st.use_context = cfg.use_context
+	st.context_range = model.resolve_context_range(cfg.context_range)
 	st.settings_loaded = false
 	st.settings_broken = false
+	st.settings_invalid_context_range = false
 	st.settings_has_mtime = false
 	st.settings_mtime = {}
 	st.settings_cur = settings.defaults()
 	st.punctuation_default = engine_punctuation(st.settings_cur.punctuation)
 	ok = true
 	return true
+}
+
+// Configure the active context range on `st` (used by tests and settings reload).
+session_table_set_context_range :: proc(st: ^Session_Table, cr: model.Context_Range) {
+	if st == nil || !st.initialized {
+		return
+	}
+	st.context_range = model.resolve_context_range(cr)
 }
 
 @(private = "file")
@@ -289,10 +313,12 @@ apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_r
 	st.settings_mtime = lr.mod_time
 	st.settings_has_mtime = lr.has_mtime
 	st.settings_broken = (lr.status == .Broken)
+	st.settings_invalid_context_range = lr.invalid_context_range
 	st.settings_loaded = true
 
 	st.live_default = lr.settings.live
 	st.use_context = lr.settings.use_context
+	st.context_range = model_context_range(lr.settings.context_range)
 	punct := engine_punctuation(lr.settings.punctuation)
 	st.punctuation_default = punct
 	for _, e in st.entries {
@@ -457,15 +483,17 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 
 	left := entry.ctx_left if (st.use_context && entry.has_context) else ""
 	right := entry.ctx_right if (st.use_context && entry.has_context) else ""
+	ctx_range := entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range)
 
 	deadline_ms := worker.rank_deadline_ms(st.model_worker)
 	deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
 
 	surf_buf: [model.MAX_CANDIDATES]string
-	req, rok := engine.build_request(left, right, rd, cands, deadline, surf_buf[:])
+	req, rok := engine.build_request(left, right, rd, cands, deadline, surf_buf[:], ctx_range, model.COMPOSITION_RESERVE_TOKENS)
 	if !rok {
 		return
 	}
+	req.allow_self_lm_skip = true
 
 	clear_entry_round2_cands(st, entry)
 	meta := worker.Job_Meta{
@@ -633,6 +661,10 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	}
 
 	params := effective_rank_params(st)
+	req_left := res.job.left if res.job != nil else (entry.ctx_left if (st.use_context && entry.has_context) else "")
+	req_right := res.job.right if res.job != nil else (entry.ctx_right if (st.use_context && entry.has_context) else "")
+	req_ctx_range := res.job.context_range if res.job != nil else (entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range))
+	eff_params := engine.effective_rank_params(params, req_left, req_right, req_ctx_range)
 	prev_buf: [1024]u8
 	prev_marked, has_prev := capture_visible_marked(entry, prev_buf[:])
 
@@ -654,13 +686,13 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 			lp2: [model.MAX_CANDIDATES]i32
 			qn2, qok2 := engine.quantize_scores(scores, lp2[:])
 			if qok2 && qn2 > 0 {
-				out, err = engine.session_scores(&entry.sess, res.meta.gen, true, false, lp2[:qn2], r2_cands, params)
+				out, err = engine.session_scores(&entry.sess, res.meta.gen, true, false, lp2[:qn2], r2_cands, params, req_left, req_right, req_ctx_range)
 			} else {
-				out, err = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params)
+				out, err = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 			}
 		} else {
 			// Failed, cancelled, or late round 2 resolves the held round 1 via core/compose.scores (design 5.3, 7.1).
-			out, err = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params)
+			out, err = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 		}
 		if err == .None {
 			apply_async_model_output(st, entry, gc, out, res.meta.gen, prev_marked, has_prev)
@@ -671,7 +703,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	// Round 1 result.
 	clear_entry_round2_cands(st, entry)
 	if res.delivery != .Scores || res.status != .Scores {
-		_, _ = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params)
+		_, _ = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 		st.model_results_ignored += 1
 		return
 	}
@@ -680,7 +712,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	lp1: [model.MAX_CANDIDATES]i32
 	qn1, qok1 := engine.quantize_scores(scores, lp1[:])
 	if !qok1 || qn1 == 0 {
-		_, _ = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params)
+		_, _ = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 		st.model_results_ignored += 1
 		return
 	}
@@ -689,6 +721,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	// remain on the shared absolute deadline AND the worker is ready/loading for round 2.
 	can_round2 := st.model_worker != nil &&
 		model_is_active(st) &&
+		!engine.scores_have_exact_argmax(scores) &&
 		entry.sess.comp.mode != .Empty &&
 		entry.sess.comp.mode != .Choose &&
 		entry.sess.comp.refined != res.meta.gen &&
@@ -706,9 +739,9 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 				lp1[:n1],
 				rd,
 				entry.sess.constraints[:],
-				params.lm_weight,
-				params.dict_weight,
-				params.name_margin,
+				eff_params.lm_weight,
+				eff_params.dict_weight,
+				eff_params.name_margin,
 			)
 			if ch1.found && int(ch1.idx) < n1 {
 				pref_buf: [engine.MAX_PREFIX_BYTES]u8
@@ -724,12 +757,12 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 					entry.path_ok_failures += u64(pref_res.path_ok_failures)
 					st.total_path_ok_failures += u64(pref_res.path_ok_failures)
 					if cerr == .None && !pref_res.path_ok_failed && len(pref_res.candidates) > 0 {
-						hold_out, hold_err := engine.session_scores(&entry.sess, res.meta.gen, true, true, lp1[:n1], nil, params)
+						hold_out, hold_err := engine.session_scores(&entry.sess, res.meta.gen, true, true, lp1[:n1], nil, params, req_left, req_right, req_ctx_range)
 						if hold_err == .None && hold_out.effect.second {
 							left := entry.ctx_left if (st.use_context && entry.has_context) else ""
 							right := entry.ctx_right if (st.use_context && entry.has_context) else ""
 							surf2: [model.MAX_CANDIDATES]string
-							req2, rok2 := engine.build_request(left, right, rd, pref_res.candidates, entry.rank_deadline, surf2[:])
+							req2, rok2 := engine.build_request(left, right, rd, pref_res.candidates, entry.rank_deadline, surf2[:], req_ctx_range, model.COMPOSITION_RESERVE_TOKENS)
 							if rok2 {
 								meta2 := worker.Job_Meta{
 									session_id = u64(entry.id),
@@ -748,7 +781,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 							}
 							// Could not publish round 2: free candidates and immediately apply held round 1.
 							engine.free_prefix_result(&pref_res, st.allocator)
-							fb_out, fb_err := engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params)
+							fb_out, fb_err := engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 							if fb_err == .None {
 								apply_async_model_output(st, entry, gc, fb_out, res.meta.gen, prev_marked, has_prev)
 							}
@@ -766,7 +799,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		}
 	}
 
-	out, err := engine.session_scores(&entry.sess, res.meta.gen, true, false, lp1[:qn1], nil, params)
+	out, err := engine.session_scores(&entry.sess, res.meta.gen, true, false, lp1[:qn1], nil, params, req_left, req_right, req_ctx_range)
 	if err == .None {
 		apply_async_model_output(st, entry, gc, out, res.meta.gen, prev_marked, has_prev)
 	}

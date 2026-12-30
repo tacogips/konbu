@@ -293,6 +293,60 @@ test_cancel_undo_and_abort_mark :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_add_generated_candidates_and_choice_frozen :: proc(t: ^testing.T) {
+	c := Compose{live = true}
+
+	// Empty rejects add_generated.
+	e0 := add_generated(&c, 1, 2)
+	testing.expect_value(t, e0.accepted, false)
+	testing.expect_value(t, c.gen_cands, u8(0))
+
+	// Type 3 kana -> Edit; stale gen, count 0, count > MAX_GEN_CANDS rejected.
+	_ = type_kana(&c, 3)
+	g := c.gen
+	testing.expect_value(t, add_generated(&c, g - 1, 2).accepted, false)
+	testing.expect_value(t, add_generated(&c, g, 0).accepted, false)
+	testing.expect_value(t, add_generated(&c, g, MAX_GEN_CANDS + 1).accepted, false)
+
+	// Valid generated candidates join the list once for this generation.
+	eg := add_generated(&c, g, 3)
+	testing.expect_value(t, eg.accepted, true)
+	testing.expect_value(t, eg.apply, false)
+	testing.expect_value(t, c.gen_cands, u8(3))
+
+	// Second add_generated for the same generation is rejected.
+	testing.expect_value(t, add_generated(&c, g, 1).accepted, false)
+	testing.expect_value(t, c.gen_cands, u8(3))
+
+	// Opening the candidate list keeps gen_cands intact and freezes further additions.
+	_ = space(&c)
+	testing.expect_value(t, c.mode, Mode.Choose)
+	testing.expect_value(t, c.gen_cands, u8(3))
+	testing.expect_value(t, add_generated(&c, g, 1).accepted, false)
+
+	// Typing more kana resets gen_cands for the new generation.
+	_ = type_kana(&c, 2)
+	_ = commit_done(&c, .Confirmed)
+	testing.expect_value(t, c.gen_cands, u8(0))
+	g2 := c.gen
+
+	// Entering Choose before any generated candidates joined freezes the list at 0.
+	_ = space(&c)
+	testing.expect_value(t, c.mode, Mode.Choose)
+	testing.expect_value(t, add_generated(&c, g2, 2).accepted, false)
+	testing.expect_value(t, c.gen_cands, u8(0))
+
+	// Escape closes list; scores finalizes generation; late add_generated is rejected.
+	_ = escape(&c)
+	_ = scores(&c, g2, true, false)
+	testing.expect_value(t, add_generated(&c, g2, 2).accepted, false)
+
+	// Secure mode passes through.
+	_ = set_secure(&c, true)
+	testing.expect_value(t, add_generated(&c, g2, 1).pass, true)
+}
+
+@(test)
 test_replace_last :: proc(t: ^testing.T) {
 	// Empty rejects cleanly.
 	c := Compose{live = true}
@@ -313,8 +367,10 @@ test_replace_last :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.reading, u16(1))
 	testing.expect_value(t, c.gen, g1 + 1)
 
-	// >= 2-kana live Edit triggers convert + request and invalidates held round 1 and escaped.
+	// >= 2-kana live Edit triggers convert + request and invalidates held round 1, gen_cands, and escaped.
 	_ = type_kana(&c, 2)
+	_ = add_generated(&c, c.gen, 2)
+	testing.expect_value(t, c.gen_cands, u8(2))
 	_ = scores(&c, c.gen, true, true) // held = true
 	testing.expect_value(t, c.held, true)
 	g2 := c.gen
@@ -327,6 +383,7 @@ test_replace_last :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.held, false)
 	testing.expect_value(t, c.has_result, false)
 	testing.expect_value(t, c.refined, u32(0))
+	testing.expect_value(t, c.gen_cands, u8(0))
 
 	// Refuses when the last kana is settled.
 	_ = settle(&c, c.reading)

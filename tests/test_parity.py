@@ -164,80 +164,34 @@ class ParityCompareTests(unittest.TestCase):
 
         # Real models/models.json names behind `all`.
         names = parity.resolve_models_arg("all")
-        self.assertEqual(names, ["zenz-v3.5-xsmall", "nagamochi-v1-stage2", "genmai-90M", "genmai-310M"])
-        self.assertEqual(parity.resolve_models_arg("zenz-v3.5-xsmall"), ["zenz-v3.5-xsmall"])
-        self.assertEqual(parity.manifest_adapter_for_model("zenz-v3.5-xsmall"), "zenz-hc4")
-        self.assertEqual(parity.manifest_adapter_for_model("nagamochi-v1-stage2"), "rwkv7")
+        self.assertEqual(names, ["genmai-90M", "genmai-310M"])
+        self.assertEqual(parity.default_manifest_model_name(names), "genmai-90M")
+        self.assertEqual(parity.resolve_models_arg("genmai-90M"), ["genmai-90M"])
         self.assertEqual(parity.manifest_adapter_for_model("genmai-90M"), "gpt2")
         self.assertEqual(parity.manifest_adapter_for_model("genmai-310M"), "gpt2")
         self.assertIsNotNone(parity.get_reference_handler("gpt2"))
 
-        # Custom 3-model manifest: `all` automatically includes the third entry.
+        # Custom multi-model manifest: `all` automatically includes every entry.
         with tempfile.TemporaryDirectory() as td:
             mpath = Path(td) / "models.json"
             mpath.write_text(
                 json.dumps({
                     "models": [
-                        {"name": "m1", "adapter": "zenz-hc4"},
-                        {"name": "m2", "adapter": "rwkv7"},
-                        {"name": "m3", "adapter": "third-family"},
+                        {"name": "m1", "adapter": "gpt2"},
+                        {"name": "m2", "adapter": "other-family"},
                     ]
                 }),
                 encoding="utf-8",
             )
-            self.assertEqual(parity.resolve_models_arg("all", mpath), ["m1", "m2", "m3"])
-            self.assertEqual(parity.manifest_adapter_for_model("m3", mpath), "third-family")
+            custom_names = parity.resolve_models_arg("all", mpath)
+            self.assertEqual(custom_names, ["m1", "m2"])
+            self.assertEqual(parity.default_manifest_model_name(custom_names), "m1")
+            self.assertEqual(parity.manifest_adapter_for_model("m2", mpath), "other-family")
 
             # Unknown adapter is explicitly refused by reference handler lookup.
             with self.assertRaises(RuntimeError) as ctx:
-                parity.get_reference_handler("third-family")
+                parity.get_reference_handler("other-family")
             self.assertIn("Unsupported adapter", str(ctx.exception))
-
-    def test_ensure_llama_build_tools_provisions_pinned_venv_when_cmake_missing(self) -> None:
-        import hashlib
-        import tempfile
-        from unittest import mock
-
-        self.assertTrue(parity.LLAMA_BUILD_REQS_PATH.is_file())
-        reqs_text = parity.LLAMA_BUILD_REQS_PATH.read_text(encoding="utf-8")
-        self.assertIn("cmake==", reqs_text)
-        self.assertIn("ninja==", reqs_text)
-        self.assertIn("--hash=sha256:", reqs_text)
-
-        with tempfile.TemporaryDirectory() as td:
-            vdir = Path(td) / "tools" / "llama-build-venv"
-            calls: list[list[str]] = []
-
-            def fake_run(cmd: list[str], **kwargs):
-                calls.append(cmd)
-                bdir = vdir / "bin"
-                bdir.mkdir(parents=True, exist_ok=True)
-                if len(cmd) >= 2 and cmd[1] == "venv":
-                    (bdir / "python").write_text("", encoding="utf-8")
-                elif len(cmd) >= 3 and cmd[1] == "pip" and cmd[2] == "sync":
-                    (bdir / "cmake").write_text("", encoding="utf-8")
-                    (bdir / "ninja").write_text("", encoding="utf-8")
-                return None
-
-            def fake_which(name: str):
-                return "/fake/uv" if name == "uv" else None
-
-            with mock.patch.object(parity.shutil, "which", side_effect=fake_which), \
-                 mock.patch.object(parity, "run", side_effect=fake_run):
-                cmake_bin, ninja_bin = parity.ensure_llama_build_tools(venv_dir=vdir)
-                self.assertEqual(cmake_bin, str(vdir / "bin" / "cmake"))
-                self.assertEqual(ninja_bin, str(vdir / "bin" / "ninja"))
-                self.assertEqual(len(calls), 2)
-                self.assertEqual(calls[0][:2], ["/fake/uv", "venv"])
-                self.assertIn("--require-hashes", calls[1])
-                self.assertIn(str(parity.LLAMA_BUILD_REQS_PATH), calls[1])
-                expected_sha = hashlib.sha256(parity.LLAMA_BUILD_REQS_PATH.read_bytes()).hexdigest()
-                self.assertEqual((vdir / ".lock.sha256").read_text(encoding="utf-8").strip(), expected_sha)
-
-                # Second call reuses the stamped venv without invoking uv again.
-                cmake_bin2, ninja_bin2 = parity.ensure_llama_build_tools(venv_dir=vdir)
-                self.assertEqual((cmake_bin2, ninja_bin2), (cmake_bin, ninja_bin))
-                self.assertEqual(len(calls), 2)
 
     def test_prompt_shards_keep_every_prompt_in_order_and_need_every_result(self) -> None:
         import struct

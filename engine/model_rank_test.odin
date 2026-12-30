@@ -257,7 +257,7 @@ test_rank_two_round_success_fallback_and_deadline :: proc(t: ^testing.T) {
 		defer free_convert_result(&res)
 
 		st := Scripted_Model_State{prefer_prefix = "箸", diverge_at = 0, wanted = "箸"}
-		tr, rerr := rank_two_round(&e, adp, model.Handle(&st), "豆をつかむ", "", "はし", res.candidates, nil, default_rank_params(), ROUND2_MIN_REMAINING_MS - 1)
+		tr, rerr := rank_two_round(&e, adp, model.Handle(&st), "豆をつかむ", "", "はし", res.candidates, nil, default_rank_params(), u16(ROUND2_MIN_REMAINING_MS - 1))
 		testing.expect_value(t, rerr, Error.None)
 		defer free_two_round_result(&tr)
 

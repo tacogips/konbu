@@ -114,7 +114,7 @@ score_trie_pass :: proc(
 			eng.hidden[head_start * C : (head_start + head_b) * C],
 			eng.w.ln_f_w, eng.w.ln_f_b, head_b, C, cfg.norm_eps,
 		)
-		linear_f16(eng.backend, eng.head_norm[:head_b * C], eng.w.wte, eng.head_logits[:head_b * V], eng.w_scratch, head_b, V, C)
+		linear_matrix(eng.backend, eng.head_norm[:head_b * C], eng.w.wte_mat, eng.head_logits[:head_b * V], eng.w_scratch, head_b, V, C, eng.x64_scratch)
 
 		if B_prompt > 0 {
 			copy(cache.last_logits[:V], eng.head_logits[:V])
@@ -243,48 +243,89 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 		}
 	}
 
-	// 2. Build KKC prompt.
+	// 2. Build KKC prompt and check if precomputed KKC log-probabilities from `generate`
+	//    match the exact cached KKC prompt tokens (guaranteeing identical prompt & score scale).
+	total_cap := effective_total_tokens(max_seq)
 	kkc_prompt_buf: [MAX_ACTIVE_PROMPT]u32
 	n_kkc, p_ok := build_kkc_prompt(
-		&eng.w.tok, r.left, r.reading, max_cand_tokens, eng.kkc_cache.cap, max_seq, kkc_prompt_buf[:],
+		&eng.w.tok, r.left, r.reading, max_cand_tokens, eng.kkc_cache.cap, total_cap, kkc_prompt_buf[:],
+		r.right, r.context_range, r.context_reserve_tokens,
 	)
 	if !p_ok || n_kkc == 0 {
 		return .Failed
 	}
 
-	if _, trie_ok := build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
-		return .Failed
+	use_known_kkc := len(r.known_kkc_log_probs) == n_cands && eng.kkc_cache.last_logits_valid && eng.kkc_cache.len == n_kkc
+	if use_known_kkc {
+		for pi in 0 ..< n_kkc {
+			if eng.kkc_cache.tokens[pi] != kkc_prompt_buf[pi] {
+				use_known_kkc = false
+				break
+			}
+		}
 	}
-	cand_trie_nodes := len(eng.trie_nodes)
-	if !build_trie_ancestors(eng) {
-		return .Failed
+	if use_known_kkc {
+		for i in 0 ..< n_cands {
+			lp := r.known_kkc_log_probs[i]
+			if math.is_nan(lp) || math.is_inf(lp, 0) || lp > 0 {
+				use_known_kkc = false
+				break
+			}
+		}
 	}
 
-	// 3. Score KKC pass.
-	st1 := score_trie_pass(
-		eng, &eng.kkc_cache, kkc_prompt_buf[:n_kkc],
-		cands[:n_cands], r.candidates, true, true,
-		cancel, r.deadline, out[:n_cands],
-		trace = r.trace, pass_kind = .GPT2_KKC, t_start = t_kkc,
-	)
-	if st1 != .Done {
-		return st1
-	}
-	for i in 0 ..< n_cands {
-		out[i].kkc_log_prob = out[i].log_prob
-		out[i].has_kkc_log_prob = true
+	cand_trie_nodes := 0
+	if use_known_kkc {
+		for i in 0 ..< n_cands {
+			lp := r.known_kkc_log_probs[i]
+			out[i] = model.Score{
+				log_prob         = lp,
+				kkc_log_prob     = lp,
+				diverge_at       = 0, // unset under known_kkc reuse (not guaranteed exact greedy argmax)
+				has_kkc_log_prob = true,
+			}
+		}
+		if eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0 {
+			if _, trie_ok := build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
+				return .Failed
+			}
+			cand_trie_nodes = len(eng.trie_nodes)
+		}
+	} else {
+		if _, trie_ok := build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
+			return .Failed
+		}
+		cand_trie_nodes = len(eng.trie_nodes)
+		if !build_trie_ancestors(eng) {
+			return .Failed
+		}
+
+		// 3. Score KKC pass.
+		st1 := score_trie_pass(
+			eng, &eng.kkc_cache, kkc_prompt_buf[:n_kkc],
+			cands[:n_cands], r.candidates, true, true,
+			cancel, r.deadline, out[:n_cands],
+			trace = r.trace, pass_kind = .GPT2_KKC, t_start = t_kkc,
+		)
+		if st1 != .Done {
+			return st1
+		}
+		for i in 0 ..< n_cands {
+			out[i].kkc_log_prob = out[i].log_prob
+			out[i].has_kkc_log_prob = true
+		}
 	}
 
 	// 4. Optional Self-LM reranking pass:
 	// s' = s + self_lm_weight * log P_LM(cand | left) + self_lm_right_weight * log P_LM(right | left, cand).
-	has_lex_right := eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right) && min_cand_tokens > 0
+	has_lex_right := eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0
 	if eng.self_lm_weight > 0 || has_lex_right {
 		kept_indices: [model.MAX_CANDIDATES]int
 		n_kept, skip_lm := select_self_lm_candidates(
 			out[:n_cands],
 			has_lex_right,
 			kept_indices[:n_cands],
-			allow_skip = r.allow_self_lm_skip,
+			allow_skip = r.allow_self_lm_skip && !use_known_kkc,
 		)
 		if !skip_lm && n_kept > 0 {
 			t_lm := time.tick_now() if r.trace != nil else time.Tick{}
@@ -293,18 +334,27 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 			}
 			lm_prompt_buf: [MAX_LM_PROMPT]u32
 			n_lm, lm_ok := build_self_lm_prompt(
-				&eng.w.tok, r.left, max_cand_runes, max_cand_tokens, eng.lm_cache.cap, max_seq, lm_prompt_buf[:],
+				&eng.w.tok, r.left, max_cand_runes, max_cand_tokens, eng.lm_cache.cap, total_cap, lm_prompt_buf[:],
+				r.right, r.context_range, r.context_reserve_tokens,
 			)
 			if lm_ok && n_lm > 0 {
 				r_tok_len := 0
-				right_toks: [256]u32
+				right_toks: [1024]u32
 				if has_lex_right {
-					right_rune_ends: [MAX_SELF_LM_RIGHT_RUNES]int
-					n_rt, n_rr, rt_ok := encode_right_context(&eng.w.tok, r.right, right_toks[:], right_rune_ends[:])
+					right_rune_ends: [model.LINE_MAX_CONTEXT_RUNES]int
+					tag_left_ids: [4]u32
+					tag_left_len, _ := bpe.encode(&eng.w.tok, TAG_LEFT, tag_left_ids[:])
+					eff_reserve := min(int(r.context_reserve_tokens), total_cap / 2)
+					lm_ctx_budget := max(0, total_cap - max(1 + tag_left_len + max_cand_tokens, eff_reserve))
+					n_rt, n_rr, rt_ok := encode_right_context(
+						&eng.w.tok, r.right, right_toks[:], right_rune_ends[:],
+						r.context_range, r.left, lm_ctx_budget,
+					)
 					if rt_ok && n_rt > 0 {
 						r_tok_len = choose_right_token_count(
-							right_rune_ends[:n_rr], max_cand_tokens, n_lm, max_seq,
-							len(cands[0].ids), n_cands, cand_trie_nodes,
+							right_rune_ends[:n_rr], max_cand_tokens, n_lm, total_cap,
+							len(cands[0].ids), n_kept, cand_trie_nodes,
+							self_lm_trie_node_budget(r.context_range),
 						)
 					}
 				}
@@ -411,7 +461,7 @@ ensure_kkc_prompt_cached :: proc(
 	}
 	last_h := eng.hidden[(B_prompt - 1) * C : B_prompt * C]
 	layer_norm_f16(eng.head_norm[:C], last_h, eng.w.ln_f_w, eng.w.ln_f_b, 1, C, cfg.norm_eps)
-	linear_f16(eng.backend, eng.head_norm[:C], eng.w.wte, cache.last_logits[:V], eng.w_scratch, 1, V, C)
+	linear_matrix(eng.backend, eng.head_norm[:C], eng.w.wte_mat, cache.last_logits[:V], eng.w_scratch, 1, V, C, eng.x64_scratch)
 	_, prompt_lse := logits_summary(cache.last_logits[:V])
 	if math.is_nan(prompt_lse) || math.is_inf(prompt_lse, 0) {
 		cache.len = 0
@@ -449,14 +499,16 @@ generate_handle :: proc(
 	num_beams := clamp(r.num_beams if r.num_beams > 0 else model.MAX_BEAMS, 1, model.MAX_BEAMS)
 	max_new := default_beam_max_new_tokens(r.reading, r.max_new_tokens)
 
+	total_cap := effective_total_tokens(max_seq)
 	kkc_prompt_buf: [MAX_ACTIVE_PROMPT]u32
 	n_kkc, p_ok := build_kkc_prompt(
-		&eng.w.tok, r.left, r.reading, max_new, eng.kkc_cache.cap, max_seq, kkc_prompt_buf[:],
+		&eng.w.tok, r.left, r.reading, max_new, eng.kkc_cache.cap, total_cap, kkc_prompt_buf[:],
+		r.right, r.context_range, r.context_reserve_tokens,
 	)
 	if !p_ok || n_kkc == 0 {
 		return 0, .Failed
 	}
-	avail := max_seq - n_kkc
+	avail := total_cap - n_kkc
 	if avail < 2 {
 		return 0, .Done
 	}
@@ -481,9 +533,19 @@ generate_handle :: proc(
 		)
 	}
 
-	// 2. Pre-reserve trie KV and batch scratch so buffers never reallocate mid-beam-search.
-	needed_trie := num_beams * max_new
-	if !ensure_trie_capacity(eng, needed_trie) || !ensure_batch_scratch(eng, num_beams) {
+	// 2. Tokenize optional speculative draft surface and pre-reserve trie/batch scratch.
+	draft_ids_buf: [256]u32
+	draft_offs_buf: [256]i32
+	draft_n := 0
+	if len(r.draft_surface) > 0 {
+		if dn, dok := encode_candidate(&eng.w.tok, r.draft_surface, draft_ids_buf[:], draft_offs_buf[:]); dok && dn > 0 {
+			draft_n = dn
+		}
+	}
+	draft_ids := draft_ids_buf[:draft_n]
+	max_batch := SPEC_MAX_BATCH_ROWS if draft_n > 0 else num_beams
+	needed_trie := num_beams * max_new + max_batch
+	if !ensure_trie_capacity(eng, needed_trie) || !ensure_batch_scratch(eng, max_batch) {
 		return 0, .Failed
 	}
 	clear(&eng.trie_nodes)
@@ -505,33 +567,64 @@ generate_handle :: proc(
 		return 0, .Failed
 	}
 
-	// 4. Decode steps 1 .. max_new - 1.
-	for step := 1; step < max_new && new_count > 0; step += 1 {
+	// 4. Speculative level-major decode steps 1 .. max_new - 1.
+	top_k := beam_top_k_for_width(num_beams)
+	topk_buf: [SPEC_MAX_BATCH_ROWS]Beam_TopK_Row
+	anc_len_after_level: [SPEC_MAX_LOOKAHEAD]int
+	spec_extra := SPEC_MAX_LOOKAHEAD if num_beams <= 1 else 2
+	steps_done := 1
+	for steps_done < max_new && new_count > 0 {
 		if st = check_stop(cancel, r.deadline); st != .Done {
 			return 0, st
 		}
-		if !append_trie_ancestors(eng, new_base) {
+		batch, bok := build_speculative_draft_batch(&state, &eng.w.tok, draft_ids, new_base, &eng.trie_nodes, spec_extra)
+		if !bok {
 			return 0, .Failed
 		}
-		for b in 0 ..< new_count {
-			nid := new_base + b
+		if !ensure_trie_capacity(eng, batch.root_base + batch.batch_len) || !ensure_batch_scratch(eng, batch.batch_len) {
+			return 0, .Failed
+		}
+		if !append_trie_ancestors(eng, batch.root_base) {
+			return 0, .Failed
+		}
+		for d in 0 ..< batch.num_levels {
+			last_nid := batch.root_base + batch.level_start[d] + batch.level_count[d] - 1
+			anc_len_after_level[d] = eng.anc_offsets[last_nid] + int(eng.trie_nodes[last_nid].depth) + 1
+		}
+		for b in 0 ..< batch.batch_len {
+			nid := batch.root_base + b
 			eng.batch_tokens[b] = eng.trie_nodes[nid].token_id
 			eng.batch_pos[b] = u32(n_kkc + int(eng.trie_nodes[nid].depth))
 		}
-		dec_nodes += u32(new_count)
-		st = run_layers_unified(eng, &eng.kkc_cache, 0, new_count, n_kkc, n_kkc, cancel, r.deadline, new_base)
+		dec_nodes += u32(batch.batch_len)
+		st = run_layers_unified(eng, &eng.kkc_cache, 0, batch.batch_len, n_kkc, n_kkc, cancel, r.deadline, batch.root_base)
 		if st != .Done {
 			return 0, st
 		}
-		layer_norm_f16(eng.head_norm[:new_count * C], eng.hidden[:new_count * C], eng.w.ln_f_w, eng.w.ln_f_b, new_count, C, cfg.norm_eps)
-		linear_f16(eng.backend, eng.head_norm[:new_count * C], eng.w.wte, eng.head_logits[:new_count * V], eng.w_scratch, new_count, V, C)
+		layer_norm_f16(eng.head_norm[:batch.batch_len * C], eng.hidden[:batch.batch_len * C], eng.w.ln_f_w, eng.w.ln_f_b, batch.batch_len, C, cfg.norm_eps)
+		linear_matrix(eng.backend, eng.head_norm[:batch.batch_len * C], eng.w.wte_mat, eng.head_logits[:batch.batch_len * V], eng.w_scratch, batch.batch_len, V, C, eng.x64_scratch)
 
-		new_base, new_count, step_ok = beam_expand_step(
-			&state, &eng.w.tok, eng.head_logits[:new_count * V], new_count, V, &eng.trie_nodes,
+		for b in 0 ..< batch.batch_len {
+			tk, tk_ok := compute_beam_topk_row(&eng.w.tok, eng.head_logits[b * V : (b + 1) * V], top_k)
+			if !tk_ok {
+				return 0, .Failed
+			}
+			topk_buf[b] = tk
+		}
+
+		committed_level: int
+		advanced: int
+		new_base, new_count, committed_level, advanced, step_ok = verify_speculative_beam_levels(
+			&state, &eng.w.tok, &batch, topk_buf[:batch.batch_len], &eng.trie_nodes,
 		)
 		if !step_ok {
 			return 0, .Failed
 		}
+		committed_nodes := batch.root_base + batch.level_start[committed_level] + batch.level_count[committed_level]
+		resize(&eng.anc_offsets, committed_nodes)
+		resize(&eng.ancestors, anc_len_after_level[committed_level])
+		spec_extra = next_spec_max_extra(num_beams, spec_extra, batch.num_levels, advanced)
+		steps_done += advanced
 	}
 
 	if st = check_stop(cancel, r.deadline); st != .Done {

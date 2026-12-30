@@ -1,61 +1,21 @@
 {
-  "zenz-v3.5-xsmall": {
-    "cap": 0.05,
-    "first_run_date": "2026-12-27",
-    "first_run_max_diff": {
-      "ref_vs_accelerate": 0.000110805,
-      "ref_vs_plain": 0.0000705719,
-      "ref_vs_metal": 0.00006580353,
-      "accelerate_vs_plain": 0.00008249283,
-      "fresh_vs_reused": 0.00003409386,
-      "metal_fresh_vs_reuse": 0.0
-    },
-    "tolerances": {
-      "ref_vs_accelerate": 0.000222,
-      "ref_vs_plain": 0.000142,
-      "ref_vs_metal": 0.000132,
-      "accelerate_vs_plain": 0.000165,
-      "fresh_vs_reused": 0.0000682,
-      "metal_fresh_vs_reuse": 0.00001
-    }
-  },
-  "nagamochi-v1-stage2": {
-    "cap": 0.05,
-    "first_run_date": "2026-12-27",
-    "first_run_max_diff": {
-      "ref_vs_accelerate": 0.00004577637,
-      "ref_vs_plain": 0.00002765656,
-      "ref_vs_metal": 0.00006389618,
-      "accelerate_vs_plain": 0.00004100800,
-      "fresh_vs_reused": 0.00002384186,
-      "metal_fresh_vs_reuse": 0.0
-    },
-    "tolerances": {
-      "ref_vs_accelerate": 0.000092,
-      "ref_vs_plain": 0.000056,
-      "ref_vs_metal": 0.000128,
-      "accelerate_vs_plain": 0.000083,
-      "fresh_vs_reused": 0.000048,
-      "metal_fresh_vs_reuse": 0.00001
-    }
-  },
   "genmai-90M": {
-    "cap": 0.35,
-    "cap_note": "Published weights are FP32 model.safetensors locally quantized to 8-bit Q8_G64; deterministic quantization delta vs FP32 reference is 0.1664 (0/200 argmax mismatches), while engine cross-backend and reuse tolerances remain <= 0.00078 (<< 0.05).",
-    "first_run_date": "2026-12-29",
+    "cap": 1.5,
+    "cap_note": "Published weights are FP32 model.safetensors locally quantized to 6-bit Q6_G64 layers + 8-bit Q8_G64 embeddings; deterministic quantization delta vs FP32 reference is 0.7375 (0/200 argmax mismatches), while engine cross-backend and reuse tolerances remain <= 0.00078 (<< 0.05).",
+    "first_run_date": "2026-12-30",
     "first_run_max_diff": {
-      "ref_vs_accelerate": 0.16640615463256836,
-      "ref_vs_plain": 0.16638422012329102,
-      "ref_vs_metal": 0.16643035411834717,
-      "accelerate_vs_plain": 0.000339508056640625,
-      "accelerate_vs_metal": 0.0003886222839355469,
-      "fresh_vs_reused": 0.00006508827209472656,
-      "metal_fresh_vs_reuse": 0.00022429227828979492
+      "ref_vs_accelerate": 0.7374691963195801,
+      "ref_vs_plain": 0.7373981475830078,
+      "ref_vs_metal": 0.7374463081359863,
+      "accelerate_vs_plain": 0.000396728515625,
+      "accelerate_vs_metal": 0.00026226043701171875,
+      "fresh_vs_reused": 0.00005340576171875,
+      "metal_fresh_vs_reuse": 0.0002307891845703125
     },
     "tolerances": {
-      "ref_vs_accelerate": 0.333,
-      "ref_vs_plain": 0.333,
-      "ref_vs_metal": 0.333,
+      "ref_vs_accelerate": 1.475,
+      "ref_vs_plain": 1.475,
+      "ref_vs_metal": 1.475,
       "accelerate_vs_plain": 0.00068,
       "accelerate_vs_metal": 0.00078,
       "fresh_vs_reused": 0.000131,

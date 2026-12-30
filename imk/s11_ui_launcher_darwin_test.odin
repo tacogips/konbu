@@ -84,16 +84,16 @@ s11_test_resolver :: proc(
 	switch choice {
 	case .None:
 		return worker.Model_Config{}, ""
-	case .Zenz_V3_5_XSmall:
+	case .Genmai_90M:
 		return worker.Model_Config{
 			adapter = model.fake_adapter(),
 			dir     = models_dir,
-		}, "zenz-v3.5-xsmall"
-	case .Nagamochi_V1_Stage2:
+		}, "genmai-90M"
+	case .Genmai_310M:
 		return worker.Model_Config{
 			adapter = model.fake_adapter(),
 			dir     = models_dir,
-		}, "nagamochi-v1-stage2"
+		}, "genmai-310M"
 	}
 	return worker.Model_Config{}, ""
 }
@@ -126,7 +126,7 @@ test_s11_settings_all_four_fields_applied_on_next_activation :: proc(t: ^testing
 	defer delete(weights_path)
 	testing.expect(t, model.write_fake_weights(weights_path, model.FAKE_ADAPTER_NAME))
 
-	// Start with defaults: live=true, model=zenz, context=true, punctuation=kuten_touten (、。).
+	// Start with defaults: live=true, model=genmai-90M, context=true, punctuation=kuten_touten (、。).
 	init_cfg := settings.defaults()
 	_, serr := settings.save_fields(settings_path, init_cfg, settings.ALL_FIELDS, context.allocator)
 	testing.expect_value(t, serr, settings.Error.None)
@@ -153,7 +153,7 @@ test_s11_settings_all_four_fields_applied_on_next_activation :: proc(t: ^testing
 	id := controller_session_id(ctrl)
 	testing.expect(t, session_set_client_override(runtime_table(), id, &c))
 
-	// First activation loads defaults and starts worker with zenz.
+	// First activation loads defaults and starts worker with genmai-90M.
 	controller_activate(ctrl)
 	for _ in 0 ..< 40 {
 		pump_main_runloop(0.01)
@@ -176,12 +176,13 @@ test_s11_settings_all_four_fields_applied_on_next_activation :: proc(t: ^testing
 	testing.expect(t, entry.context_read_calls > ctx_reads_before, "context read when use_context=true")
 	testing.expect(t, strings.contains(fake_client_text(&fc), "、。"), "default punctuation emits 、。")
 
-	// Now change ALL FOUR fields in settings.json (as konbu-ui Settings page does).
+	// Now change ALL fields in settings.json (as konbu-ui Settings page does).
 	updated := settings.Settings{
-		live        = false,
-		model       = .None,
-		use_context = false,
-		punctuation = .Comma_Period,
+		live          = false,
+		model         = .None,
+		use_context   = false,
+		context_range = settings.context_range_line(),
+		punctuation   = .Comma_Period,
 	}
 	_, serr2 := settings.save_fields(settings_path, updated, settings.ALL_FIELDS, context.allocator)
 	testing.expect_value(t, serr2, settings.Error.None)
@@ -200,16 +201,47 @@ test_s11_settings_all_four_fields_applied_on_next_activation :: proc(t: ^testing
 
 	testing.expect(t, !entry.sess.comp.live, "reloaded live=false")
 	testing.expect(t, !runtime_table().use_context, "reloaded context=false")
+	testing.expect_value(t, runtime_table().context_range, model.context_range_line())
 	testing.expect_value(t, entry.sess.punctuation, engine.Punctuation.Comma_Period)
 	testing.expect_value(t, worker.snapshot(session_table_worker(runtime_table())).model_state, worker.Snapshot{model_state = .Off}.model_state)
 
-	// Verify behavior on live typing: classic mode keeps hiragana, no context is read, `,` and `.` produce `，` and `．`.
+	// Verify behavior on live typing: classic mode keeps hiragana, no context is read even with context_range="line",
+	// and `,` / `.` produce `，` and `．`.
 	ctx_reads_after := entry.context_read_calls
 	testing.expect(t, send_ascii_string(ctrl, "kyou,."))
 	testing.expect_value(t, entry.context_read_calls, ctx_reads_after)
+	testing.expect_value(t, entry.ctx_left, "")
+	testing.expect_value(t, entry.ctx_right, "")
 	testing.expect_value(t, s11_marked_text(&fc), "きょう，．")
 	testing.expect(t, controller_send_key_event(ctrl, make_key_event(engine.Key{kind = .Enter})))
 	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "きょう，．"), "updated punctuation emits ，．")
+
+	// Re-enable context with context_range = 80 and verify hot-reload at next activation.
+	updated_ctx := updated
+	updated_ctx.use_context = true
+	updated_ctx.context_range = settings.Context_Range{kind = .Chars, chars = 80}
+	_, serr_ctx := settings.save_fields(settings_path, updated_ctx, {.Context, .Context_Range}, context.allocator)
+	testing.expect_value(t, serr_ctx, settings.Error.None)
+	s11_bump_mtime(settings_path)
+	controller_deactivate(ctrl)
+	controller_activate(ctrl)
+	testing.expect(t, runtime_table().use_context, "reloaded context=true")
+	testing.expect_value(t, runtime_table().context_range, model.Context_Range{kind = .Chars, chars = 80})
+	testing.expect(t, !runtime_table().settings_invalid_context_range)
+
+	// Invalid context_range in settings.json falls back to 40 with a menu note without overwriting the file.
+	bad_json := `{"live": false, "model": "none", "context": true, "context_range": 999, "punctuation": "comma_period"}`
+	testing.expect(t, os.write_entire_file(settings_path, transmute([]u8)bad_json) == nil)
+	s11_bump_mtime(settings_path)
+	controller_deactivate(ctrl)
+	controller_activate(ctrl)
+	testing.expect_value(t, runtime_table().context_range, model.default_context_range())
+	testing.expect(t, runtime_table().settings_invalid_context_range, "invalid context_range note set")
+	testing.expect(t, !runtime_table().settings_broken, "other valid fields still loaded")
+	raw_after_bad, rb_err := os.read_entire_file_from_path(settings_path, context.allocator)
+	testing.expect(t, rb_err == nil)
+	testing.expect_value(t, string(raw_after_bad), bad_json)
+	delete(raw_after_bad)
 
 	// Also verify Kuten_Period (`、．`) on another activation.
 	updated2 := updated

@@ -11,6 +11,7 @@ Replay_State :: struct {
 	last_pub_ok:     bool,
 	last_replaced:   u32,
 	last_task:       req.Task,
+	last_gen_ok:     bool,
 	last_delivery:   req.Delivery,
 	last_fin_ticket: u32,
 	last_dropped:    u32,
@@ -84,6 +85,7 @@ clear_outputs :: proc(s: ^Replay_State) {
 	s.last_pub_ok = false
 	s.last_replaced = 0
 	s.last_task = .Wait
+	s.last_gen_ok = false
 	s.last_delivery = .Drop
 	s.last_fin_ticket = 0
 	s.last_dropped = 0
@@ -145,6 +147,9 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	case Action_Take:
 		s.last_task = req.take(&s.slots)
 		return true
+	case Action_BeginGenerate:
+		s.last_gen_ok = req.begin_generate(&s.slots)
+		return true
 	case Action_Finish:
 		res := req.finish(&s.slots, status_from_int(act.value))
 		s.last_delivery = res.delivery
@@ -193,6 +198,7 @@ compare :: proc(s: ^Replay_State, expected: Expected, diffs: ^[dynamic]q.Field_D
 	ok = q.check_field(diffs, "st.running_kind", expected.st.running_kind, kind_to_expected(s.slots.running_kind)) && ok
 	ok = q.check_field(diffs, "st.latest", expected.st.latest, i64(s.slots.latest)) && ok
 	ok = q.check_field(diffs, "st.latest_invalidated", expected.st.latest_invalidated, s.slots.latest_invalidated) && ok
+	ok = q.check_field(diffs, "st.generating", expected.st.generating, s.slots.generating) && ok
 	ok = q.check_field(diffs, "st.cancel", expected.st.cancel, s.slots.cancel) && ok
 	ok = q.check_field(diffs, "st.stopping", expected.st.stopping, s.slots.stopping) && ok
 	ok = q.check_field(diffs, "st.model", expected.st.model, model_to_expected(s.slots.model)) && ok
@@ -203,6 +209,7 @@ compare :: proc(s: ^Replay_State, expected: Expected, diffs: ^[dynamic]q.Field_D
 	ok = q.check_field(diffs, "last_pub_ok", expected.last_pub_ok, s.last_pub_ok) && ok
 	ok = q.check_field(diffs, "last_replaced", expected.last_replaced, i64(s.last_replaced)) && ok
 	ok = q.check_field(diffs, "last_task", expected.last_task, task_to_expected(s.last_task)) && ok
+	ok = q.check_field(diffs, "last_gen_ok", expected.last_gen_ok, s.last_gen_ok) && ok
 	ok = q.check_field(diffs, "last_delivery", expected.last_delivery, delivery_to_expected(s.last_delivery)) && ok
 	ok = q.check_field(diffs, "last_fin_ticket", expected.last_fin_ticket, i64(s.last_fin_ticket)) && ok
 	ok = q.check_field(diffs, "last_dropped", expected.last_dropped, i64(s.last_dropped)) && ok
@@ -215,8 +222,9 @@ action_name :: proc(a: Action) -> string {
 	switch _ in a {
 	case Action_Init:       return "Init"
 	case Action_Publish:    return "Publish"
-	case Action_Take:       return "Take"
-	case Action_Finish:     return "Finish"
+	case Action_Take:          return "Take"
+	case Action_BeginGenerate: return "BeginGenerate"
+	case Action_Finish:        return "Finish"
 	case Action_Reload:     return "Reload"
 	case Action_Opened:     return "Opened"
 	case Action_Invalidate: return "Invalidate"

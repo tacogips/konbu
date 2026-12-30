@@ -6,6 +6,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -2479,4 +2480,308 @@ test_lm4_model_change_updates_rank_deadline_immediately :: proc(t: ^testing.T) {
 		testing.expect_value(t, ctrl_mismatch.close_calls, 1)
 		sync.mutex_unlock(&ctrl_mismatch.mu)
 	}
+}
+
+@(private = "file")
+Gen_Mock_State :: struct {
+	mu:               sync.Mutex,
+	cond:             sync.Cond,
+	gen_calls:        int,
+	gen_entered:      bool,
+	gen_gate:         bool,
+	gen_released:     bool,
+	gen_status:       model.Status,
+	gen_saw_cancel:   bool,
+	score_calls:      int,
+	score_skip_flags: [8]bool,
+}
+
+@(private = "file")
+g_gen_mock_state: ^Gen_Mock_State
+
+@(private = "file")
+gen_mock_open :: proc(dir: string, allocator: runtime.Allocator) -> (model.Handle, model.Error) {
+	_ = dir
+	_ = allocator
+	return model.Handle(g_gen_mock_state), .None
+}
+
+@(private = "file")
+gen_mock_close :: proc(h: model.Handle) {
+	_ = h
+}
+
+@(private = "file")
+gen_mock_info :: proc(h: model.Handle) -> model.Info {
+	_ = h
+	return model.Info{name = "gen-mock", max_tokens = 256, backend = "fake", rank_deadline_ms = 200}
+}
+
+@(private = "file")
+gen_mock_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+	st := cast(^Gen_Mock_State)rawptr(h)
+	if st != nil {
+		sync.mutex_lock(&st.mu)
+		if st.score_calls < len(st.score_skip_flags) {
+			st.score_skip_flags[st.score_calls] = r.allow_self_lm_skip
+		}
+		st.score_calls += 1
+		sync.mutex_unlock(&st.mu)
+	}
+	if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+		return .Cancelled
+	}
+	for i in 0 ..< len(out) {
+		out[i] = model.Score{log_prob = -1.0 - f32(i), kkc_log_prob = -1.0 - f32(i), has_kkc_log_prob = true, diverge_at = 0}
+	}
+	return .Done
+}
+
+@(private = "file")
+gen_mock_generate :: proc(
+	h: model.Handle,
+	r: model.Generate_Request,
+	cancel: ^u32,
+	out: []model.Generated_Candidate,
+	allocator: runtime.Allocator,
+) -> (int, model.Status) {
+	_ = r
+	st := cast(^Gen_Mock_State)rawptr(h)
+	sync.mutex_lock(&st.mu)
+	st.gen_calls += 1
+	st.gen_entered = true
+	sync.cond_broadcast(&st.cond)
+	for st.gen_gate && !st.gen_released {
+		if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+			st.gen_saw_cancel = true
+			sync.mutex_unlock(&st.mu)
+			return 0, .Cancelled
+		}
+		_ = sync.cond_wait_with_timeout(&st.cond, &st.mu, 5 * time.Millisecond)
+	}
+	want_st := st.gen_status
+	sync.mutex_unlock(&st.mu)
+
+	if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+		return 0, .Cancelled
+	}
+	if want_st != .Done {
+		return 0, want_st
+	}
+	if len(out) == 0 {
+		return 0, .Done
+	}
+	s0, e0 := strings.clone("変換候補A", allocator)
+	if e0 != .None {
+		return 0, .Failed
+	}
+	out[0] = model.Generated_Candidate{surface = s0, log_prob = -0.5}
+	return 1, .Done
+}
+
+@(test)
+test_g2_worker_score_then_generate_cancel_and_late :: proc(t: ^testing.T) {
+	adp := model.Adapter{
+		name             = "gen-mock",
+		rank_deadline_ms = 200,
+		open             = gen_mock_open,
+		close            = gen_mock_close,
+		info             = gen_mock_info,
+		score            = gen_mock_score,
+		generate         = gen_mock_generate,
+	}
+
+	Gen_Capture :: struct {
+		mu:       sync.Mutex,
+		cond:     sync.Cond,
+		count:    int,
+		statuses: [8]Result_Status,
+		dels:     [8]request.Delivery,
+		gen_cnts: [8]int,
+		tickets:  [8]u32,
+	}
+	on_res :: proc(res: ^Result, ctx: rawptr) {
+		defer free_result(res)
+		cap := cast(^Gen_Capture)ctx
+		sync.mutex_lock(&cap.mu)
+		if cap.count < len(cap.statuses) {
+			idx := cap.count
+			cap.statuses[idx] = res.status
+			cap.dels[idx] = res.delivery
+			cap.gen_cnts[idx] = len(result_generated(res))
+			cap.tickets[idx] = res.ticket
+			cap.count += 1
+		}
+		sync.cond_broadcast(&cap.cond)
+		sync.mutex_unlock(&cap.mu)
+	}
+	wait_cnt :: proc(cap: ^Gen_Capture, want: int) -> bool {
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&cap.mu)
+		defer sync.mutex_unlock(&cap.mu)
+		for cap.count < want {
+			rem := time.tick_diff(time.tick_now(), dl)
+			if rem <= 0 do return false
+			_ = sync.cond_wait_with_timeout(&cap.cond, &cap.mu, rem)
+		}
+		return true
+	}
+
+	gst := Gen_Mock_State{gen_status = .Done}
+	g_gen_mock_state = &gst
+	defer { g_gen_mock_state = nil }
+
+	cap: Gen_Capture
+	w, err := start(Options{
+		initial   = Model_Config{adapter = adp, dir = "mock"},
+		on_result = on_res,
+		sink_ctx  = &cap,
+		handoff   = direct_handoff,
+	})
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	defer destroy(w)
+
+	_, ok_open := wait_for_have(w, 1, 2 * time.Second)
+	testing.expect(t, ok_open)
+
+	cands := []string{"橋", "箸"}
+	req := model.Request{reading = "はし", candidates = cands}
+
+	// 1. Score then generate succeeds and delivers generated candidates.
+	t1, ok1 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 1, round = 1, allow_generate = true, num_beams = 2}, req)
+	testing.expect(t, ok1)
+	testing.expect(t, wait_cnt(&cap, 1))
+	testing.expect_value(t, cap.tickets[0], t1)
+	testing.expect_value(t, cap.dels[0], request.Delivery.Scores)
+	testing.expect_value(t, cap.statuses[0], Result_Status.Scores)
+	testing.expect_value(t, cap.gen_cnts[0], 1)
+
+	// 2. Late deadline during generation delivers Status/Deadline with 0 generated candidates and 0 fails.
+	sync.mutex_lock(&gst.mu)
+	gst.gen_status = .Deadline
+	sync.mutex_unlock(&gst.mu)
+
+	t2, ok2 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 2, round = 1, allow_generate = true, num_beams = 2}, req)
+	testing.expect(t, ok2)
+	testing.expect(t, wait_cnt(&cap, 2))
+	testing.expect_value(t, cap.tickets[1], t2)
+	testing.expect_value(t, cap.dels[1], request.Delivery.Status)
+	testing.expect_value(t, cap.statuses[1], Result_Status.Deadline)
+	testing.expect_value(t, cap.gen_cnts[1], 0)
+	testing.expect_value(t, snapshot(w).fails, u8(0))
+
+	// 3. Cancellation during generation by newer publish drops superseded ticket and completes newer ticket.
+	sync.mutex_lock(&gst.mu)
+	gst.gen_status = .Done
+	gst.gen_gate = true
+	gst.gen_released = false
+	gst.gen_entered = false
+	gst.gen_saw_cancel = false
+	sync.mutex_unlock(&gst.mu)
+
+	t3, ok3 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 3, round = 1, allow_generate = true, num_beams = 2}, req)
+	testing.expect(t, ok3)
+
+	// Wait until worker is inside generate().
+	entered := false
+	dl_ent := time.tick_add(time.tick_now(), 2 * time.Second)
+	sync.mutex_lock(&gst.mu)
+	for !gst.gen_entered {
+		rem := time.tick_diff(time.tick_now(), dl_ent)
+		if rem <= 0 do break
+		_ = sync.cond_wait_with_timeout(&gst.cond, &gst.mu, rem)
+	}
+	entered = gst.gen_entered
+	sync.mutex_unlock(&gst.mu)
+	testing.expect(t, entered)
+
+	// Publish newer request while t3 is generating; release gate for t4.
+	t4, ok4 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 4, round = 1, allow_generate = false}, req)
+	testing.expect(t, ok4)
+	testing.expect(t, wait_cnt(&cap, 4))
+
+	sync.mutex_lock(&gst.mu)
+	saw_cancel := gst.gen_saw_cancel
+	sync.mutex_unlock(&gst.mu)
+	testing.expect(t, saw_cancel)
+	testing.expect_value(t, cap.tickets[2], t3)
+	testing.expect_value(t, cap.dels[2], request.Delivery.Drop)
+	testing.expect_value(t, cap.statuses[2], Result_Status.Stale)
+	testing.expect_value(t, cap.gen_cnts[2], 0)
+	testing.expect_value(t, cap.tickets[3], t4)
+	testing.expect_value(t, cap.dels[3], request.Delivery.Scores)
+	testing.expect_value(t, cap.statuses[3], Result_Status.Scores)
+}
+
+@(test)
+test_g3_worker_forwards_allow_self_lm_skip :: proc(t: ^testing.T) {
+	adp := model.Adapter{
+		name             = "gen-mock",
+		rank_deadline_ms = 200,
+		open             = gen_mock_open,
+		close            = gen_mock_close,
+		info             = gen_mock_info,
+		score            = gen_mock_score,
+	}
+
+	gst := Gen_Mock_State{gen_status = .Done}
+	g_gen_mock_state = &gst
+	defer { g_gen_mock_state = nil }
+
+	col: Result_Collector
+	collector_init(&col)
+	defer collector_destroy(&col)
+
+	w, err := start(Options{
+		initial   = Model_Config{adapter = adp, dir = "mock"},
+		on_result = collector_on_result,
+		sink_ctx  = &col,
+		handoff   = direct_handoff,
+	})
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	defer destroy(w)
+
+	_, ok_open := wait_for_have(w, 1, 2 * time.Second)
+	testing.expect(t, ok_open)
+
+	cands := []string{"橋", "箸"}
+	req_skip := model.Request{
+		reading            = "はし",
+		candidates         = cands,
+		allow_self_lm_skip = true,
+	}
+	t1, ok1 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 1, round = 1}, req_skip)
+	testing.expect(t, ok1)
+	testing.expect(t, collector_wait_count(&col, 1, 2 * time.Second))
+
+	req_noskip := model.Request{
+		reading            = "はし",
+		candidates         = cands,
+		allow_self_lm_skip = false,
+	}
+	t2, ok2 := publish(w, .Rank, Job_Meta{session_id = 1, gen = 2, round = 2}, req_noskip)
+	testing.expect(t, ok2)
+	testing.expect(t, collector_wait_count(&col, 2, 2 * time.Second))
+
+	r1, g1 := collector_get(&col, 0)
+	r2, g2 := collector_get(&col, 1)
+	testing.expect(t, g1 && g2)
+	testing.expect_value(t, r1.ticket, t1)
+	testing.expect_value(t, r1.status, Result_Status.Scores)
+	testing.expect_value(t, r2.ticket, t2)
+	testing.expect_value(t, r2.status, Result_Status.Scores)
+
+	sync.mutex_lock(&gst.mu)
+	calls := gst.score_calls
+	skip0 := gst.score_skip_flags[0]
+	skip1 := gst.score_skip_flags[1]
+	sync.mutex_unlock(&gst.mu)
+
+	testing.expect_value(t, calls, 2)
+	testing.expect(t, skip0)
+	testing.expect(t, !skip1)
 }

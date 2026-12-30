@@ -66,12 +66,12 @@ def _test_signal_interrupt(bin_path: Path, sig: signal.Signals, label: str, expe
         out_dir.mkdir()
 
         # File 1: real small file; File 2: FIFO that blocks forever so curl stays active.
-        f1 = repo / "vocab.json"
+        f1 = repo / "config.json"
         f1_bytes = b'{"ok":true}'
         f1.write_bytes(f1_bytes)
         f1_sha = hashlib.sha256(f1_bytes).hexdigest()
 
-        fifo = repo / "merges.txt"
+        fifo = repo / "tokenizer.json"
         os.mkfifo(fifo)
         dummy_sha = "0" * 64
 
@@ -79,13 +79,13 @@ def _test_signal_interrupt(bin_path: Path, sig: signal.Signals, label: str, expe
             "models": [
                 {
                     "name": "tiny-sig",
-                    "adapter": "zenz-hc4",
+                    "adapter": "gpt2",
                     "repository": "test/sig",
                     "revision": "rev1",
                     "licence": "test",
                     "files": [
-                        {"name": "vocab.json", "size": len(f1_bytes), "sha256": f1_sha},
-                        {"name": "merges.txt", "size": 64, "sha256": dummy_sha},
+                        {"name": "config.json", "size": len(f1_bytes), "sha256": f1_sha},
+                        {"name": "tokenizer.json", "size": 64, "sha256": dummy_sha},
                     ],
                 }
             ]
@@ -174,7 +174,7 @@ def _test_signal_interrupt(bin_path: Path, sig: signal.Signals, label: str, expe
 
 def _test_no_f16_flag_rejected(bin_path: Path) -> None:
     r = subprocess.run(
-        [str(bin_path), "fetch", "zenz-v3.5-xsmall", "--no-f16-matrices"],
+        [str(bin_path), "fetch", "genmai-90M", "--no-f16-matrices"],
         cwd=ROOT,
         capture_output=True,
         text=True,
