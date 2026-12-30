@@ -33,6 +33,29 @@ traces respectively. See current-witness.log and replay-now.log.
 The signed application passed bundle checks including five fixed sequences
 through KonbuInputController with a fake client. See bundle-final.log.
 The installed macOS input source records returned distinct names and
-image URLs. See install.log. Desktop automation failed at connection time.
-The actual switcher, TextEdit typing, panel placement and delay remain
-unverified.
+image URLs. See install.log.
+
+## TextEdit follow-up on 2026-12-30
+
+Computer Use reconnected. System Settings showed ABC, 日本語 – かな入力,
+and Konbu（ローマ字） with the あ glyph. No sources were added or removed.
+The input menu agent timed out. Input was switched by keyboard shortcut
+and checked with TIS. The collapsed icon and menu commands remain unverified.
+
+The following results were observed in a single new TextEdit document.
+The document had keyboard focus within TextEdit, but macOS reported that
+TextEdit was inactive even after Raise and makeKeyAndOrderFront.
+With Konbu selected, the exact sequences below stayed in Latin letters
+and Return inserted a newline.
+
+- `kyouhaiitenkidesu`
+- `kaigishitsuwoyoyakushitekudasai`
+- `atarashiikikainotsukaikatawooboeru`
+
+For `kikai`, Space twice appended two spaces. No candidate list was seen
+in the document view. For `nihongo`, Escape left the letters intact.
+The built-in Japanese kana source produced のんらな for `kyou` in the
+same document. This comparison does not establish why Konbu received
+no visible conversion. Foreground typing, candidate positioning and
+latency still require verification. ABC was restored and the new document
+was discarded without saving.
