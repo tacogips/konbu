@@ -1161,3 +1161,260 @@ test_panel_skips_unchanged_present_and_reuses_trunc_cache :: proc(t: ^testing.T)
 	testing.expect_value(t, err2, Error.None)
 	testing.expect_value(t, st.generation, gen1 + 2)
 }
+
+// Pure table test for multi-line range-check selection placement (TASK.md Part B.1-B.3):
+// verifies exact placement priority (below last line -> above first line -> side with most room
+// -> bottom edge keeping focused finding visible), focus-move stability, multi-screen & Cocoa
+// coordinates, large fonts, implausible client rect fallbacks, and zero overlap with the
+// selection whenever any free place exists.
+@(test)
+test_place_for_selection_table :: proc(t: ^testing.T) {
+	primary_h := 900.0
+	screens := [?]overlay.Screen{
+		overlay.screen_from_cocoa({0, 0, 1440, 900}, {0, 70, 1440, 805}, 2.0, primary_h),       // 0: primary (vis y: 25..830)
+		overlay.screen_from_cocoa({0, 900, 1920, 1080}, {0, 900, 1920, 1055}, 1.0, primary_h),  // 1: above primary (y: -1080..0)
+		overlay.screen_from_cocoa({-1280, 100, 1280, 800}, {-1280, 100, 1280, 775}, 2.0, primary_h), // 2: left of primary (x: -1280..0)
+		overlay.screen_from_cocoa({0, -1080, 1920, 1080}, {0, -1080, 1920, 1055}, 2.0, primary_h),   // 3: below primary (y: 900..1980)
+	}
+
+	has_free_nonoverlapping_spot :: proc(sel_box: overlay.Rect, size: [2]f64, vis: overlay.Rect) -> bool {
+		lo_x := vis.x + PLACEMENT_INSET
+		hi_x := vis.x + vis.w - PLACEMENT_INSET
+		lo_y := vis.y + PLACEMENT_INSET
+		hi_y := vis.y + vis.h - PLACEMENT_INSET
+		if hi_x - lo_x < size.x || hi_y - lo_y < size.y {
+			return false
+		}
+		below_fits := sel_box.y + sel_box.h + PLACEMENT_GAP + size.y <= hi_y
+		above_fits := sel_box.y - PLACEMENT_GAP - size.y >= lo_y
+		right_fits := sel_box.x + sel_box.w + PLACEMENT_GAP + size.x <= hi_x
+		left_fits := sel_box.x - PLACEMENT_GAP - size.x >= lo_x
+		return below_fits || above_fits || right_fits || left_fits
+	}
+
+	Case :: struct {
+		name:              string,
+		sel:               Selection_Placement,
+		size:              [2]f64,
+		expect_screen:     int,
+		expect_side:       popup.Side,
+		check_side:        bool,
+		expect_keep_prev:  bool,
+		expect_avoid_focus: bool,
+		check_left_at_first: bool,
+		expect_sel_box:    overlay.Rect,
+		has_sel_box:       bool,
+	}
+
+	panel_sz := [2]f64{320, 180}
+	cases := [?]Case{
+		{
+			name = "single-line mid screen places below at start",
+			sel = Selection_Placement{
+				first = {300, 200, 14, 20}, last = {480, 200, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			check_left_at_first = true,
+			expect_sel_box = {300, 200, 194, 20}, has_sel_box = true,
+		},
+		{
+			name = "two-line wrapped selection places below line 2, left at line 1 start",
+			sel = Selection_Placement{
+				first = {260, 200, 14, 20}, last = {140, 226, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			check_left_at_first = true,
+			expect_sel_box = {140, 200, 134, 46}, has_sel_box = true,
+		},
+		{
+			name = "two-line selection near bottom flips above line 1",
+			sel = Selection_Placement{
+				first = {260, 680, 14, 20}, last = {400, 710, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Above, check_side = true,
+			check_left_at_first = true,
+			expect_sel_box = {260, 680, 154, 50}, has_sel_box = true,
+		},
+		{
+			name = "long tall selection with more room on right picks right side",
+			sel = Selection_Placement{
+				first = {200, 100, 14, 20}, last = {500, 720, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Right, check_side = true,
+			expect_sel_box = {200, 100, 314, 640}, has_sel_box = true,
+		},
+		{
+			name = "long tall selection with more room on left picks left side",
+			sel = Selection_Placement{
+				first = {800, 100, 14, 20}, last = {1300, 720, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Left, check_side = true,
+			expect_sel_box = {800, 100, 514, 640}, has_sel_box = true,
+		},
+		{
+			name = "full-screen selection with focus near top places at bottom edge",
+			sel = Selection_Placement{
+				first = {40, 60, 14, 20}, last = {1380, 760, 14, 20}, has_last = true,
+				focus = {120, 150, 60, 20}, has_focus = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			expect_avoid_focus = true,
+		},
+		{
+			name = "full-screen selection with focus near bottom avoids covering focus",
+			sel = Selection_Placement{
+				first = {40, 60, 14, 20}, last = {1380, 760, 14, 20}, has_last = true,
+				focus = {100, 720, 60, 20}, has_focus = true,
+			},
+			size = panel_sz, expect_screen = 0,
+			expect_avoid_focus = true,
+		},
+		{
+			name = "large font 72pt two-line selection clears full tall line height",
+			sel = Selection_Placement{
+				first = {200, 120, 48, 84}, last = {300, 220, 48, 84}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			check_left_at_first = true,
+			expect_sel_box = {200, 120, 148, 184}, has_sel_box = true,
+		},
+		{
+			name = "large font 120pt near bottom flips cleanly above first line",
+			sel = Selection_Placement{
+				first = {200, 560, 60, 120}, last = {320, 690, 60, 120}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Above, check_side = true,
+			expect_sel_box = {200, 560, 180, 250}, has_sel_box = true,
+		},
+		{
+			name = "upper screen (negative y) places below line 2 inside upper visible frame",
+			sel = Selection_Placement{
+				first = {400, -900, 14, 20}, last = {200, -860, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 1, expect_side = .Below, check_side = true,
+			check_left_at_first = true,
+			expect_sel_box = {200, -900, 214, 60}, has_sel_box = true,
+		},
+		{
+			name = "left screen (negative x) near bottom flips above line 1",
+			sel = Selection_Placement{
+				first = {-1000, 640, 14, 20}, last = {-800, 680, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 2, expect_side = .Above, check_side = true,
+			expect_sel_box = {-1000, 640, 214, 60}, has_sel_box = true,
+		},
+		{
+			name = "lower screen (y >= primary_h) places below line 2",
+			sel = Selection_Placement{
+				first = {300, 1100, 14, 20}, last = {500, 1140, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 3, expect_side = .Below, check_side = true,
+			expect_sel_box = {300, 1100, 214, 60}, has_sel_box = true,
+		},
+		{
+			name = "implausible empty last rect falls back to first rect",
+			sel = Selection_Placement{
+				first = {300, 200, 14, 20}, last = {0, 0, 0, 0}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			expect_sel_box = {300, 200, 14, 20}, has_sel_box = true,
+		},
+		{
+			name = "implausible inverted last rect above first falls back to first rect",
+			sel = Selection_Placement{
+				first = {300, 400, 14, 20}, last = {300, 200, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			expect_sel_box = {300, 400, 14, 20}, has_sel_box = true,
+		},
+		{
+			name = "implausible off-screen/huge last rect falls back to first rect",
+			sel = Selection_Placement{
+				first = {300, 200, 14, 20}, last = {99999, 200, 14, 2000}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			expect_sel_box = {300, 200, 14, 20}, has_sel_box = true,
+		},
+		{
+			name = "implausible NaN last rect falls back to first rect",
+			sel = Selection_Placement{
+				first = {300, 200, 14, 20}, last = {math.nan_f64(), 220, 14, 20}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0, expect_side = .Below, check_side = true,
+			expect_sel_box = {300, 200, 14, 20}, has_sel_box = true,
+		},
+		{
+			name = "both rects empty falls back to today's place_among_screens",
+			sel = Selection_Placement{
+				first = {0, 0, 0, 0}, last = {0, 0, 0, 0}, has_last = true,
+			},
+			size = panel_sz, expect_screen = 0,
+		},
+		{
+			name = "focus move keeps prev_frame when new focus is not covered",
+			sel = Selection_Placement{
+				first = {40, 60, 14, 20}, last = {1380, 760, 14, 20}, has_last = true,
+				focus = {200, 220, 60, 20}, has_focus = true,
+				prev_frame = {40, 642, 320, 180}, has_prev_frame = true,
+			},
+			size = panel_sz, expect_screen = 0,
+			expect_keep_prev = true, expect_avoid_focus = true,
+		},
+		{
+			name = "focus move repositions prev_frame when it would cover new focus",
+			sel = Selection_Placement{
+				first = {40, 60, 14, 20}, last = {1380, 760, 14, 20}, has_last = true,
+				focus = {120, 700, 60, 20}, has_focus = true,
+				prev_frame = {40, 642, 320, 180}, has_prev_frame = true,
+			},
+			size = panel_sz, expect_screen = 0,
+			expect_keep_prev = false, expect_avoid_focus = true,
+		},
+	}
+
+	for tc in cases {
+		res, ok := place_for_selection(tc.sel, tc.size, screens[:])
+		testing.expectf(t, ok, "case %q: placement failed", tc.name)
+		if !ok {
+			continue
+		}
+		want_scr := screens[tc.expect_screen]
+		testing.expectf(t, res.screen.frame == want_scr.frame, "case %q: got screen %v want %v", tc.name, res.screen.frame, want_scr.frame)
+		testing.expectf(t, rect_inside(res.frame, want_scr.visible), "case %q: frame %v escaped visible %v", tc.name, res.frame, want_scr.visible)
+		if tc.check_side {
+			testing.expectf(t, res.side == tc.expect_side, "case %q: got side %v want %v (frame=%v)", tc.name, res.side, tc.expect_side, res.frame)
+		}
+		if tc.check_left_at_first {
+			testing.expectf(t, abs(res.frame.x - tc.sel.first.x) <= 1.0, "case %q: left edge %.1f != first.x %.1f", tc.name, res.frame.x, tc.sel.first.x)
+		}
+		if tc.expect_keep_prev {
+			testing.expectf(t, res.frame == tc.sel.prev_frame, "case %q: expected prev_frame %v kept, got %v", tc.name, tc.sel.prev_frame, res.frame)
+		} else if tc.sel.has_prev_frame {
+			testing.expectf(t, res.frame != tc.sel.prev_frame, "case %q: expected panel to move off covered focus", tc.name)
+		}
+		if tc.expect_avoid_focus && tc.sel.has_focus {
+			testing.expectf(t, !rect_overlaps_target(res.frame, tc.sel.focus), "case %q: frame %v overlaps focus %v", tc.name, res.frame, tc.sel.focus)
+		}
+		if tc.has_sel_box && has_free_nonoverlapping_spot(tc.expect_sel_box, tc.size, want_scr.visible) {
+			testing.expectf(
+				t,
+				!rect_overlaps_target(res.frame, tc.expect_sel_box),
+				"case %q: frame %v overlaps selection %v despite free space",
+				tc.name, res.frame, tc.expect_sel_box,
+			)
+		}
+	}
+
+	// Verify Cocoa-coordinate wrapper converts two-line selection (line 1 y=680, line 2 y=640 in Cocoa y-up)
+	// and places the panel cleanly below line 2 in top-left coords.
+	cocoa_sel := Selection_Placement{
+		first    = {260, 680, 14, 20}, // top-left y = 900 - 700 = 200
+		last     = {140, 640, 14, 20}, // top-left y = 900 - 660 = 240, bottom = 260
+		has_last = true,
+	}
+	cres, cok := place_for_selection_from_cocoa(cocoa_sel, panel_sz, primary_h, screens[:])
+	testing.expect(t, cok)
+	testing.expect_value(t, cres.side, popup.Side.Below)
+	testing.expect(t, cres.frame.y >= 260.0 + PLACEMENT_GAP - 1e-6)
+	testing.expect(t, abs(cres.frame.x - 260.0) <= 1.0)
+}

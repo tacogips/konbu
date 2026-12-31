@@ -41,6 +41,7 @@ Fake_Client_Config :: struct {
 	throw_on_marked_range:    bool,
 	throw_on_length:          bool,
 	throw_on_first_rect:      bool,
+	on_first_rect:            proc(fc: ^Fake_Client, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
 	imk_range_mode:           bool, // simulate macOS InputMethodKit markedRange/selectedRange reporting after replacing setMarkedText
 	unwritten_actual_range:   bool, // leave actualRange as NOT_FOUND_RANGE
 	unwritten_left_only:      bool, // leave actualRange unwritten only when req ends at or before selection start
@@ -630,6 +631,9 @@ fake_first_rect :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: 
 		return {}, NOT_FOUND_RANGE, false
 	}
 	fc.last_first_rect_req = req
+	if fc.config.on_first_rect != nil {
+		return fc.config.on_first_rect(fc, req)
+	}
 	return fc.first_rect, req, true
 }
 

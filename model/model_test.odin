@@ -90,11 +90,15 @@ test_fake_conformance :: proc(t: ^testing.T) {
 test_sanitize_context :: proc(t: ^testing.T) {
 	buf: [LINE_MAX_CONTEXT_RUNES]rune
 
-	// Paragraph boundaries discard previous/next lines.
+	// Paragraph boundaries discard previous/next lines (LF, CR, Unicode LS U+2028, PS U+2029).
 	testing.expect_value(t, sanitize_left("前の段落です。\n", buf[:]), 0)
 	testing.expect_value(t, sanitize_left("前の段落です。\r", buf[:]), 0)
+	testing.expect_value(t, sanitize_left("前の段落です。\u2028", buf[:]), 0)
+	testing.expect_value(t, sanitize_left("前の段落です。\u2029", buf[:]), 0)
 	testing.expect_value(t, sanitize_right("\n次の段落です。", buf[:]), 0)
 	testing.expect_value(t, sanitize_right("\r次の段落です。", buf[:]), 0)
+	testing.expect_value(t, sanitize_right("\u2028次の段落です。", buf[:]), 0)
+	testing.expect_value(t, sanitize_right("\u2029次の段落です。", buf[:]), 0)
 
 	// PUA runes are stripped; spaces map to U+3000.
 	testing.expect_value(t, sanitize_left("\uEE00\uE123\U000F0000", buf[:]), 0)

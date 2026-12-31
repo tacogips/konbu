@@ -323,7 +323,8 @@ Session_Table :: struct {
 	panel_draw_failures:     u64,
 	last_panel_err:          panel.Error,
 	resolve_client:          proc(id: Session_ID) -> (Client, bool),
-	panel_show_override:     proc(p: ^panel.Panel, cocoa_anchor: panel.Rect, level: i32) -> panel.Error,
+	panel_show_override:           proc(p: ^panel.Panel, cocoa_anchor: panel.Rect, level: i32) -> panel.Error,
+	panel_show_selection_override: proc(p: ^panel.Panel, cocoa_sel: panel.Selection_Placement, level: i32) -> panel.Error,
 }
 
 @(private = "file")
@@ -495,11 +496,17 @@ trim_left_context_tail :: proc(src: string, max_chars: int, allocator: runtime.A
 		return "", true
 	}
 	start_off := 0
-	for i := len(src) - 1; i >= 0; i -= 1 {
-		if src[i] == '\n' || src[i] == '\r' {
-			start_off = i + 1
+	pos := len(src)
+	for pos > 0 {
+		r, w := utf8.decode_last_rune_in_string(src[:pos])
+		if w <= 0 {
 			break
 		}
+		if model.is_context_line_break(r) {
+			start_off = pos
+			break
+		}
+		pos -= w
 	}
 	active := src[start_off:]
 	if len(active) == 0 {

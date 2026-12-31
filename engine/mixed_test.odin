@@ -1617,3 +1617,84 @@ test_mixed_text_ending_in_a_word_gets_the_space :: proc(t: ^testing.T) {
 		testing.expect_value(t, out.inserted, "これはarchtype ")
 	}
 }
+
+@(test)
+test_mixed_homophone_preservation_pass_d_and_model_reading :: proc(t: ^testing.T) {
+	md := build_mixed_test_dict()
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	s, serr := session_init(&eng, live = true, model_off = false)
+	testing.expect_value(t, serr, runtime.Allocator_Error.None)
+	defer session_destroy(&s)
+	s.kana_mode = true
+
+	// Type `serverのはし` (mock dict has `はし` -> `橋` cost 1200 and `箸` cost 1400).
+	type_kana_mixed_str(&s, "serverのはし")
+
+	// Before any decided mixed span, `session_model_reading` returns the raw kana reading.
+	rd_buf: [256]u8
+	testing.expect_value(t, session_model_reading(&s, rd_buf[:]), session_reading(&s))
+
+	// Pass D generates BOTH `serverの橋` AND `serverの箸` sharing the same mixed span in one set.
+	set, merr := build_mixed_candidates(&s, context.allocator)
+	testing.expect_value(t, merr, Error.None)
+	defer free_mixed_candidate_set(&set)
+	testing.expect(t, !set.skipped)
+	testing.expect(t, set.count <= MAX_MIXED_CANDS)
+	idx_hashi_bridge := -1
+	idx_hashi_chop := -1
+	for i in 0 ..< set.count {
+		if set.cands[i].surface == "serverの橋" { idx_hashi_bridge = i }
+		if set.cands[i].surface == "serverの箸" { idx_hashi_chop = i }
+	}
+	testing.expect(t, idx_hashi_bridge >= 0, "expected dict top-1 mixed candidate `serverの橋`")
+	testing.expect(t, idx_hashi_chop >= 0, "expected Pass D homophone variant `serverの箸`")
+
+	// Self-LM preferring `serverの箸` chooses it over `serverの橋` and pure Japanese.
+	scores: [MAX_MIXED_CANDS + 1]model.Score
+	scores[0] = model.Score{log_prob = -14.0, has_kkc_log_prob = true}
+	for i in 0 ..< set.count {
+		lp := f32(-15.0)
+		if i == idx_hashi_bridge { lp = -10.0 }
+		if i == idx_hashi_chop { lp = -7.0 }
+		scores[i + 1] = model.Score{log_prob = lp, has_kkc_log_prob = true}
+	}
+	dec := decide_mixed_candidate(&s, &set, scores[:set.count + 1], "", "")
+	testing.expect(t, dec.accept && dec.winner_idx == idx_hashi_chop)
+
+	// Apply `serverの橋` first to simulate a previously decided span, then verify:
+	// (a) `session_model_reading` substitutes `server` into the KKC reading (`serverのはし`).
+	// (b) `decide_mixed_candidate` upgrades `prev_decided` (`serverの橋`) to `serverの箸` when
+	//     both share the exact same mixed spans and `serverの箸` scores higher.
+	_, aerr := session_apply_mixed_decision(&s, &set, Mixed_Decision{accept = true, winner_idx = idx_hashi_bridge})
+	testing.expect_value(t, aerr, Error.None)
+	testing.expect_value(t, s.decided_mixed_count, 1)
+	testing.expect_value(t, session_model_reading(&s, rd_buf[:]), "serverのはし")
+
+	set2, merr2 := build_mixed_candidates(&s, context.allocator)
+	testing.expect_value(t, merr2, Error.None)
+	defer free_mixed_candidate_set(&set2)
+	testing.expect(t, set2.has_prev_decided)
+	idx2_bridge := -1
+	idx2_chop := -1
+	for i in 0 ..< set2.count {
+		if set2.cands[i].surface == "serverの橋" { idx2_bridge = i }
+		if set2.cands[i].surface == "serverの箸" { idx2_chop = i }
+	}
+	testing.expect(t, idx2_bridge >= 0 && idx2_chop >= 0)
+	scores2: [MAX_MIXED_CANDS + 1]model.Score
+	scores2[0] = model.Score{log_prob = -10.0, has_kkc_log_prob = true}
+	for i in 0 ..< set2.count {
+		lp := f32(-15.0)
+		// Even when prev_decided (`bridge`) is slightly below JP (-10.2), the same-span
+		// homophone variant (`chop` at -7.5) upgrades it cleanly!
+		if i == idx2_bridge { lp = -10.2 }
+		if i == idx2_chop { lp = -7.5 }
+		scores2[i + 1] = model.Score{log_prob = lp, has_kkc_log_prob = true}
+	}
+	dec2 := decide_mixed_candidate(&s, &set2, scores2[:set2.count + 1], "", "")
+	testing.expect(t, dec2.accept && dec2.winner_idx == idx2_chop)
+}

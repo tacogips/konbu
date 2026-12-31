@@ -1297,7 +1297,12 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
 
 	surf_buf: [model.MAX_CANDIDATES]string
-	req, rok := engine.build_request(left, right, rd, cands, deadline, surf_buf[:], ctx_range, model.COMPOSITION_RESERVE_TOKENS)
+	model_rd_buf: [engine.MAX_MIXED_SURF_BYTES]u8
+	model_rd := engine.session_model_reading(&entry.sess, model_rd_buf[:])
+	if len(model_rd) == 0 {
+		model_rd = rd
+	}
+	req, rok := engine.build_request(left, right, model_rd, cands, deadline, surf_buf[:], ctx_range, model.COMPOSITION_RESERVE_TOKENS)
 	if !rok {
 		return
 	}
@@ -2036,7 +2041,10 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	}
 
 	cands := engine.session_candidates(&entry.sess)
-	rd := res.job.reading if res.job != nil else ""
+	rd := engine.session_reading(&entry.sess)
+	if len(rd) == 0 && res.job != nil {
+		rd = res.job.reading
+	}
 
 	// Deliver any reading-verified, scored generated candidates through `core/compose.add_generated`
 	// BEFORE `session_scores` finalizes (or holds) the generation, matching `engine/model_rank.odin`.
@@ -2127,7 +2135,12 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 							left := entry.ctx_left if (st.use_context && entry.has_context) else ""
 							right := entry.ctx_right if (st.use_context && entry.has_context) else ""
 							surf2: [model.MAX_CANDIDATES]string
-							req2, rok2 := engine.build_request(left, right, rd, pref_res.candidates, entry.rank_deadline, surf2[:], req_ctx_range, model.COMPOSITION_RESERVE_TOKENS)
+							model_rd_buf2: [engine.MAX_MIXED_SURF_BYTES]u8
+							model_rd2 := engine.session_model_reading(&entry.sess, model_rd_buf2[:])
+							if len(model_rd2) == 0 {
+								model_rd2 = rd
+							}
+							req2, rok2 := engine.build_request(left, right, model_rd2, pref_res.candidates, entry.rank_deadline, surf2[:], req_ctx_range, model.COMPOSITION_RESERVE_TOKENS)
 							if rok2 {
 								meta2 := worker.Job_Meta{
 									session_id      = u64(entry.id),

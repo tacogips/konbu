@@ -125,11 +125,29 @@ Language models are never bundled in `Konbu.app` and are downloaded explicitly b
   or end of one live Japanese composition without committing or switching modes.
   At calm pause, cheap evidence (Japanese dictionary path cost, incomplete
   romaji, capitals, digits/symbols, and a compact 19 KB character trigram model)
-  spares pure Japanese sentences and selects at most 6 whole-sentence mixed
-  candidates for a single Self-LM pass, reconverting the surrounding Japanese
-  with proper connections on both sides and keeping decided spans calm as you
-  keep typing. Each typed span becomes its own segment in the candidate list
-  (with Japanese readings and place-2 particle alternates for ambiguous trailing
-  keys `に/の/と/も/は/を/で`), and pressing Space on any segment inside a
-  misconverted ASCII run offers the longest unbroken typed run (even with the
+  spares pure Japanese sentences and selects at most 6 span sets (plus close
+  Japanese homophone variants within the top span sets, up to 10 whole-sentence
+  candidates total) for a single Self-LM pass, preserving model-ranked Japanese
+  segments and scoring homophones conditioned on the resolved Latin span(s) in
+  one pass. Once a mixed span is decided, further typing substitutes it into the
+  KKC reading so Japanese typed afterward is scored with the Latin prefix rather
+  than garbled kana. Each typed span becomes its own segment in the candidate
+  list (with Japanese readings and place-2 particle alternates for ambiguous
+  trailing keys `に/の/と/も/は/を/で`), and pressing Space on any segment inside
+  a misconverted ASCII run offers the longest unbroken typed run (even with the
   model off or for unknown/misspelt words) to merge and reconvert around it.
+
+### Range check panel placement
+
+When checking a selected range (Control+Shift+R or **選択範囲をチェック**), the
+findings panel avoids covering the selected text:
+- It opens below the last line of the selection aligned to the selection's left
+  edge, or above the first line when there is not enough room below.
+- For a long selection where neither below nor above fits, it uses the side with
+  the most room, or the bottom edge of the screen shifted away from the focused
+  finding so the focused finding stays visible whenever possible.
+- Moving focus between findings keeps the panel steady at its current position
+  unless it would cover the newly focused finding.
+- If an application returns empty or implausible character rectangles, konbu
+  falls back cleanly to single-anchor placement. Candidate lists while composing
+  keep their normal caret placement.

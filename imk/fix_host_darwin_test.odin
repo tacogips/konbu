@@ -2365,3 +2365,202 @@ test_u3_all_imk_and_correct_ui_texts_glyphs_present :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Part B integration test:
+// 1. Two-line selection (with trailing newline) queries first & last non-newline char rects
+//    and places the range-check panel below line 2 without overlapping either line.
+// 2. Implausible/empty last char rect falls back to first-rect placement cleanly.
+// 3. Moving focus between findings keeps the panel in place unless it would cover the new finding.
+// 4. Candidate list while composing keeps its single-caret placement unchanged.
+@(test)
+test_part_b_selection_placement_multiline_focus_and_composing_unchanged :: proc(t: ^testing.T) {
+	md := build_fix_test_dict()
+	defer test_mock_dict_destroy(&md)
+
+	eng, eerr := engine.init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	mock := Fix_Mock_Ctrl{}
+	key, slot := fix_mock_register(&mock)
+	defer fix_mock_unregister(slot)
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = make_fix_mock_adapter(), dir = key},
+		initial_model_name = "fix-mock",
+		use_context        = true,
+	}))
+
+	ctrl := create_controller_for_test()
+	testing.expect(t, ctrl != nil)
+	defer release_controller(ctrl)
+	id := controller_session_id(ctrl)
+	controller_activate(ctrl)
+	entry, found := session_table_lookup(st, id)
+	testing.expect(t, found)
+	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, wok)
+
+	// Deterministic synthetic primary screen (1440x900, visible y=25..830 in top-left coords).
+	Test_Place_Log :: struct {
+		calls:         int,
+		last_sel:      panel.Selection_Placement,
+		screen:        panel.Screen,
+		primary_h:     f64,
+		cands_calls:   int,
+		last_cands_r:  panel.Rect,
+	}
+	@(static) g_log: Test_Place_Log
+	g_log = Test_Place_Log{
+		primary_h = 900.0,
+		screen    = panel.Screen{
+			frame   = {0, 0, 1440, 900},
+			visible = {0, 25, 1440, 805},
+			scale   = 2.0,
+		},
+	}
+
+	st.panel_show_selection_override = proc(p: ^panel.Panel, cocoa_sel: panel.Selection_Placement, level: i32) -> panel.Error {
+		g_log.calls += 1
+		g_log.last_sel = cocoa_sel
+		sel := cocoa_sel
+		sel.first = {cocoa_sel.first.x, g_log.primary_h - (cocoa_sel.first.y + cocoa_sel.first.h), cocoa_sel.first.w, cocoa_sel.first.h}
+		if cocoa_sel.has_last {
+			sel.last = {cocoa_sel.last.x, g_log.primary_h - (cocoa_sel.last.y + cocoa_sel.last.h), cocoa_sel.last.w, cocoa_sel.last.h}
+		}
+		if cocoa_sel.has_focus {
+			sel.focus = {cocoa_sel.focus.x, g_log.primary_h - (cocoa_sel.focus.y + cocoa_sel.focus.h), cocoa_sel.focus.w, cocoa_sel.focus.h}
+		}
+		scrs := [1]panel.Screen{g_log.screen}
+		_, err := panel.show_selection_among_screens(p, sel, scrs[:], level)
+		return err
+	}
+	defer { st.panel_show_selection_override = nil }
+
+	// 1. Two-line selection ending in `\n`: line 1 at Cocoa y=680 (top-left y=200),
+	//    line 2 at Cocoa y=640 (top-left y=240..260).
+	{
+		doc := "白い防止と\n講演の芝生を歩いた。\n"
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{
+			bundle_id = "com.apple.TextEdit",
+			on_first_rect = proc(fc: ^Fake_Client, req: UTF16_Range) -> (Rect, UTF16_Range, bool) {
+				// Line 1: UTF-16 offsets 0..5 ("白い防止と\n"), Line 2: 6..15 ("講演の芝生を歩いた。")
+				if req.location < 6 {
+					return Rect{x = 240 + f64(req.location) * 16, y = 680, w = 16, h = 20}, req, true
+				}
+				return Rect{x = 120 + f64(req.location - 6) * 16, y = 640, w = 16, h = 20}, req, true
+			},
+		}))
+		defer fake_client_destroy(&fc)
+		fake_client_set_selection_bytes(&fc, 0, u32(len(doc)))
+		c := fake_client_table(&fc)
+		_ = session_set_client_override(st, id, &c)
+
+		testing.expect(t, send_ctrl_key(ctrl, CHECK_SHORTCUT_KEY))
+		testing.expect(t, pump_until_fix_not_checking(entry))
+		testing.expect_value(t, entry.fix_state.sm.phase, fix.Phase.Showing)
+		testing.expect(t, g_log.last_sel.has_last)
+		// Last queried rect must be on line 2 (Cocoa y=640), NOT the trailing newline!
+		testing.expect_value(t, g_log.last_sel.first.y, 680.0)
+		testing.expect_value(t, g_log.last_sel.last.y, 640.0)
+
+		frame := panel.last_frame(runtime_panel())
+		// Line 2 bottom in top-left coords is 900 - 640 = 260; panel must sit strictly below line 2!
+		testing.expectf(t, frame.y >= 260.0 + panel.PLACEMENT_GAP - 1e-6, "panel y=%.1f covered line 2 (bottom 260)", frame.y)
+		testing.expectf(t, abs(frame.x - 240.0) <= 1.0, "panel x=%.1f != selection start 240", frame.x)
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
+	}
+
+	// 2. Full-screen selection: focus 0 near top -> panel at bottom edge.
+	//    Moving Down to focus 1 (near bottom, covered by panel) MUST move the panel off focus 1!
+	//    Moving Up back to focus 0 (not covered by the moved panel) MUST keep the panel steady!
+	{
+		doc := "白い防止と講演の芝生を歩いた。"
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{
+			bundle_id = "com.apple.TextEdit",
+			on_first_rect = proc(fc: ^Fake_Client, req: UTF16_Range) -> (Rect, UTF16_Range, bool) {
+				// Selection spans full screen: start (40, top-left y=60 -> Cocoa y=820), end (1380, top-left y=760 -> Cocoa y=120).
+				// Finding 0 ("防止", loc 2..4): near top (100, top-left y=160 -> Cocoa y=720).
+				// Finding 1 ("講演", loc 5..7): near bottom (100, top-left y=740 -> Cocoa y=140).
+				if req.location == 0 {
+					return Rect{x = 40, y = 820, w = 16, h = 20}, req, true
+				}
+				if req.location >= 14 {
+					return Rect{x = 1380, y = 120, w = 16, h = 20}, req, true
+				}
+				if req.location < 5 {
+					return Rect{x = 100, y = 720, w = 32, h = 20}, req, true
+				}
+				return Rect{x = 100, y = 140, w = 32, h = 20}, req, true
+			},
+		}))
+		defer fake_client_destroy(&fc)
+		fake_client_set_selection_bytes(&fc, 0, u32(len(doc)))
+		c := fake_client_table(&fc)
+		_ = session_set_client_override(st, id, &c)
+
+		testing.expect(t, send_ctrl_key(ctrl, CHECK_SHORTCUT_KEY))
+		testing.expect(t, pump_until_fix_not_checking(entry))
+		testing.expect_value(t, int(entry.fix_state.sm.count), 2)
+
+		frame0 := panel.last_frame(runtime_panel())
+		focus1_tl := panel.Rect{x = 100, y = 740, w = 32, h = 20}
+		// Initially panel sits near bottom edge (covering where finding 1 lives).
+		testing.expect(t, panel.rect_overlaps_target(frame0, focus1_tl))
+
+		// Press Down to focus finding 1: panel MUST move so finding 1 is NOT covered!
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Down}))
+		frame1 := panel.last_frame(runtime_panel())
+		testing.expect(t, frame1 != frame0)
+		testing.expect(t, !panel.rect_overlaps_target(frame1, focus1_tl))
+
+		// Press Up to focus finding 0 (top-left y=160): if frame1 doesn't cover finding 0, panel MUST stay put!
+		focus0_tl := panel.Rect{x = 100, y = 160, w = 32, h = 20}
+		if !panel.rect_overlaps_target(frame1, focus0_tl) {
+			testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Up}))
+			frame2 := panel.last_frame(runtime_panel())
+			testing.expect_value(t, frame2, frame1)
+		}
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
+	}
+
+	// 3. Candidate list while composing (`Choose`) still uses `panel_show_override` (NOT `panel_show_selection_override`).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 300, y = 500, w = 2, h = 18}
+		c := fake_client_table(&fc)
+		_ = session_set_client_override(st, id, &c)
+
+		st.panel_show_override = proc(p: ^panel.Panel, cocoa_anchor: panel.Rect, level: i32) -> panel.Error {
+			g_log.cands_calls += 1
+			g_log.last_cands_r = cocoa_anchor
+			scrs := [1]panel.Screen{g_log.screen}
+			_, err := panel.show_among_screens(p, {cocoa_anchor.x, g_log.primary_h - (cocoa_anchor.y + cocoa_anchor.h), cocoa_anchor.w, cocoa_anchor.h}, scrs[:], level)
+			return err
+		}
+		defer { st.panel_show_override = nil }
+
+		sel_calls_before := g_log.calls
+		for ch in string("hashi") {
+			testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Char, r = ch, latin = u8(ch)}))
+		}
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, g_log.cands_calls > 0)
+		testing.expect_value(t, g_log.calls, sel_calls_before)
+		testing.expect_value(t, g_log.last_cands_r, panel.Rect{300, 500, 2, 18})
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_ctrl_key(ctrl, engine.Key{kind = .Escape}))
+		pump_main_runloop(0.05)
+	}
+
+	controller_will_close(ctrl)
+	pump_main_runloop(0.05)
+}

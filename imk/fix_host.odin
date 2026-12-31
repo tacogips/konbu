@@ -1,9 +1,11 @@
 package imk
 
+import "core:math"
 import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
 import "konbu:core/fix"
+import "konbu:core/text"
 import "konbu:correct"
 import "konbu:engine"
 import "konbu:model"
@@ -62,8 +64,12 @@ Fix_State :: struct {
 	stats:                 correct.Check_Stats,
 	status_msg:            string,          // owned footer/notice status text shown in the panel
 	anchor_rect:           panel.Rect,
+	anchor_last_rect:      panel.Rect,
+	anchor_focus_rect:     panel.Rect,
 	anchor_level:          i32,
 	has_anchor_rect:       bool,
+	has_anchor_last_rect:  bool,
+	has_anchor_focus_rect: bool,
 }
 
 @(private = "package")
@@ -167,8 +173,12 @@ fix_clear_buffers :: proc(st: ^Session_Table, fx: ^Fix_State) {
 	fx.total_budget_ns = 0
 	fx.stats = {}
 	fx.anchor_rect = {}
+	fx.anchor_last_rect = {}
+	fx.anchor_focus_rect = {}
 	fx.anchor_level = 0
 	fx.has_anchor_rect = false
+	fx.has_anchor_last_rect = false
+	fx.has_anchor_focus_rect = false
 }
 
 @(private = "file")
@@ -251,29 +261,177 @@ fix_end_session :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 }
 
 @(private = "file")
-query_selection_cocoa_rect :: proc(client: ^Client, sel: UTF16_Range) -> (rect: panel.Rect, level: i32, has_rect: bool) {
+is_sel_line_break :: proc "contextless" (r: rune) -> bool {
+	return r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029
+}
+
+// Compute the UTF-16 range of the last non-line-break character in `sel` (so selections ending
+// with a trailing newline still query the last visible line rather than an empty next line).
+@(private = "file")
+last_visible_char_utf16_range :: proc(sel: UTF16_Range, sel_text: string) -> (req: UTF16_Range, ok: bool) {
+	if !range_valid(sel) || sel.length <= 1 {
+		return NOT_FOUND_RANGE, false
+	}
+	if len(sel_text) > 0 {
+		pos := len(sel_text)
+		for pos > 0 {
+			r, w := utf8.decode_last_rune_in_string(sel_text[:pos])
+			if w <= 0 {
+				break
+			}
+			char_start := pos - w
+			if !is_sel_line_break(r) {
+				u16_off := u64(text.utf16_of_byte(transmute([]u8)sel_text, u32(char_start)))
+				u16_len := u64(2) if r > 0xFFFF else u64(1)
+				if u16_off == 0 || u16_off + u16_len > sel.length {
+					return NOT_FOUND_RANGE, false
+				}
+				cand := UTF16_Range{location = sel.location + u16_off, length = u16_len}
+				return cand, range_valid(cand)
+			}
+			pos = char_start
+		}
+		return NOT_FOUND_RANGE, false
+	}
+	cand := UTF16_Range{location = sel.location + sel.length - 1, length = 1}
+	return cand, range_valid(cand)
+}
+
+@(private = "file")
+query_char_cocoa_rect :: proc(client: ^Client, req: UTF16_Range) -> (rect: panel.Rect, ok: bool) {
+	if client == nil || client_aborted(client) || (client.first_rect == nil && client.first_rect_inline == nil) {
+		return {}, false
+	}
+	r, _, r_ok := client_first_rect(client, req)
+	if client_aborted(client) {
+		return {}, false
+	}
+	if (!r_ok || (r.w == 0 && r.h == 0)) && req.length > 0 {
+		r0, _, r0_ok := client_first_rect(client, UTF16_Range{location = req.location, length = 0})
+		if client_aborted(client) {
+			return {}, false
+		}
+		if r0_ok {
+			r = r0
+			r_ok = true
+		}
+	}
+	if !r_ok {
+		return {}, false
+	}
+	return panel.Rect{x = r.x, y = r.y, w = r.w, h = r.h}, true
+}
+
+@(private = "file")
+query_selection_cocoa_bounds :: proc(
+	client: ^Client,
+	sel: UTF16_Range,
+	sel_text: string,
+) -> (first_rect: panel.Rect, last_rect: panel.Rect, level: i32, has_first: bool, has_last: bool) {
 	level = i32(101)
 	if client == nil || client_aborted(client) {
-		return {}, level, false
+		return {}, {}, level, false, false
 	}
 	if client.window_level != nil {
 		if lvl, ok := client.window_level(client.data); ok {
 			level = lvl + 1 if lvl < max(i32) else max(i32)
 		}
 	}
-	if client_aborted(client) || client.first_rect == nil {
-		return {}, level, false
+	if client_aborted(client) || (client.first_rect == nil && client.first_rect_inline == nil) {
+		return {}, {}, level, false, false
 	}
-	req := UTF16_Range{location = sel.location, length = 0} if range_valid(sel) else UTF16_Range{location = 0, length = 0}
-	r, _, r_ok := client.first_rect(client.data, req)
-	if client_aborted(client) || !r_ok {
-		return {}, level, false
+	first_req := UTF16_Range{location = sel.location, length = 1} if (range_valid(sel) && sel.length > 0) else UTF16_Range{location = 0, length = 0}
+	if range_valid(sel) && sel.length == 0 {
+		first_req = UTF16_Range{location = sel.location, length = 0}
 	}
-	return panel.Rect{x = r.x, y = r.y, w = r.w, h = r.h}, level, true
+	first_rect, has_first = query_char_cocoa_rect(client, first_req)
+	if client_aborted(client) {
+		return {}, {}, level, false, false
+	}
+	if last_req, has_lr := last_visible_char_utf16_range(sel, sel_text); has_lr {
+		last_rect, has_last = query_char_cocoa_rect(client, last_req)
+		if client_aborted(client) {
+			return {}, {}, level, false, false
+		}
+	}
+	return first_rect, last_rect, level, has_first, has_last
 }
 
 @(private = "file")
-fix_present_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initial_show: bool) {
+cocoa_rect_finite_nonempty :: proc "contextless" (r: panel.Rect) -> bool {
+	return !math.is_nan(r.x) && !math.is_inf(r.x, 0) &&
+		!math.is_nan(r.y) && !math.is_inf(r.y, 0) &&
+		!math.is_nan(r.w) && !math.is_inf(r.w, 0) &&
+		!math.is_nan(r.h) && !math.is_inf(r.h, 0) &&
+		r.w >= 0 && r.h >= panel.MIN_PLAUSIBLE_CHAR_HEIGHT && r.h <= panel.MAX_PLAUSIBLE_CHAR_HEIGHT
+}
+
+@(private = "file")
+query_finding_cocoa_rect :: proc(client: ^Client, r: UTF16_Range) -> (rect: panel.Rect, ok: bool) {
+	if client == nil || client_aborted(client) || !range_valid(r) || r.length == 0 {
+		return {}, false
+	}
+	r0, ok0 := query_char_cocoa_rect(client, UTF16_Range{location = r.location, length = 1})
+	if !ok0 || client_aborted(client) {
+		return {}, false
+	}
+	if r.length > 1 {
+		r1, ok1 := query_char_cocoa_rect(client, UTF16_Range{location = r.location + r.length - 1, length = 1})
+		if client_aborted(client) {
+			return {}, false
+		}
+		if ok1 && cocoa_rect_finite_nonempty(r0) && cocoa_rect_finite_nonempty(r1) {
+			// In Cocoa coords (y up), a later character is on the same line or lower (smaller y).
+			if r1.y <= r0.y + max(r0.h, r1.h) * 0.5 + 1.0 {
+				x0 := min(r0.x, r1.x)
+				y0 := min(r0.y, r1.y)
+				x1 := max(r0.x + r0.w, r1.x + r1.w)
+				y1 := max(r0.y + r0.h, r1.y + r1.h)
+				return panel.Rect{x = x0, y = y0, w = max(x1 - x0, 0), h = max(y1 - y0, 0)}, true
+			}
+		}
+	}
+	return r0, true
+}
+
+@(private = "file")
+fix_update_focus_rect :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) {
+	if st == nil || entry == nil || entry.closed {
+		return
+	}
+	fx := &entry.fix_state
+	fx.anchor_focus_rect = {}
+	fx.has_anchor_focus_rect = false
+	idx := int(fx.sm.cursor)
+	if fx.sm.phase != .Showing || idx < 0 || idx >= len(fx.findings) {
+		return
+	}
+	c := client
+	resolved_buf: Client
+	if c == nil {
+		if entry.client_override != nil {
+			c = entry.client_override
+		} else if st.default_client_override != nil {
+			c = st.default_client_override
+		} else if st.resolve_client != nil {
+			if rc, rok := st.resolve_client(entry.id); rok {
+				resolved_buf = rc
+				c = &resolved_buf
+			}
+		}
+	}
+	if c == nil || client_aborted(c) {
+		return
+	}
+	fr, fok := query_finding_cocoa_rect(c, fx.items[idx].cur_range)
+	if fok && !fix_callback_aborted(st, entry) {
+		fx.anchor_focus_rect = fr
+		fx.has_anchor_focus_rect = true
+	}
+}
+
+@(private = "file")
+fix_present_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initial_show: bool, focus_moved := false) {
 	if st == nil || entry == nil || entry.closed || !st.panel_initialized {
 		return
 	}
@@ -282,20 +440,37 @@ fix_present_panel :: proc(st: ^Session_Table, entry: ^Session_Entry, initial_sho
 	st.panel_mode = .Fix
 	st.panel_cands_gen = 0
 
+	cocoa_sel := panel.Selection_Placement{
+		first     = fx.anchor_rect,
+		last      = fx.anchor_last_rect,
+		has_last  = fx.has_anchor_last_rect,
+		focus     = fx.anchor_focus_rect,
+		has_focus = fx.has_anchor_focus_rect,
+	}
+	if focus_moved && !initial_show && panel.is_open(&st.cand_panel) {
+		pf := panel.last_frame(&st.cand_panel)
+		if pf.w > 0 && pf.h > 0 {
+			cocoa_sel.prev_frame = pf
+			cocoa_sel.has_prev_frame = true
+		}
+	}
+
 	perr: panel.Error
-	if st.panel_show_override != nil {
+	if st.panel_show_selection_override != nil {
+		perr = st.panel_show_selection_override(&st.cand_panel, cocoa_sel, fx.anchor_level)
+	} else if st.panel_show_override != nil {
 		perr = st.panel_show_override(&st.cand_panel, fx.anchor_rect, fx.anchor_level)
-	} else if initial_show || !panel.is_open(&st.cand_panel) {
-		if !fx.has_anchor_rect {
+	} else if initial_show || focus_moved || !panel.is_open(&st.cand_panel) {
+		if !fx.has_anchor_rect && !fx.has_anchor_last_rect {
 			perr = .Placement_Failed
 		} else {
-			_, perr = panel.show_cocoa(&st.cand_panel, fx.anchor_rect, fx.anchor_level)
+			_, perr = panel.show_selection_cocoa(&st.cand_panel, cocoa_sel, fx.anchor_level)
 		}
 	} else {
 		perr = panel.refresh(&st.cand_panel)
 	}
 	if perr != .None {
-		panel.hide_overlay(&st.cand_panel, clear_placement = !fx.has_anchor_rect || perr == .Placement_Failed)
+		panel.hide_overlay(&st.cand_panel, clear_placement = (!fx.has_anchor_rect && !fx.has_anchor_last_rect) || perr == .Placement_Failed)
 		st.last_panel_err = perr
 		st.panel_draw_failures += 1
 	} else {
@@ -319,14 +494,16 @@ fix_open_notice :: proc(
 	set_fix_status_copy(st, fx, msg)
 	fx.notice_open = true
 	if initial_show && client != nil {
-		rect, lvl, has_r := query_selection_cocoa_rect(client, sel)
+		first_r, last_r, lvl, has_first, has_last := query_selection_cocoa_bounds(client, sel, "")
 		if fix_callback_aborted(st, entry) {
 			fx.notice_open = false
 			return
 		}
-		fx.anchor_rect = rect
+		fx.anchor_rect = first_r
+		fx.anchor_last_rect = last_r
 		fx.anchor_level = lvl
-		fx.has_anchor_rect = has_r
+		fx.has_anchor_rect = has_first
+		fx.has_anchor_last_rect = has_last
 	}
 	if !ensure_session_panel(st) {
 		return
@@ -601,8 +778,11 @@ fix_finalize_findings :: proc(st: ^Session_Table, entry: ^Session_Entry, initial
 			fx.selected = ""
 		}
 		fx.notice_open = true
+	} else {
+		fix_update_focus_rect(st, entry, nil)
 	}
-	fix_sync_findings_panel(st, entry, initial_show)
+	// Re-place cleanly when findings arrive so the full-size panel clears the selection and keeps finding 0 visible.
+	fix_sync_findings_panel(st, entry, initial_show || count > 0)
 }
 
 @(private = "file")
@@ -771,7 +951,7 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 		return true
 	}
 
-	rect, lvl, has_rect := query_selection_cocoa_rect(fgc, sel)
+	first_r, last_r, lvl, has_first, has_last := query_selection_cocoa_bounds(fgc, sel, sel_text)
 	if fix_callback_aborted(st, entry) {
 		delete(sel_text, st.allocator)
 		return false
@@ -807,9 +987,11 @@ start_check_inside_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, g
 	fx.right_ctx = ctx.right
 	fx.sel_origin_u16 = sel.location
 	fx.expected_sel = sel
-	fx.anchor_rect = rect
+	fx.anchor_rect = first_r
+	fx.anchor_last_rect = last_r
 	fx.anchor_level = lvl
-	fx.has_anchor_rect = has_rect
+	fx.has_anchor_rect = has_first
+	fx.has_anchor_last_rect = has_last
 
 	snap := worker.snapshot(st.model_worker)
 	max_toks := snap.max_tokens if snap.max_tokens > 0 else correct.DEFAULT_MAX_TOKENS
@@ -1298,26 +1480,30 @@ fix_handle_key :: proc(
 		_ = fix.move(&fx.sm, .Prev)
 		if st.panel_initialized {
 			_ = panel.select_index(&st.cand_panel, int(fx.sm.cursor))
-			fix_present_panel(st, entry, initial_show = false)
+			fix_update_focus_rect(st, entry, gc)
+			fix_present_panel(st, entry, initial_show = false, focus_moved = true)
 		}
 		return true, true
 	case .Down:
 		_ = fix.move(&fx.sm, .Next)
 		if st.panel_initialized {
 			_ = panel.select_index(&st.cand_panel, int(fx.sm.cursor))
-			fix_present_panel(st, entry, initial_show = false)
+			fix_update_focus_rect(st, entry, gc)
+			fix_present_panel(st, entry, initial_show = false, focus_moved = true)
 		}
 		return true, true
 	case .Page_Up:
 		if st.panel_initialized && panel.move(&st.cand_panel, .Page_Up) {
 			fix_move_to_index(fx, panel.focused(&st.cand_panel))
-			fix_present_panel(st, entry, initial_show = false)
+			fix_update_focus_rect(st, entry, gc)
+			fix_present_panel(st, entry, initial_show = false, focus_moved = true)
 		}
 		return true, true
 	case .Page_Down:
 		if st.panel_initialized && panel.move(&st.cand_panel, .Page_Down) {
 			fix_move_to_index(fx, panel.focused(&st.cand_panel))
-			fix_present_panel(st, entry, initial_show = false)
+			fix_update_focus_rect(st, entry, gc)
+			fix_present_panel(st, entry, initial_show = false, focus_moved = true)
 		}
 		return true, true
 	case .Left:
@@ -1430,6 +1616,7 @@ fix_panel_on_hover :: proc(st: ^Session_Table, entry: ^Session_Entry, row_idx: i
 	fix_move_to_index(fx, row_idx)
 	if st.panel_initialized {
 		_ = panel.select_index(&st.cand_panel, int(fx.sm.cursor))
-		fix_present_panel(st, entry, initial_show = false)
+		fix_update_focus_rect(st, entry, nil)
+		fix_present_panel(st, entry, initial_show = false, focus_moved = true)
 	}
 }

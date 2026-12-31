@@ -1413,15 +1413,15 @@ trim_context_chars :: proc(s: string, side: Context_Side, max_chars: int, alloca
 
 @(private = "file")
 has_line_break :: proc(s: string) -> bool {
-	for i := 0; i < len(s); i += 1 {
-		if s[i] == '\n' || s[i] == '\r' {
+	for r in s {
+		if model.is_context_line_break(r) {
 			return true
 		}
 	}
 	return false
 }
 
-// Trim a valid UTF-8 context string at the nearest line break ('\n' or '\r') away from the cursor.
+// Trim a valid UTF-8 context string at the nearest line break ('\n', '\r', U+2028, or U+2029) away from the cursor.
 @(private = "file")
 trim_context_to_line :: proc(s: string, side: Context_Side, allocator: runtime.Allocator) -> string {
 	if len(s) == 0 {
@@ -1431,11 +1431,17 @@ trim_context_to_line :: proc(s: string, side: Context_Side, allocator: runtime.A
 	switch side {
 	case .Left:
 		start := 0
-		for i := len(s) - 1; i >= 0; i -= 1 {
-			if s[i] == '\n' || s[i] == '\r' {
-				start = i + 1
+		pos := len(s)
+		for pos > 0 {
+			r, w := utf8.decode_last_rune_in_string(s[:pos])
+			if w <= 0 {
 				break
 			}
+			if model.is_context_line_break(r) {
+				start = pos
+				break
+			}
+			pos -= w
 		}
 		if start == 0 {
 			return s
@@ -1443,11 +1449,17 @@ trim_context_to_line :: proc(s: string, side: Context_Side, allocator: runtime.A
 		sub = s[start:]
 	case .Right:
 		end := len(s)
-		for i := 0; i < len(s); i += 1 {
-			if s[i] == '\n' || s[i] == '\r' {
-				end = i
+		pos := 0
+		for pos < len(s) {
+			r, w := utf8.decode_rune_in_string(s[pos:])
+			if w <= 0 {
 				break
 			}
+			if model.is_context_line_break(r) {
+				end = pos
+				break
+			}
+			pos += w
 		}
 		if end == len(s) {
 			return s

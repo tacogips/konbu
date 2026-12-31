@@ -18,6 +18,7 @@ All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design
 | `english.tsv` | 50 | Written for konbu | Ambiguous words (`make`, `you`, `name`, `mouse`, `data`, `time`, etc.) evaluated through the app path with both-sides, left-only, and no context |
 | `kana_letters.tsv` | 100 | Written for konbu | Kana-mode letters-only evaluation (50 Japanese words typed with letter keys only + 50 English words, names, commands, abbreviations; half with context, half without) evaluated through the real controller in Kana mode |
 | `mixed_typing.tsv` | 565 | Written for konbu | English-inside-Japanese evaluation in both Kana and Romaji modes: 130 mixed sentences (`M`), 150 pure Japanese sentences (`J`, including rare literary kanji), 245 word+particle rows (`P`, 35 each of `に/の/と/も/は/を/で` including multi-morpheme compounds), and 40 words ending in `i/k/s/m/f` (`W`), split 50/50 by FNV-1a hash into tune/test. (`mixed.tsv` remains the canonical 24-row protected-span set for `cmd/konbu-eval`.) |
+| `homophones_context.tsv` | 176 (88 pairs) | Written for konbu | Context- and mixed-span homophone disambiguation in Romaji and Kana modes: 44 rows (22 pairs) each for `(a)` previous line has the other homophone, `(b)` previous line has the same homophone and is needed, `(c)` no previous line, and `(d)` mixed Latin span in the same sentence; deterministic 50/50 tune/test split by `dict.key_hash(pair_id) & 1` (22 tune / 22 test per group). |
 
 ## `context.tsv` Format and Split Rules
 
@@ -63,3 +64,10 @@ pair_id	context_side	left	reading	right	expected
 - **Tune / Test split**: Assigned deterministically by `core/dict.key_hash(id) & 1` (`0` = `tune`, `1` = `test`). Thresholds were tuned on the `tune` half only and confirmed on the untouched `test` half.
 - **Authoring discipline**: All rows were written for konbu before running evaluation on them. `eval/mixed.tsv` is kept unchanged as the canonical 24-row protected-span corpus asserted by `cmd/konbu-eval`.
 - Evaluated through the real `Konbu.app` controller + worker + `genmai-90M` path in both Kana and Romaji modes by `konbu --self-test --eval-mixed [--split tune|test|all] [--mixed-file <path>]`, reporting candidate recall separately from exact model accuracy, pure-Japanese change and skip-gate sparing rates, keep-whole A/B with and without the trailing-particle guard, place-2 alternate verification on all `P` and `W` rows, and pause (overall and `M`-only) / key latencies.
+
+## `homophones_context.tsv` Format and Split Rules
+
+- `homophones_context.tsv` has 5 tab-separated columns: `pair_id<TAB>group<TAB>doc_before<TAB>input<TAB>expected` (line breaks in `doc_before` are escaped as `\n`).
+- Four balanced groups of 44 rows (22 pairs) each: `(a)` previous line separated by `\n` contains the competing homophone while the typed sentence itself is self-contained; `(b)` previous line contains the same homophone and is needed to disambiguate an otherwise ambiguous sentence; `(c)` empty `doc_before` (separate self-contained sentences without a preceding line); and `(d)` a mixed Latin span in the same sentence followed by a Japanese homophone.
+- **Tune / Test split**: Assigned deterministically by `core/dict.key_hash(pair_id) & 1` (`0` = `tune`, `1` = `test`), balanced at exactly 22 tune / 22 test rows in every group (`a`, `b`, `c`, `d`).
+- **Authoring discipline**: All 176 rows were written for konbu before changing any ranking or mixed-span code, and exclude the two observed regression sentences from `TASK.md` (which are tested separately).

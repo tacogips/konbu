@@ -11,8 +11,12 @@ import "konbu:core/segs"
 import "konbu:dictfile"
 import "konbu:model"
 
-MAX_MIXED_CANDS          :: 6
-MAX_DECIDED_MIXED        :: 16
+MAX_MIXED_SPAN_CANDS            :: 6
+MAX_MIXED_CANDS                 :: 10
+MAX_MIXED_JP_EXPAND_BASES       :: 2
+MAX_MIXED_JP_VARIANTS           :: 2
+MIXED_JP_VARIANT_MAX_COST_DELTA :: i32(3500)
+MAX_DECIDED_MIXED         :: 16
 MAX_MIXED_SPAN_KEYS      :: 24
 MIN_MIXED_SPAN_KEYS      :: 2
 MAX_MIXED_SPANS_PER_CAND :: 6
@@ -1353,71 +1357,97 @@ normalize_mixed_spans :: proc(
 	return out_n, coalesced
 }
 
-// Build a single Mixed_Sentence_Cand from a fixed list of typed spans using `convert` with
-// constraints so the Japanese on BOTH sides of every typed span converts in its exact noun context.
-@(private = "package")
-build_mixed_cand_from_spans :: proc(
-	s: ^Session,
-	spans: []Mixed_Span,
-	cheap_score: f32,
-	allocator: runtime.Allocator,
-	bm: ^Key_Boundary_Map = nil,
-) -> (cand: Mixed_Sentence_Cand, ok: bool, err: Error) {
-	if s == nil || s.eng == nil || len(spans) == 0 || len(spans) > MAX_MIXED_SPANS_PER_CAND {
-		return {}, false, .None
+// Active raw kana reading of `s` (borrowed from `s.reading_buf`).
+session_reading :: proc(s: ^Session) -> string {
+	if s == nil {
+		return ""
+	}
+	return active_reading(s)
+}
+
+// Build the KKC reading string for `model.Request`: when `s.decided_mixed_count > 0`,
+// substitutes each decided mixed span's surface (e.g. `cpu`) in place of its raw kana
+// runes (`そせな`) so KKC scores the surrounding Japanese without a false mismatch at the
+// Latin span. When no decided mixed spans are active, returns `active_reading(s)` directly.
+session_model_reading :: proc(s: ^Session, buf: []u8) -> string {
+	if s == nil {
+		return ""
 	}
 	rd := active_reading(s)
-	if len(rd) == 0 {
-		return {}, false, .None
+	if len(rd) == 0 || s.decided_mixed_count == 0 {
+		return rd
 	}
-
-	norm_buf: [MAX_MIXED_SPANS_PER_CAND]Mixed_Span
-	norm_n, _ := normalize_mixed_spans(s, bm, spans, norm_buf[:])
-	if norm_n == 0 {
-		return {}, false, .None
-	}
-	eff_spans := norm_buf[:norm_n]
-
-	// Combine existing hard constraints (settled / user-pinned) with `eff_spans`.
-	cs_buf: [segs.MAX_SEGMENTS]Constraint
-	cs_n := 0
-	for c in s.constraints {
-		if cs_n >= len(cs_buf) do break
-		cs_buf[cs_n] = c
-		cs_n += 1
-	}
-	for &sp in eff_spans {
-		if sp.start >= sp.end || sp.end > s.comp.reading || sp.surf_len == 0 {
-			return {}, false, .None
+	// Collect valid non-overlapping spans sorted by start.
+	spans: [MAX_DECIDED_MIXED]Mixed_Span
+	sn := 0
+	for i in 0 ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
+		sp := s.decided_mixed[i]
+		if sp.start < sp.end && sp.end <= s.comp.reading && sp.surf_len > 0 && int(sp.surf_len) <= len(sp.surf_buf) {
+			spans[sn] = sp
+			sn += 1
 		}
-		for j in 0 ..< cs_n {
-			if cs_buf[j].start < sp.end && sp.start < cs_buf[j].end {
-				return {}, false, .None
+	}
+	if sn == 0 {
+		return rd
+	}
+	for i := 1; i < sn; i += 1 {
+		cur := spans[i]
+		j := i - 1
+		for j >= 0 && spans[j].start > cur.start {
+			spans[j + 1] = spans[j]
+			j -= 1
+		}
+		spans[j + 1] = cur
+	}
+	pos := 0
+	cur_rune := u16(0)
+	for i in 0 ..< sn {
+		sp := spans[i]
+		if sp.start < cur_rune {
+			continue
+		}
+		if sp.start > cur_rune {
+			b0 := int(s.rune_offs[cur_rune])
+			b1 := int(s.rune_offs[sp.start])
+			if b0 < 0 || b1 < b0 || b1 > len(rd) || pos + (b1 - b0) > len(buf) {
+				return rd
 			}
+			copy(buf[pos:pos + (b1 - b0)], transmute([]u8)rd[b0:b1])
+			pos += b1 - b0
 		}
-		if cs_n >= len(cs_buf) {
-			return {}, false, .None
+		slen := int(sp.surf_len)
+		if pos + slen > len(buf) {
+			return rd
 		}
-		cs_buf[cs_n] = Constraint{
-			start = sp.start,
-			end   = sp.end,
-			value = string(sp.surf_buf[:sp.surf_len]),
-			lid   = sp.lid,
-			rid   = sp.rid,
-		}
-		cs_n += 1
+		copy(buf[pos:pos + slen], sp.surf_buf[:slen])
+		pos += slen
+		cur_rune = sp.end
 	}
+	if cur_rune < s.comp.reading {
+		b0 := int(s.rune_offs[cur_rune])
+		b1 := int(s.rune_offs[s.comp.reading])
+		if b0 < 0 || b1 < b0 || b1 > len(rd) || pos + (b1 - b0) > len(buf) {
+			return rd
+		}
+		copy(buf[pos:pos + (b1 - b0)], transmute([]u8)rd[b0:b1])
+		pos += b1 - b0
+	}
+	return string(buf[:pos])
+}
 
-	cres, cerr := convert(s.eng, rd, cs_buf[:cs_n], s.bos_rid, 1, false, allocator)
-	if cerr != .None {
-		return {}, false, cerr
-	}
-	defer free_convert_result(&cres, allocator)
-	if len(cres.candidates) == 0 || len(cres.candidates[0].segs) == 0 {
+// Build a single Mixed_Sentence_Cand from an already-converted Candidate_Output `top` and
+// normalized spans `eff_spans`.
+@(private = "file")
+build_mixed_cand_from_output :: proc(
+	s: ^Session,
+	top: ^Candidate_Output,
+	eff_spans: []Mixed_Span,
+	cheap_score: f32,
+	allocator: runtime.Allocator,
+) -> (cand: Mixed_Sentence_Cand, ok: bool, err: Error) {
+	if s == nil || top == nil || len(top.segs) == 0 || len(eff_spans) == 0 || len(eff_spans) > MAX_MIXED_SPANS_PER_CAND {
 		return {}, false, .None
 	}
-
-	top := cres.candidates[0]
 	segs_out, serr := make([dynamic]Session_Segment, 0, len(top.segs), allocator)
 	if serr != .None {
 		return {}, false, .Out_Of_Memory
@@ -1493,6 +1523,114 @@ build_mixed_cand_from_spans :: proc(
 	return cand, true, .None
 }
 
+// Build a single Mixed_Sentence_Cand from a fixed list of typed spans using `convert` with
+// constraints so the Japanese on BOTH sides of every typed span converts in its exact noun context.
+// Preserves non-overlapping model-refined Japanese segments from `s.display_segs` when present so
+// mixed candidates are not downgraded to dictionary top-1 homophones.
+@(private = "package")
+build_mixed_cand_from_spans :: proc(
+	s: ^Session,
+	spans: []Mixed_Span,
+	cheap_score: f32,
+	allocator: runtime.Allocator,
+	bm: ^Key_Boundary_Map = nil,
+) -> (cand: Mixed_Sentence_Cand, ok: bool, err: Error) {
+	if s == nil || s.eng == nil || len(spans) == 0 || len(spans) > MAX_MIXED_SPANS_PER_CAND {
+		return {}, false, .None
+	}
+	rd := active_reading(s)
+	if len(rd) == 0 {
+		return {}, false, .None
+	}
+
+	norm_buf: [MAX_MIXED_SPANS_PER_CAND]Mixed_Span
+	norm_n, _ := normalize_mixed_spans(s, bm, spans, norm_buf[:])
+	if norm_n == 0 {
+		return {}, false, .None
+	}
+	eff_spans := norm_buf[:norm_n]
+
+	// Combine existing hard constraints (settled / user-pinned) with `eff_spans`.
+	cs_buf: [segs.MAX_SEGMENTS]Constraint
+	cs_n := 0
+	for c in s.constraints {
+		if cs_n >= len(cs_buf) do break
+		cs_buf[cs_n] = c
+		cs_n += 1
+	}
+	for &sp in eff_spans {
+		if sp.start >= sp.end || sp.end > s.comp.reading || sp.surf_len == 0 {
+			return {}, false, .None
+		}
+		for j in 0 ..< cs_n {
+			if cs_buf[j].start < sp.end && sp.start < cs_buf[j].end {
+				return {}, false, .None
+			}
+		}
+		if cs_n >= len(cs_buf) {
+			return {}, false, .None
+		}
+		cs_buf[cs_n] = Constraint{
+			start = sp.start,
+			end   = sp.end,
+			value = string(sp.surf_buf[:sp.surf_len]),
+			lid   = sp.lid,
+			rid   = sp.rid,
+		}
+		cs_n += 1
+	}
+
+	// Preserve non-overlapping model-refined Japanese segments from `s.display_segs` when Round 1
+	// has already ranked the sentence, so mixed candidates inherit model-chosen homophones instead
+	// of blindly reverting to dictionary top-1.
+	base_cs_n := cs_n
+	if s.comp.has_result && len(s.display_segs) > 0 && display_segs_valid(s, s.display_segs[:]) {
+		for sg in s.display_segs {
+			if cs_n >= len(cs_buf) do break
+			if sg.start >= sg.end || sg.end > s.comp.reading || len(sg.surface) == 0 {
+				continue
+			}
+			overlap := false
+			for j in 0 ..< cs_n {
+				if cs_buf[j].start < sg.end && sg.start < cs_buf[j].end {
+					overlap = true
+					break
+				}
+			}
+			if overlap {
+				continue
+			}
+			cs_buf[cs_n] = Constraint{
+				start           = sg.start,
+				end             = sg.end,
+				value           = sg.surface,
+				lid             = sg.first_lid,
+				rid             = sg.last_rid,
+				has_proper_noun = sg.has_proper_noun,
+			}
+			cs_n += 1
+		}
+	}
+
+	cres, cerr := convert(s.eng, rd, cs_buf[:cs_n], s.bos_rid, 1, false, allocator)
+	if cerr != .None {
+		return {}, false, cerr
+	}
+	if (len(cres.candidates) == 0 || len(cres.candidates[0].segs) == 0) && cs_n > base_cs_n {
+		free_convert_result(&cres, allocator)
+		cres, cerr = convert(s.eng, rd, cs_buf[:base_cs_n], s.bos_rid, 1, false, allocator)
+		if cerr != .None {
+			return {}, false, cerr
+		}
+	}
+	defer free_convert_result(&cres, allocator)
+	if len(cres.candidates) == 0 || len(cres.candidates[0].segs) == 0 {
+		return {}, false, .None
+	}
+
+	return build_mixed_cand_from_output(s, &cres.candidates[0], eff_spans, cheap_score, allocator)
+}
+
 @(private = "file")
 MAX_SEEN_SPAN_SETS :: 48
 
@@ -1561,7 +1699,7 @@ span_set_in_candidates :: proc(set: ^Mixed_Candidate_Set, spans: []Mixed_Span) -
 @(private = "file")
 promote_existing_span_set :: proc(
 	set: ^Mixed_Candidate_Set,
-	prot: ^[MAX_MIXED_CANDS]bool,
+	prot: ^[MAX_MIXED_SPAN_CANDS]bool,
 	spans: []Mixed_Span,
 	gscore: f32,
 	mark_protected: bool,
@@ -1825,7 +1963,7 @@ extract_mixed_cand_from_lattice_cand :: proc(
 	if seen_spans != nil && !span_cache_record(seen_spans, spans_buf[:span_n]) {
 		return {}, false, .None
 	}
-	if !coalesced {
+	if !coalesced && !s.comp.has_result {
 		dcand, dok, derr := build_mixed_cand_direct_from_lattice(s, lc, spans_buf[:span_n], cheap_score, allocator)
 		if derr != .None {
 			return {}, false, derr
@@ -1834,7 +1972,8 @@ extract_mixed_cand_from_lattice_cand :: proc(
 			return dcand, true, .None
 		}
 	}
-	// Coalesced or non-aligned span: rebuild cleanly through `build_mixed_cand_from_spans`.
+	// Coalesced, non-aligned, or model-refined session: rebuild cleanly through `build_mixed_cand_from_spans`
+	// so non-overlapping model-refined Japanese segments are preserved.
 	return build_mixed_cand_from_spans(s, spans_buf[:span_n], cheap_score, allocator, bm)
 }
 
@@ -1877,16 +2016,16 @@ append_mixed_cand_unique :: proc(
 			return i, false
 		}
 	}
-	if set.count < MAX_MIXED_CANDS {
+	if set.count < MAX_MIXED_SPAN_CANDS {
 		idx = set.count
 		set.cands[idx] = cand^
 		cand^ = {}
 		set.count += 1
 		return idx, true
 	}
-	if replace_last_if_full && set.count == MAX_MIXED_CANDS {
+	if replace_last_if_full && set.count == MAX_MIXED_SPAN_CANDS {
 		// Replace the last slot (unless it is `prev_decided_idx`, in which case replace second-to-last).
-		slot := MAX_MIXED_CANDS - 1
+		slot := MAX_MIXED_SPAN_CANDS - 1
 		if slot == set.prev_decided_idx && slot > 0 {
 			slot -= 1
 		}
@@ -2313,7 +2452,7 @@ build_mixed_candidates :: proc(
 		}
 		lat_rank := 0
 		for &lc in lcands {
-			if set.count >= MAX_MIXED_CANDS {
+			if set.count >= MAX_MIXED_SPAN_CANDS {
 				break
 			}
 			lat_score := f32(20.0) - f32(lat_rank) * 1.5
@@ -2335,7 +2474,7 @@ build_mixed_candidates :: proc(
 	// If lattice paths did not fill all 6 slots (or missed a high-evidence single span because its
 	// Japanese competitor had slightly lower dictionary cost), directly synthesize top single spans!
 	for i in 0 ..< min(n_evals, 6) {
-		if set.count >= MAX_MIXED_CANDS {
+		if set.count >= MAX_MIXED_SPAN_CANDS {
 			break
 		}
 		ev := top_evals[i]
@@ -2367,15 +2506,15 @@ build_mixed_candidates :: proc(
 	// particle split), #2c (Romaji consonant+wo recovery), #2d (Romaji n+ni/no recovery):
 	// Rank replacement slots by `cheap_score` instead of blindly clobbering slot 2, so valid
 	// full-word candidates in slots 0..2 are never overwritten by worse expansions.
-	guaranteed_protected: [MAX_MIXED_CANDS]bool
+	guaranteed_protected: [MAX_MIXED_SPAN_CANDS]bool
 
-	find_replace_slot :: proc(set: ^Mixed_Candidate_Set, prot: ^[MAX_MIXED_CANDS]bool, proposed_score: f32) -> int {
-		if set.count < MAX_MIXED_CANDS {
+	find_replace_slot :: proc(set: ^Mixed_Candidate_Set, prot: ^[MAX_MIXED_SPAN_CANDS]bool, proposed_score: f32) -> int {
+		if set.count < MAX_MIXED_SPAN_CANDS {
 			return set.count
 		}
 		best_slot := -1
 		worst_sc := proposed_score
-		for i in 2 ..< MAX_MIXED_CANDS {
+		for i in 2 ..< MAX_MIXED_SPAN_CANDS {
 			if i == set.prev_decided_idx || prot[i] {
 				continue
 			}
@@ -2390,7 +2529,7 @@ build_mixed_candidates :: proc(
 	add_guaranteed :: proc(
 		set: ^Mixed_Candidate_Set,
 		cand: ^Mixed_Sentence_Cand,
-		prot: ^[MAX_MIXED_CANDS]bool,
+		prot: ^[MAX_MIXED_SPAN_CANDS]bool,
 		seen_spans: ^Mixed_Span_Cache,
 		mark_protected := false,
 	) {
@@ -2419,7 +2558,7 @@ build_mixed_candidates :: proc(
 				return
 			}
 		}
-		if set.count < MAX_MIXED_CANDS {
+		if set.count < MAX_MIXED_SPAN_CANDS {
 			idx := set.count
 			set.cands[idx] = cand^
 			cand^ = {}
@@ -2428,7 +2567,7 @@ build_mixed_candidates :: proc(
 			return
 		}
 		slot := find_replace_slot(set, prot, cand.cheap_score)
-		if slot >= 2 && slot < MAX_MIXED_CANDS {
+		if slot >= 2 && slot < MAX_MIXED_SPAN_CANDS {
 			span_cache_remove(seen_spans, set.cands[slot].spans[:set.cands[slot].span_count])
 			free_single_mixed_cand(&set.cands[slot], set.allocator)
 			set.cands[slot] = cand^
@@ -2668,7 +2807,7 @@ build_mixed_candidates :: proc(
 					bm: ^Key_Boundary_Map,
 					prof: ^Jp_Cost_Profile,
 					set: ^Mixed_Candidate_Set,
-					prot: ^[MAX_MIXED_CANDS]bool,
+					prot: ^[MAX_MIXED_SPAN_CANDS]bool,
 					seen_spans: ^Mixed_Span_Cache,
 					base_spans: []Mixed_Span,
 					ci_rank: int,
@@ -3269,6 +3408,131 @@ build_mixed_candidates :: proc(
 		}
 	}
 
+	// Pass D: Japanese homophone N-best expansion for the top mixed span sets.
+	// When a mixed candidate contains Japanese text (>= 2 runes outside its Latin spans),
+	// add up to `MAX_MIXED_JP_VARIANTS` distinct constrained Japanese lattice conversions
+	// with the exact same mixed spans so Self-LM scores Japanese homophones conditioned on
+	// the resolved Latin span(s) in the same single MIXED_ROUND pass (zero extra round trips).
+	n_span_cands := set.count
+	if n_span_cands > 0 && set.count < MAX_MIXED_CANDS {
+		base_order: [MAX_MIXED_SPAN_CANDS]int
+		n_ord := min(n_span_cands, MAX_MIXED_SPAN_CANDS)
+		for i in 0 ..< n_ord {
+			base_order[i] = i
+		}
+		for i := 1; i < n_ord; i += 1 {
+			cur := base_order[i]
+			j := i - 1
+			for j >= 0 && set.cands[base_order[j]].cheap_score < set.cands[cur].cheap_score {
+				base_order[j + 1] = base_order[j]
+				j -= 1
+			}
+			base_order[j + 1] = cur
+		}
+		expanded_bases := 0
+		for oi in 0 ..< n_ord {
+			if expanded_bases >= MAX_MIXED_JP_EXPAND_BASES || set.count >= MAX_MIXED_CANDS {
+				break
+			}
+			bi := base_order[oi]
+			base := &set.cands[bi]
+			if base.span_count <= 0 {
+				continue
+			}
+			span_runes := 0
+			for si in 0 ..< base.span_count {
+				span_runes += int(base.spans[si].end - base.spans[si].start)
+			}
+			if span_runes + 2 > int(s.comp.reading) {
+				continue
+			}
+
+			// Build constraints for hard constraints + base.spans only (allowing the Japanese
+			// parts to vary freely across dictionary homophones).
+			cs_buf: [segs.MAX_SEGMENTS]Constraint
+			cs_n := 0
+			for c in s.constraints {
+				if cs_n >= len(cs_buf) do break
+				cs_buf[cs_n] = c
+				cs_n += 1
+			}
+			spans_ok := true
+			for si in 0 ..< base.span_count {
+				sp := &base.spans[si]
+				if sp.start >= sp.end || sp.end > s.comp.reading || sp.surf_len == 0 {
+					spans_ok = false
+					break
+				}
+				for j in 0 ..< cs_n {
+					if cs_buf[j].start < sp.end && sp.start < cs_buf[j].end {
+						spans_ok = false
+						break
+					}
+				}
+				if !spans_ok || cs_n >= len(cs_buf) {
+					spans_ok = false
+					break
+				}
+				cs_buf[cs_n] = Constraint{
+					start = sp.start,
+					end   = sp.end,
+					value = string(sp.surf_buf[:sp.surf_len]),
+					lid   = sp.lid,
+					rid   = sp.rid,
+				}
+				cs_n += 1
+			}
+			if !spans_ok {
+				continue
+			}
+
+			cres, cerr := convert(s.eng, rd, cs_buf[:cs_n], s.bos_rid, 6, false, allocator)
+			if cerr != .None {
+				return {}, cerr
+			}
+			best_cost := cres.candidates[0].cost if len(cres.candidates) > 0 else i32(0)
+			added_here := 0
+			for ci in 0 ..< len(cres.candidates) {
+				if added_here >= MAX_MIXED_JP_VARIANTS || set.count >= MAX_MIXED_CANDS {
+					break
+				}
+				alt := &cres.candidates[ci]
+				if ci > 0 && alt.cost - best_cost > MIXED_JP_VARIANT_MAX_COST_DELTA {
+					break
+				}
+				if len(alt.surface) == 0 || len(alt.segs) == 0 || contains_disallowed_fullwidth_ascii(rd, alt.surface) {
+					continue
+				}
+				mc, mok, merr := build_mixed_cand_from_output(s, alt, base.spans[:base.span_count], base.cheap_score, allocator)
+				if merr != .None {
+					free_convert_result(&cres, allocator)
+					return {}, merr
+				}
+				if !mok {
+					continue
+				}
+				dup := (len(mc.surface) == 0 || mc.surface == set.jp_surface)
+				if !dup {
+					for ei in 0 ..< set.count {
+						if set.cands[ei].surface == mc.surface {
+							dup = true
+							break
+						}
+					}
+				}
+				if dup {
+					free_single_mixed_cand(&mc, allocator)
+					continue
+				}
+				set.cands[set.count] = mc
+				set.count += 1
+				added_here += 1
+			}
+			free_convert_result(&cres, allocator)
+			expanded_bases += 1
+		}
+	}
+
 	if set.count == 0 {
 		free_mixed_candidate_set(&set)
 		set.skipped = true
@@ -3508,7 +3772,11 @@ decide_mixed_candidate :: proc(
 		if !s.kana_mode && set.cands[winner].romaji_complete {
 			margin = MIXED_ROMAJI_COMPLETE_MARGIN
 		}
-		if winner != set.prev_decided_idx && win_d > margin && win_d > prev_d {
+		same_spans := mixed_cand_spans_equal(
+			set.cands[winner].spans[:set.cands[winner].span_count],
+			set.cands[set.prev_decided_idx].spans[:set.cands[set.prev_decided_idx].span_count],
+		)
+		if winner != set.prev_decided_idx && win_d > prev_d && ((same_spans && win_d >= -MIXED_KEEP_DECIDED_MARGIN) || win_d > margin) {
 			dec.accept = true
 			dec.winner_idx = winner
 		} else if prev_d >= -MIXED_KEEP_DECIDED_MARGIN {

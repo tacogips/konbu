@@ -118,18 +118,15 @@ is_context_sentence_end :: proc(r: rune) -> bool {
 	return r == '。' || r == '｡' || r == '？' || r == '！' || r == '?' || r == '!'
 }
 
-// sanitize_left extracts up to `context_range_limit(cr)` runes from the end of the active
-// paragraph/line (after the last '\n' or '\r'), drops private-use characters, and maps ASCII space to U+3000.
-sanitize_left :: proc(left: string, out_runes: []rune, cr: Context_Range = {}) -> int {
-	start := 0
-	for i := len(left) - 1; i >= 0; i -= 1 {
-		if left[i] == '\n' || left[i] == '\r' {
-			start = i + 1
-			break
-		}
-	}
-	para := left[start:]
+// True for line/paragraph break characters that end surrounding context lines.
+is_context_line_break :: proc "contextless" (r: rune) -> bool {
+	return r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029
+}
 
+// sanitize_left extracts up to `context_range_limit(cr)` runes from the end of the active
+// paragraph/line (after the last '\n', '\r', U+2028, or U+2029), drops private-use characters,
+// and maps ASCII space to U+3000.
+sanitize_left :: proc(left: string, out_runes: []rune, cr: Context_Range = {}) -> int {
 	max_keep := min(context_range_limit(cr), LINE_MAX_CONTEXT_RUNES)
 	if max_keep <= 0 || len(out_runes) == 0 {
 		return 0
@@ -137,8 +134,12 @@ sanitize_left :: proc(left: string, out_runes: []rune, cr: Context_Range = {}) -
 
 	ring: [LINE_MAX_CONTEXT_RUNES]rune
 	total := 0
-	for r in para {
-		if r == '\n' || r == '\r' || is_context_pua(r) {
+	for r in left {
+		if is_context_line_break(r) {
+			total = 0
+			continue
+		}
+		if is_context_pua(r) {
 			continue
 		}
 		cr_r := IDEOGRAPHIC_SPACE if r == ' ' else r
@@ -154,15 +155,15 @@ sanitize_left :: proc(left: string, out_runes: []rune, cr: Context_Range = {}) -
 }
 
 // sanitize_right extracts up to `context_range_limit(cr)` runes from the start of `right`.
-// In numeric mode (1..=200), stops at the first '\n'/'\r' OR sentence-ending punctuation (included).
-// In "line" mode, reaches to the line break ('\n'/'\r') across sentence punctuation.
+// In numeric mode (1..=200), stops at the first line break OR sentence-ending punctuation (included).
+// In "line" mode, reaches to the line break across sentence punctuation.
 // Drops private-use characters and maps ASCII space to U+3000.
 sanitize_right :: proc(right: string, out_runes: []rune, cr: Context_Range = {}) -> int {
 	limit := min(context_range_limit(cr), len(out_runes))
 	stop_sentence := !context_range_is_line(cr)
 	n := 0
 	for r in right {
-		if r == '\n' || r == '\r' {
+		if is_context_line_break(r) {
 			break
 		}
 		if is_context_pua(r) {

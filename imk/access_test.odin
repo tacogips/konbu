@@ -2173,3 +2173,24 @@ test_u5_fake_client_imk_mode_normal_composition_over_selection :: proc(t: ^testi
 	testing.expect(t, mr4_ok)
 	testing.expect_value(t, mr4, UTF16_Range{2, 2})
 }
+
+@(test)
+test_context_trims_unicode_line_and_paragraph_separators :: proc(t: ^testing.T) {
+	for sep in ([2]string{"\u2028", "\u2029"}) {
+		doc := strings.concatenate({"前の行", sep, "今の行", sep, "次の行"})
+		defer delete(doc)
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		// Cursor right after the first separator in "line" mode: left context must be empty, right context stops before second separator.
+		cursor_b := u32(len("前の行") + len(sep))
+		fake_client_set_cursor_byte(&fc, cursor_b)
+		ctx := read_context(&c, context_range = model.context_range_line())
+		testing.expect(t, ctx.supported)
+		testing.expect_value(t, ctx.left, "")
+		testing.expect_value(t, ctx.right, "今の行")
+		destroy_context_result(&ctx)
+	}
+}

@@ -101,6 +101,8 @@ State :: struct {
 	last_frame:       overlay.Rect,
 	last_screen:      overlay.Screen,
 	last_anchor:      overlay.Rect,
+	last_selection:   Selection_Placement,
+	has_selection:    bool,
 	last_placed_size: [2]f64,
 	has_anchor:       bool,
 	last_level:       i32,
@@ -1179,6 +1181,8 @@ hide_overlay :: proc(p: ^Panel, clear_placement := false) {
 	if clear_placement {
 		st.last_frame = {}
 		st.has_anchor = false
+		st.has_selection = false
+		st.last_selection = {}
 	}
 }
 
@@ -1266,6 +1270,7 @@ show_on_screen :: proc(p: ^Panel, anchor: overlay.Rect, screen: overlay.Screen, 
 	st.last_frame = res.frame
 	st.last_screen = res.screen
 	st.last_anchor = anchor
+	st.has_selection = false
 	st.last_placed_size = {st.layout.width, st.layout.height}
 	st.has_anchor = true
 	st.last_level = level
@@ -1298,6 +1303,7 @@ show_among_screens :: proc(p: ^Panel, anchor: overlay.Rect, screens: []overlay.S
 	st.last_frame = res.frame
 	st.last_screen = res.screen
 	st.last_anchor = anchor
+	st.has_selection = false
 	st.last_placed_size = {st.layout.width, st.layout.height}
 	st.has_anchor = true
 	st.last_level = level
@@ -1359,8 +1365,112 @@ show_cocoa :: proc(p: ^Panel, cocoa_anchor: overlay.Rect, level: i32) -> (placed
 	return show(p, anchor, level)
 }
 
+// Places, renders, and presents the range-check panel relative to `sel` among `screens`.
+show_selection_among_screens :: proc(
+	p: ^Panel,
+	sel: Selection_Placement,
+	screens: []overlay.Screen,
+	level: i32,
+) -> (placed: Place_Result, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return {}, .Empty
+	}
+	st.visible = true
+	res, ok := place_for_selection(sel, {st.layout.width, st.layout.height}, screens)
+	if !ok {
+		st.last_draw_err = .Placement_Failed
+		hide_overlay(p, clear_placement = true)
+		return {}, .Placement_Failed
+	}
+	st.last_frame = res.frame
+	st.last_screen = res.screen
+	st.last_anchor = sel.first
+	st.last_selection = sel
+	st.last_selection.has_prev_frame = false
+	st.last_selection.prev_frame = {}
+	st.has_selection = true
+	st.last_placed_size = {st.layout.width, st.layout.height}
+	st.has_anchor = true
+	st.last_level = level
+	if perr := present_frame(p, st, res.frame, res.screen.scale, level); perr != .None {
+		return res, perr
+	}
+	return res, .None
+}
+
+// Converts Cocoa-coordinate selection rects (`first`, `last`, `focus`) using NSScreen.screens[0],
+// queries the relevant display(s), places the range-check panel without covering the selection
+// (or keeping `prev_frame` on focus move unless it would cover `focus`), renders, and presents.
+show_selection_cocoa :: proc(
+	p: ^Panel,
+	cocoa_sel: Selection_Placement,
+	level: i32,
+) -> (placed: Place_Result, err: Error) {
+	if p == nil {
+		return {}, .Nil_Panel
+	}
+	st := state_of(p)
+	if st == nil {
+		return {}, .Not_Initialized
+	}
+	if !(st.layout.width > 0 && st.layout.height > 0) {
+		hide_overlay(p, clear_placement = true)
+		return {}, .Empty
+	}
+	st.visible = true
+	primary, found := overlay.screen_at(0, 0)
+	if !found || !(primary.frame.h > 0) {
+		st.last_draw_err = .Placement_Failed
+		hide_overlay(p, clear_placement = true)
+		return {}, .Placement_Failed
+	}
+	sel := cocoa_sel
+	sel.first = overlay.from_cocoa(cocoa_sel.first, primary.frame.h)
+	if cocoa_sel.has_last {
+		sel.last = overlay.from_cocoa(cocoa_sel.last, primary.frame.h)
+	}
+	if cocoa_sel.has_focus {
+		sel.focus = overlay.from_cocoa(cocoa_sel.focus, primary.frame.h)
+	}
+
+	screens_buf: [3]overlay.Screen
+	n_scr := 0
+	add_unique_screen :: proc(buf: ^[3]overlay.Screen, n: ^int, scr: overlay.Screen) {
+		if n^ >= len(buf) {
+			return
+		}
+		for i in 0 ..< n^ {
+			if buf[i].frame == scr.frame {
+				return
+			}
+		}
+		buf[n^] = scr
+		n^ += 1
+	}
+	add_unique_screen(&screens_buf, &n_scr, primary)
+	if sel_rect_finite(sel.first) {
+		if s1, ok1 := overlay.screen_at(sel.first.x + sel.first.w * 0.5, sel.first.y + sel.first.h * 0.5); ok1 {
+			add_unique_screen(&screens_buf, &n_scr, s1)
+		}
+	}
+	if sel.has_last && sel_rect_finite(sel.last) {
+		if s2, ok2 := overlay.screen_at(sel.last.x + sel.last.w * 0.5, sel.last.y + sel.last.h * 0.5); ok2 {
+			add_unique_screen(&screens_buf, &n_scr, s2)
+		}
+	}
+	return show_selection_among_screens(p, sel, screens_buf[:n_scr], level)
+}
+
 // Re-renders and re-presents at the last placed frame, scale, and window level.
-// Re-places using the saved anchor and screen if layout dimensions changed since the last show.
+// Re-places using the saved anchor (or selection) and screen if layout dimensions changed.
 refresh :: proc(p: ^Panel) -> Error {
 	if p == nil {
 		return .Nil_Panel
@@ -1383,7 +1493,14 @@ refresh :: proc(p: ^Panel) -> Error {
 			hide_overlay(p, clear_placement = true)
 			return .Placement_Failed
 		}
-		res, ok := place_on_screen(st.last_anchor, {st.layout.width, st.layout.height}, st.last_screen)
+		res: Place_Result
+		ok: bool
+		if st.has_selection {
+			one_scr := [1]overlay.Screen{st.last_screen}
+			res, ok = place_for_selection(st.last_selection, {st.layout.width, st.layout.height}, one_scr[:])
+		} else {
+			res, ok = place_on_screen(st.last_anchor, {st.layout.width, st.layout.height}, st.last_screen)
+		}
 		if !ok {
 			st.last_draw_err = .Placement_Failed
 			hide_overlay(p, clear_placement = true)

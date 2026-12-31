@@ -19,8 +19,11 @@ Mixed_Mock_State :: struct {
 	prefer_jp_override: bool, // when true, pure JP beats mixed by +1.0 (> 0.5 revert threshold)
 	prefer_jp_small:    bool, // when true, pure JP beats mixed by +0.3 (<= 0.5 stay threshold)
 	prefer_particle:    bool, // when true, prefers `threadと...` over `threads...`
+	prefer_chopsticks:  bool, // when true, prefers `箸` over `橋` in mixed sentences
 	last_saw_eos:       bool,
 	last_self_lm_only:  bool,
+	last_kkc_reading:   [128]u8,
+	last_kkc_read_len:  int,
 }
 
 @(private = "file")
@@ -51,10 +54,15 @@ mixed_mock_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: [
 	pref_jp := st.prefer_jp_override
 	pref_jp_sm := st.prefer_jp_small
 	pref_part := st.prefer_particle
+	pref_chop := st.prefer_chopsticks
 	if r.self_lm_only {
 		st.mixed_score_calls += 1
 		st.last_self_lm_only = true
 		st.last_saw_eos = len(r.candidates) > 0 && strings.has_suffix(r.candidates[0], "。")
+	} else {
+		n := min(len(r.reading), len(st.last_kkc_reading))
+		copy(st.last_kkc_reading[:n], transmute([]u8)r.reading[:n])
+		st.last_kkc_read_len = n
 	}
 	sync.mutex_unlock(&st.mu)
 
@@ -81,6 +89,10 @@ mixed_mock_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: [
 			lp = -10.3 // JP beats mixed by +0.3 (<= 0.5 hysteresis -> stays!)
 		} else if strings.contains(c, "橋server") || strings.contains(c, "橋python") || strings.contains(c, "router") {
 			lp = -7.0 // mixed beats JP by +3.0 (> 0.5)
+		} else if pref_chop && strings.contains(c, "serverの箸") {
+			lp = -5.5 // strongly prefer `serverの箸` over `serverの橋` (-7.0)
+		} else if pref_chop && strings.contains(c, "serverの") {
+			lp = -6.5 // prefer `serverの...` over particle-swallowed `serverk...` (-7.0)
 		} else if strings.contains(c, "server") && !strings.has_prefix(c, "hashi") {
 			lp = -7.0 // mixed beats JP by +3.0 (> 0.5)
 		} else if strings.contains(c, "threadと") {
@@ -412,5 +424,49 @@ test_mixed_imk_pause_persistence_revert_redecide_and_skip_gate :: proc(t: ^testi
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 		testing.expect(t, wait_entry_tickets(entry, 2 * time.Second))
 		pump_main_runloop(0.05)
+	}
+
+	// 6. Part A regression: Pass D scores Japanese homophones next to a mixed Latin span in
+	//    the same single MIXED_ROUND pass (`箸` over dict top-1 `橋`), and once a mixed span
+	//    is decided, subsequent Round-1 KKC requests receive the substituted reading (`server...`).
+	controller_set_mode(ctl, INPUT_MODE_KANA)
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		sync.mutex_lock(&g_mixed_mock.mu)
+		g_mixed_mock.prefer_chopsticks = true
+		g_mixed_mock.last_kkc_read_len = 0
+		sync.mutex_unlock(&g_mixed_mock.mu)
+		defer {
+			sync.mutex_lock(&g_mixed_mock.mu)
+			g_mixed_mock.prefer_chopsticks = false
+			sync.mutex_unlock(&g_mixed_mock.mu)
+		}
+
+		// Pause after `serverの` so `server` is decided first, then type `はし`.
+		testing.expect(t, send_mixed_kana_str(st, id, &c, "serverの"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		session_fire_pause_now(st, id)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect_value(t, entry.sess.decided_mixed_count, 1)
+
+		testing.expect(t, send_mixed_kana_str(st, id, &c, "はし"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+
+		// Round-1 KKC request after `server` was decided MUST substitute `server` in `r.reading`.
+		sync.mutex_lock(&g_mixed_mock.mu)
+		kkc_rd := string(g_mixed_mock.last_kkc_reading[:g_mixed_mock.last_kkc_read_len])
+		sync.mutex_unlock(&g_mixed_mock.mu)
+		testing.expectf(t, strings.has_prefix(kkc_rd, "server"), "expected substituted KKC reading starting with server, got %q", kkc_rd)
+
+		session_fire_pause_now(st, id)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect_value(t, host_marked_text(&fc), "serverの箸")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "serverの箸")
 	}
 }
