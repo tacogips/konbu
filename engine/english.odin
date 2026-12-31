@@ -1291,7 +1291,16 @@ ascii_run_to_fullwidth_into :: proc(word: string, buf: []u8) -> (string, bool) {
 	return string(buf[:pos]), pos > 0
 }
 
-// Ensure typed ASCII text (letters, digits, symbols), single-key symbol/digit bidirectional
+@(private = "package")
+is_ascii_alnum :: proc "contextless" (c: u8) -> bool {
+	switch c {
+	case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9':
+		return true
+	}
+	return false
+}
+
+// Ensure typed ASCII text (letters, digits, symbols), also of one key, symbol/digit bidirectional
 // counterparts, and enclosing-mark paired candidates are offered in `s.seg_cands` at their
 // required positions in both Kana and Romaji modes, with no duplicates and Half-width first.
 @(private = "package")
@@ -1314,9 +1323,23 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 		kagi_open := session_kagi_open_at_focus(s)
 		syms: [48]string
 		n_syms := collect_single_symbol_counterparts(displayed, typed_ascii, kagi_open, syms[:])
+		// Converting one key alone asks for its letter or digit: that leads, whatever the key.
+		// Within a longer text (particles) and after an undo the Japanese stays first.
+		one_alnum := has_one && len(one_word) == 1 && is_ascii_alnum(one_word[0])
+		lead_one := one_alnum && len(s.display_segs) == 1 && sg.start == 0 && s.comp.reading == 1 &&
+			!s.english.suppress_auto && !s.comp.secure && len(s.constraints) == 0
+		if one_alnum {
+			slot := Typed_Slot.First_Seg if lead_one else Typed_Slot.Second_Seg
+			if err := place_typed_candidate(s, one_word, 0 if lead_one else 1, slot, false, 0, .Halfwidth_Ascii); err != .None {
+				return err
+			}
+		}
 		if n_syms > 0 {
 			for si in 0 ..< n_syms {
 				cand_s := syms[si]
+				if si == 0 && one_alnum {
+					continue
+				}
 				slot := Typed_Slot.Second_Seg if (si == 0 && typed_ascii != 0) else Typed_Slot.None
 				kind := Seg_Candidate_Kind.Halfwidth_Ascii if (len(cand_s) == 1 && is_printable_ascii(cand_s[0])) else Seg_Candidate_Kind.Symbol
 				if err := place_typed_candidate(s, cand_s, 1 + si, slot, false, 0, kind); err != .None {

@@ -6219,11 +6219,9 @@ test_typed_letters_kana_and_romaji_all_points :: proc(t: ^testing.T) {
 		testing.expect(t, !cands[2].whole_comp)
 		testing.expect_value(t, cands[2].typed_slot, Typed_Slot.Second_Seg)
 
-		// Segment 1 (1 letter 't') must NOT offer single-letter "t".
+		// Segment 1 (one key, か) offers its letter second: inside a text Japanese leads.
 		seg1_cands := word_candidates(&s, 1)
-		for sc in seg1_cands {
-			testing.expect(t, sc.surface != "t")
-		}
+		testing.expect(t, len(seg1_cands) >= 2 && seg1_cands[0].surface != "t" && seg1_cands[1].surface == "t")
 
 		// Previewing whole-comp "alt" (Down) shows "alt"; Up restores "地理か" without collapsing!
 		out, e = session_key(&s, Key{kind = .Down})
@@ -6294,13 +6292,12 @@ test_typed_letters_kana_and_romaji_all_points :: proc(t: ^testing.T) {
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 
-		// 1-letter only in Kana mode ("a" -> ち): nothing offered.
+		// One key alone in Kana mode ("a" -> ち): the letter leads.
 		_, _ = type_kana_letters(&s, []rune{'ち'}, "a")
 		_, _ = session_key(&s, Key{kind = .Space})
-		one_cands, _ := session_seg_candidates(&s)
-		for c in one_cands {
-			testing.expect(t, c.surface != "a")
-		}
+		one_cands, one_focus := session_seg_candidates(&s)
+		testing.expect(t, len(one_cands) >= 2 && one_cands[0].surface == "a" && one_cands[1].surface != "a")
+		testing.expect_value(t, one_focus, 0)
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
@@ -6445,13 +6442,11 @@ test_typed_letters_kana_and_romaji_all_points :: proc(t: ^testing.T) {
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 
-		// 1 letter only in Romaji ("a"): nothing offered.
+		// One key alone in Romaji mode ("a" -> あ): the letter leads.
 		_, _ = type_romaji(&s, "a")
 		_, _ = session_key(&s, Key{kind = .Space})
 		a1c, _ := session_seg_candidates(&s)
-		for c in a1c {
-			testing.expect(t, c.surface != "a")
-		}
+		testing.expect(t, len(a1c) >= 2 && a1c[0].surface == "a" && a1c[1].surface != "a")
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})

@@ -162,7 +162,9 @@ test_all_42_symbols_and_digits_table_driven :: proc(t: ^testing.T) {
 		testing.expect(t, len(cands) >= 2, label)
 
 		ascii_s := engine.ascii_byte_string(want_ascii)
-		want_idx := 0 if want_shown == ascii_s else 1
+		// A digit leads when its key is converted alone; a symbol follows the kana or mark shown.
+		is_digit := want_ascii >= '0' && want_ascii <= '9'
+		want_idx := 0 if (want_shown == ascii_s || is_digit) else 1
 		testing.expect_value(t, cands[want_idx].surface, ascii_s)
 
 		// Half-width ALWAYS comes before full-width!
@@ -541,5 +543,58 @@ test_romaji_choose_english_round_and_empty_pair_calm_pause :: proc(t: ^testing.T
 		g_sym_clock_ns += CALM_PAUSE_MS * 1_000_000
 		session_calm_timer_poll(st)
 		testing.expect_value(t, host_marked_text(&fc), "ょを")
+	}
+}
+
+// Converting a single key alone offers its letter first (`t` on か) and the Japanese next. Without
+// Space nothing changes: Return commits the kana.
+@(test)
+test_every_single_letter_key_is_offered :: proc(t: ^testing.T) {
+	pool := NS.AutoreleasePool.alloc()->init()
+	defer pool->drain()
+
+	mock := build_test_mock_dict(nil, nil)
+	defer test_mock_dict_destroy(&mock)
+	eng, eerr := engine.init(mock.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer {
+		controller_will_close(ctl)
+		release_controller(ctl)
+	}
+	id := controller_session_id(ctl)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	controller_set_mode(ctl, INPUT_MODE_KANA)
+
+	// Virtual key codes of a to z.
+	codes := [26]u16{0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, 0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06}
+	for kc, i in codes {
+		want := engine.ascii_byte_string(u8('a' + i))
+		for convert in ([2]bool{true, false}) {
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			testing.expect(t, session_set_client_override(st, id, &c))
+			defer _ = session_set_client_override(st, id, nil)
+			testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(want, kc, 0)), want)
+			if convert {
+				testing.expect(t, send_key(ctl, engine.Key{kind = .Space}), want)
+				cands, focused := engine.session_seg_candidates(&entry.sess)
+				if !testing.expect(t, len(cands) >= 2, want) do return
+				testing.expect_value(t, focused, 0)
+				testing.expect_value(t, cands[0].surface, want)
+				testing.expect(t, cands[1].surface != want, want)
+			}
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}), want)
+			testing.expect_value(t, fake_client_text(&fc) == want, convert)
+		}
 	}
 }
