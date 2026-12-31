@@ -1256,7 +1256,7 @@ display_segs_valid :: proc(s: ^Session, segs_slice: []Session_Segment) -> bool {
 // so short texts keep their entire beginning open to context and model revisions.
 @(private = "package")
 can_settle_reading :: proc(comp: compose.Compose, seg_count: int) -> bool {
-	return comp.mode == .Edit && comp.live && !comp.escaped && seg_count > 0 && comp.reading > segs.CAP_KEEP_TAIL
+	return comp.mode == .Edit && comp.live && !comp.escaped && seg_count > 0 && segs.can_settle_reading(comp.reading)
 }
 
 // Run verified `core/segs.settle` and `core/compose.settle` during live Edit (design 7.2).

@@ -49,6 +49,16 @@ Panel :: struct {
 }
 
 @(private)
+Present_Key :: struct {
+	content_rev: u64,
+	cursor:      int,
+	scroll:      f64,
+	frame:       overlay.Rect,
+	scale:       f64,
+	level:       i32,
+}
+
+@(private)
 State :: struct {
 	columns: Columns,
 	allocator:        runtime.Allocator,
@@ -61,20 +71,33 @@ State :: struct {
 	overlay_handle:    overlay.Overlay,
 	overlay_ready:     bool,
 	overlay_presented: bool,
-	generation:       u64,
-	list:             popup.List,
-	scroll_accum:     f64,
-	rows:             [dynamic]Row,
-	disabled:         [dynamic]bool,
-	status:           string,
-	hint:             string,
-	layout:           Layout,
-	font_text:        gtext.Font,
-	font_anno:        gtext.Font,
-	font_footer:      gtext.Font,
-	font_hint:        gtext.Font,
-	fonts_ready:      bool,
-	trunc_strings:    [dynamic]string,
+	content_rev:       u64,
+	last_present_key:  Present_Key,
+	generation:        u64,
+	list:              popup.List,
+	scroll_accum:      f64,
+	rows:              [dynamic]Row,
+	disabled:          [dynamic]bool,
+	status:            string,
+	hint:              string,
+	layout:            Layout,
+	font_text:         gtext.Font,
+	font_anno:         gtext.Font,
+	font_footer:       gtext.Font,
+	font_hint:         gtext.Font,
+	fonts_ready:       bool,
+	trunc_strings:     [dynamic]string,
+	trunc_valid:       bool,
+	trunc_rev:         u64,
+	trunc_scroll:      f64,
+	trunc_width:       f64,
+	trunc_row_text:    [MAX_VISIBLE_ROWS]string,
+	trunc_row_anno:    [MAX_VISIBLE_ROWS]string,
+	trunc_status:      string,
+	trunc_pm:          string,
+	trunc_pm_w:        f64,
+	trunc_hint:        string,
+	trunc_col:         [MAX_COLUMNS][MAX_VISIBLE_ROWS]string,
 	last_frame:       overlay.Rect,
 	last_screen:      overlay.Screen,
 	last_anchor:      overlay.Rect,
@@ -169,6 +192,14 @@ clear_trunc_strings :: proc(st: ^State) {
 		delete(s, st.allocator)
 	}
 	clear(&st.trunc_strings)
+	st.trunc_valid = false
+	st.trunc_row_text = {}
+	st.trunc_row_anno = {}
+	st.trunc_status = ""
+	st.trunc_pm = ""
+	st.trunc_pm_w = 0
+	st.trunc_hint = ""
+	st.trunc_col = {}
 }
 
 @(private)
@@ -460,6 +491,7 @@ set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "", hint:
 	}
 
 	// Swap in the new data and release the old storage.
+	clear_trunc_strings(st)
 	old_rows := st.rows
 	old_disabled := st.disabled
 	old_status := st.status
@@ -469,6 +501,7 @@ set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "", hint:
 	st.disabled = new_disabled
 	st.status = new_status
 	st.hint = new_hint
+	st.content_rev += 1
 	committed = true
 
 	free_rows(&old_rows, st.allocator)
@@ -840,9 +873,55 @@ build_scene :: proc(st: ^State) -> bool {
 }
 
 @(private)
-build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) -> int {
+ensure_trunc_cache :: proc(st: ^State, have_fonts: bool) {
+	if st.trunc_valid && st.trunc_rev == st.content_rev &&
+	   st.trunc_scroll == st.list.scroll && st.trunc_width == st.layout.width {
+		return
+	}
 	clear_trunc_strings(st)
+	for s in 0 ..< st.layout.visible_count {
+		idx := st.layout.row_indices[s]
+		row := st.rows[idx]
+		tr := st.layout.text_rects[s]
+		ar := st.layout.anno_rects[s]
+		if len(row.text) > 0 && tr.width > 0 {
+			st.trunc_row_text[s] = truncate_label_text(st, row.text, &st.font_text, f64(tr.width)) if have_fonts else row.text
+		}
+		if len(row.annotation) > 0 && ar.width > 0 {
+			avail_a := max(f64(ar.width) - 4.0, 0)
+			st.trunc_row_anno[s] = truncate_label_text(st, row.annotation, &st.font_anno, avail_a) if have_fonts else row.annotation
+		}
+	}
+	if len(st.status) > 0 && st.layout.status_rect.width > 0 {
+		st.trunc_status = truncate_label_text(st, st.status, &st.font_footer, f64(st.layout.status_rect.width)) if have_fonts else st.status
+	}
+	pm := format_page_mark(st.page_buf[:], page_info(st.list, len(st.rows)))
+	if len(pm) > 0 && st.layout.page_mark_rect.width > 0 {
+		avail_pm := max(f64(st.layout.page_mark_rect.width) - 4.0, 0)
+		shown_pm := truncate_label_text(st, pm, &st.font_footer, avail_pm) if have_fonts else pm
+		pm_w := estimate_text_width(shown_pm, FOOTER_FONT_PT)
+		if have_fonts {
+			if m, merr := gtext.font_measure(&st.font_footer, shown_pm); merr == .None {
+				pm_w = m.advance
+			}
+		}
+		st.trunc_pm = shown_pm
+		st.trunc_pm_w = pm_w
+	}
+	if len(st.hint) > 0 && st.layout.hint_rect.width > 0 {
+		st.trunc_hint = truncate_label_text(st, st.hint, &st.font_hint, f64(st.layout.hint_rect.width)) if have_fonts else st.hint
+	}
+	cache_column_labels(st, have_fonts)
+	st.trunc_rev = st.content_rev
+	st.trunc_scroll = st.list.scroll
+	st.trunc_width = st.layout.width
+	st.trunc_valid = true
+}
+
+@(private)
+build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) -> int {
 	have_fonts := ensure_fonts(st)
+	ensure_trunc_cache(st, have_fonts)
 	n_labels := 0
 
 	for s in 0 ..< st.layout.visible_count {
@@ -868,91 +947,67 @@ build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) 
 			}
 			n_labels += 1
 		}
-		if len(row.text) > 0 && tr.width > 0 && n_labels < MAX_SCENE_LABELS {
-			shown_text := truncate_label_text(st, row.text, &st.font_text, f64(tr.width)) if have_fonts else row.text
-			if len(shown_text) > 0 {
-				labels[n_labels] = paint.Label{
-					text     = shown_text,
-					size_pt  = TEXT_FONT_PT,
-					tint     = text_tint,
-					baseline = {f64(tr.left), row_y + 19.5},
-					clip     = tr,
-				}
-				n_labels += 1
+		if len(st.trunc_row_text[s]) > 0 && tr.width > 0 && n_labels < MAX_SCENE_LABELS {
+			labels[n_labels] = paint.Label{
+				text     = st.trunc_row_text[s],
+				size_pt  = TEXT_FONT_PT,
+				tint     = text_tint,
+				baseline = {f64(tr.left), row_y + 19.5},
+				clip     = tr,
 			}
+			n_labels += 1
 		}
-		if len(row.annotation) > 0 && ar.width > 0 && n_labels < MAX_SCENE_LABELS {
-			avail_a := max(f64(ar.width) - 4.0, 0)
-			shown_anno := truncate_label_text(st, row.annotation, &st.font_anno, avail_a) if have_fonts else row.annotation
-			if len(shown_anno) > 0 {
-				labels[n_labels] = paint.Label{
-					text     = shown_anno,
-					size_pt  = ANNO_FONT_PT,
-					tint     = anno_tint,
-					baseline = {f64(ar.left) + 2.0, row_y + 18.5},
-					clip     = ar,
-				}
-				n_labels += 1
+		if len(st.trunc_row_anno[s]) > 0 && ar.width > 0 && n_labels < MAX_SCENE_LABELS {
+			labels[n_labels] = paint.Label{
+				text     = st.trunc_row_anno[s],
+				size_pt  = ANNO_FONT_PT,
+				tint     = anno_tint,
+				baseline = {f64(ar.left) + 2.0, row_y + 18.5},
+				clip     = ar,
 			}
+			n_labels += 1
 		}
 	}
 
 	// Footer status text (left) and page mark (right).
-	if len(st.status) > 0 && st.layout.status_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+	if len(st.trunc_status) > 0 && st.layout.status_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
 		sr := st.layout.status_rect
-		shown_status := truncate_label_text(st, st.status, &st.font_footer, f64(sr.width)) if have_fonts else st.status
-		if len(shown_status) > 0 {
-			labels[n_labels] = paint.Label{
-				text     = shown_status,
-				size_pt  = FOOTER_FONT_PT,
-				tint     = COLOR_FOOTER_TEXT,
-				baseline = {f64(sr.left), f64(sr.top) + 15.0},
-				clip     = sr,
-			}
-			n_labels += 1
+		labels[n_labels] = paint.Label{
+			text     = st.trunc_status,
+			size_pt  = FOOTER_FONT_PT,
+			tint     = COLOR_FOOTER_TEXT,
+			baseline = {f64(sr.left), f64(sr.top) + 15.0},
+			clip     = sr,
 		}
+		n_labels += 1
 	}
 
-	pm := format_page_mark(st.page_buf[:], page_info(st.list, len(st.rows)))
-	if len(pm) > 0 && st.layout.page_mark_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+	if len(st.trunc_pm) > 0 && st.layout.page_mark_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
 		pr := st.layout.page_mark_rect
-		avail_pm := max(f64(pr.width) - 4.0, 0)
-		shown_pm := truncate_label_text(st, pm, &st.font_footer, avail_pm) if have_fonts else pm
-		pm_w := estimate_text_width(shown_pm, FOOTER_FONT_PT)
-		if have_fonts {
-			if m, merr := gtext.font_measure(&st.font_footer, shown_pm); merr == .None {
-				pm_w = m.advance
-			}
+		pm_x := max(f64(pr.left) + 2.0, f64(pr.left + pr.width) - st.trunc_pm_w - 2.0)
+		labels[n_labels] = paint.Label{
+			text     = st.trunc_pm,
+			size_pt  = FOOTER_FONT_PT,
+			tint     = COLOR_FOOTER_TEXT,
+			baseline = {pm_x, f64(pr.top) + 15.0},
+			clip     = pr,
 		}
-		pm_x := max(f64(pr.left) + 2.0, f64(pr.left + pr.width) - pm_w - 2.0)
-		if len(shown_pm) > 0 {
-			labels[n_labels] = paint.Label{
-				text     = shown_pm,
-				size_pt  = FOOTER_FONT_PT,
-				tint     = COLOR_FOOTER_TEXT,
-				baseline = {pm_x, f64(pr.top) + 15.0},
-				clip     = pr,
-			}
-			n_labels += 1
-		}
+		n_labels += 1
 	}
 
 	// Optional key-hint line (bottom strip).
-	if len(st.hint) > 0 && st.layout.hint_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
+	if len(st.trunc_hint) > 0 && st.layout.hint_rect.width > 0 && n_labels < MAX_SCENE_LABELS {
 		hr := st.layout.hint_rect
-		shown_hint := truncate_label_text(st, st.hint, &st.font_hint, f64(hr.width)) if have_fonts else st.hint
-		if len(shown_hint) > 0 {
-			labels[n_labels] = paint.Label{
-				text     = shown_hint,
-				size_pt  = HINT_FONT_PT,
-				tint     = COLOR_HINT_TEXT,
-				baseline = {f64(hr.left), f64(hr.top) + 14.0},
-				clip     = hr,
-			}
-			n_labels += 1
+		labels[n_labels] = paint.Label{
+			text     = st.trunc_hint,
+			size_pt  = HINT_FONT_PT,
+			tint     = COLOR_HINT_TEXT,
+			baseline = {f64(hr.left), f64(hr.top) + 14.0},
+			clip     = hr,
 		}
+		n_labels += 1
 	}
-	n_labels += column_labels(st, labels[n_labels:], have_fonts)
+	n_labels += column_labels(st, labels[n_labels:])
 	return n_labels
 }
 
@@ -1129,6 +1184,24 @@ hide_overlay :: proc(p: ^Panel, clear_placement := false) {
 
 @(private)
 present_frame :: proc(p: ^Panel, st: ^State, frame: overlay.Rect, scale: f64, level: i32) -> Error {
+	key := Present_Key{
+		content_rev = st.content_rev,
+		cursor      = st.list.cursor,
+		scroll      = st.list.scroll,
+		frame       = frame,
+		scale       = scale,
+		level       = level,
+	}
+	skip_present := st.overlay_presented && st.last_draw_err == .None && st.last_present_key == key
+	when ODIN_TEST {
+		if st.fault_render != .None || st.fault_overlay != .None {
+			skip_present = false
+		}
+	}
+	if skip_present {
+		return .None
+	}
+
 	px, rerr := render(p, scale)
 	if rerr != .None {
 		hide_overlay(p)
@@ -1163,6 +1236,7 @@ present_frame :: proc(p: ^Panel, st: ^State, frame: overlay.Rect, scale: f64, le
 	}
 	st.last_overlay_err = .None
 	st.last_draw_err = .None
+	st.last_present_key = key
 	st.overlay_presented = true
 	return .None
 }
@@ -1350,6 +1424,8 @@ when ODIN_TEST {
 	test_set_width_override :: proc(p: ^Panel, w: f64) {
 		if st := state_of(p); st != nil {
 			st.width_override = w
+			st.content_rev += 1
+			clear_trunc_strings(st)
 			recompute_layout(st)
 		}
 	}

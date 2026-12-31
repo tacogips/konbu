@@ -107,9 +107,18 @@ keep_surface :: proc(new_segs: []Segment, new_count: u32, prev_segs: []Segment, 
 	return Keep_Result{prev_idx = 0, keep = false}
 }
 
+// Settling only activates once the composition reading passes `CAP_KEEP_TAIL` (24 kana)
+// so short texts keep their entire beginning open to context and model revisions.
+@(raven_checked)
+can_settle_reading :: proc(reading_len: u16) -> bool {
+	return reading_len > CAP_KEEP_TAIL
+}
+
 // Advance the settled prefix boundary on append (design 7.2).
-// A segment settles when at least 4 kana follow it, it was unchanged in two consecutive displays,
-// and either a model result covered it, the model is off, or at least 8 kana follow it.
+// Never settles when `reading_len <= CAP_KEEP_TAIL` (24 kana).
+// Above that limit, a segment settles when at least 4 kana follow it, it was unchanged in
+// two consecutive displays, and either a model result covered it, the model is off, or at
+// least 8 kana follow it.
 @(raven_checked)
 settle :: proc(
 	segs: []Segment,
@@ -120,7 +129,7 @@ settle :: proc(
 	model_covered_mask: u64,
 	model_off: bool,
 ) -> u16 {
-	if seg_count > u32(len(segs)) || seg_count > MAX_SEGMENTS {
+	if !can_settle_reading(reading_len) || seg_count > u32(len(segs)) || seg_count > MAX_SEGMENTS {
 		return prev_settled
 	}
 	settled := prev_settled

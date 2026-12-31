@@ -7,9 +7,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare the pinned Gekko UI extensions
-        run: |
-          git submodule update --init -- vendor/gekko
-          git -C vendor/gekko apply ../../patches/gekko.patch
+      - name: Fetch the pinned Gekko
+        run: git submodule update --init -- vendor/gekko
       - uses: jdx/mise-action@v3
       - run: mise run test

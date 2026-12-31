@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "time": {},
+  "odin_flags": [
+    "-collection:konbu=.",
+    "-collection:gekko=vendor/gekko",
+    "-collection:raven=vendor/raven/tests/parity_native"
+  ],
+  "models": {
+    "specs/request_spec.qnt": [
+      {
+        "main": "request_spec",
+        "invariant": "safe",
+        "samples": 5000,
+        "traces": 250,
+        "steps": 45,
+        "seed": 42,
+        "refute": [
+          "reload_lands_witness",
+          "off_after_three_witness",
+          "scores_delivered_witness",
+          "deliver_downgraded_witness",
+          "generate_done_witness",
+          "generate_cancelled_witness",
+          "generate_late_witness"
+        ]
+      },
+      {
+        "main": "request_check_spec",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      }
+    ],
+    "specs/compose_spec.qnt": [
+      {
+        "main": "compose_spec",
+        "invariant": "safe",
+        "samples": 5000,
+        "traces": 300,
+        "steps": 50,
+        "seed": 42,
+        "refute": [
+          "restored_commit_witness",
+          "stale_ignored_witness",
+          "trim_commit_witness",
+          "choice_witness",
+          "round2_fail_applies_round1_witness",
+          "classic_before_space_witness",
+          "classic_after_space_witness",
+          "commit_failed_then_confirmed_witness",
+          "commit_unknown_witness",
+          "pending_invalidated_held_witness",
+          "classic_show_raw_witness",
+          "cancel_undo_witness",
+          "abort_mark_witness",
+          "generated_joined_witness",
+          "generated_frozen_in_choose_witness",
+          "replace_last_witness",
+          "choose_enter_commit_witness",
+          "choose_enter_failed_witness",
+          "choose_enter_unknown_witness"
+        ]
+      },
+      {
+        "main": "compose_check_spec",
+        "verify": [
+          "safe_text",
+          "safe_state",
+          "safe_scores",
+          "safe_contract"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      }
+    ],
+    "specs/fix_spec.qnt": [
+      {
+        "main": "fix_spec",
+        "invariant": "safe",
+        "samples": 5000,
+        "traces": 300,
+        "steps": 50,
+        "seed": 42,
+        "refute": [
+          "check_finishes_witness",
+          "part_cap_witness",
+          "cut_check_witness",
+          "stale_batch_ignored_witness",
+          "apply_one_done_witness",
+          "apply_all_eligible_multi_witness",
+          "apply_failed_skips_witness",
+          "revert_done_witness",
+          "end_cancels_witness"
+        ]
+      },
+      {
+        "main": "fix_check_spec",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      },
+      {
+        "main": "fix_reject_spec",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      },
+      {
+        "main": "fix_apply_spec",
+        "init": "init_low",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      },
+      {
+        "main": "fix_apply_spec",
+        "init": "init_high",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      },
+      {
+        "main": "fix_apply_spec",
+        "init": "init_single",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      }
+    ]
+  },
+  "replays": {
+    "replay/request": {
+      "models": [
+        "specs/request_spec.qnt"
+      ],
+      "inputs": []
+    },
+    "replay/compose": {
+      "models": [
+        "specs/compose_spec.qnt"
+      ],
+      "inputs": []
+    },
+    "replay/fix": {
+      "models": [
+        "specs/fix_spec.qnt"
+      ],
+      "inputs": []
+    }
+  },
+  "skip": {
+    "tests/coverage": "Small projects with deliberate faults, run by tests/coverage_negative.py"
+  }
+}

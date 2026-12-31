@@ -112,19 +112,19 @@ LEGACY_MATRIX: dict[str, dict[str, set[str]]] = {
         "forbid": _other_core({"core/compose"}) | {"vendor/raven/cli", "vendor/gekko"},
         "forbid_tests_under": {"core"},
     },
-    "ir/kernel": {
+    "vendor/raven/ir/kernel": {
         "require": set(),
         "forbid": {"vendor/raven/cli", "quint-odin"},
         "forbid_tests_under": set(),
     },
-    "ir": {
-        "require": {"ir/kernel"},
+    "vendor/raven/ir": {
+        "require": {"vendor/raven/ir/kernel"},
         "forbid": set(),
         "forbid_tests_under": set(),
     },
     "quint-odin": {
         "require": set(),
-        "forbid": {"ir", "vendor/raven/cli"},
+        "forbid": {"vendor/raven/ir", "vendor/raven/cli"},
         "forbid_tests_under": set(),
     },
     "model": {

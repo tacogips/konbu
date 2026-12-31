@@ -2086,3 +2086,842 @@ module compose_spec {
       .then(apply_set_secure(true))
       .expect(safe and saw_choose_enter_unknown and saw_choose_enter_failed and st.secure and st.pending_insert == 0)
 }
+
+// ============================================================================
+// Exhaustive Veil verification module (`compose_check_spec`)
+// ============================================================================
+// Restructured from `compose_spec` for exhaustive Veil model checking over all
+// reachable states:
+// 1. Groups ghost state into one record (`g`) and omits witness-only bookkeeping
+//    (`saw_*`, `steps`, provenance flags) so Lean elaboration stays well below
+//    its recursion depth limit.
+// 2. Checks all 2-state / per-action safety properties (`transition_contract`,
+//    `stale_ignored`, `revised_once`, `held_resolved`, `choice_frozen`,
+//    `classic_quiet`, `settled_prefix`, `secure_silent`, `request_current`,
+//    `choose_enter_commits`) as exact step latches (`bad_contract`, `bad_scores`,
+//    `bad_state`), avoiding a ~50x state-space blowup from storing `(prev, last,
+//    last_eff)` while preserving equivalence by induction.
+// 3. Applies an exact finite quotient on unbounded/large integer domains:
+//      - `gen` / `refined`: `core/compose` only tests `== 0`, `== MAX_GEN`,
+//        `== gen`, and `!= gen`. Non-zero, non-`MAX_GEN` generations rebase to `1`
+//        (keeping `MAX_GEN -> 1` wraparound intact).
+//      - `typed + restored - inserted - unknown_inserted - erased` is tracked as
+//        one exact balance `text_balance`, checking `text_balance == st.reading +
+//        st.pending_insert` (identical to `no_text_lost`).
+//      - `reading` / `settled` / `pending_insert` / `undo`: `core/compose` only
+//        distinguishes `0`, `1` (`< 2`), `2` (`>= 2`), `3` (for `settled < reading`
+//        and `trim` leaving `>= 2`), and `MAX_READING` (`64`). Rebasing preserves
+//        every guard and shifts `text_balance` by the exact same delta.
+module compose_check_spec {
+  import compose as m from "./extracted/compose"
+
+  type CompAction =
+    | CInit(int)
+    | CTypeKana(int)
+    | CErase
+    | CEnter
+    | CSpace
+    | CChoose
+    | CEscape
+    | CFinish
+    | CSettle(int)
+    | CTrim(int)
+    | CCommitDone(m::Commit_Result)
+    | CScores({ gen: int, ok: bool, again: bool })
+    | CAddGenerated({ gen: int, count: int })
+    | CPendingEdit
+    | CUndoBegin
+    | CUndoDone(bool)
+    | CSetSecure(bool)
+    | CSetLive(bool)
+    | CCancelUndo
+    | CAbortMark
+    | CReplaceLast
+
+  type CompGhost = {
+    text_balance: int,
+    applied_this_gen: bool,
+    undo_available: bool,
+    pending_enter: bool,
+    faulted: bool,
+    bad_scores: bool,
+    bad_state: bool,
+    bad_contract: bool,
+  }
+
+  pure val EMPTY_EFF: m::Effect = {
+    insert: 0, keep: 0, convert: false, request: false, second: false,
+    apply: false, accepted: false, cancel: false, close_list: false,
+    pass: false, show_raw: false,
+  }
+
+  pure val Z: m::Compose = {
+    mode: m::Mode_Empty, live: true, secure: false,
+    reading: 0, settled: 0, gen: 0, refined: 0,
+    held: false, has_result: false, escaped: false,
+    undo: 0, undoing: false, pending_insert: 0, pending_undo: false, gen_cands: 0,
+  }
+
+  pure def init_compose(k: int): m::Compose =
+    if (k == 0) Z
+    else if (k == 1) { ...Z, live: false }
+    else if (k == 2) { ...Z, mode: m::Mode_Edit, live: false, reading: 3, gen: m::MAX_GEN, held: true, has_result: true }
+    else if (k == 3) { ...Z, mode: m::Mode_Edit, reading: 3, settled: 3, gen: m::MAX_GEN }
+    else if (k == 4) { ...Z, undo: 2, gen: m::MAX_GEN }
+    else { ...Z, mode: m::Mode_Convert, live: false, reading: 3, gen: 1, held: true, has_result: true }
+
+  pure def next_gen(g: int): int =
+    if (g == m::MAX_GEN) 1 else g + 1
+
+  pure def norm_small(x: int): int =
+    if (x <= 2) x else 2
+
+  pure def norm_reading(r: int): int =
+    if (r <= 3 or r == m::MAX_READING) r else 3
+
+  pure def norm_settled(s: int, r_norm: int): int =
+    if (s <= 0) 0
+    else if (s >= r_norm) r_norm
+    else if (r_norm == m::MAX_READING and s > 2) 2
+    else s
+
+  pure def rebase_st(s: m::Compose): m::Compose = {
+    val ng = if (s.gen == 0 or s.gen == m::MAX_GEN) s.gen else 1
+    val nref = if (s.refined == 0) 0 else if (s.refined == s.gen) ng else 0
+    val nr = norm_reading(s.reading)
+    val ns = norm_settled(s.settled, nr)
+    val npi = norm_small(s.pending_insert)
+    val nu = norm_small(s.undo)
+    { ...s, gen: ng, refined: nref, reading: nr, settled: ns, pending_insert: npi, undo: nu }
+  }
+
+  pure def rebase_bal(s: m::Compose, bal: int): int = {
+    val nr = norm_reading(s.reading)
+    val npi = norm_small(s.pending_insert)
+    bal - (s.reading - nr) - (s.pending_insert - npi)
+  }
+
+  pure def step_scores_ok(prev: m::Compose, st: m::Compose, eff: m::Effect, act: CompAction, prev_applied: bool): bool =
+    match act {
+      | CScores(p) => and {
+          (not(prev.secure) and p.gen != prev.gen) implies (st == prev and not(eff.apply) and not(eff.second) and not(eff.accepted)),
+          eff.apply implies not(prev_applied),
+          (prev.refined == prev.gen and prev.gen != 0) implies (not(eff.apply) and not(eff.second) and not(eff.accepted)),
+          (not(prev.secure) and prev.held and prev.mode != m::Mode_Empty and prev.mode != m::Mode_Choose and
+           p.gen != 0 and p.gen == prev.gen and prev.refined != prev.gen and
+           not(prev.mode == m::Mode_Edit and prev.escaped)) implies and {
+            st.refined == st.gen, not(st.held), st.has_result, eff.accepted,
+            if (prev.mode == m::Mode_Edit and not(prev.live)) not(eff.apply) else eff.apply,
+          },
+          (not(prev.secure) and prev.mode == m::Mode_Choose) implies (st == prev and not(eff.apply) and not(eff.second) and not(eff.accepted)),
+          (not(prev.live) and prev.mode == m::Mode_Edit) implies not(eff.apply),
+        }
+      | CAddGenerated(p) => and {
+          (not(prev.secure) and p.gen != prev.gen) implies (st == prev and not(eff.apply) and not(eff.second) and not(eff.accepted)),
+          not(eff.apply),
+          (prev.refined == prev.gen and prev.gen != 0) implies not(eff.accepted),
+          (not(prev.secure) and prev.mode == m::Mode_Choose) implies (st == prev and not(eff.apply) and not(eff.second) and not(eff.accepted)),
+        }
+      | CTypeKana(_) => (not(st.live) and st.mode == m::Mode_Edit) implies not(eff.convert)
+      | CReplaceLast => (not(st.live) and st.mode == m::Mode_Edit) implies not(eff.convert)
+      | CSetLive(on) => (not(prev.secure) and prev.live and not(on) and prev.mode == m::Mode_Edit) implies eff.show_raw
+      | _ => true
+    }
+
+  pure def step_state_ok(prev: m::Compose, st: m::Compose, eff: m::Effect, act: CompAction): bool = and {
+    st.settled < prev.settled implies match act {
+      | CErase => true | CEnter => true | CFinish => true | CTrim(_) => true
+      | CEscape => true | CAbortMark => true | CSetSecure(on) => on
+      | CTypeKana(_) => eff.insert > 0 | _ => false
+    },
+    st.secure implies (not(eff.request) and not(eff.convert)),
+    prev.secure implies match act {
+      | CSetSecure(on) => on implies eff.pass
+      | _ => not(eff.request) and not(eff.convert) and eff.pass
+    },
+    eff.request implies (st.gen != prev.gen and st.gen != 0 and st.refined == 0 and not(st.held)),
+    match act {
+      | CAddGenerated(_) => not(eff.apply) and not(eff.second)
+      | CEnter =>
+          (not(prev.secure) and prev.mode == m::Mode_Choose) implies (
+            if (prev.pending_insert > 0) {
+              st == prev and eff.insert == 0 and not(eff.close_list) and eff.keep == prev.reading
+            } else {
+              st.mode == m::Mode_Empty and st.reading == 0 and st.settled == 0 and
+              st.pending_insert == prev.reading and st.pending_undo and st.refined == prev.gen and
+              not(st.held) and not(st.has_result) and not(st.escaped) and st.gen_cands == 0 and
+              eff.insert == prev.reading and eff.close_list and eff.cancel and not(eff.pass)
+            }
+          )
+      | _ => true
+    },
+  }
+
+  pure def contract_type_kana(prev: m::Compose, st: m::Compose, eff: m::Effect, n: int): bool =
+    if (prev.secure) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (n == 0 or n > m::MAX_READING) (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+    else {
+      val commit_first = prev.mode == m::Mode_Convert or prev.mode == m::Mode_Choose or n > m::MAX_READING - prev.reading
+      if (commit_first and prev.pending_insert > 0) (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+      else {
+        val exp_read = if (commit_first) n else prev.reading + n
+        val exp_ins = if (commit_first) prev.reading else 0
+        val exp_settled = if (commit_first) 0 else prev.settled
+        val exp_pending = if (commit_first) prev.reading else prev.pending_insert
+        st.mode == m::Mode_Edit and st.reading == exp_read and st.settled == exp_settled and
+        st.gen == next_gen(prev.gen) and st.refined == 0 and not(st.held) and not(st.has_result) and
+        not(st.escaped) and st.undo == 0 and not(st.undoing) and st.pending_insert == exp_pending and
+        not(st.pending_undo) and st.gen_cands == 0 and
+        eff == { insert: exp_ins, keep: exp_read, convert: prev.live and exp_read >= 2, request: exp_read >= 2,
+                 second: false, apply: false, accepted: false, cancel: prev.reading > 0,
+                 close_list: commit_first and prev.mode == m::Mode_Choose, pass: false, show_raw: false }
+      }
+    }
+
+  pure def contract_erase(prev: m::Compose, st: m::Compose, eff: m::Effect): bool =
+    if (prev.secure or prev.mode == m::Mode_Empty) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else {
+      val nr = prev.reading - 1
+      val ns = if (prev.settled > nr) nr else prev.settled
+      st.reading == nr and st.settled == (if (nr == 0) 0 else ns) and
+      st.mode == (if (nr == 0) m::Mode_Empty else m::Mode_Edit) and
+      st.gen == (if (nr == 0) prev.gen else next_gen(prev.gen)) and
+      st.refined == (if (nr == 0) prev.gen else 0) and
+      not(st.held) and not(st.has_result) and not(st.escaped) and st.undo == 0 and not(st.undoing) and
+      st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and st.gen_cands == 0 and
+      eff == { insert: 0, keep: nr, convert: nr > 0 and prev.live and nr >= 2, request: false,
+               second: false, apply: false, accepted: false, cancel: true,
+               close_list: prev.mode == m::Mode_Choose, pass: false, show_raw: false }
+    }
+
+  pure def contract_enter(prev: m::Compose, st: m::Compose, eff: m::Effect): bool =
+    if (prev.secure or prev.mode == m::Mode_Empty) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (prev.pending_insert > 0) (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+    else
+      st.mode == m::Mode_Empty and st.reading == 0 and st.settled == 0 and st.undo == 0 and not(st.undoing) and
+      st.pending_insert == prev.reading and st.pending_undo and st.refined == prev.gen and
+      not(st.held) and not(st.has_result) and not(st.escaped) and st.gen_cands == 0 and
+      eff == { ...EMPTY_EFF, insert: prev.reading, close_list: prev.mode == m::Mode_Choose, cancel: true }
+
+  pure def contract_space(prev: m::Compose, st: m::Compose, eff: m::Effect): bool =
+    if (prev.secure or prev.mode == m::Mode_Empty) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (prev.mode == m::Mode_Edit) (
+      if (prev.live)
+        st.mode == m::Mode_Choose and not(st.escaped) and not(st.held) and
+        st.refined == (if (prev.held) prev.gen else prev.refined) and
+        st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and
+        eff == { ...EMPTY_EFF, keep: prev.reading, convert: true, apply: prev.held, cancel: prev.held }
+      else {
+        val use_res = prev.held or (prev.refined == prev.gen and prev.has_result)
+        st.mode == m::Mode_Convert and not(st.escaped) and not(st.held) and
+        st.refined == (if (prev.held) prev.gen else prev.refined) and
+        st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and
+        eff == { ...EMPTY_EFF, keep: prev.reading, convert: true, apply: use_res, cancel: prev.held }
+      }
+    )
+    else if (prev.mode == m::Mode_Convert)
+      st.mode == m::Mode_Choose and not(st.held) and
+      st.refined == (if (prev.held) prev.gen else prev.refined) and
+      st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and
+      eff == { ...EMPTY_EFF, keep: prev.reading, apply: prev.held, cancel: prev.held }
+    else (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+
+  pure def contract_escape(prev: m::Compose, st: m::Compose, eff: m::Effect): bool =
+    if (prev.secure or prev.mode == m::Mode_Empty) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (prev.mode == m::Mode_Choose)
+      st.mode == (if (prev.live) m::Mode_Edit else m::Mode_Convert) and
+      st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and
+      eff == { ...EMPTY_EFF, keep: prev.reading, close_list: true }
+    else if (prev.mode == m::Mode_Convert or (prev.live and not(prev.escaped)))
+      st.mode == m::Mode_Edit and st.settled == 0 and st.refined == prev.gen and
+      not(st.held) and not(st.has_result) and st.escaped and
+      st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and st.gen_cands == 0 and
+      eff == { ...EMPTY_EFF, keep: prev.reading, cancel: true }
+    else
+      st.mode == m::Mode_Empty and st.reading == 0 and st.settled == 0 and st.refined == prev.gen and
+      not(st.held) and not(st.has_result) and not(st.escaped) and st.undo == 0 and not(st.undoing) and
+      st.pending_insert == prev.pending_insert and st.pending_undo == prev.pending_undo and
+      eff == { ...EMPTY_EFF, cancel: true }
+
+  pure def contract_trim(prev: m::Compose, st: m::Compose, eff: m::Effect, b: int): bool =
+    if (prev.secure) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (prev.mode != m::Mode_Edit or prev.pending_insert > 0 or b == 0 or b > prev.reading)
+      (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+    else {
+      val nr = prev.reading - b
+      val ns = if (prev.settled > b) prev.settled - b else 0
+      st.reading == nr and st.settled == (if (nr == 0) 0 else ns) and
+      st.mode == (if (nr == 0) m::Mode_Empty else m::Mode_Edit) and
+      st.gen == (if (nr == 0) prev.gen else next_gen(prev.gen)) and
+      st.refined == (if (nr == 0) prev.gen else 0) and
+      not(st.held) and not(st.has_result) and not(st.escaped) and st.undo == 0 and not(st.undoing) and
+      st.pending_insert == b and not(st.pending_undo) and st.gen_cands == 0 and
+      eff == { insert: b, keep: nr, convert: nr > 0 and prev.live and nr >= 2, request: nr > 0 and nr >= 2,
+               second: false, apply: false, accepted: false, cancel: true, close_list: false, pass: false, show_raw: false }
+    }
+
+  pure def contract_scores(prev: m::Compose, st: m::Compose, eff: m::Effect, g: int, ok_f: bool, ag_f: bool): bool =
+    if (prev.secure) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (prev.mode == m::Mode_Empty or prev.mode == m::Mode_Choose or g == 0 or g != prev.gen or prev.refined == prev.gen)
+      (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+    else if (not(prev.held) and ok_f and ag_f)
+      st.held and st.has_result and st.refined == prev.refined and st.gen_cands == prev.gen_cands and
+      eff == { ...EMPTY_EFF, keep: prev.reading, second: true, accepted: true }
+    else {
+      val have_res = ok_f or prev.held
+      val show_now = have_res and not(prev.mode == m::Mode_Edit and not(prev.live))
+      st.refined == prev.gen and not(st.held) and st.has_result == have_res and st.gen_cands == prev.gen_cands and
+      eff == { ...EMPTY_EFF, keep: prev.reading, apply: show_now, accepted: true }
+    }
+
+  pure def contract_undo_done(prev: m::Compose, st: m::Compose, eff: m::Effect, ok_f: bool): bool =
+    if (prev.secure) (st == prev and eff == { ...EMPTY_EFF, pass: true })
+    else if (not(prev.undoing) or prev.mode != m::Mode_Empty or prev.undo == 0 or prev.undo > m::MAX_READING)
+      (not(st.undoing) and eff == { ...EMPTY_EFF, keep: prev.reading })
+    else if (not(ok_f))
+      (st.undo == 0 and not(st.undoing) and st.mode == m::Mode_Empty and eff == EMPTY_EFF)
+    else
+      st.mode == m::Mode_Edit and st.reading == prev.undo and st.settled == 0 and st.undo == 0 and
+      not(st.undoing) and not(st.escaped) and st.gen == next_gen(prev.gen) and st.refined == 0 and
+      not(st.held) and not(st.has_result) and st.pending_insert == 0 and not(st.pending_undo) and
+      eff == { ...EMPTY_EFF, keep: prev.undo, convert: prev.live and prev.undo >= 2, request: prev.undo >= 2, accepted: true }
+
+  pure def contract_set_secure(prev: m::Compose, st: m::Compose, eff: m::Effect, on: bool): bool =
+    if (on) {
+      val exp_ins = if (prev.pending_insert == 0) prev.reading else 0
+      st.secure and st.mode == m::Mode_Empty and st.reading == 0 and st.settled == 0 and not(st.escaped) and
+      st.undo == 0 and not(st.undoing) and st.pending_insert == 0 and not(st.pending_undo) and
+      eff == { ...EMPTY_EFF, insert: exp_ins, close_list: prev.reading > 0 and prev.mode == m::Mode_Choose, cancel: prev.reading > 0, pass: true }
+    } else (not(st.secure) and eff == { ...EMPTY_EFF, keep: prev.reading })
+
+  pure def contract_set_live(prev: m::Compose, st: m::Compose, eff: m::Effect, on: bool): bool =
+    if (prev.secure) (st.live == on and eff == { ...EMPTY_EFF, pass: true })
+    else if (prev.live == on) (st == prev and eff == { ...EMPTY_EFF, keep: prev.reading })
+    else if (prev.mode == m::Mode_Empty) (st.live == on and eff == EMPTY_EFF)
+    else if (on and prev.mode == m::Mode_Convert) (st.live and st.mode == m::Mode_Edit and eff == { ...EMPTY_EFF, keep: prev.reading, convert: prev.reading >= 2 })
+    else if (on and prev.mode == m::Mode_Edit and not(prev.escaped))
+      (st.live and eff == { ...EMPTY_EFF, keep: prev.reading, convert: prev.reading >= 2, apply: prev.refined == prev.gen and prev.has_result })
+    else if (not(on) and prev.mode == m::Mode_Edit)
+      (not(st.live) and st.mode == m::Mode_Edit and eff == { ...EMPTY_EFF, keep: prev.reading, show_raw: true })
+    else (st.live == on and eff == { ...EMPTY_EFF, keep: prev.reading })
+
+  var st: m::Compose
+  var g: CompGhost
+
+  action init = {
+    nondet k = Set(0, 1, 2, 3, 4, 5).oneOf()
+    val z = init_compose(k)
+    all {
+      st' = z,
+      g' = {
+        text_balance: z.reading,
+        applied_this_gen: false,
+        undo_available: (k == 4),
+        pending_enter: false,
+        faulted: false,
+        bad_scores: false,
+        bad_state: false,
+        bad_contract: false,
+      },
+    }
+  }
+
+  action do_type_kana = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet n = Set(0, 1, 2, 64, 65).oneOf()
+    val r = m::type_kana(s0, n)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val commit_first = s0.mode == m::Mode_Convert or s0.mode == m::Mode_Choose or (n <= m::MAX_READING and n > m::MAX_READING - s0.reading)
+    val accepted = ok and not(s0.secure) and n > 0 and n <= m::MAX_READING and not(commit_first and s0.pending_insert > 0)
+    val act = CTypeKana(n)
+    all {
+      st' = ns,
+      g' = {
+        text_balance: if (accepted) b0 + n else b0,
+        applied_this_gen: if (accepted) false else g.applied_this_gen,
+        undo_available: if (accepted) false else g.undo_available,
+        pending_enter: if (accepted) false else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, act, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, act)),
+        bad_contract: g.bad_contract or not(contract_type_kana(s0, ns, r.ret, n)),
+      },
+    }
+  }
+
+  action do_erase = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::erase(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val did = ok and not(s0.secure) and s0.mode != m::Mode_Empty
+    all {
+      st' = ns,
+      g' = {
+        text_balance: if (did) b0 - 1 else b0,
+        applied_this_gen: if (did) false else g.applied_this_gen,
+        undo_available: if (did) false else g.undo_available,
+        pending_enter: g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CErase, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CErase)),
+        bad_contract: g.bad_contract or not(contract_erase(s0, ns, r.ret)),
+      },
+    }
+  }
+
+  action do_enter = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::enter(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val staged = ok and not(s0.secure) and s0.mode != m::Mode_Empty and s0.pending_insert == 0
+    all {
+      st' = ns,
+      g' = {
+        text_balance: b0,
+        applied_this_gen: g.applied_this_gen,
+        undo_available: if (staged) false else g.undo_available,
+        pending_enter: if (staged) true else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CEnter, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CEnter)),
+        bad_contract: g.bad_contract or not(contract_enter(s0, ns, r.ret)),
+      },
+    }
+  }
+
+  action do_space = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::space(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    all {
+      st' = ns,
+      g' = {
+        text_balance: b0,
+        applied_this_gen: g.applied_this_gen or (ok and r.ret.apply),
+        undo_available: g.undo_available,
+        pending_enter: g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CSpace, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CSpace)),
+        bad_contract: g.bad_contract or not(contract_space(s0, ns, r.ret)),
+      },
+    }
+  }
+
+  action do_choose = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::choose(s0)
+    val ns = if (r.fault) s0 else r.st
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode != m::Mode_Choose) (ns == s0 and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns.mode == (if (s0.live) m::Mode_Edit else m::Mode_Convert) and ns.refined == s0.gen and not(ns.held) and not(ns.escaped) and ns.pending_insert == s0.pending_insert and ns.pending_undo == s0.pending_undo and r.ret == { ...EMPTY_EFF, keep: s0.reading, cancel: true, close_list: true })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0, faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CChoose, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CChoose)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_escape = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::escape(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val cleared = ok and not(s0.secure) and s0.mode == m::Mode_Edit and (not(s0.live) or s0.escaped)
+    all {
+      st' = ns,
+      g' = {
+        ...g,
+        text_balance: if (cleared) b0 - s0.reading else b0,
+        undo_available: if (cleared) false else g.undo_available,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CEscape, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CEscape)),
+        bad_contract: g.bad_contract or not(contract_escape(s0, ns, r.ret)),
+      },
+    }
+  }
+
+  action do_finish = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::finish(s0)
+    val ns = if (r.fault) s0 else r.st
+    val c_ok =
+      if (s0.secure) (ns.undo == 0 and not(ns.undoing) and not(ns.pending_undo) and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode == m::Mode_Empty or s0.pending_insert > 0) (ns.undo == 0 and not(ns.undoing) and not(ns.pending_undo) and ns.mode == s0.mode and ns.reading == s0.reading and ns.pending_insert == s0.pending_insert and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns.mode == m::Mode_Empty and ns.reading == 0 and ns.settled == 0 and ns.undo == 0 and not(ns.undoing) and ns.pending_insert == s0.reading and not(ns.pending_undo) and ns.refined == s0.gen and not(ns.held) and not(ns.has_result) and not(ns.escaped) and ns.gen_cands == 0 and r.ret == { ...EMPTY_EFF, insert: s0.reading, close_list: s0.mode == m::Mode_Choose, cancel: true })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0, undo_available: false, pending_enter: false,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CFinish, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CFinish)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_settle = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet b = Set(0, 1, 2, s0.settled + 1, s0.reading, s0.reading + 1).oneOf()
+    val r = m::settle(s0, b)
+    val ns = if (r.fault) s0 else r.st
+    val can_settle = s0.mode == m::Mode_Edit and s0.live and not(s0.escaped) and b > s0.settled and b <= s0.reading
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else (ns.settled == (if (can_settle) b else s0.settled) and ns.pending_insert == s0.pending_insert and ns.pending_undo == s0.pending_undo and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0, faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CSettle(b), g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CSettle(b))),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_trim = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet b = Set(0, 1, s0.reading, s0.reading + 1).oneOf()
+    val r = m::trim(s0, b)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val trimmed = ok and not(s0.secure) and s0.mode == m::Mode_Edit and s0.pending_insert == 0 and b > 0 and b <= s0.reading
+    all {
+      st' = ns,
+      g' = {
+        ...g,
+        text_balance: b0,
+        applied_this_gen: if (trimmed) false else g.applied_this_gen,
+        undo_available: if (trimmed) false else g.undo_available,
+        pending_enter: if (trimmed) false else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CTrim(b), g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CTrim(b))),
+        bad_contract: g.bad_contract or not(contract_trim(s0, ns, r.ret, b)),
+      },
+    }
+  }
+
+  action do_commit_done = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet status = Set(m::Commit_Result_Confirmed, m::Commit_Result_Failed, m::Commit_Result_Unknown).oneOf()
+    val r = m::commit_done(s0, status)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val active = ok and not(s0.secure) and s0.pending_insert > 0
+    val confirmed = active and status == m::Commit_Result_Confirmed
+    val unknown = active and status == m::Commit_Result_Unknown
+    val exp_undo = if (status == m::Commit_Result_Confirmed and s0.pending_undo) s0.pending_insert else 0
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.pending_insert == 0 or status == m::Commit_Result_Failed) (ns == s0 and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns.mode == s0.mode and ns.reading == s0.reading and ns.settled == s0.settled and ns.gen == s0.gen and ns.refined == s0.refined and ns.held == s0.held and ns.has_result == s0.has_result and ns.escaped == s0.escaped and ns.undo == exp_undo and not(ns.undoing) and ns.pending_insert == 0 and not(ns.pending_undo) and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+    all {
+      st' = ns,
+      g' = {
+        ...g,
+        text_balance: if (confirmed or unknown) b0 - s0.pending_insert else b0,
+        undo_available: if (confirmed) g.pending_enter else if (unknown) false else g.undo_available,
+        pending_enter: if (confirmed or unknown) false else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CCommitDone(status), g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CCommitDone(status))),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_scores = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val stale_gen = if (s0.gen > 0) s0.gen - 1 else 0
+    nondet gg = Set(0, stale_gen, s0.gen).oneOf()
+    nondet ok_f = Set(true, false).oneOf()
+    nondet ag_f = Set(true, false).oneOf()
+    val r = m::scores(s0, gg, ok_f, ag_f)
+    val no_f = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val act = CScores({ gen: gg, ok: ok_f, again: ag_f })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0,
+        applied_this_gen: g.applied_this_gen or (no_f and r.ret.apply),
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, act, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, act)),
+        bad_contract: g.bad_contract or not(contract_scores(s0, ns, r.ret, gg, ok_f, ag_f)),
+      },
+    }
+  }
+
+  action do_add_generated = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val stale_gen = if (s0.gen > 0) s0.gen - 1 else 0
+    nondet gg = Set(stale_gen, s0.gen).oneOf()
+    nondet c = Set(0, 1, m::MAX_GEN_CANDS + 1).oneOf()
+    val r = m::add_generated(s0, gg, c)
+    val ns = if (r.fault) s0 else r.st
+    val act = CAddGenerated({ gen: gg, count: c })
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode == m::Mode_Empty or s0.mode == m::Mode_Choose or gg == 0 or gg != s0.gen or s0.refined == s0.gen or c == 0 or c > m::MAX_GEN_CANDS or s0.gen_cands > 0)
+        (ns == s0 and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns == { ...s0, gen_cands: c } and r.ret == { ...EMPTY_EFF, keep: s0.reading, accepted: true })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0, faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, act, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, act)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_pending_edit = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::pending_edit(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val active = ok and not(s0.secure) and s0.mode != m::Mode_Empty
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode == m::Mode_Empty) (ns == s0 and r.ret == EMPTY_EFF)
+      else (ns.mode == s0.mode and ns.reading == s0.reading and ns.settled == s0.settled and ns.gen == next_gen(s0.gen) and ns.refined == 0 and not(ns.held) and not(ns.has_result) and ns.escaped == s0.escaped and ns.undo == s0.undo and ns.undoing == s0.undoing and ns.pending_insert == s0.pending_insert and ns.pending_undo == s0.pending_undo and ns.gen_cands == 0 and r.ret == { ...EMPTY_EFF, keep: s0.reading, cancel: true })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0,
+        applied_this_gen: if (active) false else g.applied_this_gen,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CPendingEdit, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CPendingEdit)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_undo_begin = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::undo_begin(s0)
+    val ns = if (r.fault) s0 else r.st
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode != m::Mode_Empty or s0.undo == 0 or s0.undoing) (ns == s0 and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns.undoing and r.ret == { ...EMPTY_EFF, keep: s0.undo, accepted: true })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0, faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CUndoBegin, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CUndoBegin)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_undo_done = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet ok_f = Set(true, false).oneOf()
+    val r = m::undo_done(s0, ok_f)
+    val no_f = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val did_try = no_f and not(s0.secure) and s0.undoing and s0.mode == m::Mode_Empty and s0.undo > 0 and s0.undo <= m::MAX_READING
+    val did_restore = did_try and ok_f
+    all {
+      st' = ns,
+      g' = {
+        ...g,
+        text_balance: if (did_restore) b0 + s0.undo else b0,
+        applied_this_gen: if (did_restore) false else g.applied_this_gen,
+        undo_available: if (did_try) false else g.undo_available,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CUndoDone(ok_f), g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CUndoDone(ok_f))),
+        bad_contract: g.bad_contract or not(contract_undo_done(s0, ns, r.ret, ok_f)),
+      },
+    }
+  }
+
+  action do_set_secure = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet on = Set(true, false).oneOf()
+    val r = m::set_secure(s0, on)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val drop_pending = ok and on and s0.pending_insert > 0
+    val sub = (if (ok) r.ret.insert else 0) + (if (drop_pending) s0.pending_insert + s0.reading else 0)
+    all {
+      st' = ns,
+      g' = {
+        ...g,
+        text_balance: b0 - sub,
+        undo_available: if (ok and on) false else g.undo_available,
+        pending_enter: if (ok and on) false else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CSetSecure(on), g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CSetSecure(on))),
+        bad_contract: g.bad_contract or not(contract_set_secure(s0, ns, r.ret, on)),
+      },
+    }
+  }
+
+  action do_set_live = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    nondet on = Set(true, false).oneOf()
+    val r = m::set_live(s0, on)
+    val ns = if (r.fault) s0 else r.st
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0, faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CSetLive(on), g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CSetLive(on))),
+        bad_contract: g.bad_contract or not(contract_set_live(s0, ns, r.ret, on)),
+      },
+    }
+  }
+
+  action do_cancel_undo = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::cancel_undo(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val active = ok and not(s0.secure)
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else (ns.mode == s0.mode and ns.live == s0.live and ns.secure == s0.secure and ns.reading == s0.reading and ns.settled == s0.settled and ns.gen == s0.gen and ns.refined == s0.refined and ns.held == s0.held and ns.has_result == s0.has_result and ns.escaped == s0.escaped and ns.undo == 0 and not(ns.undoing) and ns.pending_insert == s0.pending_insert and not(ns.pending_undo) and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0,
+        undo_available: if (active) false else g.undo_available,
+        pending_enter: if (active) false else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CCancelUndo, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CCancelUndo)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_abort_mark = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::abort_mark(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val aborted = ok and not(s0.secure) and s0.mode != m::Mode_Empty and s0.pending_insert == 0
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode == m::Mode_Empty or s0.pending_insert > 0) (ns == s0 and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns.mode == m::Mode_Empty and ns.reading == 0 and ns.settled == 0 and ns.gen == s0.gen and ns.refined == s0.gen and not(ns.held) and not(ns.has_result) and not(ns.escaped) and ns.undo == 0 and not(ns.undoing) and ns.pending_insert == 0 and not(ns.pending_undo) and r.ret == { ...EMPTY_EFF, close_list: s0.mode == m::Mode_Choose, cancel: true })
+    all {
+      st' = ns,
+      g' = {
+        ...g,
+        text_balance: if (aborted) b0 - s0.reading else b0,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CAbortMark, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CAbortMark)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action do_replace_last = {
+    val s0 = rebase_st(st)
+    val b0 = rebase_bal(st, g.text_balance)
+    val r = m::replace_last(s0)
+    val ok = not(r.fault)
+    val ns = if (r.fault) s0 else r.st
+    val accepted = ok and not(s0.secure) and s0.mode == m::Mode_Edit and s0.reading > 0 and s0.settled < s0.reading
+    val c_ok =
+      if (s0.secure) (ns == s0 and r.ret == { ...EMPTY_EFF, pass: true })
+      else if (s0.mode != m::Mode_Edit or s0.reading == 0 or s0.settled >= s0.reading) (ns == s0 and r.ret == { ...EMPTY_EFF, keep: s0.reading })
+      else (ns.mode == m::Mode_Edit and ns.reading == s0.reading and ns.settled == s0.settled and ns.gen == next_gen(s0.gen) and ns.refined == 0 and not(ns.held) and not(ns.has_result) and not(ns.escaped) and ns.undo == 0 and not(ns.undoing) and ns.pending_insert == s0.pending_insert and not(ns.pending_undo) and ns.gen_cands == 0 and r.ret == { insert: 0, keep: s0.reading, convert: s0.live and s0.reading >= 2, request: s0.reading >= 2, second: false, apply: false, accepted: true, cancel: true, close_list: false, pass: false, show_raw: false })
+    all {
+      st' = ns,
+      g' = {
+        ...g, text_balance: b0,
+        applied_this_gen: if (accepted) false else g.applied_this_gen,
+        undo_available: if (accepted) false else g.undo_available,
+        pending_enter: if (accepted) false else g.pending_enter,
+        faulted: g.faulted or r.fault,
+        bad_scores: g.bad_scores or not(step_scores_ok(s0, ns, r.ret, CReplaceLast, g.applied_this_gen)),
+        bad_state: g.bad_state or not(step_state_ok(s0, ns, r.ret, CReplaceLast)),
+        bad_contract: g.bad_contract or not(c_ok),
+      },
+    }
+  }
+
+  action step = any {
+    do_type_kana, do_erase, do_enter, do_space, do_choose, do_escape,
+    do_finish, do_settle, do_trim, do_commit_done, do_scores,
+    do_add_generated, do_pending_edit, do_undo_begin, do_undo_done,
+    do_set_secure, do_set_live, do_cancel_undo, do_abort_mark, do_replace_last,
+  }
+
+  val safe_contract = not(g.bad_contract)
+
+  val safe_text = g.text_balance == st.reading + st.pending_insert
+
+  val safe_scores = and {
+    not(g.faulted),
+    not(g.bad_scores),
+    st.pending_insert == 0 implies not(st.pending_undo),
+    st.pending_undo == g.pending_enter,
+    st.pending_undo implies (st.pending_insert > 0 and st.mode == m::Mode_Empty and st.reading == 0 and not(st.secure)),
+    st.pending_insert > 0 implies (st.undo == 0 and not(st.undoing)),
+    (st.refined == st.gen and st.gen != 0) implies not(st.held),
+  }
+
+  val safe_state = and {
+    not(g.bad_state),
+    st.settled <= st.reading,
+    (st.mode == m::Mode_Empty) == (st.reading == 0),
+    st.mode == m::Mode_Empty implies (st.settled == 0 and not(st.held) and not(st.has_result) and not(st.escaped) and st.gen_cands == 0),
+    st.secure implies (st.mode == m::Mode_Empty and st.reading == 0 and st.pending_insert == 0 and not(st.pending_undo) and st.gen_cands == 0),
+    st.undo > 0 implies (g.undo_available and st.pending_insert == 0 and st.mode == m::Mode_Empty and not(st.secure)),
+    st.undoing implies (st.undo > 0 and st.pending_insert == 0 and st.mode == m::Mode_Empty and not(st.secure)),
+    st.reading <= m::MAX_READING and st.reading >= 0 and st.settled >= 0 and st.undo <= m::MAX_READING and st.pending_insert <= m::MAX_READING and st.pending_insert >= 0 and st.gen_cands >= 0 and st.gen_cands <= m::MAX_GEN_CANDS,
+    st.gen_cands > 0 implies st.gen != 0,
+  }
+
+  val safe = and {
+    safe_contract,
+    safe_text,
+    safe_scores,
+    safe_state,
+  }
+}

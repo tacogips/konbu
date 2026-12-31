@@ -60,6 +60,7 @@ Check_Handoff :: struct {
 	allocator:  runtime.Allocator,
 	mutex:      sync.Mutex,
 	queue:      [dynamic]Check_Handoff_Item,
+	waker:      ^window.Waker, // optional main-thread waker; guarded by mutex
 	active_app: ^App,
 }
 
@@ -118,6 +119,9 @@ check_handoff_enqueue :: proc(res: ^worker.Result, on_result: worker.Result_Proc
 		on_result = on_result,
 		sink_ctx  = sink_ctx,
 	})
+	if aerr == nil && h.waker != nil {
+		window.waker_signal(h.waker)
+	}
 	sync.mutex_unlock(&h.mutex)
 	if aerr != nil {
 		worker.free_result(res)
@@ -186,6 +190,16 @@ teardown_active_checker :: proc(st: ^Check_State) {
 		st.source_text = ""
 	}
 	st.active_batch_last = false
+}
+
+@(private)
+check_set_waker :: proc(st: ^Check_State, waker: ^window.Waker) {
+	if st == nil || st.handoff == nil {
+		return
+	}
+	sync.mutex_lock(&st.handoff.mutex)
+	st.handoff.waker = waker
+	sync.mutex_unlock(&st.handoff.mutex)
 }
 
 @(private)
@@ -450,6 +464,7 @@ finalize_check_findings :: proc(app: ^App) {
 	}
 	_ = fix.found(&st.fix, actual_count, eligible_mask)
 	st.checks_completed += 1
+	app_sync_check_timer(app)
 
 	msg, merr := correct.ui_status_message(st.last_stats, len(st.findings), st.allocator)
 	if merr == nil {
@@ -596,6 +611,7 @@ check_start_run :: proc(app: ^App) {
 	st.checks_started += 1
 	st.check_deadline = time.tick_add(time.tick_now(), correct.TOTAL_DEADLINE_MS * time.Millisecond)
 	publish_next_check_batch(app)
+	app_sync_check_timer(app)
 }
 
 @(private)

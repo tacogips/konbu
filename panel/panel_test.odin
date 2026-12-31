@@ -1122,3 +1122,42 @@ test_parallel_columns :: proc(t: ^testing.T) {
 		testing.expect(t, ink > 20, "neighbor candidate must be visible in the rendered frame")
 	}
 }
+
+@(test)
+test_panel_skips_unchanged_present_and_reuses_trunc_cache :: proc(t: ^testing.T) {
+	p: Panel
+	testing.expect_value(t, init(&p, Config{unattended = true}), Error.None)
+	defer destroy(&p)
+
+	rows := make_sample_candidates()
+	testing.expect_value(t, set_rows(&p, rows[:], 0, "状態", "ヒント"), Error.None)
+
+	screen := overlay.Screen{
+		frame   = {0, 0, 1440, 900},
+		visible = {0, 25, 1440, 805},
+		scale   = 2.0,
+	}
+	anchor := overlay.Rect{200, 200, 2, 18}
+	_, err := show_on_screen(&p, anchor, screen, 1001)
+	testing.expect_value(t, err, Error.None)
+	st := state_of(&p)
+	testing.expect(t, st != nil && st.trunc_valid)
+	gen1 := st.generation
+
+	// No-op refresh skips redundant Metal capture and overlay upload.
+	testing.expect_value(t, refresh(&p), Error.None)
+	testing.expect_value(t, st.generation, gen1)
+	testing.expect(t, !is_overlay_visible(&p))
+
+	// Moving focus redraws while reusing the cached label truncations.
+	testing.expect(t, move(&p, .Down))
+	testing.expect_value(t, refresh(&p), Error.None)
+	testing.expect_value(t, st.generation, gen1 + 1)
+	testing.expect(t, st.trunc_valid && st.trunc_rev == st.content_rev)
+
+	// Re-showing after hide must redraw even though cursor and content did not change.
+	hide(&p)
+	_, err2 := show_on_screen(&p, anchor, screen, 1001)
+	testing.expect_value(t, err2, Error.None)
+	testing.expect_value(t, st.generation, gen1 + 2)
+}

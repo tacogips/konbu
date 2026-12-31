@@ -193,6 +193,8 @@ App :: struct {
 	font_count:         int,
 	// runtime window handles (non-owning; valid between init and close)
 	win:                ^window.Window,
+	waker:              window.Waker,
+	waker_active:       bool,
 	poll_timer:         window.Service_Timer,
 	poll_timer_active:  bool,
 	// observability counters for tests
@@ -554,6 +556,8 @@ app_destroy :: proc(app: ^App) {
 	if app == nil {
 		return
 	}
+	download_set_waker(&app.downloads, nil)
+	check_set_waker(&app.check, nil)
 	if app.poll_timer_active {
 		_ = window.timer_release(&app.poll_timer)
 		app.poll_timer_active = false
@@ -569,6 +573,10 @@ app_destroy :: proc(app: ^App) {
 		app.check_field_ready = false
 	}
 	download_shutdown(&app.downloads)
+	if app.waker_active {
+		_ = window.waker_release(&app.waker)
+		app.waker_active = false
+	}
 	reset_clean_preview(app, clear_msg = true)
 	clear_labels(app)
 	delete(app.labels)
@@ -922,6 +930,7 @@ on_ui_effect :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
 			app.dirty = true
 		}
 	case .Down:
+		changed := app.pressed_id != e.id
 		app.pressed_id = e.id
 		if _, is_cancel := is_cancel_id(e.id, app.model_count); is_cancel {
 			app.pressed_dl_id = app.dl_snap.download_id
@@ -931,19 +940,24 @@ on_ui_effect :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
 		if e.id == ID_SCROLLBAR_TRACK {
 			app.scrollbar_dragging = true
 			apply_scrollbar_y(app, f64(e.point.y))
+			changed = true
 		} else if e.id == ID_CHECK_FIELD && app.page == .Check && app.check_field_ready {
 			sync_check_slot(app)
 			app.check_field_drag = true
 			_ = tf.press(&app.check_field, f64(e.point.x), f64(e.point.y), false)
+			changed = true
 		}
-		app.dirty = true
+		if changed {
+			app.dirty = true
+		}
 	case .Up:
+		changed := app.scrollbar_dragging || app.check_field_drag || app.pressed_id != ui.NO_ID
 		if app.scrollbar_dragging {
 			app.scrollbar_dragging = false
 		} else if app.check_field_drag {
 			app.check_field_drag = false
 			tf.release(&app.check_field)
-		} else if app.pressed_id == e.id {
+		} else if app.pressed_id == e.id && e.id != ui.NO_ID {
 			pick := ui.window_pick(w, e.point)
 			if pick.kind == .Target && pick.id == e.id {
 				app.clicks_handled += 1
@@ -952,8 +966,11 @@ on_ui_effect :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
 		}
 		app.pressed_id = ui.NO_ID
 		app.pressed_dl_id = 0
-		app.dirty = true
+		if changed {
+			app.dirty = true
+		}
 	case .Cancel:
+		changed := app.scrollbar_dragging || app.check_field_drag || app.pressed_id != ui.NO_ID
 		app.scrollbar_dragging = false
 		if app.check_field_drag {
 			app.check_field_drag = false
@@ -961,7 +978,9 @@ on_ui_effect :: proc(user: rawptr, w: ^ui.Window, e: ui.Effect) {
 		}
 		app.pressed_id = ui.NO_ID
 		app.pressed_dl_id = 0
-		app.dirty = true
+		if changed {
+			app.dirty = true
+		}
 	}
 }
 

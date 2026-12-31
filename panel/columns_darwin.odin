@@ -26,7 +26,9 @@ put_preview :: proc(cols: ^Columns, col, row: int, value: string) {
 set_columns :: proc(p: ^Panel, cols: ^Columns) {
 	st := state_of(p)
 	if st == nil || cols.count < 2 || cols.count > MAX_COLUMNS || cols.focus < 0 || cols.focus >= cols.count do return
+	clear_trunc_strings(st)
 	st.columns = cols^
+	st.content_rev += 1
 	recompute_layout(st)
 }
 
@@ -53,17 +55,30 @@ layout_columns :: proc(st: ^State) {
 }
 
 @(private)
-column_labels :: proc(st: ^State, labels: []paint.Label, have_fonts: bool) -> int {
+cache_column_labels :: proc(st: ^State, have_fonts: bool) {
+	for i in 0 ..< st.columns.count {
+		if i == st.columns.focus do continue
+		for j in 0 ..< st.layout.visible_count {
+			size := st.columns.length[i][j]
+			if size <= 0 do break
+			text := string(st.columns.bytes[i][j][:size])
+			if have_fonts do text = truncate_label_text(st, text, &st.font_text, SIDE_WIDTH - 16)
+			st.trunc_col[i][j] = text
+		}
+	}
+}
+
+@(private)
+column_labels :: proc(st: ^State, labels: []paint.Label) -> int {
 	n := 0
 	for i in 0 ..< st.columns.count {
 		if i == st.columns.focus do continue
 		x := f64(i)*SIDE_WIDTH
 		if i > st.columns.focus do x += st.layout.list_box.w - SIDE_WIDTH
 		for j in 0 ..< st.layout.visible_count {
-			size := st.columns.length[i][j]
-			if size <= 0 || n == len(labels) do break
-			text := string(st.columns.bytes[i][j][:size])
-			if have_fonts do text = truncate_label_text(st, text, &st.font_text, SIDE_WIDTH-16)
+			if st.columns.length[i][j] <= 0 || n == len(labels) do break
+			text := st.trunc_col[i][j]
+			if len(text) == 0 do continue
 			tint := COLOR_ANNO
 			if j == 0 do tint = COLOR_FOCUS_BG if st.columns.pinned[i] else COLOR_TEXT
 			y := st.layout.row_tops[j]

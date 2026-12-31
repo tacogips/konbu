@@ -1,10 +1,7 @@
-"""Build .raven/raven-ir from vendor/raven/ir/cmd and write its Raven stamp.
+"""Fingerprint and build the Raven IR worker via `bin/raven ir build-worker`.
 
-Because the root `ir` link points to `vendor/raven/ir` while `examples/` was removed
-in S01, building via `ir/cmd` resolves `../examples/gate_controller` in `ir_test.odin`
-against the checkout root and fails on a fresh checkout. Building `vendor/raven/ir/cmd`
-directly resolves that relative import inside `vendor/raven/` and produces the exact
-worker binary and stamp expected by `bin/raven-ir`.
+Matches `vendor/raven/cli/ir.odin`'s FNV-64a stamp format so `tool_identity.py`
+can verify that the built IR worker matches `vendor/raven/ir`.
 """
 from __future__ import annotations
 
@@ -13,11 +10,9 @@ from pathlib import Path
 from raven_output import output as raven_output
 import shutil
 import subprocess
-import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-IR_DIR = ROOT / "ir"
-VENDOR_IR_CMD = ROOT / "vendor" / "raven" / "ir" / "cmd"
+IR_DIR = ROOT / "vendor" / "raven" / "ir"
 WORKER = raven_output(ROOT) / "raven-ir"
 STAMP = raven_output(ROOT) / "raven-ir.stamp"
 IR_BUILD_FLAGS = "-o:minimal"
@@ -44,11 +39,13 @@ def source_fingerprint() -> str:
     h = fnv_string(h, IR_BUILD_FLAGS)
     h = fnv_string(h, IR_ATTRIBUTE)
     rels: list[str] = []
-    for dirpath, _, filenames in os.walk(IR_DIR):
-        base = Path(dirpath)
-        for fn in filenames:
-            if fn.endswith(".odin"):
-                rels.append((base / fn).relative_to(IR_DIR).as_posix())
+    for sub in ("", "args", "cmd", "kernel"):
+        folder = IR_DIR / sub if sub else IR_DIR
+        if not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            if entry.is_file() and entry.name.endswith(".odin") and not entry.name.endswith("_test.odin"):
+                rels.append(entry.relative_to(IR_DIR).as_posix())
     rels.sort()
     for rel in rels:
         h = fnv_string(h, rel)
@@ -81,32 +78,7 @@ def parse_stamp(path: Path) -> dict[str, str]:
 
 
 def main() -> int:
-    src = source_fingerprint()
-    odin_fp = odin_fingerprint()
-
-    if WORKER.is_file() and os.access(WORKER, os.X_OK):
-        st = parse_stamp(STAMP)
-        if st.get("src") == src and st.get("odin") == odin_fp and st.get("bin") == binary_digest(WORKER):
-            return 0
-
-    WORKER.parent.mkdir(parents=True, exist_ok=True)
-    tmp_worker = WORKER.with_name(f"{WORKER.name}.new.{os.getpid()}")
-    tmp_stamp = STAMP.with_name(f"{STAMP.name}.new.{os.getpid()}")
-    try:
-        subprocess.run(
-            ["odin", "build", str(VENDOR_IR_CMD), f"-out:{tmp_worker}", IR_BUILD_FLAGS, IR_ATTRIBUTE],
-            cwd=str(ROOT),
-            check=True,
-        )
-        os.replace(tmp_worker, WORKER)
-        b_dig = binary_digest(WORKER)
-        tmp_stamp.write_text(f"src={src}\nodin={odin_fp}\nbin={b_dig}\n", encoding="utf-8")
-        os.replace(tmp_stamp, STAMP)
-    finally:
-        for p in (tmp_worker, tmp_stamp):
-            if p.exists():
-                p.unlink()
-    return 0
+    return subprocess.run([str(ROOT / "bin" / "raven"), "ir", "build-worker"], cwd=str(ROOT)).returncode
 
 
 if __name__ == "__main__":

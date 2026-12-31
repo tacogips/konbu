@@ -5,10 +5,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "d097364f9215b92769a6e1d103569eab4a623684"
-LINKS = (Path("ir"), Path("quint-odin"), *(
-    Path("lean-odin") / name for name in ("Audit.lean", "runtime.c")
-))
+INITIAL_REVISION = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+LINKS = (Path("quint-odin"),)
+OBSOLETE_LINKS = (
+    Path("ir"),
+    Path("lean-odin") / "Audit.lean",
+    Path("lean-odin") / "runtime.c",
+)
 
 
 def git(*args, capture=False):
@@ -20,6 +23,12 @@ def git(*args, capture=False):
 
 
 def setup():
+    for link in OBSOLETE_LINKS:
+        path = ROOT / link
+        target = RAVEN / link if link.parent == Path(".") else Path("..") / RAVEN / link
+        if path.is_symlink() and path.readlink() == target:
+            path.unlink()
+
     for link in LINKS:
         path = ROOT / link
         target = RAVEN / link if link.parent == Path(".") else Path("..") / RAVEN / link

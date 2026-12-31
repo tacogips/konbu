@@ -17,11 +17,14 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 
+import window "gekko:window"
+
 import model_fetch "konbu:model/fetch"
 
 Download_Shared :: struct {
 	mutex:            sync.Mutex,
 	cancel:           u32, // atomic everywhere
+	waker:            ^window.Waker, // optional main-thread waker; guarded by mutex
 	active:           bool,
 	finished:         bool,
 	download_id:      u64,
@@ -167,6 +170,17 @@ download_cancel :: proc(mgr: ^Download_Manager) {
 	sync.atomic_store_explicit(&mgr.shared.cancel, 1, .Release)
 }
 
+// download_set_waker attaches or clears the main-thread waker signalled when download
+// progress or completion is published. Clear to nil before releasing the waker.
+download_set_waker :: proc(mgr: ^Download_Manager, waker: ^window.Waker) {
+	if mgr == nil || mgr.shared == nil {
+		return
+	}
+	sync.mutex_lock(&mgr.shared.mutex)
+	mgr.shared.waker = waker
+	sync.mutex_unlock(&mgr.shared.mutex)
+}
+
 // download_cancel_and_join cancels any active download and synchronously joins its worker
 // thread (killing any child curl and cleaning up staging files) while keeping the manager usable.
 download_cancel_and_join :: proc(mgr: ^Download_Manager) {
@@ -207,6 +221,9 @@ on_fetch_progress :: proc(p: model_fetch.Progress, user: rawptr) {
 		sh.bytes_total = p.bytes_total
 		sh.fraction = p.fraction
 		sh.version += 1
+		if sh.waker != nil {
+			window.waker_signal(sh.waker)
+		}
 		sync.mutex_unlock(&sh.mutex)
 	}
 	if job.progress_hook != nil {
@@ -252,6 +269,9 @@ download_worker_proc :: proc(job: ^Download_Job) {
 	sh.active = false
 	sh.finished = true
 	sh.version += 1
+	if sh.waker != nil {
+		window.waker_signal(sh.waker)
+	}
 	sync.mutex_unlock(&sh.mutex)
 }
 

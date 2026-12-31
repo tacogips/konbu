@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -24,7 +26,9 @@ import zipfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import odin_build  # noqa: E402
 import odin_flags  # noqa: E402
+import raven_manifest  # noqa: E402
 import tool_identity  # noqa: E402
 import quint_search
 import verification
@@ -328,6 +332,196 @@ def verify_apalache_bounded_log(text: str) -> tuple[bool, str, str]:
 HEAVY_WORKERS = max(1, min(2, int(os.environ.get("KONBU_CHECK_WORKERS", "2"))))
 APALACHE_WORKERS = HEAVY_WORKERS
 APALACHE_SLOTS = threading.BoundedSemaphore(APALACHE_WORKERS)     # shared by mutants that are judged at the same time
+
+
+def _raven_slot_dir() -> Path:
+    override = os.environ.get("RAVEN_VERIFY_SLOT_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".cache" / "raven" / "verify-slots"
+
+
+def _raven_slot_count() -> int:
+    raw = os.environ.get("RAVEN_VERIFY_SLOTS", "").strip()
+    if raw:
+        try:
+            return max(1, min(1024, int(raw)))
+        except ValueError:
+            pass
+    cores = os.cpu_count() or 4
+    return max(2, min(64, (min(cores, 104) * 5) // 8))
+
+
+@contextlib.contextmanager
+def raven_verify_slot():
+    """Acquire one slot from Raven's shared verification slot pool (flock slot.N)."""
+    slot_dir = _raven_slot_dir()
+    count = _raven_slot_count()
+    fd: int | None = None
+    slot_path: Path | None = None
+    try:
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        while fd is None:
+            for idx in range(count):
+                cand = slot_dir / f"slot.{idx}"
+                cand_fd = os.open(str(cand), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                try:
+                    fcntl.flock(cand_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fd = cand_fd
+                    slot_path = cand
+                    break
+                except BlockingIOError:
+                    os.close(cand_fd)
+            if fd is None:
+                time.sleep(0.05)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        fd = None
+        slot_path = None
+    try:
+        yield str(slot_path) if slot_path is not None else ""
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _can_use_raven_verify(args: argparse.Namespace, project_root: Path) -> bool:
+    if not (project_root / "raven.json").is_file():
+        return False
+    if not (REPO_ROOT / "bin" / "raven").is_file():
+        return False
+    if args.quint_bin != "quint":
+        return False
+    for env_key in (
+        "RAVEN_TOOL_RAVEN_QUINT",
+        "RAVEN_TOOL_RAVEN_LEAN",
+        "RAVEN_TOOL_RAVEN_IR",
+        "RAVEN_TOOL_QUINT",
+    ):
+        if os.environ.get(env_key, "").strip():
+            return False
+    return True
+
+
+_RV_OK_RE = re.compile(
+    r"^(ok|reused|FAIL)\s+(extraction|codegen|proof|definitions|build|model|check|refute|vectors|replay)\s+(\S+)(?:\s+\(([^)]*)\))?(?:\s+\(([0-9.]+)\s*s\))?\s*$"
+)
+
+
+def _run_raven_verify(project_root: Path, jobs: int, fresh: bool) -> dict:
+    """Run `bin/raven verify` once and parse per-part statuses."""
+    cmd = [str(REPO_ROOT / "bin" / "raven"), "verify", "--jobs", str(max(1, jobs))]
+    if fresh:
+        cmd.append("--fresh")
+    ran_at = utc_now_iso()
+    t0 = time.monotonic()
+    # Preserve the caller's exact environment (not base_env's rewritten RAVEN_SPEC_ROOT/PATH)
+    # so `mise run coverage` shares 100% of `bin/raven verify`'s content-addressed reuse store.
+    rv_env = dict(os.environ)
+    rv_env.setdefault("RAVEN_SPEC_ROOT", odin_flags.RAVEN_SPEC_ROOT)
+    try:
+        with subprocess.Popen(
+            cmd,
+            cwd=project_root,
+            env=rv_env,
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as child:
+            try:
+                out, err = child.communicate(timeout=1800)
+                rc, ek, em = child.returncode, None, ""
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.communicate()
+                raise
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        rc, ek, em = None, "timeout", "timed out after 1800s"
+    except OSError as exc:
+        rc, out, err, ek, em = None, "", "", "start_failed", str(exc)
+    elapsed = round(time.monotonic() - t0, 2)
+    clean_out = strip_ansi(out or "")
+    clean_err = strip_ansi(err or "")
+
+    extractions: dict[str, dict] = {}
+    proofs: dict[str, dict] = {}
+    codegens: dict[str, dict] = {}
+    checks: dict[str, list[dict]] = {}
+    refutes: dict[tuple[str, str], dict] = {}
+    models: dict[str, list[dict]] = {}
+
+    for line in clean_out.splitlines():
+        m = _RV_OK_RE.match(line.strip())
+        if not m:
+            continue
+        status_word, kind, path, detail, sec_str = m.groups()
+        # Note: if there's only one (...) group and it matches `<num> s`, regex captures it in group 4.
+        seconds = 0.0
+        if sec_str is not None:
+            seconds = float(sec_str)
+        elif detail is not None:
+            m_sec = re.fullmatch(r"([0-9.]+)\s*s", detail.strip())
+            if m_sec:
+                seconds = float(m_sec.group(1))
+                detail = None
+        info = {
+            "ok": status_word in ("ok", "reused"),
+            "reused": status_word == "reused",
+            "status": "reused" if status_word == "reused" else ("ran" if status_word == "ok" else "failed"),
+            "detail": detail or "",
+            "seconds": round(seconds, 2),
+            "ran_at": ran_at,
+        }
+        norm_path = Path(path).as_posix()
+        if kind == "extraction":
+            extractions[norm_path] = info
+        elif kind == "proof":
+            proofs[norm_path] = info
+        elif kind == "codegen":
+            codegens[norm_path] = info
+        elif kind == "check":
+            checks.setdefault(norm_path, []).append(info)
+        elif kind == "model":
+            models.setdefault(norm_path, []).append(info)
+        elif kind == "refute" and detail:
+            # detail format: "<witness>: simulator, then veil" or "<witness>: ..."
+            w_name = detail.split(":", 1)[0].strip()
+            if w_name:
+                refutes[(norm_path, w_name)] = info
+
+    return {
+        "ok": ek is None and rc == 0,
+        "rc": rc,
+        "error_kind": ek,
+        "error_msg": em,
+        "elapsed": elapsed,
+        "ran_at": ran_at,
+        "stdout": clean_out,
+        "stderr": clean_err,
+        "extractions": extractions,
+        "proofs": proofs,
+        "codegens": codegens,
+        "checks": checks,
+        "refutes": refutes,
+        "models": models,
+    }
 
 
 def run_apalache(argv: list[str], timeout: int) -> tuple:
@@ -812,7 +1006,9 @@ def probe_lean_compile_tools(env: dict[str, str]) -> dict:
     rl_sha = tool_identity.identity(rl_path)
 
     audit_driver = REPO_ROOT / "vendor/raven/cli/audit.odin"
-    audit_lean = REPO_ROOT / "lean-odin" / "Audit.lean"
+    audit_lean = REPO_ROOT / "vendor/raven/lean-odin/Audit.lean"
+    if not audit_lean.is_file():
+        audit_lean = REPO_ROOT / "lean-odin" / "Audit.lean"
     audit_driver_sha = sha256_file(audit_driver) if audit_driver.is_file() else ""
     audit_lean_sha = sha256_file(audit_lean) if audit_lean.is_file() else ""
 
@@ -1018,7 +1214,10 @@ def ensure_odin_scan(work_dir: Path) -> Path:
             return scan_bin
     work_dir.mkdir(parents=True, exist_ok=True)
     tmp_bin = work_dir / f"odin_scan.tmp.{os.getpid()}"
-    cmd = ["odin", "build", str(scan_src), *odin_flags.base_flags(REPO_ROOT), f"-out:{tmp_bin}"]
+    cmd = odin_build.shared(
+        ["odin", "build", str(scan_src), *odin_flags.base_flags(REPO_ROOT), f"-out:{tmp_bin}"],
+        cwd=REPO_ROOT,
+    )
     res = run_cmd(cmd, cwd=REPO_ROOT)
     if res.returncode != 0:
         raise RuntimeError(f"failed to build tools/odin_scan:\n{res.stdout}\n{res.stderr}")
@@ -1401,14 +1600,17 @@ def run_exemption_test(project_root: Path, pkg: str, test_spec: str, work_dir: P
         return False, "exemption test name is empty"
     pkg_dir = project_root / "core" / pkg
     out_bin = work_dir / f"exempt_test_{pkg}_{test_name}"
-    cmd = [
-        "odin",
-        "test",
-        str(pkg_dir),
-        *odin_flags.test_flags(project_root),
-        f"-out:{out_bin}",
-        f"-define:ODIN_TEST_NAMES={test_name}",
-    ]
+    cmd = odin_build.shared(
+        [
+            "odin",
+            "test",
+            str(pkg_dir),
+            *odin_flags.test_flags(project_root),
+            f"-out:{out_bin}",
+            f"-define:ODIN_TEST_NAMES={test_name}",
+        ],
+        cwd=REPO_ROOT,
+    )
     res = run_cmd(cmd, cwd=REPO_ROOT)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")
     if res.returncode != 0:
@@ -1857,6 +2059,110 @@ def run_fault_probe(
     return False, f"fault probe tool failed for {pkg}.{proc_name}: {detail}"
 
 
+def _topo_sort_lean_files(project_root: Path, root_rel: str) -> list[str]:
+    """Return local Lean source paths in post-order (dependencies before dependents)."""
+    order: list[str] = []
+    visited: set[str] = set()
+
+    def _visit(rel: str) -> None:
+        norm = Path(rel).as_posix()
+        if norm in visited:
+            return
+        visited.add(norm)
+        full = project_root / norm
+        if not full.is_file():
+            return
+        try:
+            text = full.read_text(encoding="utf-8")
+        except OSError:
+            return
+        for mod in parse_lean_imports(text):
+            child_rel = mod.replace(".", "/") + ".lean"
+            if (project_root / child_rel).is_file():
+                _visit(child_rel)
+        order.append(norm)
+
+    _visit(root_rel)
+    return order
+
+
+def _lean_dependents_in_topo_order(src_root: Path, root_rel: str, target_rel: str) -> list[str]:
+    """Return local Lean modules in topological order from target_rel through all transitive dependents."""
+    target = Path(target_rel).as_posix()
+    root = Path(root_rel).as_posix()
+    topo = _topo_sort_lean_files(src_root, root)
+    dirty: set[str] = {target}
+    to_compile: list[str] = []
+    for rel in topo:
+        if rel == target:
+            to_compile.append(rel)
+            continue
+        full = src_root / rel
+        imports: set[str] = set()
+        if full.is_file():
+            try:
+                for mod in parse_lean_imports(full.read_text(encoding="utf-8")):
+                    child_rel = mod.replace(".", "/") + ".lean"
+                    if (src_root / child_rel).is_file():
+                        imports.add(Path(child_rel).as_posix())
+            except OSError:
+                pass
+        if imports & dirty:
+            dirty.add(rel)
+            to_compile.append(rel)
+    if target not in to_compile:
+        to_compile.insert(0, target)
+    if root not in to_compile:
+        to_compile.append(root)
+    return to_compile
+
+
+def _compile_lean_file_direct(
+    lean_bin: str,
+    src_root: Path,
+    src_rel: str,
+    olean_dir: Path,
+    timeout: int = 900,
+) -> tuple[int | None, str, str, str | None, str]:
+    """Compile one Lean module directly with `lean -DwarningAsError=true` into olean_dir."""
+    src_path = src_root / src_rel
+    out_olean = olean_dir / Path(src_rel).with_suffix(".olean")
+    out_olean.parent.mkdir(parents=True, exist_ok=True)
+    return run_cmd_safe(
+        [
+            lean_bin,
+            "-DwarningAsError=true",
+            f"--root={src_root}",
+            "-o",
+            str(out_olean),
+            str(src_path),
+        ],
+        env={"LEAN_PATH": str(olean_dir)},
+        timeout=timeout,
+    )
+
+
+def _copy_unchanged_oleans(base_olean_dir: Path, dst_olean_dir: Path, exclude_rels: set[str]) -> None:
+    """Copy precompiled .olean/.ir artifacts from base_olean_dir except excluded Lean source relpaths."""
+    excluded_stems = {Path(rel).with_suffix("").as_posix() for rel in exclude_rels}
+    for src in sorted(base_olean_dir.rglob("*")):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(base_olean_dir).as_posix()
+        if not _safe_lean_artifact_rel(rel):
+            continue
+        stem = rel
+        for sfx in (".olean.server", ".olean.private", ".olean", ".ir.sig", ".ir"):
+            if stem.endswith(sfx):
+                stem = stem[: -len(sfx)]
+                break
+        if stem in excluded_stems:
+            continue
+        dst = dst_olean_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+
+
 def evaluate_mutant(
     project_root: Path,
     pkg: str,
@@ -1870,6 +2176,7 @@ def evaluate_mutant(
     apalache_timeout: int = 180,
     decl_ranges_by_file: dict[str, list[dict]] | None = None,
     functional_cone: set[str] | None = None,
+    base_olean_dir: Path | None = None,
 ) -> tuple[str, str, bool]:
     """Return (status, detail, functional_killed) where status in {'killed', 'survived', 'invalid', 'error'}."""
     mut_root = work_dir / "mut" / mutant_id
@@ -1892,148 +2199,207 @@ def evaluate_mutant(
     raven_ir_bin = resolve_tool_binary("raven-ir", default_path=REPO_ROOT / "bin" / "raven-ir")
     raven_lean_bin = resolve_tool_binary("raven-lean", default_path=REPO_ROOT / "bin" / "raven-lean")
     raven_quint_bin = resolve_tool_binary("raven-quint", default_path=REPO_ROOT / "bin" / "raven-quint")
+    lean_bin = resolve_tool_binary("lean")
+    custom_raven_lean = bool(os.environ.get("RAVEN_TOOL_RAVEN_LEAN", "").strip())
     try:
-        if kind == "lean":
-            ext_rel = Path(pkg_cfg["extracted"]).as_posix()
-            ext_dst = mut_root / ext_rel
-            ext_dst.parent.mkdir(parents=True, exist_ok=True)
-            rc_ext, out_ext, err_ext, ek_ext, em_ext = run_cmd_safe([
-                raven_ir_bin,
-                "extract-lean",
-                "--fragment=advanced",
-                str(mut_pkg),
-                "-o",
-                str(ext_dst),
-            ])
-            if ek_ext or rc_ext is None or rc_ext < 0:
-                detail = em_ext or f"signal {-rc_ext if rc_ext is not None else 'unknown'}"
-                return "error", f"raven-ir extract-lean failed: {detail}", False
-            if rc_ext != 0:
-                return "invalid", "did not compile/extract", False
-            proof_dst = _copy_lean_proof_tree(project_root, mut_root, pkg_cfg)
-            lean_files, _ = collect_lean_files(project_root, pkg_cfg["proof"])
-            allowed_proof_rels = {rel for rel, _ in lean_files if rel != ext_rel}
-            allowed_proof_rels.add(Path(pkg_cfg["proof"]).as_posix())
-            olean_dir = mut_root / "olean"
-            olean_dir.mkdir(parents=True, exist_ok=True)
-            rc_l, out_l, err_l, ek_l, em_l = run_cmd_safe(
-                [raven_lean_bin, "olean", str(proof_dst)],
-                env={"RAVEN_LEAN_SRC": str(mut_root), "RAVEN_LEAN_OLEAN": str(olean_dir)},
-                timeout=900,
-            )
-            return verify_lean_mutant_result(
-                rc_l,
-                out_l,
-                err_l,
-                ek_l,
-                em_l,
-                mut_root,
-                allowed_proof_rels,
-                ext_rel,
-                decl_ranges_by_file or {},
-                functional_cone or set(),
-            )
-        else:
-            ext_dst = mut_root / pkg_cfg["extracted"]
-            ext_dst.parent.mkdir(parents=True, exist_ok=True)
-            rc_ext, out_ext, err_ext, ek_ext, em_ext = run_cmd_safe([
-                raven_ir_bin,
-                "extract-quint",
-                "--fragment=advanced",
-                str(mut_pkg),
-                "-o",
-                str(ext_dst),
-            ])
-            if ek_ext or rc_ext is None or rc_ext < 0:
-                detail = em_ext or f"signal {-rc_ext if rc_ext is not None else 'unknown'}"
-                return "error", f"raven-ir extract-quint failed: {detail}", False
-            if rc_ext != 0:
-                return "invalid", "did not compile/extract", False
-            spec_dst = _copy_quint_spec_tree(project_root, mut_root, pkg_cfg)
-            inv_name = str(pkg_cfg.get("invariant") or "safe")
-            if quint_bin == "quint":
-                raw_ref = named_search(
-                    [raven_quint_bin, "refute", str(spec_dst), inv_name, "--main", pkg_cfg["module"]],
-                    quint_timeout,
+        with raven_verify_slot():
+            if kind == "lean":
+                ext_rel = Path(pkg_cfg["extracted"]).as_posix()
+                proof_rel = Path(pkg_cfg["proof"]).as_posix()
+                ext_dst = mut_root / ext_rel
+                ext_dst.parent.mkdir(parents=True, exist_ok=True)
+                rc_ext, out_ext, err_ext, ek_ext, em_ext = run_cmd_safe([
+                    raven_ir_bin,
+                    "extract-lean",
+                    "--fragment=advanced",
+                    str(mut_pkg),
+                    "-o",
+                    str(ext_dst),
+                ])
+                if ek_ext or rc_ext is None or rc_ext < 0:
+                    detail = em_ext or f"signal {-rc_ext if rc_ext is not None else 'unknown'}"
+                    return "error", f"raven-ir extract-lean failed: {detail}", False
+                if rc_ext != 0:
+                    return "invalid", "did not compile/extract", False
+                proof_dst = _copy_lean_proof_tree(project_root, mut_root, pkg_cfg)
+                lean_files, _ = collect_lean_files(project_root, pkg_cfg["proof"])
+                allowed_proof_rels = {rel for rel, _ in lean_files if rel != ext_rel}
+                allowed_proof_rels.add(proof_rel)
+                olean_dir = mut_root / "olean"
+                olean_dir.mkdir(parents=True, exist_ok=True)
+                if base_olean_dir is not None and base_olean_dir.is_dir() and not custom_raven_lean:
+                    # Reuse all precompiled unchanged local .oleans once; compile the mutated
+                    # extracted module and every module transitively importing it in topological order.
+                    compile_order = _lean_dependents_in_topo_order(mut_root, proof_rel, ext_rel)
+                    _copy_unchanged_oleans(base_olean_dir, olean_dir, set(compile_order))
+                    rc_l, out_l, err_l, ek_l, em_l = 0, "", "", None, ""
+                    for rel in compile_order:
+                        rc_l, out_l, err_l, ek_l, em_l = _compile_lean_file_direct(
+                            lean_bin, mut_root, rel, olean_dir, timeout=900
+                        )
+                        if ek_l or rc_l is None or rc_l != 0:
+                            break
+                else:
+                    rc_l, out_l, err_l, ek_l, em_l = run_cmd_safe(
+                        [raven_lean_bin, "olean", str(proof_dst)],
+                        env={"RAVEN_LEAN_SRC": str(mut_root), "RAVEN_LEAN_OLEAN": str(olean_dir)},
+                        timeout=900,
+                    )
+                return verify_lean_mutant_result(
+                    rc_l,
+                    out_l,
+                    err_l,
+                    ek_l,
+                    em_l,
+                    mut_root,
+                    allowed_proof_rels,
+                    ext_rel,
+                    decl_ranges_by_file or {},
+                    functional_cone or set(),
                 )
-                status, detail = native_verdict(inv_name, raw_ref, refute=True)
-                if status == "violated":
-                    return "killed", f"Quint invariant violated ({detail})", True
-                if status == "error":
-                    if is_mutant_veil_no_verdict(raw_ref, refute=True):
-                        return "not_decided", f"Quint mutant not decided (Veil: no verdict: {detail})", False
-                    return "error", f"Quint mutant refutation failed: {detail}", False
             else:
-                rc_sim, out_sim, err_sim, ek_sim, em_sim = run_cmd_safe(
-                    [
-                        quint_bin,
-                        "run",
+                ext_dst = mut_root / pkg_cfg["extracted"]
+                ext_dst.parent.mkdir(parents=True, exist_ok=True)
+                rc_ext, out_ext, err_ext, ek_ext, em_ext = run_cmd_safe([
+                    raven_ir_bin,
+                    "extract-quint",
+                    "--fragment=advanced",
+                    str(mut_pkg),
+                    "-o",
+                    str(ext_dst),
+                ])
+                if ek_ext or rc_ext is None or rc_ext < 0:
+                    detail = em_ext or f"signal {-rc_ext if rc_ext is not None else 'unknown'}"
+                    return "error", f"raven-ir extract-quint failed: {detail}", False
+                if rc_ext != 0:
+                    return "invalid", "did not compile/extract", False
+                spec_dst = _copy_quint_spec_tree(project_root, mut_root, pkg_cfg)
+                inv_name = str(pkg_cfg.get("invariant") or "safe")
+                verify_mods = pkg_cfg.get("verify_modules") or [pkg_cfg["module"]]
+                checks = []
+                for ventry in verify_mods:
+                    vmod = ventry["module"] if isinstance(ventry, dict) else ventry
+                    vinit = ventry.get("init") if isinstance(ventry, dict) else None
+                    vinv = (ventry.get("invariant") if isinstance(ventry, dict) else None) or inv_name
+                    vopts = list((ventry.get("options") if isinstance(ventry, dict) else None) or pkg_cfg.get("apalache_options") or [])
+                    label = f"{vmod}:{vinit}" if vinit else vmod
+                    vcmd = [
+                        raven_quint_bin,
+                        "verify",
                         str(spec_dst),
                         "--main",
-                        pkg_cfg["module"],
-                        "--backend",
-                        "rust",
+                        vmod,
                         "--invariant",
-                        inv_name,
-                        "--max-samples",
-                        "2000",
-                        "--max-steps",
-                        "35",
-                        "--seed",
-                        "42",
-                        "--verbosity",
-                        "1",
-                    ],
-                    timeout=quint_timeout,
+                        vinv,
+                    ]
+                    if vinit:
+                        vcmd.extend(["--init", vinit])
+                    vcmd.extend(vopts)
+                    checks.append((vmod, vinit, vinv, vopts, label, vcmd))
+                same_single_verify = (
+                    len(checks) == 1
+                    and checks[0][0] == pkg_cfg["module"]
+                    and checks[0][1] is None
+                    and checks[0][2] == inv_name
+                    and not checks[0][3]
                 )
-                ok_v, kind_v, detail_v = verify_quint_invariant_violated(
-                    inv_name, rc_sim, out_sim, err_sim, ek_sim, em_sim
-                )
-                if ok_v:
-                    return "killed", "Quint invariant violated (simulation)", True
-                if kind_v in ("timeout", "start_failed", "crashed", "no_evidence"):
-                    return "error", f"Quint mutant simulation failed: {detail_v}", False
-            depth = str(pkg_cfg.get("depth", 6))
-            verify_mods = pkg_cfg.get("verify_modules") or [pkg_cfg["module"]]
-            checks = []
-            for ventry in verify_mods:
-                vmod = ventry["module"] if isinstance(ventry, dict) else ventry
-                vinit = ventry.get("init") if isinstance(ventry, dict) else None
-                vinv = (ventry.get("invariant") if isinstance(ventry, dict) else None) or inv_name
-                vopts = list((ventry.get("options") if isinstance(ventry, dict) else None) or pkg_cfg.get("apalache_options") or [])
-                label = f"{vmod}:{vinit}" if vinit else vmod
-                vcmd = [
-                    raven_quint_bin,
-                    "verify",
-                    str(spec_dst),
-                    "--main",
-                    vmod,
-                    "--invariant",
-                    vinv,
-
-                ]
-                if vinit:
-                    vcmd.extend(["--init", vinit])
-                vcmd.extend(vopts)
-                checks.append((vinv, label, vcmd))
-            had_no_verdict = False
-            no_verdict_detail = ""
-            for inv, label, command in checks:
-                raw_v = named_search(command, apalache_timeout)
-                status, detail = native_verdict(inv, raw_v)
-                if status == "violated":
-                    return "killed", f"Quint invariant violated ({label}.{inv})", True
-                if status == "error":
-                    if is_mutant_veil_no_verdict(raw_v, refute=False):
-                        had_no_verdict = True
-                        no_verdict_detail = f"{label}.{inv}: {detail}"
-                        continue
-                    return "error", f"Quint mutant check failed ({label}.{inv}): {detail}", False
-            if had_no_verdict:
-                return "not_decided", f"Quint mutant not decided (Veil: no verdict: {no_verdict_detail})", False
-            return "survived", "Quint invariant held", False
+                if quint_bin == "quint":
+                    raw_ref = named_search(
+                        [raven_quint_bin, "refute", str(spec_dst), inv_name, "--main", pkg_cfg["module"]],
+                        quint_timeout,
+                    )
+                    status, detail = native_verdict(inv_name, raw_ref, refute=True)
+                    if status == "violated":
+                        return "killed", f"Quint invariant violated ({detail})", True
+                    if status == "holds" and same_single_verify:
+                        return "survived", "Quint invariant held", False
+                    if status == "error":
+                        if is_mutant_veil_no_verdict(raw_ref, refute=True):
+                            if same_single_verify:
+                                return "not_decided", f"Quint mutant not decided (Veil: no verdict: {detail})", False
+                            # pkg_cfg["module"] is a simulation module and verify_modules defines
+                            # distinct Veil-checkable module(s); proceed to verify_modules below.
+                        else:
+                            return "error", f"Quint mutant refutation failed: {detail}", False
+                else:
+                    rc_sim, out_sim, err_sim, ek_sim, em_sim = run_cmd_safe(
+                        [
+                            quint_bin,
+                            "run",
+                            str(spec_dst),
+                            "--main",
+                            pkg_cfg["module"],
+                            "--backend",
+                            "rust",
+                            "--invariant",
+                            inv_name,
+                            "--max-samples",
+                            "2000",
+                            "--max-steps",
+                            "35",
+                            "--seed",
+                            "42",
+                            "--verbosity",
+                            "1",
+                        ],
+                        timeout=quint_timeout,
+                    )
+                    ok_v, kind_v, detail_v = verify_quint_invariant_violated(
+                        inv_name, rc_sim, out_sim, err_sim, ek_sim, em_sim
+                    )
+                    if ok_v:
+                        return "killed", "Quint invariant violated (simulation)", True
+                    if kind_v in ("timeout", "start_failed", "crashed", "no_evidence"):
+                        return "error", f"Quint mutant simulation failed: {detail_v}", False
+                had_no_verdict = False
+                no_verdict_detail = ""
+                for _vmod, _vinit, inv, _vopts, label, command in checks:
+                    raw_v = named_search(command, apalache_timeout)
+                    status, detail = native_verdict(inv, raw_v)
+                    if status == "violated":
+                        return "killed", f"Quint invariant violated ({label}.{inv})", True
+                    if status == "error":
+                        if is_mutant_veil_no_verdict(raw_v, refute=False):
+                            had_no_verdict = True
+                            no_verdict_detail = f"{label}.{inv}: {detail}"
+                            continue
+                        return "error", f"Quint mutant check failed ({label}.{inv}): {detail}", False
+                if had_no_verdict:
+                    return "not_decided", f"Quint mutant not decided (Veil: no verdict: {no_verdict_detail})", False
+                return "survived", "Quint invariant held", False
     finally:
         shutil.rmtree(mut_root, ignore_errors=True)
+
+
+def _extract_quint_module_body(code: str, mod_name: str) -> str | None:
+    """Return the balanced-brace body of `module <mod_name> { ... }`, or None if missing/ambiguous."""
+    matches = list(re.finditer(rf"\bmodule\s+{re.escape(mod_name)}\s*\{{", code))
+    if len(matches) != 1:
+        return None
+    start = matches[0].end()
+    depth = 1
+    i = start
+    n = len(code)
+    in_str = False
+    while i < n and depth > 0:
+        ch = code[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return code[start:i]
+        i += 1
+    return None
 
 
 def invariant_parts_problem(spec_text: str, whole: str, entries: list) -> str | None:
@@ -2045,10 +2411,14 @@ def invariant_parts_problem(spec_text: str, whole: str, entries: list) -> str | 
         where = (e["module"], e.get("init")) if isinstance(e, dict) else (e, None)
         groups.setdefault(where, []).append(inv)
     code = re.sub(r"//[^\n]*|/\*.*?\*/", "", spec_text, flags=re.S)
+    has_modules = re.search(r"\bmodule\s+\w+\s*\{", code) is not None
     for where, parts in groups.items():
         if whole in parts:
             continue
-        defs = re.findall(rf"\bval\s+{re.escape(whole)}\s*=\s*and\s*\{{([\w\s,]*)\}}", code)
+        scope = _extract_quint_module_body(code, where[0]) if has_modules else code
+        if scope is None:
+            return f"checked invariants {sorted(parts)} of {where[0]} are not all parts of '{whole}' (module not found)"
+        defs = re.findall(rf"\bval\s+{re.escape(whole)}\s*=\s*and\s*\{{([\w\s,]*)\}}", scope)
         named = [n.strip() for n in defs[0].split(",") if n.strip()] if len(defs) == 1 else None
         if named is None or sorted(named) != sorted(parts):
             return f"checked invariants {sorted(parts)} of {where[0]} are not all parts of '{whole}' ({named})"
@@ -2209,12 +2579,33 @@ def run_coverage(args: argparse.Namespace) -> int:
     phase_timings["step1_enumerate_seconds"] = round(time.monotonic() - t_step1, 2)
 
     # ------------------------------------------------------------------
+    # Raven verify (single source of truth when raven.json is present)
+    # ------------------------------------------------------------------
+    use_raven_verify = _can_use_raven_verify(args, project_root)
+    rv: dict | None = None
+    manifest_problems: list[str] = []
+    if use_raven_verify:
+        manifest_problems = raven_manifest.validate_manifest(project_root, cov_map)
+        for mp in manifest_problems:
+            failures.append(f"raven.json consistency error: {mp}")
+        rv = _run_raven_verify(project_root, HEAVY_WORKERS, bool(args.no_cache))
+        phase_timings["raven_verify_seconds"] = rv["elapsed"]
+        if not rv["ok"]:
+            detail = rv["error_msg"] or (rv["stderr"] or rv["stdout"]).strip()[-600:]
+            failures.append(f"raven verify failed (exit {rv['rc']}): {detail}")
+
+    # ------------------------------------------------------------------
     # Step 2: Freshness of extractions
     # ------------------------------------------------------------------
     t_step2 = time.monotonic()
     freshness_ok: dict[str, bool] = {}
     for pkg, cfg in sorted(packages_cfg.items()):
         if pkg not in pkg_procs:
+            continue
+        ext_rel = Path(cfg["extracted"]).as_posix()
+        rv_ext = rv["extractions"].get(ext_rel) if (rv and rv["ok"]) else None
+        if rv_ext is not None and rv_ext["ok"]:
+            freshness_ok[pkg] = True
             continue
         pkg_dir = project_root / "core" / pkg
         ext_file = project_root / cfg["extracted"]
@@ -2315,12 +2706,25 @@ def run_coverage(args: argparse.Namespace) -> int:
                 shutil.rmtree(stage_dir)
             stage_dir.mkdir(parents=True, exist_ok=True)
             ran_at = utc_now_iso()
+            rv_proof = rv["proofs"].get(norm_pf) if (rv and rv["ok"]) else None
             try:
-                rc_ol, out_ol, err_ol, ek_ol, em_ol = run_cmd_safe(
-                    [raven_lean_bin, "olean", str(project_root / norm_pf)],
-                    env={"RAVEN_LEAN_SRC": str(project_root), "RAVEN_LEAN_OLEAN": str(stage_dir)},
-                    timeout=900,
-                )
+                if rv_proof is not None and rv_proof["ok"]:
+                    # Already proved & audited by `raven verify`; compile local imports then proof
+                    # directly into stage_dir for Step 4's CheckAll.lean without re-running Audit.lean.
+                    topo_files = _topo_sort_lean_files(project_root, norm_pf)
+                    rc_ol, out_ol, err_ol, ek_ol, em_ol = 0, "", "", None, ""
+                    for dep_rel in topo_files:
+                        rc_ol, out_ol, err_ol, ek_ol, em_ol = _compile_lean_file_direct(
+                            lean_bin, project_root, dep_rel, stage_dir, timeout=900
+                        )
+                        if ek_ol or rc_ol != 0:
+                            break
+                else:
+                    rc_ol, out_ol, err_ol, ek_ol, em_ol = run_cmd_safe(
+                        [raven_lean_bin, "olean", str(project_root / norm_pf)],
+                        env={"RAVEN_LEAN_SRC": str(project_root), "RAVEN_LEAN_OLEAN": str(stage_dir)},
+                        timeout=900,
+                    )
                 dt = round(time.monotonic() - pt0, 2)
                 if ek_ol or rc_ol != 0:
                     detail = em_ol or (err_ol or out_ol).strip()
@@ -2576,14 +2980,17 @@ def run_coverage(args: argparse.Namespace) -> int:
             "apalache_checks": [],
         })
 
-        # 5a. Typecheck (serialized)
-        t_tc0 = time.monotonic()
-        r_tc = run_cmd([raven_quint_bin, "check", str(spec_path)])
-        t_step5a_total += time.monotonic() - t_tc0
-        if r_tc.returncode != 0:
-            failures.append(f"Quint typecheck failed ({cfg['spec']}): {(r_tc.stderr or r_tc.stdout).strip()}")
-            quint_spec_ok[pkg] = False
-            continue
+        # 5a. Typecheck (serialized; skipped when raven verify already checked this spec)
+        spec_rel_norm = Path(cfg["spec"]).as_posix()
+        rv_spec_models = rv["models"].get(spec_rel_norm) if (rv and rv["ok"]) else None
+        if not (rv_spec_models and all(m["ok"] for m in rv_spec_models)):
+            t_tc0 = time.monotonic()
+            r_tc = run_cmd([raven_quint_bin, "check", str(spec_path)])
+            t_step5a_total += time.monotonic() - t_tc0
+            if r_tc.returncode != 0:
+                failures.append(f"Quint typecheck failed ({cfg['spec']}): {(r_tc.stderr or r_tc.stdout).strip()}")
+                quint_spec_ok[pkg] = False
+                continue
 
         # Check mapped actions exist in spec text
         spec_text = spec_path.read_text(encoding="utf-8")
@@ -2597,8 +3004,7 @@ def run_coverage(args: argparse.Namespace) -> int:
                 else:
                     failures.append(f"missing Quint action {act} in {cfg['spec']} (mapped from {key})")
 
-        # 5b. Apalache verify (packages in turn, the checks of one package side by side; reuses verified
-        # complete results when inputs match)
+        # 5b. Veil model check (taken from raven verify when available; otherwise direct + check_store)
         verify_mods = cfg.get("verify_modules") or [module]
         spec_files, missing_imports = collect_quint_files(project_root, cfg["spec"], cfg.get("extracted"))
         ap_t0 = time.monotonic()
@@ -2607,6 +3013,69 @@ def run_coverage(args: argparse.Namespace) -> int:
         parts_problem = invariant_parts_problem(spec_text, default_inv, verify_mods)
         if parts_problem:
             failures.append(f"{cfg['spec']}: {parts_problem}")
+
+        rv_spec_checks = rv["checks"].get(spec_rel_norm) if (rv and rv["ok"] and not manifest_problems) else None
+        if rv_spec_checks and all(c["ok"] for c in rv_spec_checks):
+            any_reused = all(c["reused"] for c in rv_spec_checks)
+            total_rv_sec = round(sum(c["seconds"] for c in rv_spec_checks), 2)
+            for ventry in verify_mods:
+                vmod = ventry["module"] if isinstance(ventry, dict) else ventry
+                vinit = ventry.get("init") if isinstance(ventry, dict) else None
+                vinv = (ventry.get("invariant") if isinstance(ventry, dict) else None) or default_inv
+                chk_rec = {
+                    "pkg": pkg,
+                    "spec": spec_rel_norm,
+                    "module": vmod,
+                    "init": vinit,
+                    "invariant": vinv,
+                    "depth": depth,
+                    "engine": "veil",
+                    "scope": "all reachable states",
+                    "native_status": "holds",
+                    "cold": bool(args.no_cache),
+                    "bounded_fallback": False,
+                    "ok": True,
+                    "reused": any_reused,
+                    "status": "reused" if any_reused else "ran",
+                    "ran_at": rv["ran_at"],
+                    "elapsed_seconds": total_rv_sec,
+                    "original_elapsed_seconds": total_rv_sec,
+                    "source": "raven_verify",
+                }
+                pkg_ap_checks.append(chk_rec)
+                quint_model_checks.append(chk_rec)
+            ap_elapsed = time.monotonic() - ap_t0
+            t_step5b_total += ap_elapsed
+            qstat["apalache_seconds"] = round(ap_elapsed, 2)
+            qstat["apalache_ok"] = True
+            qstat["apalache_checks"] = pkg_ap_checks
+            qstat["apalache_reused"] = any_reused
+            qstat["engine"] = "veil"
+            qstat["scope"] = "all reachable states"
+            qstat["bounded_fallback_count"] = 0
+            quint_spec_ok[pkg] = True
+            for w in cfg.get("witnesses", []):
+                rv_ref = rv["refutes"].get((spec_rel_norm, w))
+                if rv_ref is not None and rv_ref["ok"]:
+                    qstat["witnesses_reached"] += 1
+                else:
+                    quint_wp_jobs.append({
+                        "kind": "witness",
+                        "pkg": pkg,
+                        "cfg": cfg,
+                        "spec_path": spec_path,
+                        "module": module,
+                        "witness": w,
+                    })
+            for key in pkg_quint_procs:
+                quint_wp_jobs.append({
+                    "kind": "probe",
+                    "pkg": pkg,
+                    "cfg": cfg,
+                    "key": key,
+                    "proc_info": enumerated[key],
+                })
+            continue
 
         def _run_apalache(vcmd: list[str]) -> tuple[str, float, tuple]:
             started, begun = utc_now_iso(), time.monotonic()
@@ -2897,33 +3366,101 @@ def run_coverage(args: argparse.Namespace) -> int:
 
     # Execute 5c (witnesses) and 5d (fault probes) in a bounded pool; aggregate in fixed order.
     t_wp0 = time.monotonic()
+    probe_cache_path = work_dir / "probe_cache.json"
+    probe_cache: dict[str, dict] = {}
+    can_cache_probes = (
+        not args.no_cache
+        and quint_bin == "quint"
+        and not os.environ.get("RAVEN_TOOL_QUINT", "").strip()
+        and not os.environ.get("RAVEN_TOOL_RAVEN_QUINT", "").strip()
+        and not os.environ.get("RAVEN_TOOL_RAVEN_IR", "").strip()
+    )
+    probe_tool_fp = tool_version_fingerprint() if can_cache_probes else ""
+    probe_pkg_hashes: dict[str, str] = {}
+    if can_cache_probes:
+        if probe_cache_path.is_file():
+            try:
+                raw_pc = json.loads(probe_cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw_pc, dict) and raw_pc.get("schema_version") == 1 and isinstance(raw_pc.get("entries"), dict):
+                    probe_cache = dict(raw_pc["entries"])
+            except (OSError, json.JSONDecodeError):
+                probe_cache = {}
+        for pkg, cfg in sorted(packages_cfg.items()):
+            if cfg["kind"] == "quint" and pkg in pkg_procs:
+                sf, _ = collect_quint_files(project_root, cfg["spec"], cfg.get("extracted"))
+                probe_pkg_hashes[pkg] = canonical_cache_key({
+                    "kind": "quint_probe_pkg",
+                    "v": 2,
+                    "raven_commit": raven_commit,
+                    "tool_fp": probe_tool_fp,
+                    "core_sha256": sha256_dir(project_root / "core" / pkg),
+                    "spec": cfg.get("spec", ""),
+                    "extracted": cfg.get("extracted", ""),
+                    "module": cfg.get("module", ""),
+                    "invariant": cfg.get("invariant") or "safe",
+                    "replay": cfg.get("replay", {}),
+                    "files": sf,
+                })
+
+    probe_cache_lock = threading.Lock()
+    probe_cache_dirty = False
     wp_results: list[tuple[bool, str] | None] = [None] * len(quint_wp_jobs)
     if quint_wp_jobs:
         def _exec_wp_job(job: dict) -> tuple[bool, str]:
+            nonlocal probe_cache_dirty
             if job["kind"] == "witness":
-                return run_witness(
-                    job["spec_path"],
-                    job["cfg"]["spec"],
-                    job["module"],
-                    job["witness"],
+                with raven_verify_slot():
+                    return run_witness(
+                        job["spec_path"],
+                        job["cfg"]["spec"],
+                        job["module"],
+                        job["witness"],
+                        quint_bin=quint_bin,
+                        quint_timeout=quint_timeout,
+                    )
+            pkey = None
+            if can_cache_probes and job["pkg"] in probe_pkg_hashes:
+                pinfo = job["proc_info"]
+                try:
+                    pfile_rel = Path(pinfo["file"]).resolve().relative_to(project_root.resolve()).as_posix()
+                except ValueError:
+                    pfile_rel = Path(pinfo["file"]).name
+                pkey = canonical_cache_key({
+                    "kind": "quint_probe",
+                    "v": 2,
+                    "pkg_hash": probe_pkg_hashes[job["pkg"]],
+                    "file": pfile_rel,
+                    "name": pinfo["name"],
+                    "body_insert_offset": pinfo["body_insert_offset"],
+                })
+                with probe_cache_lock:
+                    hit = probe_cache.get(pkey)
+                if isinstance(hit, dict) and hit.get("ok") is True:
+                    return True, str(hit.get("detail", "cached"))
+            with raven_verify_slot():
+                ok_p, msg_p = run_fault_probe(
+                    project_root,
+                    job["pkg"],
+                    job["cfg"],
+                    job["proc_info"],
+                    work_dir,
                     quint_bin=quint_bin,
                     quint_timeout=quint_timeout,
                 )
-            return run_fault_probe(
-                project_root,
-                job["pkg"],
-                job["cfg"],
-                job["proc_info"],
-                work_dir,
-                quint_bin=quint_bin,
-                quint_timeout=quint_timeout,
-            )
+            if ok_p and pkey is not None:
+                with probe_cache_lock:
+                    probe_cache[pkey] = {"ok": True, "detail": msg_p}
+                    probe_cache_dirty = True
+            return ok_p, msg_p
 
         pool_size = max(1, min(HEAVY_WORKERS, quint_workers, len(quint_wp_jobs)))
         with ThreadPoolExecutor(max_workers=pool_size) as pool:
             fut_map = {pool.submit(_exec_wp_job, job): idx for idx, job in enumerate(quint_wp_jobs)}
             for fut in as_completed(fut_map):
                 wp_results[fut_map[fut]] = fut.result()
+
+    if can_cache_probes and probe_cache_dirty:
+        atomic_write_json(probe_cache_path, {"schema_version": 1, "entries": probe_cache})
 
     for idx, job in enumerate(quint_wp_jobs):
         ok_j, msg_j = wp_results[idx] or (False, "missing job result")
@@ -2965,13 +3502,16 @@ def run_coverage(args: argparse.Namespace) -> int:
         spec_path = project_root / cfg["spec"]
         module = cfg["module"]
 
-        # 6a. check-codegen
-        r_cg = run_cmd(
-            [raven_quint_bin, "check-codegen", str(manifest_path)],
-            cwd=project_root,
-        )
-        if r_cg.returncode != 0:
-            failures.append(f"stale replay codegen ({replay_cfg['manifest']}): {(r_cg.stderr or r_cg.stdout).strip()}")
+        # 6a. check-codegen (skipped when raven verify already checked this manifest)
+        manifest_rel = Path(replay_cfg["manifest"]).as_posix()
+        rv_cg = rv["codegens"].get(manifest_rel) if (rv and rv["ok"]) else None
+        if not (rv_cg is not None and rv_cg["ok"]):
+            r_cg = run_cmd(
+                [raven_quint_bin, "check-codegen", str(manifest_path)],
+                cwd=project_root,
+            )
+            if r_cg.returncode != 0:
+                failures.append(f"stale replay codegen ({replay_cfg['manifest']}): {(r_cg.stderr or r_cg.stdout).strip()}")
 
         # 6b. Simulate traces with fixed seed
         trace_dir = work_dir / f"traces_{pkg}"
@@ -3143,13 +3683,31 @@ def run_coverage(args: argparse.Namespace) -> int:
             pkg_sites[pkg] = []
         if cfg["kind"] == "lean":
             aux_files, _ = collect_lean_files(project_root, cfg["proof"])
-            aux_hash = canonical_cache_key({"files": aux_files})
+            pkg_hashes[pkg] = canonical_cache_key({
+                "kind": "lean_mutant_pkg",
+                "raven_commit": raven_commit,
+                "tool_fp": tool_fp,
+                "core_sha256": sha256_dir(project_root / "core" / pkg),
+                "extracted": cfg.get("extracted", ""),
+                "proof": cfg.get("proof", ""),
+                "files": aux_files,
+            })
         else:
             aux_files, _ = collect_quint_files(project_root, cfg["spec"], cfg.get("extracted"))
-            aux_hash = canonical_cache_key({"files": aux_files})
-        pkg_hashes[pkg] = sha256_text(
-            f"{raven_commit}:{tool_fp}:{sha256_dir(project_root / 'core' / pkg)}:{aux_hash}:{cfg.get('depth', '')}:{cfg.get('invariant', '')}:{cfg.get('verify_modules', '')}"
-        )
+            pkg_hashes[pkg] = canonical_cache_key({
+                "kind": "quint_mutant_pkg",
+                "raven_commit": raven_commit,
+                "tool_fp": tool_fp,
+                "core_sha256": sha256_dir(project_root / "core" / pkg),
+                "spec": cfg.get("spec", ""),
+                "extracted": cfg.get("extracted", ""),
+                "module": cfg.get("module", ""),
+                "depth": cfg.get("depth", ""),
+                "invariant": cfg.get("invariant") or "safe",
+                "verify_modules": cfg.get("verify_modules") or [],
+                "apalache_options": cfg.get("apalache_options") or [],
+                "files": aux_files,
+            })
 
     mapped_keys = sorted(set(lean_mapped.keys()) | set(quint_mapped.keys()))
     mutant_results: dict[str, list[dict]] = {k: [] for k in mapped_keys}
@@ -3208,6 +3766,7 @@ def run_coverage(args: argparse.Namespace) -> int:
                     apalache_timeout=apalache_timeout,
                     decl_ranges_by_file=lean_decl_ranges if cfg["kind"] == "lean" else None,
                     functional_cone=lean_functional_cones.get(key, set()) if cfg["kind"] == "lean" else None,
+                    base_olean_dir=olean_dir if cfg["kind"] == "lean" else None,
                 ): (
                     key, site, cache_key
                 )

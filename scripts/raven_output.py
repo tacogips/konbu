@@ -29,6 +29,7 @@ def output(root=ROOT):
 @contextmanager
 def linker_object(obj):
     """Odin splits -extra-linker-flags on spaces, including quoted paths."""
+    (ROOT / "bin").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "bin", prefix="link-") as folder:
         link = Path(folder) / "client.o"
         link.symlink_to(obj.resolve(strict=True))

@@ -22,8 +22,15 @@ import build_ir_worker as worker
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin" / "raven"
 STAMP = raven_output(ROOT) / "raven-cli.stamp.json"
-SOURCES = ("vendor/raven/cli", "vendor/raven/formal", "vendor/raven/support", "vendor/raven/quint-odin", "vendor/raven/ir/args")
-FLAGS = "-o:none"
+SOURCES = (
+    "vendor/raven/cli",
+    "vendor/raven/formal",
+    "vendor/raven/support",
+    "vendor/raven/reuse",
+    "vendor/raven/quint-odin",
+    "vendor/raven/ir",
+)
+FLAGS = "-o:size"
 
 
 def file_hash(path: Path) -> str:

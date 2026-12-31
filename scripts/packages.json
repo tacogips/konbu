@@ -311,25 +311,25 @@
       "forbid_tests_under": ["core"]
     },
     {
-      "path": "ir/kernel",
+      "path": "vendor/raven/ir/kernel",
       "kind": "raven",
       "collections": {},
       "attributes": [],
       "forbid": ["vendor/raven/cli", "quint-odin"]
     },
     {
-      "path": "ir",
+      "path": "vendor/raven/ir",
       "kind": "raven",
       "collections": {},
       "attributes": ["raven_checked", "raven_wrap"],
-      "require": ["ir/kernel"]
+      "require": ["vendor/raven/ir/kernel"]
     },
     {
       "path": "quint-odin",
       "kind": "raven",
       "collections": {},
       "attributes": [],
-      "forbid": ["ir", "vendor/raven/cli"]
+      "forbid": ["vendor/raven/ir", "vendor/raven/cli"]
     },
     {
       "path": "model",

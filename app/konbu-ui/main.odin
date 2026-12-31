@@ -12,14 +12,53 @@ import tf "gekko:text_field"
 import window "gekko:window"
 
 @(private = "file")
-on_poll_timer :: proc(timer: ^window.Service_Timer, user: rawptr) {
-	_ = timer
+CHECK_DEADLINE_POLL_S :: 0.25
+@(private = "file")
+PARKED_TIMER_DELAY_S :: 86400.0
+
+@(private = "file")
+on_waker :: proc(k: ^window.Waker, user: rawptr) {
+	_ = k
 	app := (^App)(user)
 	if app == nil {
 		return
 	}
 	_ = app_poll_download(app)
 	_ = app_poll_check(app)
+}
+
+@(private = "file")
+on_poll_timer :: proc(timer: ^window.Service_Timer, user: rawptr) {
+	_ = timer
+	app := (^App)(user)
+	if app == nil {
+		return
+	}
+	if !app.waker_active {
+		_ = app_poll_download(app)
+	}
+	_ = app_poll_check(app)
+	app_sync_check_timer(app)
+}
+
+// Runs the deadline timer only while a range check is active in interactive mode;
+// parks it while idle so downloads and idle views rely solely on window.Waker.
+@(private)
+app_sync_check_timer :: proc(app: ^App) {
+	if app == nil || app.config.unattended || app.win == nil || !app.waker_active {
+		return
+	}
+	if app.check.fix.phase == .Checking {
+		if !app.poll_timer_active {
+			if window.timer_start(&app.poll_timer, CHECK_DEADLINE_POLL_S, on_poll_timer, app, common_modes = true) == .None {
+				app.poll_timer_active = true
+			}
+		} else {
+			_ = window.timer_set_next(&app.poll_timer, CHECK_DEADLINE_POLL_S)
+		}
+	} else if app.poll_timer_active {
+		_ = window.timer_set_next(&app.poll_timer, PARKED_TIMER_DELAY_S)
+	}
 }
 
 @(private = "file")
@@ -36,7 +75,11 @@ on_host_init :: proc(h: ^paint.Host, w: ^window.Window) -> bool {
 		}
 	}
 	if !app.config.unattended {
-		if window.timer_start(&app.poll_timer, 0.05, on_poll_timer, app, common_modes = true) == .None {
+		if window.waker_start(&app.waker, on_waker, app, common_modes = true) == .None {
+			app.waker_active = true
+			download_set_waker(&app.downloads, &app.waker)
+			check_set_waker(&app.check, &app.waker)
+		} else if window.timer_start(&app.poll_timer, 0.05, on_poll_timer, app, common_modes = true) == .None {
 			app.poll_timer_active = true
 		}
 	}
@@ -82,6 +125,8 @@ on_host_close :: proc(h: ^paint.Host, w: ^window.Window, reason: window.Reason) 
 	if app == nil {
 		return
 	}
+	download_set_waker(&app.downloads, nil)
+	check_set_waker(&app.check, nil)
 	if app.poll_timer_active {
 		_ = window.timer_release(&app.poll_timer)
 		app.poll_timer_active = false
@@ -93,6 +138,10 @@ on_host_close :: proc(h: ^paint.Host, w: ^window.Window, reason: window.Reason) 
 	}
 	download_cancel_and_join(&app.downloads)
 	app.dl_snap = download_poll(&app.downloads)
+	if app.waker_active {
+		_ = window.waker_release(&app.waker)
+		app.waker_active = false
+	}
 	app.win = nil
 }
 

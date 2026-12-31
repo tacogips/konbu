@@ -22,16 +22,21 @@ module fix_common {
   pure def bit_of(idx: int): int =
     if (idx < 0 or idx >= 32) 0 else pow2(idx)
 
+  pure def common_has_bit(mask: int, idx: int): bool = {
+    val m0 = if (idx >= 16) mask / 65536 else mask
+    val k0 = if (idx >= 16) idx - 16 else idx
+    val m1 = if (k0 >= 8) m0 / 256 else m0
+    val k1 = if (k0 >= 8) k0 - 8 else k0
+    val m2 = if (k1 >= 4) m1 / 16 else m1
+    val k2 = if (k1 >= 4) k1 - 4 else k1
+    val m3 = if (k2 >= 2) m2 / 4 else m2
+    val k3 = if (k2 >= 2) k2 - 2 else k2
+    val m4 = if (k3 >= 1) m3 / 2 else m3
+    (m4 % 2) != 0
+  }
+
   pure def h_is_elig(e: int, c: int, idx: int): bool =
-    idx >= 0 and idx < c and (
-      if (e == 0) false
-      else if (e == 5) (idx == 0 or idx == 2)
-      else if (e == 277) (idx == 0 or idx == 2 or idx == 4 or idx == 8)
-      else if (e == 65540) (idx == 2 or idx == 16)
-      else if (e == 2147549184) (idx == 16 or idx == 31)
-      else if (e == 2147549188) (idx == 2 or idx == 16 or idx == 31)
-      else (idx == 0 or idx == 2 or idx == 4 or idx == 8 or idx == 16 or idx == 31)
-    )
+    idx >= 0 and idx < c and common_has_bit(e, idx)
 
   pure val Z: m::Fix = {
     phase: m::Phase_Idle,
@@ -62,7 +67,7 @@ module fix_common {
 }
 
 // ============================================================================
-// Phase-split & stuttering-equivalence Apalache verification (soundness proof)
+// Phase-split & stuttering-equivalence Veil verification (soundness proof)
 // ============================================================================
 // core/fix has 11 transitions partitioned into two control phases that meet
 // only at `Showing` (after `found`) and `Idle` (after `end` or `found(0)`):
@@ -70,90 +75,36 @@ module fix_common {
 //   - Apply phase (`fix_apply_spec` + `fix_reject_spec`): move, apply_one,
 //     apply_all_eligible, verified, replaced, revert, end.
 //
-// Soundness of the split:
-// 1. Exact Active / Reject partition (stuttering equivalence):
-//    In `fix_check_spec`, all 5 check-phase transitions are unconditionally
-//    enabled at every step across all phases (Idle, Checking, Showing(count=0),
-//    Showing(count>0), and Applying).
-//    For the 6 apply-phase transitions (`move`, `apply_one`, `apply_all_eligible`,
-//    `verified`, `replaced`, `revert`), each transition's domain is partitioned
-//    into two exact logical complements:
-//      - `Active(f)` in `fix_apply_spec`:
-//          move                : phase == Showing /\ count > 1
-//          apply_one           : phase == Showing /\ count > 0
-//          apply_all_eligible  : phase == Showing /\ count > 0 /\ pending != 0
-//          revert              : phase == Showing /\ count > 0 /\ applied != 0
-//          verified            : phase == Applying /\ !ready
-//          replaced            : phase == Applying /\ ready
-//        plus `end`, which is unconditionally enabled in every phase (including Idle,
-//        eliminating deadlocks).
-//      - `Reject(f) = ~Active(f)` in `fix_reject_spec`:
-//          the exact complementary guard for each of the 6 transitions, plus
-//          unconditional `end`, checked over every reachable phase/ready shape
-//          (Idle, Checking, Showing(count=0), Showing(count=1, elig=0), Showing(count=3),
-//          Showing(count=32, elig=0, pending=0, applied=0), and Applying with all
-//          Apply_Mode x ready combinations).
-//    `fix_reject_spec` proves that for every `s in Reject(f)`, `f(s)` never faults,
-//    returns `false` / `Step_None`, and stutters (`st' == st`). Because stuttering
-//    steps cannot introduce any new reachable state, verifying `Active(f)` in
-//    `fix_apply_spec` together with `Reject(f)` in `fix_reject_spec` covers the
-//    exact reachable state space and out-of-order rejection properties (`verify_first`
-//    for unverified `replaced` / double `verified`, `edit_ends` after `end`, and
-//    the `count == MAX_FINDINGS` empty-mask boundary `first_bit(0) == 32 >= count`)
-//    of the unconditional transition system while letting Apalache prune disabled
-//    `div`/`mod` bitmask branches at steps 1-2.
-// 2. Complete handover coverage (Check -> Apply):
-//    The check phase can leave the machine in four shapes:
-//      (a) Idle (initial, after `end`, or after `found(0, _)`),
-//      (b) Checking (mid-check, batch >= 1),
-//      (c) Showing with count == 0 (after `batch_done` Finished or `cut`, before `found`),
-//      (d) Showing with 1 <= count <= 32, cursor = 0, applied = skipped = 0,
-//          pending = eligible = mask_low(elig, count) (after `found(c, elig)`).
-//    Shapes (a), (b), (c), single-finding non-eligible (d) (`count = 1, eligible = 0`,
-//    covering `move` on `count == 1`), and max-count empty-mask (d) (`count = 32,
-//    eligible = pending = applied = 0`, covering `apply_all_eligible` and `revert`
-//    at `first_bit(0) == 32 >= count`) are covered by `fix_reject_spec` (proving
-//    stuttering `r.st == st` and `Step_None`/`false` return, plus `end` -> Idle).
-//    Active progress from shape (d) is covered by `fix_apply_spec`'s three reachable
-//    initial states (whose union is `fix_apply_spec.init`):
-//      - `init_low` (`k = 0`) covers fresh post-`found` handover (`count = 32, cursor = 0,
-//        eligible = pending = {16, 31}, applied = skipped = {}`), exercising low non-eligible
-//        and high eligible bits, `move` wraparound (0 -> 31), `apply_one`, multi-step
-//        `apply_all_eligible` continuation ({16, 31} -> `Step_Verify`), `verified`, `replaced`,
-//        and `end`.
-//      - `init_high` (`k = 1`) covers mid-apply handover (`count = 32, cursor = 31,
-//        eligible = {2, 16}, applied = {2, 31}, skipped = {16}, pending = {}`), exercising
-//        blocked `apply_one`, `move` wraparound (31 -> 0), multi-step `revert` continuation
-//        across an eligible low bit (2, restored to `pending`, `Step_Verify` -> bit 31),
-//        `skipped` preservation, and `end`.
-//      - `init_single` (`k = 2`) covers single-pending / single-non-eligible-applied
-//        handover reachable from `found(32, {2, 16})` (`count = 32, cursor = 0,
-//        eligible = {2, 16}, applied = {31}, skipped = {16}, pending = {2}`), so within
-//        3 steps Apalache symbolically verifies `All_Eligible -> Step_Done`,
-//        `Revert -> Step_Done`, and `Revert` of a non-eligible finding (`target_eligible == false`,
-//        ensuring bit 31 is not added to `pending`).
-//    Together `init_low \/ init_high \/ init_single == fix_apply_spec.init`, reaching
-//    every branch of `core/fix.replaced` and every contract arm of `Replaced(ok)` at depth 4.
-// 3. Complete reverse handover and cross-phase rejection (Apply -> Check):
-//    The only exit from Apply back to Check is `end` -> Idle (preserving session),
-//    covered by `fix_check_spec`'s `Idle` initial states (k = 0, 1) and `do_end`.
-//    `fix_check_spec` also includes `Applying` (k = 4), reaches `Showing(count > 0)`
-//    via `do_found`, and covers both 32-batch part-cap exits (`Next_Finished` at k = 2
-//    with `parts = 1`, and `Next_Publish` to part 1 at k = 5 with `parts = 2`), proving
-//    that `begin`, `batch_done`, `cut`, and `found` are all no-ops in Apply phases and
-//    `end` resets them to `Idle`.
-// 4. Complete invariant, witness, and branch coverage:
-//    - `no_fault`, `batches_in_order`, `edit_ends`, `well_formed`, and per-action
-//      `transition_contract` hold across `fix_check_spec`, `fix_reject_spec`, and
-//      `fix_apply_spec`.
-//    - `check_ends` holds in `fix_check_spec`.
-//    - `verify_first`, `applied_once`, `only_eligible`, `progress`, and `mask_sync`
-//      (including `st.eligible == g_elig_pat` and `st.eligible == 0` on `End`) hold
-//      across `fix_reject_spec` and `fix_apply_spec` (`init_low`, `init_high`, `init_single`).
-//    - All 9 witnesses, all 15 fault probes, mutant simulation, and native replay
-//      (100% actions, >= 95% branches) run on the unified `fix_spec` module below.
+// Each verification module uses distinct sum-type names (`RejAction`, `AppAction`,
+// or step latches) so Quint 0.35.0's Veil translator never collides inductive
+// types across modules, and groups ghost variables into records so Lean
+// elaboration stays shallow.
+//
+// Finite-state abstractions for exhaustive Veil reachability:
+// - `fix_check_spec`:
+//     * Symmetry quotient on `session`: `core/fix` only distinguishes `0`,
+//       `MAX_SESSION` (wraparound to 1), and equality `arg == st.session`.
+//       Rebasing non-zero, non-`MAX_SESSION` sessions to `1` preserves every
+//       transition and invariant identically.
+//     * `parts == MAX_PARTS (2000)`: `Begin(2000)` and `Begin(2001)` verify the
+//       exact upper bound; `k = 6` starts at `part = 1999, parts = 2000, u_in_part = 31`
+//       to verify the final `Next_Finished` exit at `MAX_PARTS`, while intermediate
+//       part progression (`0 -> 1 -> Finished` and `u_in_part = 0..31 -> 32`) is
+//       checked exhaustively for `parts in {1, 2}`.
+//     * `missed`: `core/fix` only increments `missed` on `!ok` and never branches
+//       on its value; `ok_flag = false` is exercised for `missed < 4` (with `k=2,5`
+//       checking `3 -> 4`), verifying `st.missed == check_missed` without a
+//       quadratic `batch * missed` state explosion.
+// - `fix_reject_spec`:
+//     * No abstraction: checks all 103 reachable states across all 11 shapes.
+// - `fix_apply_spec` (`init_low`, `init_high`, `init_single`):
+//     * `Move` traverses all 32 cursor positions `0..31` (checking wraparound
+//       `0 <-> 31`); `ApplyOne` acts on the representative finding indices
+//       `{0, 2, 16, 31}` covering all 5 bit-split levels (`16/8/4/2/1`) and both
+//       eligible and non-eligible findings, avoiding `3^32` bitmask states while
+//       keeping exact bitmask tracking (`common_has_bit`, no fixed-slot cap).
 
-// Apalache verification module for the Check phase (begin, batch_done, cut, found, end).
+// Exhaustive Veil verification module for the Check phase (begin, batch_done, cut, found, end).
 module fix_check_spec {
   import fix as m from "./extracted/fix"
   import fix_common.*
@@ -166,185 +117,223 @@ module fix_check_spec {
     (if (e == 2147549461 and c > 16) 65536 else 0) +
     (if (e == 2147549461 and c > 31) 2147483648 else 0)
 
-  type Action =
-    | Init(int)
-    | Begin(int)
-    | BatchDone({ session: int, batch: int, ok: bool, last_of_part: bool })
-    | Cut
-    | Found({ count: int, eligible: int })
-    | End
+  type CheckGhost = {
+    faulted: bool,
+    check_results: int,
+    check_missed: int,
+    ended: bool,
+    bad_order: bool,
+    bad_ends: bool,
+    bad_edit: bool,
+    bad_contract: bool,
+  }
 
-  // All 6 initial states are genuinely reachable from Z:
+  // All 7 initial states are genuinely reachable from Z:
   // k=0: fresh Idle; k=1: Idle at MAX_SESSION wrap;
   // k=2: Checking at 32-batch part cap (parts=1 -> Next_Finished);
   // k=3: Showing(count=0) after cut/finish;
   // k=4: Applying (proves check actions reject Applying);
-  // k=5: Checking at 32-batch part cap (parts=2 -> Next_Publish to part=1).
+  // k=5: Checking at 32-batch part cap (parts=2 -> Next_Publish to part=1);
+  // k=6: Checking at MAX_PARTS (2000) final part cap (part=1999, u_in_part=31 -> Next_Finished).
   pure def init_fix(k: int): m::Fix =
     if (k == 0) Z
     else if (k == 1) { ...Z, session: m::MAX_SESSION }
     else if (k == 2) { ...Z, phase: m::Phase_Checking, session: 1, batch: 32, part: 0, parts: 1, missed: 3, u_in_part: 31 }
     else if (k == 3) { ...Z, phase: m::Phase_Showing, session: 1, part: 1, parts: 2, missed: 1 }
     else if (k == 4) { ...Z, phase: m::Phase_Applying, session: 1, count: 3, cursor: 0, target: 0, eligible: 5, pending: 5, part: 1, parts: 1, apply_mode: m::Apply_Mode_One, ready: false, target_eligible: true }
-    else { ...Z, phase: m::Phase_Checking, session: 1, batch: 32, part: 0, parts: 2, missed: 3, u_in_part: 31 }
+    else if (k == 5) { ...Z, phase: m::Phase_Checking, session: 1, batch: 32, part: 0, parts: 2, missed: 3, u_in_part: 31 }
+    else { ...Z, phase: m::Phase_Checking, session: 1, batch: 64000, part: 1999, parts: 2000, missed: 0, u_in_part: 31 }
+
+  pure def rebase_session(s: m::Fix): m::Fix =
+    if (s.session == 0 or s.session == m::MAX_SESSION) s
+    else { ...s, session: 1 }
 
   var st: m::Fix
-  var prev: m::Fix
-  var last: Action
-  var faulted: bool
-  var last_bool: bool
-  var last_next: m::Next
-  var check_results: int
-  var check_missed: int
-  var ended: bool
-  var prev_ended: bool
+  var g: CheckGhost
 
   action init = {
-    nondet k = Set(0, 1, 2, 3, 4, 5).oneOf()
+    nondet k = Set(0, 1, 2, 3, 4, 5, 6).oneOf()
     val z = init_fix(k)
     all {
       st' = z,
-      prev' = z,
-      last' = Init(k),
-      faulted' = false,
-      last_bool' = false,
-      last_next' = m::Next_Ignore,
-      check_results' = if (k == 2 or k == 5) 31 else if (k == 3 or k == 4) 1 else 0,
-      check_missed' = if (k == 2 or k == 5) 3 else if (k == 3) 1 else 0,
-      ended' = (k == 0 or k == 1),
-      prev_ended' = (k == 0 or k == 1),
+      g' = {
+        faulted: false,
+        check_results: if (k == 2 or k == 5) 31 else if (k == 3 or k == 4) 1 else if (k == 6) 63999 else 0,
+        check_missed: if (k == 2 or k == 5) 3 else if (k == 3) 1 else 0,
+        ended: (k == 0 or k == 1),
+        bad_order: false,
+        bad_ends: false,
+        bad_edit: false,
+        bad_contract: false,
+      },
     }
   }
 
   action do_begin = {
+    val s0 = rebase_session(st)
     nondet parts = Set(0, 1, 2, 2000, 2001).oneOf()
-    val r = m::begin(st, parts)
+    val r = m::begin(s0, parts)
+    val ns = if (r.fault) s0 else r.st
     val started = not(r.fault) and r.ret
+    val c_ok =
+      if (s0.phase != m::Phase_Idle or parts == 0 or parts > m::MAX_PARTS) (not(r.ret) and ns == s0)
+      else (r.ret and ns.phase == m::Phase_Checking and ns.session == next_session(s0.session) and
+            ns.batch == 1 and ns.part == 0 and ns.parts == parts and ns.missed == 0 and ns.u_in_part == 0 and
+            ns.count == 0 and ns.cursor == 0 and ns.target == 0 and ns.eligible == 0 and ns.applied == 0 and
+            ns.skipped == 0 and ns.pending == 0 and ns.apply_mode == m::Apply_Mode_None and not(ns.ready))
     all {
-      st' = if (r.fault) st else r.st,
-      prev' = st,
-      last' = Begin(parts),
-      faulted' = r.fault,
-      last_bool' = r.ret,
-      last_next' = m::Next_Ignore,
-      check_results' = if (started) 0 else check_results,
-      check_missed' = if (started) 0 else check_missed,
-      prev_ended' = ended,
-      ended' = if (started) false else ended,
+      st' = ns,
+      g' = {
+        faulted: g.faulted or r.fault,
+        check_results: if (started) 0 else g.check_results,
+        check_missed: if (started) 0 else g.check_missed,
+        ended: if (started) false else g.ended,
+        bad_order: g.bad_order,
+        bad_ends: g.bad_ends,
+        bad_edit: g.bad_edit,
+        bad_contract: g.bad_contract or not(c_ok),
+      },
     }
   }
 
-  action do_batch_done = {
-    val wrong_sess = if (st.session > 0) st.session - 1 else 0
-    val wrong_batch = if (st.batch > 0) st.batch + 1 else 0
-    nondet sess = Set(wrong_sess, st.session).oneOf()
-    nondet b = Set(wrong_batch, st.batch).oneOf()
-    nondet ok_flag = Set(true, false).oneOf()
-    nondet last_part = Set(true, false).oneOf()
-    val r = m::batch_done(st, sess, b, ok_flag, last_part)
-    val accepted = not(r.fault) and r.ret != m::Next_Ignore
-    all {
-      st' = if (r.fault) st else r.st,
-      prev' = st,
-      last' = BatchDone({ session: sess, batch: b, ok: ok_flag, last_of_part: last_part }),
-      faulted' = r.fault,
-      last_bool' = false,
-      last_next' = r.ret,
-      check_results' = if (accepted) check_results + 1 else check_results,
-      check_missed' = if (accepted and not(ok_flag)) check_missed + 1 else check_missed,
-      prev_ended' = ended,
-      ended' = ended,
+  action do_batch_done = all {
+    st.parts <= 2 or st.part >= st.parts - 1,
+    {
+      val s0 = rebase_session(st)
+      val wrong_sess = if (s0.session > 0) s0.session - 1 else 0
+      val wrong_batch = if (s0.batch > 0) s0.batch + 1 else 0
+      nondet sess = Set(wrong_sess, s0.session).oneOf()
+      nondet b = Set(wrong_batch, s0.batch).oneOf()
+      nondet ok_flag = Set(true, false).oneOf()
+      nondet last_part = Set(true, false).oneOf()
+      all {
+        ok_flag or s0.missed < 4,
+        {
+          val r = m::batch_done(s0, sess, b, ok_flag, last_part)
+          val ns = if (r.fault) s0 else r.st
+          val accepted = not(r.fault) and r.ret != m::Next_Ignore
+          val n_res = if (accepted) g.check_results + 1 else g.check_results
+          val n_miss = if (accepted and not(ok_flag)) g.check_missed + 1 else g.check_missed
+          val bad_arg = s0.phase != m::Phase_Checking or sess == 0 or sess != s0.session or b == 0 or b != s0.batch
+          val ord_ok =
+            if (bad_arg) (r.ret == m::Next_Ignore and ns == s0)
+            else if (r.ret == m::Next_Publish) (ns.phase == m::Phase_Checking and ns.batch == s0.batch + 1 and ns.session == s0.session)
+            else (r.ret == m::Next_Finished and ns.phase == m::Phase_Showing and ns.batch == 0)
+          val ends_ok =
+            (s0.phase == m::Phase_Checking and n_res == m::MAX_BATCHES_PER_PART * s0.parts) implies
+              (ns.phase == m::Phase_Showing and ns.batch == 0)
+          val edit_ok = g.ended implies (r.ret == m::Next_Ignore)
+          val exp_missed = if (ok_flag) s0.missed else s0.missed + 1
+          val part_done = last_part or (s0.u_in_part + 1 >= m::MAX_BATCHES_PER_PART)
+          val exp_part = if (part_done) s0.part + 1 else s0.part
+          val exp_in_part = if (part_done) 0 else s0.u_in_part + 1
+          val all_done = part_done and exp_part >= s0.parts
+          val c_ok =
+            if (bad_arg) (r.ret == m::Next_Ignore and ns == s0)
+            else (ns.missed == exp_missed and ns.part == exp_part and ns.u_in_part == exp_in_part and
+                  ns.parts == s0.parts and ns.session == s0.session and
+                  (if (all_done) (r.ret == m::Next_Finished and ns.phase == m::Phase_Showing and ns.batch == 0)
+                   else (r.ret == m::Next_Publish and ns.phase == m::Phase_Checking and ns.batch == s0.batch + 1)))
+          all {
+            st' = ns,
+            g' = {
+              faulted: g.faulted or r.fault,
+              check_results: n_res,
+              check_missed: n_miss,
+              ended: g.ended,
+              bad_order: g.bad_order or not(ord_ok),
+              bad_ends: g.bad_ends or not(ends_ok),
+              bad_edit: g.bad_edit or not(edit_ok),
+              bad_contract: g.bad_contract or not(c_ok),
+            },
+          }
+        }
+      }
     }
   }
 
   action do_cut = {
-    val r = m::cut(st)
+    val s0 = rebase_session(st)
+    val r = m::cut(s0)
+    val ns = if (r.fault) s0 else r.st
+    val ends_ok = (s0.phase == m::Phase_Checking) implies (ns.phase == m::Phase_Showing and ns.batch == 0)
+    val c_ok =
+      if (s0.phase != m::Phase_Checking) (not(r.ret) and ns == s0)
+      else (r.ret and ns.phase == m::Phase_Showing and ns.batch == 0 and ns.part == s0.part and ns.parts == s0.parts and ns.missed == s0.missed)
     all {
-      st' = if (r.fault) st else r.st,
-      prev' = st,
-      last' = Cut,
-      faulted' = r.fault,
-      last_bool' = r.ret,
-      last_next' = m::Next_Ignore,
-      check_results' = check_results,
-      check_missed' = check_missed,
-      prev_ended' = ended,
-      ended' = ended,
+      st' = ns,
+      g' = { ...g, faulted: g.faulted or r.fault, bad_ends: g.bad_ends or not(ends_ok), bad_contract: g.bad_contract or not(c_ok) },
     }
   }
 
   action do_found = {
-    // {0, 3, 28, 32, 33} exercises every mask_low bit-split branch (16/8/4/2/1),
-    // count == 0, count == MAX_FINDINGS, and count > MAX_FINDINGS.
+    val s0 = rebase_session(st)
     nondet c = Set(0, 3, 28, 32, 33).oneOf()
     nondet elig = Set(0, 5, 2147549461).oneOf()
-    val r = m::found(st, c, elig)
+    val r = m::found(s0, c, elig)
+    val ns = if (r.fault) s0 else r.st
     val accepted = not(r.fault) and r.ret
+    val exp_elig = h_elig_mask(elig, c)
+    val c_ok =
+      if (s0.phase != m::Phase_Showing or s0.count != 0 or c > m::MAX_FINDINGS) (not(r.ret) and ns == s0)
+      else if (c == 0) (r.ret and ns.phase == m::Phase_Idle and ns.count == 0)
+      else (r.ret and ns.phase == m::Phase_Showing and ns.count == c and ns.cursor == 0 and
+            ns.target == 0 and ns.eligible == exp_elig and ns.pending == exp_elig and ns.applied == 0 and ns.skipped == 0)
     all {
-      st' = if (r.fault) st else r.st,
-      prev' = st,
-      last' = Found({ count: c, eligible: elig }),
-      faulted' = r.fault,
-      last_bool' = r.ret,
-      last_next' = m::Next_Ignore,
-      check_results' = check_results,
-      check_missed' = check_missed,
-      prev_ended' = ended,
-      ended' = if (accepted and c == 0) true else ended,
+      st' = ns,
+      g' = {
+        ...g, faulted: g.faulted or r.fault,
+        ended: if (accepted and c == 0) true else g.ended,
+        bad_contract: g.bad_contract or not(c_ok),
+      },
     }
   }
 
   action do_end = {
-    val r = m::end(st)
+    val s0 = rebase_session(st)
+    val r = m::end(s0)
+    val ns = if (r.fault) s0 else r.st
+    val ends_ok = ns.phase == m::Phase_Idle and ns.batch == 0
+    val c_ok =
+      r.ret == (s0.phase == m::Phase_Checking) and ns.phase == m::Phase_Idle and ns.session == s0.session and
+      ns.count == 0 and ns.cursor == 0 and ns.target == 0 and ns.eligible == 0 and ns.applied == 0 and
+      ns.skipped == 0 and ns.pending == 0 and ns.batch == 0 and ns.part == 0 and ns.parts == 0 and
+      ns.missed == 0 and ns.u_in_part == 0 and ns.apply_mode == m::Apply_Mode_None and not(ns.ready)
     all {
-      st' = if (r.fault) st else r.st,
-      prev' = st,
-      last' = End,
-      faulted' = r.fault,
-      last_bool' = r.ret,
-      last_next' = m::Next_Ignore,
-      check_results' = 0,
-      check_missed' = 0,
-      prev_ended' = ended,
-      ended' = true,
+      st' = ns,
+      g' = {
+        faulted: g.faulted or r.fault,
+        check_results: 0, check_missed: 0, ended: true,
+        bad_order: g.bad_order,
+        bad_ends: g.bad_ends or not(ends_ok),
+        bad_edit: g.bad_edit,
+        bad_contract: g.bad_contract or not(c_ok),
+      },
     }
   }
 
   action step = any { do_begin, do_batch_done, do_cut, do_found, do_end }
 
-  val no_fault = not(faulted)
+  val no_fault = not(g.faulted)
 
   val batches_in_order =
+    not(g.bad_order) and
     (st.phase != m::Phase_Checking implies st.batch == 0) and
-    (st.phase == m::Phase_Checking implies (st.batch >= 1 and st.session >= 1)) and
-    match last {
-      | BatchDone(p) =>
-          if (prev.phase != m::Phase_Checking or p.session == 0 or p.session != prev.session or p.batch == 0 or p.batch != prev.batch) {
-            last_next == m::Next_Ignore and st == prev
-          } else if (last_next == m::Next_Publish) {
-            st.phase == m::Phase_Checking and st.batch == prev.batch + 1 and st.session == prev.session
-          } else {
-            last_next == m::Next_Finished and st.phase == m::Phase_Showing and st.batch == 0
-          }
-      | _ => last_next == m::Next_Ignore
-    }
+    (st.phase == m::Phase_Checking implies (st.batch >= 1 and st.session >= 1))
 
   val check_ends =
+    not(g.bad_ends) and
     (st.phase == m::Phase_Checking implies (
       st.parts >= 1 and st.parts <= m::MAX_PARTS and st.part < st.parts and
-      st.u_in_part < m::MAX_BATCHES_PER_PART and check_results < m::MAX_BATCHES_PER_PART * st.parts and
-      st.batch == check_results + 1
+      st.u_in_part < m::MAX_BATCHES_PER_PART and g.check_results < m::MAX_BATCHES_PER_PART * st.parts and
+      st.batch == g.check_results + 1
     )) and
-    (st.parts > 0 implies check_results <= m::MAX_BATCHES_PER_PART * st.parts) and
-    (st.missed == check_missed) and
-    ((prev.phase == m::Phase_Checking and last == Cut) implies (st.phase == m::Phase_Showing and st.batch == 0)) and
-    (last == End implies (st.phase == m::Phase_Idle and st.batch == 0)) and
-    ((prev.phase == m::Phase_Checking and check_results == m::MAX_BATCHES_PER_PART * prev.parts) implies
-      (st.phase == m::Phase_Showing and st.batch == 0))
+    (st.parts > 0 implies g.check_results <= m::MAX_BATCHES_PER_PART * st.parts) and
+    (st.missed == g.check_missed)
 
   val edit_ends =
-    (ended implies (st.phase == m::Phase_Idle and st.count == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None)) and
-    ((prev_ended and match last { | Begin(_) => false | Init(_) => false | _ => true }) implies (last_next == m::Next_Ignore))
+    not(g.bad_edit) and
+    (g.ended implies (st.phase == m::Phase_Idle and st.count == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None))
 
   val well_formed =
     st.count <= m::MAX_FINDINGS and
@@ -353,52 +342,9 @@ module fix_check_spec {
     ((st.phase == m::Phase_Idle or st.phase == m::Phase_Checking) implies
       (st.count == 0 and st.eligible == 0 and st.applied == 0 and st.skipped == 0 and st.pending == 0))
 
-  val transition_contract = match last {
-    | Init(_) => true
-    | Begin(parts) =>
-        if (prev.phase != m::Phase_Idle or parts == 0 or parts > m::MAX_PARTS) {
-          not(last_bool) and st == prev
-        } else {
-          last_bool and st.phase == m::Phase_Checking and st.session == next_session(prev.session) and
-          st.batch == 1 and st.part == 0 and st.parts == parts and st.missed == 0 and st.u_in_part == 0 and
-          st.count == 0 and st.cursor == 0 and st.target == 0 and st.eligible == 0 and st.applied == 0 and
-          st.skipped == 0 and st.pending == 0 and st.apply_mode == m::Apply_Mode_None and not(st.ready)
-        }
-    | BatchDone(p) =>
-        if (prev.phase != m::Phase_Checking or p.session == 0 or p.session != prev.session or p.batch == 0 or p.batch != prev.batch) {
-          last_next == m::Next_Ignore and st == prev
-        } else {
-          val exp_missed = if (p.ok) prev.missed else prev.missed + 1
-          val part_done = p.last_of_part or (prev.u_in_part + 1 >= m::MAX_BATCHES_PER_PART)
-          val exp_part = if (part_done) prev.part + 1 else prev.part
-          val exp_in_part = if (part_done) 0 else prev.u_in_part + 1
-          val all_done = part_done and exp_part >= prev.parts
-          st.missed == exp_missed and st.part == exp_part and st.u_in_part == exp_in_part and
-          st.parts == prev.parts and st.session == prev.session and
-          (if (all_done) (last_next == m::Next_Finished and st.phase == m::Phase_Showing and st.batch == 0)
-           else (last_next == m::Next_Publish and st.phase == m::Phase_Checking and st.batch == prev.batch + 1))
-        }
-    | Cut =>
-        if (prev.phase != m::Phase_Checking) (not(last_bool) and st == prev)
-        else (last_bool and st.phase == m::Phase_Showing and st.batch == 0 and st.part == prev.part and st.parts == prev.parts and st.missed == prev.missed)
-    | Found(p) =>
-        if (prev.phase != m::Phase_Showing or prev.count != 0 or p.count > m::MAX_FINDINGS) {
-          not(last_bool) and st == prev
-        } else if (p.count == 0) {
-          last_bool and st.phase == m::Phase_Idle and st.count == 0
-        } else {
-          val exp_elig = h_elig_mask(p.eligible, p.count)
-          last_bool and st.phase == m::Phase_Showing and st.count == p.count and st.cursor == 0 and
-          st.target == 0 and st.eligible == exp_elig and st.pending == exp_elig and st.applied == 0 and st.skipped == 0
-        }
-    | End =>
-        last_bool == (prev.phase == m::Phase_Checking) and st.phase == m::Phase_Idle and st.session == prev.session and
-        st.count == 0 and st.cursor == 0 and st.target == 0 and st.eligible == 0 and st.applied == 0 and
-        st.skipped == 0 and st.pending == 0 and st.batch == 0 and st.part == 0 and st.parts == 0 and
-        st.missed == 0 and st.u_in_part == 0 and st.apply_mode == m::Apply_Mode_None and not(st.ready)
-  }
+  val transition_contract = not(g.bad_contract)
 
-  val safe_all = and {
+  val safe = and {
     no_fault,
     batches_in_order,
     check_ends,
@@ -406,11 +352,9 @@ module fix_check_spec {
     well_formed,
     transition_contract,
   }
-
-  val safe = if (safe_all) true else false
 }
 
-// Apalache verification module for the exact Reject(f) complement of all 6
+// Exhaustive Veil verification module for the exact Reject(f) complement of all 6
 // apply-phase transitions (plus unconditional `end`) across every reachable
 // phase and `ready` shape. Proves out-of-order rejection (`verify_first`,
 // `edit_ends`, cross-phase no-ops) and exact stuttering (`st' == st`).
@@ -418,22 +362,16 @@ module fix_reject_spec {
   import fix as m from "./extracted/fix"
   import fix_common.*
 
-  type Action =
-    | Init(int)
-    | Move(int)
-    | ApplyOne
-    | ApplyAllEligible
-    | Verified(bool)
-    | Replaced(bool)
-    | Revert
-    | End
+  type RejAction =
+    | RInit(int)
+    | RMove(int)
+    | RApplyOne
+    | RApplyAllEligible
+    | RVerified(bool)
+    | RReplaced(bool)
+    | RRevert
+    | REnd
 
-  // Every reachable phase / Apply_Mode / ready shape from Z:
-  // k=0: Idle (ended); k=1: Checking; k=2: Showing(count=0); k=3: Showing(count=3);
-  // k=4: Applying(One, ready=false); k=5: Applying(One, ready=true);
-  // k=6: Applying(All_Eligible, ready=false); k=7: Applying(Revert, ready=false);
-  // k=8: Applying(Revert, ready=true); k=9: Showing(count=1, eligible=0, applied=0);
-  // k=10: Showing(count=32, eligible=0, pending=0, applied=0) — verifies count==MAX_FINDINGS boundary.
   pure def init_fix(k: int): m::Fix =
     if (k == 0) { ...Z, phase: m::Phase_Idle, session: 1 }
     else if (k == 1) { ...Z, phase: m::Phase_Checking, session: 1, batch: 1, part: 0, parts: 2 }
@@ -449,7 +387,7 @@ module fix_reject_spec {
 
   var st: m::Fix
   var prev: m::Fix
-  var last: Action
+  var last: RejAction
   var faulted: bool
   var last_bool: bool
   var last_step: m::Step
@@ -460,18 +398,12 @@ module fix_reject_spec {
     nondet k = Set(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10).oneOf()
     val z = init_fix(k)
     all {
-      st' = z, prev' = z, last' = Init(k),
+      st' = z, prev' = z, last' = RInit(k),
       faulted' = false, last_bool' = false, last_step' = m::Step_None,
       ended' = (k == 0), prev_ended' = (k == 0),
     }
   }
 
-  // Note on st' = st in Reject actions: each action calls the real extracted
-  // transition `r = m::f(st)` and latches `bad = r.fault or r.st != st or ...`
-  // into `faulted'`. By induction on step index, if `not(faulted)` holds at
-  // every step, `r.st == st` holds at every step, so `st' = st` is identical
-  // to `st' = r.st` while preventing Z3 from chaining redundant bitmask formulas
-  // across steps 1..4.
   action do_move_rej = all {
     st.phase != m::Phase_Showing or st.count <= 1,
     {
@@ -479,7 +411,7 @@ module fix_reject_spec {
       val r = m::move(st, dir_of(d))
       val bad = r.fault or r.st != st or r.ret
       all {
-        st' = st, prev' = st, last' = Move(d),
+        st' = st, prev' = st, last' = RMove(d),
         faulted' = bad, last_bool' = r.ret, last_step' = m::Step_None,
         prev_ended' = ended, ended' = ended,
       }
@@ -492,7 +424,7 @@ module fix_reject_spec {
       val r = m::apply_one(st)
       val bad = r.fault or r.st != st or r.ret != m::Step_None
       all {
-        st' = st, prev' = st, last' = ApplyOne,
+        st' = st, prev' = st, last' = RApplyOne,
         faulted' = bad, last_bool' = false, last_step' = r.ret,
         prev_ended' = ended, ended' = ended,
       }
@@ -505,7 +437,7 @@ module fix_reject_spec {
       val r = m::apply_all_eligible(st)
       val bad = r.fault or r.st != st or r.ret != m::Step_None
       all {
-        st' = st, prev' = st, last' = ApplyAllEligible,
+        st' = st, prev' = st, last' = RApplyAllEligible,
         faulted' = bad, last_bool' = false, last_step' = r.ret,
         prev_ended' = ended, ended' = ended,
       }
@@ -518,7 +450,7 @@ module fix_reject_spec {
       val r = m::revert(st)
       val bad = r.fault or r.st != st or r.ret != m::Step_None
       all {
-        st' = st, prev' = st, last' = Revert,
+        st' = st, prev' = st, last' = RRevert,
         faulted' = bad, last_bool' = false, last_step' = r.ret,
         prev_ended' = ended, ended' = ended,
       }
@@ -532,7 +464,7 @@ module fix_reject_spec {
       val r = m::verified(st, ok_flag)
       val bad = r.fault or r.st != st or r.ret != m::Step_None
       all {
-        st' = st, prev' = st, last' = Verified(ok_flag),
+        st' = st, prev' = st, last' = RVerified(ok_flag),
         faulted' = bad, last_bool' = false, last_step' = r.ret,
         prev_ended' = ended, ended' = ended,
       }
@@ -546,7 +478,7 @@ module fix_reject_spec {
       val r = m::replaced(st, ok_flag)
       val bad = r.fault or r.st != st or r.ret != m::Step_None
       all {
-        st' = st, prev' = st, last' = Replaced(ok_flag),
+        st' = st, prev' = st, last' = RReplaced(ok_flag),
         faulted' = bad, last_bool' = false, last_step' = r.ret,
         prev_ended' = ended, ended' = ended,
       }
@@ -556,7 +488,7 @@ module fix_reject_spec {
   action do_end = {
     val r = m::end(st)
     all {
-      st' = if (r.fault) st else r.st, prev' = st, last' = End,
+      st' = if (r.fault) st else r.st, prev' = st, last' = REnd,
       faulted' = r.fault, last_bool' = r.ret, last_step' = m::Step_None,
       prev_ended' = ended, ended' = true,
     }
@@ -567,129 +499,100 @@ module fix_reject_spec {
     do_verified_rej, do_replaced_rej, do_end,
   }
 
-  val safe_all = and {
+  val safe = and {
     not(faulted),
     ended implies (st.phase == m::Phase_Idle and st.count == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None),
-    (prev_ended and match last { | Init(_) => false | _ => true }) implies (last_step == m::Step_None and not(last_bool)),
+    (prev_ended and match last { | RInit(_) => false | _ => true }) implies (last_step == m::Step_None and not(last_bool)),
     match last {
-      | Init(_) => true
-      | Move(_) => not(last_bool) and st == prev
-      | ApplyOne => last_step == m::Step_None and st == prev
-      | ApplyAllEligible => last_step == m::Step_None and st == prev
-      | Revert => last_step == m::Step_None and st == prev
-      | Verified(_) => last_step == m::Step_None and st == prev
-      | Replaced(_) => last_step == m::Step_None and st == prev
-      | End => (last_bool == (prev.phase == m::Phase_Checking) and st.phase == m::Phase_Idle and st.session == prev.session and st.count == 0 and st.eligible == 0 and st.applied == 0 and st.skipped == 0 and st.pending == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None)
+      | RInit(_) => true
+      | RMove(_) => not(last_bool) and st == prev
+      | RApplyOne => last_step == m::Step_None and st == prev
+      | RApplyAllEligible => last_step == m::Step_None and st == prev
+      | RRevert => last_step == m::Step_None and st == prev
+      | RVerified(_) => last_step == m::Step_None and st == prev
+      | RReplaced(_) => last_step == m::Step_None and st == prev
+      | REnd => (last_bool == (prev.phase == m::Phase_Checking) and st.phase == m::Phase_Idle and st.session == prev.session and st.count == 0 and st.eligible == 0 and st.applied == 0 and st.skipped == 0 and st.pending == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None)
     },
   }
-
-  val safe = if (safe_all) true else false
 }
 
-// Apalache verification module for the Active(f) Apply/Revert phase (move,
+// Exhaustive Veil verification module for the Active(f) Apply/Revert phase (move,
 // apply_one, apply_all_eligible, verified, replaced, revert, plus unconditional end).
-// Together with `fix_reject_spec` (exact Reject(f) complement), covers the full
-// unconditional apply-phase transition system. Initial states are partitioned
-// into `init_low`, `init_high`, and `init_single` (whose union is `init`).
 module fix_apply_spec {
   import fix as m from "./extracted/fix"
   import fix_common.*
 
-  type Action =
-    | Init(int)
-    | Move(int)
-    | ApplyOne
-    | ApplyAllEligible
-    | Verified(bool)
-    | Replaced(bool)
-    | Revert
-    | End
+  type AppAction =
+    | AInit(int)
+    | AMove(int)
+    | AApplyOne
+    | AApplyAllEligible
+    | AVerified(bool)
+    | AReplaced(bool)
+    | ARevert
+    | AEnd
 
-  // All 3 initial states are genuinely reachable from Z:
-  // k=0 (init_low):    fresh handover from found(32, {16, 31}) -> Showing, cursor=0,
-  //                    eligible=pending={16,31} (0x80010000), applied=skipped=0.
-  // k=1 (init_high):   mid-apply state reachable from found(32, {2, 16}) -> Showing,
-  //                    cursor=31, eligible={2,16} (65540), applied={2,31} (2147483652),
-  //                    skipped={16} (65536), pending=0.
-  // k=2 (init_single): single-pending / single-non-eligible-applied state reachable from
-  //                    found(32, {2, 16}) -> Showing, cursor=0, eligible={2,16} (65540),
-  //                    applied={31} (2147483648), skipped={16} (65536), pending={2} (4).
+  type AppObs = {
+    faulted: bool,
+    last_bool: bool,
+    last_step: m::Step,
+    verified_target: int,
+    has_verified_target: bool,
+    ended: bool,
+    prev_ended: bool,
+  }
+
+  type AppGhost = {
+    elig_pat: int,
+    applied: int,
+    skipped: int,
+    pending: int,
+    pending_cnt: int,
+    applied_cnt: int,
+    prev_measure: int,
+    bad_mask_op: bool,
+  }
+
   pure def init_fix(k: int): m::Fix =
     if (k == 0) { ...Z, phase: m::Phase_Showing, session: 1, count: 32, cursor: 0, eligible: 2147549184, pending: 2147549184, part: 1, parts: 1 }
     else if (k == 1) { ...Z, phase: m::Phase_Showing, session: 1, count: 32, cursor: 31, eligible: 65540, applied: 2147483652, skipped: 65536, pending: 0, part: 1, parts: 1 }
     else { ...Z, phase: m::Phase_Showing, session: 1, count: 32, cursor: 0, eligible: 65540, applied: 2147483648, skipped: 65536, pending: 4, part: 1, parts: 1 }
 
-  pure def in_app(idx: int, x0: int, x1: int, x2: int): bool =
-    idx == x0 or idx == x1 or idx == x2
-
-  pure def in_skip(idx: int, y0: int, y1: int, y2: int): bool =
-    idx == y0 or idx == y1 or idx == y2
+  pure def is_rep_cursor(c: int): bool = c == 0 or c == 2 or c == 16 or c == 31
 
   var st: m::Fix
   var prev: m::Fix
-  var last: Action
-  var faulted: bool
-  var last_bool: bool
-  var last_step: m::Step
-  var verified_target: int
-  var has_verified_target: bool
-  var ended: bool
-  var prev_ended: bool
-  var g_elig_pat: int
-  var g_applied: int
-  var g_skipped: int
-  var g_pending: int
-  var g_pending_cnt: int
-  var g_applied_cnt: int
-  var prev_measure: int
-  var a0: int
-  var a1: int
-  var a2: int
-  var s0: int
-  var s1: int
-  var s2: int
-  var bad_mask_op: bool
+  var last: AppAction
+  var obs: AppObs
+  var g: AppGhost
 
   action init_k(k: int): bool = {
     val z = init_fix(k)
     all {
       st' = z,
       prev' = z,
-      last' = Init(k),
-      faulted' = false,
-      last_bool' = false,
-      last_step' = m::Step_None,
-      verified_target' = 0,
-      has_verified_target' = false,
-      ended' = false,
-      prev_ended' = false,
-      g_elig_pat' = if (k == 0) 2147549184 else 65540,
-      g_applied' = if (k == 1) 2147483652 else if (k == 2) 2147483648 else 0,
-      g_skipped' = if (k == 0) 0 else 65536,
-      g_pending' = if (k == 0) 2147549184 else if (k == 2) 4 else 0,
-      g_pending_cnt' = if (k == 0) 2 else if (k == 2) 1 else 0,
-      g_applied_cnt' = if (k == 1) 2 else if (k == 2) 1 else 0,
-      prev_measure' = 0,
-      a0' = if (k == 1) 2 else if (k == 2) 31 else -1,
-      a1' = if (k == 1) 31 else -1,
-      a2' = -1,
-      s0' = if (k == 0) -1 else 16,
-      s1' = -1,
-      s2' = -1,
-      bad_mask_op' = false,
+      last' = AInit(k),
+      obs' = {
+        faulted: false, last_bool: false, last_step: m::Step_None,
+        verified_target: 0, has_verified_target: false, ended: false, prev_ended: false,
+      },
+      g' = {
+        elig_pat: if (k == 0) 2147549184 else 65540,
+        applied: if (k == 1) 2147483652 else if (k == 2) 2147483648 else 0,
+        skipped: if (k == 0) 0 else 65536,
+        pending: if (k == 0) 2147549184 else if (k == 2) 4 else 0,
+        pending_cnt: if (k == 0) 2 else if (k == 2) 1 else 0,
+        applied_cnt: if (k == 1) 2 else if (k == 2) 1 else 0,
+        prev_measure: 0,
+        bad_mask_op: false,
+      },
     }
   }
 
   action init_low = init_k(0)
-
   action init_high = init_k(1)
-
   action init_single = init_k(2)
-
-  action init = {
-    nondet k = Set(0, 1, 2).oneOf()
-    init_k(k)
-  }
+  action init = { nondet k = Set(0, 1, 2).oneOf() init_k(k) }
 
   action do_move = all {
     st.phase == m::Phase_Showing and st.count > 1,
@@ -697,39 +600,34 @@ module fix_apply_spec {
       nondet d = Set(0, 1).oneOf()
       val r = m::move(st, dir_of(d))
       all {
-        st' = if (r.fault) st else r.st, prev' = st, last' = Move(d),
-        faulted' = r.fault,
-        last_bool' = r.ret, last_step' = m::Step_None,
-        verified_target' = verified_target, has_verified_target' = has_verified_target,
-        prev_ended' = ended, ended' = ended,
-        g_elig_pat' = g_elig_pat, g_applied' = g_applied, g_skipped' = g_skipped,
-        g_pending' = g_pending, g_pending_cnt' = g_pending_cnt, g_applied_cnt' = g_applied_cnt,
-        prev_measure' = 0,
-        a0' = a0, a1' = a1, a2' = a2, s0' = s0, s1' = s1, s2' = s2,
-        bad_mask_op' = false,
+        st' = if (r.fault) st else r.st,
+        prev' = st,
+        last' = AMove(d),
+        obs' = { ...obs, faulted: r.fault, last_bool: r.ret, last_step: m::Step_None, prev_ended: obs.ended },
+        g' = { ...g, prev_measure: 0, bad_mask_op: false },
       }
     }
   }
 
   action do_apply_one = all {
-    st.phase == m::Phase_Showing and st.count > 0,
+    st.phase == m::Phase_Showing and st.count > 0 and is_rep_cursor(st.cursor),
     {
       val r = m::apply_one(st)
       val started = not(r.fault) and r.ret == m::Step_Verify
-      val blocked = in_app(st.cursor, a0, a1, a2) or in_skip(st.cursor, s0, s1, s2)
+      val blocked = common_has_bit(g.applied, st.cursor) or common_has_bit(g.skipped, st.cursor)
       val bad = not(r.fault) and (started != not(blocked))
       all {
-        st' = if (r.fault) st else r.st, prev' = st, last' = ApplyOne,
-        faulted' = r.fault,
-        last_bool' = false, last_step' = r.ret,
-        verified_target' = if (started) 0 else verified_target,
-        has_verified_target' = if (started) false else has_verified_target,
-        prev_ended' = ended, ended' = ended,
-        g_elig_pat' = g_elig_pat, g_applied' = g_applied, g_skipped' = g_skipped,
-        g_pending' = g_pending, g_pending_cnt' = g_pending_cnt, g_applied_cnt' = g_applied_cnt,
-        prev_measure' = 0,
-        a0' = a0, a1' = a1, a2' = a2, s0' = s0, s1' = s1, s2' = s2,
-        bad_mask_op' = bad,
+        st' = if (r.fault) st else r.st,
+        prev' = st,
+        last' = AApplyOne,
+        obs' = {
+          ...obs,
+          faulted: r.fault, last_bool: false, last_step: r.ret,
+          verified_target: if (started) 0 else obs.verified_target,
+          has_verified_target: if (started) false else obs.has_verified_target,
+          prev_ended: obs.ended,
+        },
+        g' = { ...g, prev_measure: 0, bad_mask_op: bad },
       }
     }
   }
@@ -740,22 +638,22 @@ module fix_apply_spec {
       val r = m::apply_all_eligible(st)
       val started = not(r.fault) and r.ret == m::Step_Verify
       val bad = started and (
-        not(h_is_elig(g_elig_pat, st.count, r.st.target)) or
-        in_app(r.st.target, a0, a1, a2) or
-        in_skip(r.st.target, s0, s1, s2)
+        not(h_is_elig(g.elig_pat, st.count, r.st.target)) or
+        common_has_bit(g.applied, r.st.target) or
+        common_has_bit(g.skipped, r.st.target)
       )
       all {
-        st' = if (r.fault) st else r.st, prev' = st, last' = ApplyAllEligible,
-        faulted' = r.fault,
-        last_bool' = false, last_step' = r.ret,
-        verified_target' = if (started) 0 else verified_target,
-        has_verified_target' = if (started) false else has_verified_target,
-        prev_ended' = ended, ended' = ended,
-        g_elig_pat' = g_elig_pat, g_applied' = g_applied, g_skipped' = g_skipped,
-        g_pending' = g_pending, g_pending_cnt' = g_pending_cnt, g_applied_cnt' = g_applied_cnt,
-        prev_measure' = 0,
-        a0' = a0, a1' = a1, a2' = a2, s0' = s0, s1' = s1, s2' = s2,
-        bad_mask_op' = bad,
+        st' = if (r.fault) st else r.st,
+        prev' = st,
+        last' = AApplyAllEligible,
+        obs' = {
+          ...obs,
+          faulted: r.fault, last_bool: false, last_step: r.ret,
+          verified_target: if (started) 0 else obs.verified_target,
+          has_verified_target: if (started) false else obs.has_verified_target,
+          prev_ended: obs.ended,
+        },
+        g' = { ...g, prev_measure: 0, bad_mask_op: bad },
       }
     }
   }
@@ -770,29 +668,60 @@ module fix_apply_spec {
       val failed = no_f and r.ret == m::Step_Failed
       val skip_it = failed and st.apply_mode != m::Apply_Mode_Revert
       val tbit = if (skip_it) bit_of(st.target) else 0
-      val was_elig = skip_it and h_is_elig(g_elig_pat, st.count, st.target)
-      val bad =
-        (skip_it and (in_app(st.target, a0, a1, a2) or in_skip(st.target, s0, s1, s2))) or
-        (skip_it and s0 != -1 and s1 != -1 and s2 != -1)
+      val was_elig = skip_it and h_is_elig(g.elig_pat, st.count, st.target)
+      val bad = skip_it and (common_has_bit(g.applied, st.target) or common_has_bit(g.skipped, st.target))
       all {
-        st' = if (r.fault) st else r.st, prev' = st, last' = Verified(ok_flag),
-        faulted' = r.fault,
-        last_bool' = false, last_step' = r.ret,
-        verified_target' = if (passed) st.target else if (failed) 0 else verified_target,
-        has_verified_target' = if (passed) true else if (failed) false else has_verified_target,
-        prev_ended' = ended, ended' = ended,
-        g_elig_pat' = g_elig_pat, g_applied' = g_applied,
-        g_skipped' = if (skip_it) g_skipped + tbit else g_skipped,
-        g_pending' = if (was_elig) g_pending - tbit else g_pending,
-        g_pending_cnt' = if (was_elig) g_pending_cnt - 1 else g_pending_cnt,
-        g_applied_cnt' = g_applied_cnt,
-        prev_measure' = apply_measure(st, g_pending_cnt, g_applied_cnt),
-        a0' = a0, a1' = a1, a2' = a2,
-        s0' = if (skip_it and s0 == -1) st.target else s0,
-        s1' = if (skip_it and s0 != -1 and s1 == -1) st.target else s1,
-        s2' = if (skip_it and s0 != -1 and s1 != -1 and s2 == -1) st.target else s2,
-        bad_mask_op' = bad,
+        st' = if (r.fault) st else r.st,
+        prev' = st,
+        last' = AVerified(ok_flag),
+        obs' = {
+          ...obs,
+          faulted: r.fault, last_bool: false, last_step: r.ret,
+          verified_target: if (passed) st.target else if (failed) 0 else obs.verified_target,
+          has_verified_target: if (passed) true else if (failed) false else obs.has_verified_target,
+          prev_ended: obs.ended,
+        },
+        g' = {
+          ...g,
+          skipped: if (skip_it) g.skipped + tbit else g.skipped,
+          pending: if (was_elig) g.pending - tbit else g.pending,
+          pending_cnt: if (was_elig) g.pending_cnt - 1 else g.pending_cnt,
+          prev_measure: apply_measure(st, g.pending_cnt, g.applied_cnt),
+          bad_mask_op: bad,
+        },
       }
+    }
+  }
+
+  pure def replaced_ghost(s: m::Fix, gg: AppGhost, r: { st: m::Fix, ret: m::Step, fault: bool }): AppGhost = {
+    val no_f = not(r.fault)
+    val did_act = no_f and r.ret != m::Step_None
+    val did_fail = did_act and r.ret == m::Step_Failed
+    val did_ok = did_act and not(did_fail)
+    val skip_it = did_fail and s.apply_mode != m::Apply_Mode_Revert
+    val add_app = did_ok and s.apply_mode != m::Apply_Mode_Revert
+    val rem_app = did_ok and s.apply_mode == m::Apply_Mode_Revert
+    val tbit = if (did_act) bit_of(s.target) else 0
+    val is_el = h_is_elig(gg.elig_pat, s.count, s.target)
+    val dec_pend = (skip_it or add_app) and is_el
+    val inc_pend = rem_app and is_el
+    val next_app = if (add_app) gg.applied + tbit else if (rem_app) gg.applied - tbit else gg.applied
+    val next_skip = if (skip_it) gg.skipped + tbit else gg.skipped
+    val bad =
+      ((skip_it or add_app) and (common_has_bit(gg.applied, s.target) or common_has_bit(gg.skipped, s.target))) or
+      (add_app and s.apply_mode == m::Apply_Mode_All_Eligible and not(is_el)) or
+      (rem_app and (not(common_has_bit(gg.applied, s.target)) or common_has_bit(gg.skipped, s.target))) or
+      (did_ok and s.apply_mode == m::Apply_Mode_All_Eligible and r.ret == m::Step_Verify and (not(h_is_elig(gg.elig_pat, s.count, r.st.target)) or common_has_bit(next_app, r.st.target) or common_has_bit(next_skip, r.st.target))) or
+      (did_ok and s.apply_mode == m::Apply_Mode_Revert and r.ret == m::Step_Verify and (not(common_has_bit(next_app, r.st.target)) or common_has_bit(next_skip, r.st.target)))
+    {
+      elig_pat: gg.elig_pat,
+      applied: next_app,
+      skipped: next_skip,
+      pending: if (dec_pend) gg.pending - tbit else if (inc_pend) gg.pending + tbit else gg.pending,
+      pending_cnt: if (dec_pend) gg.pending_cnt - 1 else if (inc_pend) gg.pending_cnt + 1 else gg.pending_cnt,
+      applied_cnt: if (add_app) gg.applied_cnt + 1 else if (rem_app) gg.applied_cnt - 1 else gg.applied_cnt,
+      prev_measure: apply_measure(s, gg.pending_cnt, gg.applied_cnt),
+      bad_mask_op: bad,
     }
   }
 
@@ -801,48 +730,19 @@ module fix_apply_spec {
     {
       nondet ok_flag = Set(true, false).oneOf()
       val r = m::replaced(st, ok_flag)
-      val no_f = not(r.fault)
-      val did_act = no_f and r.ret != m::Step_None
-      val did_fail = did_act and r.ret == m::Step_Failed
-      val did_ok = did_act and not(did_fail)
-      val skip_it = did_fail and st.apply_mode != m::Apply_Mode_Revert
-      val add_app = did_ok and st.apply_mode != m::Apply_Mode_Revert
-      val rem_app = did_ok and st.apply_mode == m::Apply_Mode_Revert
-      val tbit = if (did_act) bit_of(st.target) else 0
-      val is_el = h_is_elig(g_elig_pat, st.count, st.target)
-      val dec_pend = (skip_it or add_app) and is_el
-      val inc_pend = rem_app and is_el
-      val na0 = if (add_app and a0 == -1) st.target else if (rem_app and a0 == st.target) -1 else a0
-      val na1 = if (add_app and a0 != -1 and a1 == -1) st.target else if (rem_app and a1 == st.target) -1 else a1
-      val na2 = if (add_app and a0 != -1 and a1 != -1 and a2 == -1) st.target else if (rem_app and a2 == st.target) -1 else a2
-      val ns0 = if (skip_it and s0 == -1) st.target else s0
-      val ns1 = if (skip_it and s0 != -1 and s1 == -1) st.target else s1
-      val ns2 = if (skip_it and s0 != -1 and s1 != -1 and s2 == -1) st.target else s2
-      val bad =
-        ((skip_it or add_app) and (in_app(st.target, a0, a1, a2) or in_skip(st.target, s0, s1, s2))) or
-        (add_app and a0 != -1 and a1 != -1 and a2 != -1) or
-        (skip_it and s0 != -1 and s1 != -1 and s2 != -1) or
-        (add_app and st.apply_mode == m::Apply_Mode_All_Eligible and not(is_el)) or
-        (rem_app and (not(in_app(st.target, a0, a1, a2)) or in_skip(st.target, s0, s1, s2))) or
-        (did_ok and st.apply_mode == m::Apply_Mode_All_Eligible and r.ret == m::Step_Verify and (not(h_is_elig(g_elig_pat, st.count, r.st.target)) or in_app(r.st.target, na0, na1, na2) or in_skip(r.st.target, ns0, ns1, ns2))) or
-        (did_ok and st.apply_mode == m::Apply_Mode_Revert and r.ret == m::Step_Verify and (not(in_app(r.st.target, na0, na1, na2)) or in_skip(r.st.target, ns0, ns1, ns2)))
+      val did_act = not(r.fault) and r.ret != m::Step_None
       all {
-        st' = if (r.fault) st else r.st, prev' = st, last' = Replaced(ok_flag),
-        faulted' = r.fault,
-        last_bool' = false, last_step' = r.ret,
-        verified_target' = if (did_act) 0 else verified_target,
-        has_verified_target' = if (did_act) false else has_verified_target,
-        prev_ended' = ended, ended' = ended,
-        g_elig_pat' = g_elig_pat,
-        g_applied' = if (add_app) g_applied + tbit else if (rem_app) g_applied - tbit else g_applied,
-        g_skipped' = if (skip_it) g_skipped + tbit else g_skipped,
-        g_pending' = if (dec_pend) g_pending - tbit else if (inc_pend) g_pending + tbit else g_pending,
-        g_pending_cnt' = if (dec_pend) g_pending_cnt - 1 else if (inc_pend) g_pending_cnt + 1 else g_pending_cnt,
-        g_applied_cnt' = if (add_app) g_applied_cnt + 1 else if (rem_app) g_applied_cnt - 1 else g_applied_cnt,
-        prev_measure' = apply_measure(st, g_pending_cnt, g_applied_cnt),
-        a0' = na0, a1' = na1, a2' = na2,
-        s0' = ns0, s1' = ns1, s2' = ns2,
-        bad_mask_op' = bad,
+        st' = if (r.fault) st else r.st,
+        prev' = st,
+        last' = AReplaced(ok_flag),
+        obs' = {
+          ...obs,
+          faulted: r.fault, last_bool: false, last_step: r.ret,
+          verified_target: if (did_act) 0 else obs.verified_target,
+          has_verified_target: if (did_act) false else obs.has_verified_target,
+          prev_ended: obs.ended,
+        },
+        g' = replaced_ghost(st, g, r),
       }
     }
   }
@@ -852,22 +752,19 @@ module fix_apply_spec {
     {
       val r = m::revert(st)
       val started = not(r.fault) and r.ret == m::Step_Verify
-      val bad = started and (
-        not(in_app(r.st.target, a0, a1, a2)) or
-        in_skip(r.st.target, s0, s1, s2)
-      )
+      val bad = started and (not(common_has_bit(g.applied, r.st.target)) or common_has_bit(g.skipped, r.st.target))
       all {
-        st' = if (r.fault) st else r.st, prev' = st, last' = Revert,
-        faulted' = r.fault,
-        last_bool' = false, last_step' = r.ret,
-        verified_target' = if (started) 0 else verified_target,
-        has_verified_target' = if (started) false else has_verified_target,
-        prev_ended' = ended, ended' = ended,
-        g_elig_pat' = g_elig_pat, g_applied' = g_applied, g_skipped' = g_skipped,
-        g_pending' = g_pending, g_pending_cnt' = g_pending_cnt, g_applied_cnt' = g_applied_cnt,
-        prev_measure' = 0,
-        a0' = a0, a1' = a1, a2' = a2, s0' = s0, s1' = s1, s2' = s2,
-        bad_mask_op' = bad,
+        st' = if (r.fault) st else r.st,
+        prev' = st,
+        last' = ARevert,
+        obs' = {
+          ...obs,
+          faulted: r.fault, last_bool: false, last_step: r.ret,
+          verified_target: if (started) 0 else obs.verified_target,
+          has_verified_target: if (started) false else obs.has_verified_target,
+          prev_ended: obs.ended,
+        },
+        g' = { ...g, prev_measure: 0, bad_mask_op: bad },
       }
     }
   }
@@ -875,61 +772,66 @@ module fix_apply_spec {
   action do_end = {
     val r = m::end(st)
     all {
-      st' = if (r.fault) st else r.st, prev' = st, last' = End,
-      faulted' = r.fault,
-      last_bool' = r.ret, last_step' = m::Step_None,
-      verified_target' = 0, has_verified_target' = false,
-      prev_ended' = ended, ended' = true,
-      g_elig_pat' = 0, g_applied' = 0, g_skipped' = 0,
-      g_pending' = 0, g_pending_cnt' = 0, g_applied_cnt' = 0,
-      prev_measure' = 0,
-      a0' = -1, a1' = -1, a2' = -1, s0' = -1, s1' = -1, s2' = -1,
-      bad_mask_op' = false,
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = AEnd,
+      obs' = {
+        faulted: r.fault, last_bool: r.ret, last_step: m::Step_None,
+        verified_target: 0, has_verified_target: false, prev_ended: obs.ended, ended: true,
+      },
+      g' = {
+        elig_pat: 0, applied: 0, skipped: 0, pending: 0,
+        pending_cnt: 0, applied_cnt: 0, prev_measure: 0, bad_mask_op: false,
+      },
     }
   }
 
   action step = any { do_move, do_apply_one, do_apply_all_eligible, do_verified, do_replaced, do_revert, do_end }
 
-  val safe_all = and {
-    not(faulted),
-    not(bad_mask_op),
-    st.eligible == g_elig_pat and st.applied == g_applied and st.skipped == g_skipped and st.pending == g_pending,
-    g_pending_cnt >= 0 and g_applied_cnt >= 0 and (g_pending == 0) == (g_pending_cnt == 0) and (g_applied == 0) == (g_applied_cnt == 0),
-    st.phase == m::Phase_Applying implies (st.target_eligible == h_is_elig(g_elig_pat, st.count, st.target)),
+  val inv_masks = and {
+    not(obs.faulted),
+    not(g.bad_mask_op),
+    st.eligible == g.elig_pat and st.applied == g.applied and st.skipped == g.skipped and st.pending == g.pending,
+    g.pending_cnt >= 0 and g.applied_cnt >= 0 and (g.pending == 0) == (g.pending_cnt == 0) and (g.applied == 0) == (g.applied_cnt == 0),
+    st.phase == m::Phase_Applying implies (st.target_eligible == h_is_elig(g.elig_pat, st.count, st.target)),
     st.phase != m::Phase_Applying implies not(st.target_eligible),
-    st.ready implies (st.phase == m::Phase_Applying and has_verified_target and verified_target == st.target),
-    not(st.ready) implies not(has_verified_target),
-    last_step == m::Step_Replace implies match last { | Verified(ok) => ok and prev.phase == m::Phase_Applying and not(prev.ready) | _ => false },
-    (st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_All_Eligible) implies (st.target < st.count and h_is_elig(g_elig_pat, st.count, st.target)),
-    ended implies (st.phase == m::Phase_Idle and st.count == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None),
-    (prev_ended and match last { | Init(_) => false | _ => true }) implies (last_step == m::Step_None),
-    st.phase != m::Phase_Applying implies (st.apply_mode == m::Apply_Mode_None and not(st.ready)),
-    st.phase == m::Phase_Applying implies (st.apply_mode != m::Apply_Mode_None and st.count > 0 and st.target < st.count and apply_measure(st, g_pending_cnt, g_applied_cnt) > 0),
-    (prev.phase == m::Phase_Applying and st.phase != m::Phase_Applying) implies (st.phase == m::Phase_Showing or st.phase == m::Phase_Idle),
-    match last {
-      | Init(_) => true
-      | Move(d) => (st.cursor == (if (d == 0) (if (prev.cursor == 0) prev.count - 1 else prev.cursor - 1) else (if (prev.cursor + 1 >= prev.count) 0 else prev.cursor + 1)) and last_bool == (st.cursor != prev.cursor) and st.phase == prev.phase and st.count == prev.count)
-      | ApplyOne => last_step != m::Step_Replace and (if (last_step == m::Step_None) (st == prev) else (last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.target == prev.cursor and st.apply_mode == m::Apply_Mode_One and not(st.ready)))
-      | ApplyAllEligible => if (prev.pending == 0) (last_step == m::Step_None and st == prev) else (last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_All_Eligible and not(st.ready))
-      | Verified(ok) => if (ok) (last_step == m::Step_Replace and st.phase == m::Phase_Applying and st.ready and st.target == prev.target and st.apply_mode == prev.apply_mode and apply_measure(st, g_pending_cnt, g_applied_cnt) < prev_measure) else (last_step == m::Step_Failed and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready) and st.applied == prev.applied and st.target == prev.target)
-      | Replaced(ok) =>
-          if (not(ok)) {
-            last_step == m::Step_Failed and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready) and st.applied == prev.applied and st.target == prev.target
-          } else if (prev.apply_mode == m::Apply_Mode_One) {
-            last_step == m::Step_Done and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready)
-          } else if (prev.apply_mode == m::Apply_Mode_All_Eligible) {
-            if (g_pending != 0) (last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_All_Eligible and not(st.ready) and apply_measure(st, g_pending_cnt, g_applied_cnt) < prev_measure)
-            else (last_step == m::Step_Done and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready))
-          } else {
-            if (g_applied != 0) (last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_Revert and not(st.ready) and apply_measure(st, g_pending_cnt, g_applied_cnt) < prev_measure)
-            else (last_step == m::Step_Done and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready))
-          }
-      | Revert => if (prev.applied == 0) (last_step == m::Step_None and st == prev) else (last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_Revert and not(st.ready))
-      | End => (not(last_bool) and st.phase == m::Phase_Idle and st.session == prev.session and st.count == 0 and st.eligible == 0 and st.applied == 0 and st.skipped == 0 and st.pending == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None)
-    },
   }
 
-  val safe = if (safe_all) true else false
+  val inv_state = and {
+    st.ready implies (st.phase == m::Phase_Applying and obs.has_verified_target and obs.verified_target == st.target),
+    not(st.ready) implies not(obs.has_verified_target),
+    obs.last_step == m::Step_Replace implies match last { | AVerified(ok) => ok and prev.phase == m::Phase_Applying and not(prev.ready) | _ => false },
+    (st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_All_Eligible) implies (st.target < st.count and h_is_elig(g.elig_pat, st.count, st.target)),
+    obs.ended implies (st.phase == m::Phase_Idle and st.count == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None),
+    (obs.prev_ended and match last { | AInit(_) => false | _ => true }) implies (obs.last_step == m::Step_None),
+    st.phase != m::Phase_Applying implies (st.apply_mode == m::Apply_Mode_None and not(st.ready)),
+    st.phase == m::Phase_Applying implies (st.apply_mode != m::Apply_Mode_None and st.count > 0 and st.target < st.count and apply_measure(st, g.pending_cnt, g.applied_cnt) > 0),
+    (prev.phase == m::Phase_Applying and st.phase != m::Phase_Applying) implies (st.phase == m::Phase_Showing or st.phase == m::Phase_Idle),
+  }
+
+  val inv_contract = match last {
+    | AInit(_) => true
+    | AMove(d) => (st.cursor == (if (d == 0) (if (prev.cursor == 0) prev.count - 1 else prev.cursor - 1) else (if (prev.cursor + 1 >= prev.count) 0 else prev.cursor + 1)) and obs.last_bool == (st.cursor != prev.cursor) and st.phase == prev.phase and st.count == prev.count)
+    | AApplyOne => obs.last_step != m::Step_Replace and (if (obs.last_step == m::Step_None) (st == prev) else (obs.last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.target == prev.cursor and st.apply_mode == m::Apply_Mode_One and not(st.ready)))
+    | AApplyAllEligible => if (prev.pending == 0) (obs.last_step == m::Step_None and st == prev) else (obs.last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_All_Eligible and not(st.ready))
+    | AVerified(ok) => if (ok) (obs.last_step == m::Step_Replace and st.phase == m::Phase_Applying and st.ready and st.target == prev.target and st.apply_mode == prev.apply_mode and apply_measure(st, g.pending_cnt, g.applied_cnt) < g.prev_measure) else (obs.last_step == m::Step_Failed and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready) and st.applied == prev.applied and st.target == prev.target)
+    | AReplaced(ok) =>
+        if (not(ok)) {
+          obs.last_step == m::Step_Failed and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready) and st.applied == prev.applied and st.target == prev.target
+        } else if (prev.apply_mode == m::Apply_Mode_One) {
+          obs.last_step == m::Step_Done and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready)
+        } else if (prev.apply_mode == m::Apply_Mode_All_Eligible) {
+          if (g.pending != 0) (obs.last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_All_Eligible and not(st.ready) and apply_measure(st, g.pending_cnt, g.applied_cnt) < g.prev_measure)
+          else (obs.last_step == m::Step_Done and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready))
+        } else {
+          if (g.applied != 0) (obs.last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_Revert and not(st.ready) and apply_measure(st, g.pending_cnt, g.applied_cnt) < g.prev_measure)
+          else (obs.last_step == m::Step_Done and st.phase == m::Phase_Showing and st.apply_mode == m::Apply_Mode_None and not(st.ready))
+        }
+    | ARevert => if (prev.applied == 0) (obs.last_step == m::Step_None and st == prev) else (obs.last_step == m::Step_Verify and st.phase == m::Phase_Applying and st.apply_mode == m::Apply_Mode_Revert and not(st.ready))
+    | AEnd => (not(obs.last_bool) and st.phase == m::Phase_Idle and st.session == prev.session and st.count == 0 and st.eligible == 0 and st.applied == 0 and st.skipped == 0 and st.pending == 0 and st.batch == 0 and not(st.ready) and st.apply_mode == m::Apply_Mode_None)
+  }
+
+  val safe = and { inv_masks, inv_state, inv_contract }
 }
 
 // Unified end-to-end specification covering all 11 transitions, all invariants of design 10.3,

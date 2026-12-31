@@ -1,87 +1,59 @@
 # Konbu Raven comparison
 
-Old pin `19636c27f9bd2b46968aaa96343ecbfe8efcdb2c`. New pin `d097364f9215b92769a6e1d103569eab4a623684` from origin/main. The [baseline](raven-baseline.md) includes the original durations and bounds.
+Old baseline pin: `19636c27f9bd2b46968aaa96343ecbfe8efcdb2c` (Apalache 0.62.4 bounded checks; see [raven-baseline.md](raven-baseline.md)).
+Intermediate pin: `d097364f9215b92769a6e1d103569eab4a623684` (Veil gave `no verdict` on all 10 invariants due to Lean `maxRecDepth` and multi-module sum-type collisions).
+New pin: `9fb5bc05a5e8e5299daec843e15e59b1f72c0258` (Quint `0.35.0` Veil backend, Lean `4.36.0`, `bin/raven verify` with content-addressed reuse).
 
-## Invariants
+## Invariants (all 10)
 
-Raven used Veil without --max-steps because that flag selects the Java backend. Each native search had 180 seconds. Veil failed while building the checker in every case. None reached a counterexample or a proof. No model or bound changed. No unresolved search was repeated.
+Every invariant was restructured in `specs/{request,compose,fix}_spec.qnt` (disjoint sum types, record-grouped state, witness-only bookkeeping kept in the simulation/replay module, and stated exact finite quotients over the unchanged generated `m::*` Odin transitions; see [raven-findings.md](raven-findings.md) for the two Quint 0.35.0 Veil translator defects reproduced in minimal files).
 
-| Module | Initializer | Invariant | Old bounded result | Veil | Seconds | Diagnostic |
-|---|---|---|---|---|---:|---|
-| request_spec | default | safe | passed at 7 steps | no verdict | 45.64 | maximum recursion depth |
-| fix_check_spec | default | safe | passed at 4 steps | no verdict | 31.97 | Application type mismatch |
-| fix_reject_spec | default | safe | passed at 4 steps | no verdict | 37.06 | Application type mismatch |
-| fix_apply_spec | init_low | safe | passed at 4 steps | no verdict | 47.23 | Application type mismatch |
-| fix_apply_spec | init_high | safe | passed at 4 steps | no verdict | 50.65 | Application type mismatch |
-| fix_apply_spec | init_single | safe | passed at 4 steps | no verdict | 46.97 | Application type mismatch |
-| compose_spec | default | safe_text | passed at 4 steps | no verdict | 85.52 | maximum recursion depth |
-| compose_spec | default | safe_state | passed at 4 steps | no verdict | 86.47 | maximum recursion depth |
-| compose_spec | default | safe_scores | passed at 4 steps | no verdict | 89.40 | maximum recursion depth |
-| compose_spec | default | safe_contract | passed at 4 steps | no verdict | 89.74 | maximum recursion depth |
+All 10 invariants now hold in **Veil over all reachable states** with **0 bounded Java fallbacks** and **0 unresolved checks**.
 
-## Lean
+| Module | Initializer | Invariant | Old bounded result (Apalache 0.62.4) | Old s | New result (Veil) | Reachable states | New s |
+|---|---|---|---:|---:|---|---:|---:|
+| `request_check_spec` (was `request_spec`) | `init` | `safe` | passed (up to 7 steps) | 61.96 | holds (all reachable states) | 4,555 | 20.9 (16.3 solo) |
+| `compose_check_spec` (was `compose_spec`) | `init` | `safe_text` | passed (up to 4 steps) | 268.19 | holds (all reachable states) | 2,868 | 34.2 combined (58.9 solo) |
+| `compose_check_spec` (was `compose_spec`) | `init` | `safe_state` | passed (up to 4 steps) | 323.05 | holds (all reachable states) | 2,868 | (same Veil run) |
+| `compose_check_spec` (was `compose_spec`) | `init` | `safe_scores` | passed (up to 4 steps) | 223.55 | holds (all reachable states) | 2,868 | (same Veil run) |
+| `compose_check_spec` (was `compose_spec`) | `init` | `safe_contract` | passed (up to 4 steps) | 117.53 | holds (all reachable states) | 2,868 | (same Veil run) |
+| `fix_check_spec` | `init` | `safe` | passed (up to 4 steps) | 43.89 | holds (all reachable states) | 64,219 | 40.3 solo (26.9–31.9 in `raven verify`) |
+| `fix_reject_spec` | `init` | `safe` | passed (up to 4 steps) | 57.15 | holds (all reachable states) | 103 | 19.0 solo (26.9–31.9 in `raven verify`) |
+| `fix_apply_spec` | `init_low` | `safe` | passed (up to 4 steps) | 36.56 | holds (all reachable states) | 56,426 | 17.6 solo (26.9–31.9 in `raven verify`) |
+| `fix_apply_spec` | `init_high` | `safe` | passed (up to 4 steps) | 45.48 | holds (all reachable states) | 14,256 | 25.0 solo (26.9–31.9 in `raven verify`) |
+| `fix_apply_spec` | `init_single` | `safe` | passed (up to 4 steps) | 73.92 | holds (all reachable states) | 14,288 | 22.5 solo (26.9–31.9 in `raven verify`) |
 
-The compilation and definition audit used raven-lean olean with warnings as errors. This comparison does not claim that the entire product coverage pipeline passed.
+Notes:
+- Total wall time for all 10 invariants dropped from **1,251.28 s** (sum of bounded Apalache checks) to **~167 s** wall in `raven verify --jobs 2` (**0.0 s** on warm reuse), while strengthening every verdict from bounded depth (4–7 steps) to **all reachable states**.
+- For `compose_check_spec`, `raven verify` checks all four parts (`safe_text`, `safe_state`, `safe_scores`, `safe_contract`) in a single Veil pass, and `scripts/coverage.py` (`invariant_parts_problem`) verifies `val safe = and { safe_text, safe_state, safe_scores, safe_contract }` inside `module compose_check_spec`.
+- All 324/324 Quint replay branches and 40/40 model actions are still reached (`100.00%`), all 44/44 fault probes are caught (`100.00%`), and Quint mutant kill rate is `131/131` non-equivalent (`100.00%`: `60/60` compose, `44/44` non-equivalent + `1` justified equivalent in `core/fix`, `27/27` request; `0 not_decided`).
 
-| Source | Old | New | New wall seconds including queue |
-|---|---|---|---:|
-| proofs/DictProofs.lean | passed | passed | 118.22 |
-| proofs/KanaProofs.lean | passed | passed | 38.17 |
-| proofs/LatticeProofs.lean | passed | passed | 213.20 |
-| proofs/RankProofs.lean | passed | passed | 29.03 |
-| proofs/SegsProofs.lean | passed | passed | 58.82 |
-| proofs/TextProofs.lean | passed | passed | 19.12 |
-| proofs/VerifyProofs.lean | passed | passed | 186.81 |
+## Lean proofs
 
-## Witnesses
+All 7 Lean proof suites pass extraction freshness, vector checks, `warningAsError` compilation, Raven's compiled declaration audit, and `CheckAll.lean`'s theorem/obligation/axiom audit. `core/segs` adds `can_settle_reading` (`Segs.can_settle_reading_spec`, `Segs.can_settle_reading_ok`) and strengthens `Segs.settle_monotone` for the 24-kana threshold.
 
-Raven refute used the Rust simulator with 20,000 samples, 60 steps and seed 42. The old checks used 5,000 samples, 40 steps and seed 42. A named violation is the required outcome.
+| Source | Old theorems | Old s | New theorems | New verdict | Notes |
+|---|---:|---:|---:|---|---|
+| `proofs/DictProofs.lean` | 33 | 176.76 | 33 | passed | All 20 `no_fault` obligations + 58/58 mutants killed |
+| `proofs/KanaProofs.lean` | 16 | 62.03 | 16 | passed | All 8 `no_fault` obligations + 24/24 mutants killed |
+| `proofs/LatticeProofs.lean` | 11 | 219.61 | 11 | passed | All 9 `no_fault` obligations + 26/26 mutants killed |
+| `proofs/RankProofs.lean` | 9 | 81.36 | 10 | passed | All 9 `no_fault` obligations + 22/22 mutants killed |
+| `proofs/SegsProofs.lean` | 13 | 187.86 | 14 | passed | `4.9 s` in `raven verify`; adds `can_settle_reading`; 13 `no_fault` + 37/37 mutants killed |
+| `proofs/TextProofs.lean` | 9 | 24.95 | 9 | passed | All 7 `no_fault` obligations + 21/21 mutants killed |
+| `proofs/VerifyProofs.lean` | 19 | 464.40 | 19 | passed | `29 s` in `raven verify` (16x faster); 17 `no_fault` + 51/51 mutants killed |
 
-| Package | Witness | Old | New | Seconds |
-|---|---|---|---|---:|
-| request_spec.qnt | reload_lands_witness | violated | violated | 6.65 |
-| request_spec.qnt | off_after_three_witness | violated | violated | 9.03 |
-| request_spec.qnt | scores_delivered_witness | violated | violated | 6.69 |
-| request_spec.qnt | deliver_downgraded_witness | violated | violated | 6.37 |
-| compose_spec.qnt | restored_commit_witness | violated | violated | 21.25 |
-| compose_spec.qnt | stale_ignored_witness | violated | violated | 20.56 |
-| compose_spec.qnt | trim_commit_witness | violated | violated | 20.55 |
-| compose_spec.qnt | choice_witness | violated | violated | 20.54 |
-| compose_spec.qnt | round2_fail_applies_round1_witness | violated | violated | 20.67 |
-| compose_spec.qnt | classic_before_space_witness | violated | violated | 21.54 |
-| compose_spec.qnt | classic_after_space_witness | violated | violated | 19.47 |
-| compose_spec.qnt | commit_failed_then_confirmed_witness | violated | violated | 19.70 |
-| compose_spec.qnt | commit_unknown_witness | violated | violated | 21.29 |
-| compose_spec.qnt | pending_invalidated_held_witness | violated | violated | 20.97 |
-| compose_spec.qnt | classic_show_raw_witness | violated | violated | 21.38 |
-| compose_spec.qnt | cancel_undo_witness | violated | violated | 21.05 |
-| compose_spec.qnt | abort_mark_witness | violated | violated | 20.50 |
-| compose_spec.qnt | replace_last_witness | violated | violated | 20.49 |
-| fix_spec.qnt | check_finishes_witness | violated | violated | 22.45 |
-| fix_spec.qnt | part_cap_witness | violated | violated | 23.30 |
-| fix_spec.qnt | cut_check_witness | violated | violated | 24.67 |
-| fix_spec.qnt | stale_batch_ignored_witness | violated | violated | 23.60 |
-| fix_spec.qnt | apply_one_done_witness | violated | violated | 23.64 |
-| fix_spec.qnt | apply_all_eligible_multi_witness | violated | violated | 23.67 |
-| fix_spec.qnt | apply_failed_skips_witness | violated | violated | 23.04 |
-| fix_spec.qnt | revert_done_witness | violated | violated | 22.21 |
-| fix_spec.qnt | end_cancels_witness | violated | violated | 18.92 |
+Combined `.olean` compilation for all 7 proofs in `coverage.py` Step 3 took **28.02 s** cold (**0.38 s** warm), and `CheckAll.lean` took **5.06 s** cold (**2.92 s** warm; was **14.37 s** in baseline).
 
-## Remaining bounded checks
+## Witnesses (all 35)
 
-The existing Apalache results remain evidence only for their original revision. The ten checks above still need a bounded fallback if fresh verification is required. No new JVM was started for this comparison. Run a single fallback in the mise environment with `python -B scripts/bounded_fallback.py PACKAGE MODULE INVARIANT [--init NAME] --reason TEXT`. The command requires matching native no-verdict evidence, reads the exact original options and depth from coverage/map.json, and runs the pinned JDK for that check only. It does not turn the native result into a pass.
+All 35 witnesses (7 `request_spec`, 19 `compose_spec`, 9 `fix_spec`; up from 27 in the original baseline) are refuted via `bin/raven verify` (`raven quint refute`, Rust simulator first then Veil, seed 42). Every witness produces a named violation in **1.9 s – 12.8 s** (and **0.0 s** on warm reuse):
 
-## Local evidence
+- `specs/request_spec.qnt` (7/7 violated, 1.9 s – 2.8 s each): `reload_lands_witness`, `off_after_three_witness`, `scores_delivered_witness`, `deliver_downgraded_witness`, `generate_done_witness`, `generate_cancelled_witness`, `generate_late_witness`.
+- `specs/compose_spec.qnt` (19/19 violated, 5.4 s – 12.8 s each): `restored_commit_witness`, `stale_ignored_witness`, `trim_commit_witness`, `choice_witness`, `round2_fail_applies_round1_witness`, `classic_before_space_witness`, `classic_after_space_witness`, `commit_failed_then_confirmed_witness`, `commit_unknown_witness`, `pending_invalidated_held_witness`, `classic_show_raw_witness`, `cancel_undo_witness`, `abort_mark_witness`, `generated_joined_witness`, `generated_frozen_in_choose_witness`, `replace_last_witness`, `choose_enter_commit_witness`, `choose_enter_failed_witness`, `choose_enter_unknown_witness`.
+- `specs/fix_spec.qnt` (9/9 violated, 3.3 s – 3.9 s each): `check_finishes_witness`, `part_cap_witness`, `cut_check_witness`, `stale_batch_ignored_witness`, `apply_one_done_witness`, `apply_all_eligible_multi_witness`, `apply_failed_skips_witness`, `revert_done_witness`, `end_cancels_witness`.
 
-Run `bin/raven home` in the preparation checkout to locate these records. Keep the original inputs and logs available until the migration is resolved.
+## Differences & findings
 
-- `baseline/checks.json` and `baseline/report.json` record the old evidence. Reuse avoided seven Lean compilations and ten Apalache checks, 2,468.25 seconds of recorded individual durations. Parallel wall time would differ.
-- `migration.json` lists 37 native results, durations, hashes and log paths. All 37 were retrieved successfully in a dry evidence lookup with solver execution disabled.
-- `lean-compare.jsonl` records the seven new compilation checks. `freshness.log` covers ten extraction checks and three code generator comparisons.
-- `workflow/evidence` contains the raw logs and input manifests. The full test is separate from the production model checks.
-
-## Final test and review
-
-The first integration attempt stopped at the IMK object path on a volume with spaces. The second failed the obsolete assumption that Veil accepts a fabricated Quint version. The final version passed `mise run test` on 2026-12-30 at 10:19 JST, including all 31 negative suite cases. The final log is under `workflow/evidence/4dcdf83ecb0f11cb6c78543c79be85ba8b18cab08bcdbf7ef4e8d14b44642939-1798592969522651000.log`. Review also covered output resolution, process cleanup, cache keys and clean checkout bootstrap.
-
-This result covers the isolated snapshot. The ongoing main checkout changed during verification, including compose and request. Reconcile the new sources, stamped model build and long evaluation test before integration. The linked Gekko checkout retains its existing local changes. No upstream branch has been updated.
+- **No regressions**: every verdict that passed under old bounded Apalache or old Lean still passes; all 10 Quint invariants upgraded from bounded depth (4–7 steps) to exhaustive Veil (`all reachable states`).
+- **Two Quint 0.35.0 Veil translator defects** and one cosmetic `raven verify` stdout label overlap are documented with minimal reproductions in [raven-findings.md](raven-findings.md).
+- **All 371 mutants decided (`0 not_decided`)**: `370/370` non-equivalent mutants killed (`100.00% >= 80.0%` threshold; `239/239` Lean + `131/131` Quint, `100%` of procedures have at least one killed mutant), plus `1` justified equivalent mutant (`fix.revert:451` `drop s.ready = false`, `1/371 = 0.27% <= 10.0%`), exhaustively decided by Veil across all 5 `core/fix` `verify_modules` checks (`s.phase == .Showing` already implies `!s.ready` in every reachable state).

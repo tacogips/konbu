@@ -1,6 +1,10 @@
-# Changes to `vendor/gekko`
+# What Konbu added to Gekko
 
-All changes below live in the working tree of the `vendor/gekko` submodule, stay general-purpose (no konbu-specific names or logic), and follow `vendor/gekko/AGENTS.md` and `design-docs/design.md` §11.1.
+These parts are in Gekko's own main branch since `eb44904`. Konbu pins a revision of that branch and keeps no patch. Change them in
+the Gekko repository, following its `AGENTS.md`, and then move the submodule. They are general and know nothing of Konbu.
+
+`window.Config.utility_panel` and `status_item` are no substitutes: the first needs Gekko's own run loop, but in an input method
+`[NSApp run]` belongs to InputMethodKit; the second builds its menu only for a menu bar item.
 
 ## Changed and added files
 
@@ -33,24 +37,16 @@ Added `Page_Up` and `Page_Down` moves to `popup.List`.
 
 ### `vendor/gekko/window/` (modified)
 
-- `vendor/gekko/window/fake.odin` — read `w.capture.phase` through `sync.atomic_load` in the fake `release` callback to match `window/capture.odin` and satisfy `-vet-atomic-access` for downstream packages that import `gekko:scene_paint`.
 - `vendor/gekko/window/types.odin` — added optional `min_width` and `min_height` (logical points; `0` leaves an axis unconstrained) to `Config`.
 - `vendor/gekko/window/session.odin` — validated `min_width` and `min_height` in `config_valid` (finite, non-negative, and `<= width` / `<= height`).
 - `vendor/gekko/window/backend.odin` — applied `win->setContentMinSize(...)` during `.View` acquisition when `min_width > 0 || min_height > 0`.
 - `vendor/gekko/window/appkit.odin` — added `content_min_size(w)` query returning the native `NSWindow`'s configured `contentMinSize`.
+- `vendor/gekko/window/unattended_darwin.odin` — in `ak_unattended_start` `.Create`, accept an `NSApplication` that already starts with `UNATTENDED_POLICY_ACCESSORY` (e.g., an `LSUIElement = true` macOS `.app` bundle where AppKit returns `false` from a redundant `setActivationPolicy:Accessory` call) while still enforcing `unattended_created_ok(set_ok, facts)`.
 - `vendor/gekko/window/window_test.odin` — extended `config_validation` to test invalid and valid `min_width`/`min_height` configurations.
 
-## What was run vs. what was not run
+## Checks
 
-### Run in this checkout (`mise run verify:gekko` and focused `window` checks)
-
-- Package import/boundary checks (`deps.py`, `darwin_imports.py`) and static safety check (`check.py --strict`) on `overlay`, `native_menu`, and `popup`.
-- Strict `odin check -no-entry-point` with `-vet -vet-nil-deref -vet-uninitialized -vet-atomic-access` on `overlay`, `native_menu`, `popup`, and `window`.
-- Static safety check (`check.py`) on the modified `window` files (`types.odin`, `session.odin`, `backend.odin`, `appkit.odin`, `window_test.odin`) with 0 findings.
-- Lean axiom audit and oracle row generation for `vendor/gekko/popup/Place.lean` + `PlaceDriver.lean` (1,440 rows).
-- Full `odin test` suites with `-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true` for `vendor/gekko/overlay` (5 tests, inline on main thread), `vendor/gekko/native_menu` (3 tests, inline on main thread), `vendor/gekko/popup` (all 22 tests with `POPUP_PLACE_ORACLE`), `vendor/gekko/popup/consumer`, and `vendor/gekko/window` (335 tests, inline on main thread).
-
-### Not run in this checkout
-
-- **gekko's own `mise run check` / `mise run verify:popup` / `mise run test:release` inside `vendor/gekko`**: requires gekko's nested `vendor/raven` submodule, its own built `.raven/raven`, and a trusted `vendor/gekko/mise.toml`, which this konbu checkout does not initialize (`design-docs/design.md` §17). The owner must run gekko's full suite inside a standalone gekko checkout (including Quint replay and mutation controls in `popup/check.py`, `-o:speed` release checks, and `ODIN-PACKAGES.md` / `vendor/gekko/mise.toml` integration) before publishing these changes upstream.
-- **On-screen visual display of `overlay`**: automated tests keep the panel hidden (`isVisible == false`) per `design-docs/design.md` §11.1 and do not pop windows onto the desktop; live visual appearance across physical multi-monitor Spaces and full-screen apps remains unverified until manual owner testing.
+- In Gekko: `mise run test:overlay`, `test:native-menu`, `verify:popup`, `test:window` and `verify:unattended-window`. The last one also runs from an
+  `LSUIElement` bundle, which starts as Accessory.
+- In Konbu: `mise run verify:gekko`.
+- Not covered by a test: the look of the panel on several displays, Spaces and full-screen apps.

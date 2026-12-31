@@ -16,4 +16,7 @@ provenance, and local quantization/conversion notices are documented in:
 - [MODELS.md](MODELS.md): Model attributions, pinned revisions, base models, and local conversion notes (`genmai-90M`, `genmai-310M`)
 - [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt): Creative Commons Attribution-ShareAlike 4.0 International Public License
 
+The UI layer builds against the pinned first-party `tacogips/gekko` submodule
+(`vendor/gekko`, revision `eb44904ec245b0361a7ceb2a1241a2df01ba9bc9`).
+
 These notices are bundled in `Konbu.app/Contents/Resources/licenses/`.

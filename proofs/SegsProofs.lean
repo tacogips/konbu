@@ -727,8 +727,23 @@ theorem keep_surface_ok_witness :
   ⟨#[], 0, #[], 0, 0, by decide, by decide, trivial⟩
 
 -- ============================================================================
--- 3. settle
+-- 3. can_settle_reading and settle
 -- ============================================================================
+
+theorem can_settle_reading_spec (reading_len : UInt16) :
+    can_settle_reading reading_len = .ok (decide (reading_len.toNat > CAP_KEEP_TAIL.toNat)) := by
+  unfold can_settle_reading
+  have hcap : CAP_KEEP_TAIL.toNat = 24 := rfl
+  have h24 : (24 : UInt16).toNat = 24 := rfl
+  have hiff : (reading_len > (24 : UInt16)) ↔ reading_len.toNat > CAP_KEEP_TAIL.toNat := by
+    simp only [gt_iff_lt, UInt16.lt_iff_toNat_lt, hcap, h24]
+  simp only [pure, Except.pure, decide_eq_decide.mpr hiff]
+
+theorem can_settle_reading_ok (reading_len : UInt16) :
+    can_settle_reading_no_fault reading_len := by
+  unfold can_settle_reading_no_fault
+  rw [can_settle_reading_spec reading_len]
+  rfl
 
 private theorem specSettleFrom_mono (segs : Array Segment) (seg_count : Nat) (reading_len : UInt16)
     (um cm : UInt64) (mo : Bool) :
@@ -943,37 +958,47 @@ theorem settle_monotone (segs : Array Segment) (seg_count : UInt32) (reading_len
     ∃ res : UInt16,
       settle segs seg_count reading_len prev_settled unchanged_mask model_covered_mask model_off = .ok res ∧
       prev_settled.toNat ≤ res.toNat ∧
-      (seg_count.toNat ≤ segs.size ∧ seg_count.toNat ≤ MAX_SEGMENTS.toNat →
+      (reading_len.toNat ≤ CAP_KEEP_TAIL.toNat → res = prev_settled) ∧
+      (reading_len.toNat > CAP_KEEP_TAIL.toNat ∧ seg_count.toNat ≤ segs.size ∧ seg_count.toNat ≤ MAX_SEGMENTS.toNat →
         res = specSettleFrom segs seg_count.toNat reading_len unchanged_mask model_covered_mask model_off 0 prev_settled) ∧
-      (seg_count.toNat > segs.size ∨ seg_count.toNat > MAX_SEGMENTS.toNat → res = prev_settled) := by
+      (reading_len.toNat ≤ CAP_KEEP_TAIL.toNat ∨ seg_count.toNat > segs.size ∨ seg_count.toNat > MAX_SEGMENTS.toNat →
+        res = prev_settled) := by
   have hmax : MAX_SEGMENTS.toNat = 64 := rfl
+  have hcap : CAP_KEEP_TAIL.toNat = 24 := rfl
   have hlen_ok := u32_len_ok (n := segs.size) (by omega)
-  by_cases hguard : seg_count.toNat > segs.size ∨ seg_count.toNat > MAX_SEGMENTS.toNat
-  · refine ⟨prev_settled, ?_, Nat.le_refl _, fun h => by omega, fun _ => rfl⟩
+  have hcsr := can_settle_reading_spec reading_len
+  by_cases hshort : reading_len.toNat ≤ CAP_KEEP_TAIL.toNat
+  · have hnotgt : ¬ (reading_len.toNat > CAP_KEEP_TAIL.toNat) := by omega
+    refine ⟨prev_settled, ?_, Nat.le_refl _, fun _ => rfl, fun h => by omega, fun _ => rfl⟩
     unfold settle
-    cases hguard with
-    | inl h =>
-      have hgt : seg_count > UInt32.ofNat segs.size :=
-        UInt32.lt_iff_toNat_lt.mpr (by rw [u32_ofNat_toNat (by omega)]; exact h)
-      simp [hlen_ok, hgt, bind, Except.bind, pure, Except.pure]
-    | inr h =>
-      have hgt : seg_count > 64 := UInt32.lt_iff_toNat_lt.mpr (by exact h)
-      simp [hlen_ok, hgt, bind, Except.bind, pure, Except.pure]
-  · have hle1 : seg_count.toNat ≤ segs.size := by omega
-    have hle2 : seg_count.toNat ≤ MAX_SEGMENTS.toNat := by omega
-    have hngt1 : ¬ (UInt32.ofNat segs.size < seg_count) := fun h => by
-      have := UInt32.lt_iff_toNat_lt.mp h; rw [u32_ofNat_toNat (by omega)] at this; omega
-    have hngt2 : ¬ ((64 : UInt32) < seg_count) := fun h => by
-      have := UInt32.lt_iff_toNat_lt.mp h; have : (64 : UInt32).toNat = 64 := rfl; omega
-    obtain ⟨res, i', hloop, hspec⟩ :=
-      settle_loop_spec segs seg_count reading_len unchanged_mask model_covered_mask model_off
-        hle1 hle2 seg_count.toNat prev_settled 0 (by simp) (by simp)
-    refine ⟨res, ?_, ?_, fun _ => hspec, fun h => by omega⟩
-    · unfold settle
-      simp [hlen_ok, hngt1, hngt2, hloop, bind, Except.bind, pure, Except.pure]
-    · rw [hspec]
-      exact specSettleFrom_mono segs seg_count.toNat reading_len unchanged_mask model_covered_mask model_off
-        seg_count.toNat 0 prev_settled (by simp)
+    simp [hcsr, hnotgt, bind, Except.bind, pure, Except.pure]
+  · have hgt_cap : reading_len.toNat > CAP_KEEP_TAIL.toNat := by omega
+    by_cases hguard : seg_count.toNat > segs.size ∨ seg_count.toNat > MAX_SEGMENTS.toNat
+    · refine ⟨prev_settled, ?_, Nat.le_refl _, fun h => by omega, fun h => by omega, fun _ => rfl⟩
+      unfold settle
+      cases hguard with
+      | inl h =>
+        have hgt : seg_count > UInt32.ofNat segs.size :=
+          UInt32.lt_iff_toNat_lt.mpr (by rw [u32_ofNat_toNat (by omega)]; exact h)
+        simp [hcsr, hgt_cap, hlen_ok, hgt, bind, Except.bind, pure, Except.pure]
+      | inr h =>
+        have hgt : seg_count > 64 := UInt32.lt_iff_toNat_lt.mpr (by exact h)
+        simp [hcsr, hgt_cap, hlen_ok, hgt, bind, Except.bind, pure, Except.pure]
+    · have hle1 : seg_count.toNat ≤ segs.size := by omega
+      have hle2 : seg_count.toNat ≤ MAX_SEGMENTS.toNat := by omega
+      have hngt1 : ¬ (UInt32.ofNat segs.size < seg_count) := fun h => by
+        have := UInt32.lt_iff_toNat_lt.mp h; rw [u32_ofNat_toNat (by omega)] at this; omega
+      have hngt2 : ¬ ((64 : UInt32) < seg_count) := fun h => by
+        have := UInt32.lt_iff_toNat_lt.mp h; have : (64 : UInt32).toNat = 64 := rfl; omega
+      obtain ⟨res, i', hloop, hspec⟩ :=
+        settle_loop_spec segs seg_count reading_len unchanged_mask model_covered_mask model_off
+          hle1 hle2 seg_count.toNat prev_settled 0 (by simp) (by simp)
+      refine ⟨res, ?_, ?_, fun h => by omega, fun _ => hspec, fun h => by omega⟩
+      · unfold settle
+        simp [hcsr, hgt_cap, hlen_ok, hngt1, hngt2, hloop, bind, Except.bind, pure, Except.pure]
+      · rw [hspec]
+        exact specSettleFrom_mono segs seg_count.toNat reading_len unchanged_mask model_covered_mask model_off
+          seg_count.toNat 0 prev_settled (by simp)
 
 theorem settle_ok (segs : Array Segment) (seg_count : UInt32) (reading_len prev_settled : UInt16)
     (unchanged_mask model_covered_mask : UInt64) (model_off : Bool)

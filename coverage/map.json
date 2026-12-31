@@ -47,6 +47,9 @@
       "extracted": "specs/extracted/request.qnt",
       "spec": "specs/request_spec.qnt",
       "module": "request_spec",
+      "verify_modules": [
+        {"module": "request_check_spec"}
+      ],
       "depth": 7,
       "witnesses": [
         "reload_lands_witness",
@@ -82,10 +85,10 @@
       "spec": "specs/compose_spec.qnt",
       "module": "compose_spec",
       "verify_modules": [
-        {"module": "compose_spec", "invariant": "safe_text"},
-        {"module": "compose_spec", "invariant": "safe_state"},
-        {"module": "compose_spec", "invariant": "safe_scores"},
-        {"module": "compose_spec", "invariant": "safe_contract"}
+        {"module": "compose_check_spec", "invariant": "safe_text"},
+        {"module": "compose_check_spec", "invariant": "safe_state"},
+        {"module": "compose_check_spec", "invariant": "safe_scores"},
+        {"module": "compose_check_spec", "invariant": "safe_contract"}
       ],
       "depth": 4,
       "witnesses": [
@@ -480,6 +483,13 @@
       "no_fault": {
         "theorem": "Segs.keep_surface_ok",
         "witness": "Segs.keep_surface_ok_witness"
+      },
+      "proof": "proofs/SegsProofs.lean"
+    },
+    "segs.can_settle_reading": {
+      "lean": ["Segs.can_settle_reading_spec"],
+      "no_fault": {
+        "theorem": "Segs.can_settle_reading_ok"
       },
       "proof": "proofs/SegsProofs.lean"
     },
@@ -1018,6 +1028,11 @@
       "proc": "compose.erase",
       "desc": "> -> >=",
       "reason": "When s.settled == s.reading, assigning s.settled = s.reading is an identical no-op; no state field or Effect changes."
+    },
+    {
+      "proc": "fix.revert",
+      "desc": "drop s.ready = false",
+      "reason": "Every reachable state with s.phase == .Showing already has s.ready == false (enforced by inv_state); dropping the redundant reset is behaviorally identical."
     }
   ]
 }

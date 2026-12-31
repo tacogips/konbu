@@ -32,6 +32,7 @@ _.path = ["./bin"]
 # Select only the Lean executable without adding its SDK linker to PATH.
 RAVEN_TOOL_LEAN = { value = """{% if env.RAVEN_TOOL_LEAN %}{{ env.RAVEN_TOOL_LEAN }}{% else %}{{ tools["github:leanprover/lean4"].path }}/bin/lean{% if os() == "windows" %}.exe{% endif %}{% endif %}""", tools = true }
 RAVEN_SPEC_ROOT = "vendor/raven/tests/parity_native"
+RAVEN_COMPILE_SLOTS = "3"
 
 [tasks.odin]
 description = "Build, run, or test an Odin package with output outside the checkout"
@@ -311,6 +312,7 @@ python -B tests/test_build_eval.py
 python -B tests/test_packages.py
 python -B tests/test_tool_identity.py
 python -B tests/test_verification.py
+python -B tests/test_raven_manifest.py
 python -B scripts/run_tests.py
 python -B tests/test_ui.py
 python -B tests/test_model_fetch_lifecycle.py
@@ -428,20 +430,33 @@ run = "bin/raven builds migrate"
 [tasks."build:cli"]
 depends = ["raven:checkout"]
 description = "Build Raven from the pinned Git submodule"
-sources = ["vendor/raven/cli/*.odin", "vendor/raven/formal/*.odin", "vendor/raven/support/*.odin", "vendor/raven/quint-odin/*.odin", "vendor/raven/lean-odin/Audit.lean", "vendor/raven/ir/args/*.odin", "vendor/raven/.git/HEAD", "scripts/raven-setup.py", "scripts/tool_identity.py"]
-outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = '''
 set -eu
-boot=$(python -B scripts/odin_paths.py)/raven-boot
-odin build vendor/raven/cli -o:none -out:"$boot"
-"$boot" install bin
-python -B scripts/tool_identity.py
+python3 -B scripts/build_once.py --out bin/raven --install \
+  --input 'vendor/raven/cli/*.odin' \
+  --input vendor/raven/cli/raven-builds.md \
+  --input 'vendor/raven/ir/*.odin' \
+  --input 'vendor/raven/ir/args/*.odin' \
+  --input 'vendor/raven/ir/cmd/*.odin' \
+  --input 'vendor/raven/ir/kernel/*.odin' \
+  --input 'vendor/raven/support/*.odin' \
+  --input 'vendor/raven/formal/*.odin' \
+  --input vendor/raven/formal/veil_fixture.json \
+  --input 'vendor/raven/formal/veil_testdata/*.json' \
+  --input 'vendor/raven/reuse/*.odin' \
+  --input 'vendor/raven/reuse/rule/*.odin' \
+  --input 'vendor/raven/quint-odin/*.odin' \
+  --input vendor/raven/lean-odin/Audit.lean \
+  --input vendor/raven/lean-odin/runtime.c \
+  --input 'vendor/raven/tests/parity_native/spec/*.odin' \
+  -- odin build vendor/raven/cli -o:size -out:{out}
+python3 -B scripts/tool_identity.py
 '''
 
 [tasks."build:ir"]
-description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
+description = "Build the IR worker in Raven's output directory when vendor/raven/ir changed"
 depends = ["build:cli"]
-run = "python -B scripts/build_ir_worker.py"
+run = "bin/raven ir build-worker"
 
 [tasks."verify:safety"]
 description = "Find unsafe thread, defer and memory patterns and test the safe examples"
@@ -451,95 +466,17 @@ set -eu
 safety=.agents/odin-safety
 python -B "$safety/check.py"
 python -B "$safety/test_check.py"
-flags=$(python -B scripts/odin_flags.py check)
-# shellcheck disable=SC2086
-odin check core/text -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/dict -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/rank -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/segs -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/lattice -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/kana -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/request -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/compose -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/fix -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check core/verify -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check dictfile -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check engine -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check correct -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check cmd/konbu-dict $flags
-# shellcheck disable=SC2086
-odin check cmd/konbu-cli $flags
-# shellcheck disable=SC2086
-odin check cmd/konbu-eval $flags
-# shellcheck disable=SC2086
-odin check tools/odin_scan $flags
-# shellcheck disable=SC2086
-odin check replay/request $flags
-# shellcheck disable=SC2086
-odin check replay/compose $flags
-# shellcheck disable=SC2086
-odin check replay/fix $flags
-# shellcheck disable=SC2086
-odin check model -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/bpe -no-entry-point $flags
-# Check any additional adapters, including zenz and rwkv in checkouts
-# that ship them. The Genmai packages below are always required.
-for adapter in model/*; do
-  [ -d "$adapter" ] || continue
-  case "$adapter" in model/bpe|model/gpt2|model/fetch) continue ;; esac
-  # shellcheck disable=SC2086
-  odin check "$adapter" -no-entry-point $flags
-  if [ -d "$adapter/metal" ]; then
-    # shellcheck disable=SC2086
-    odin check "$adapter/metal" -no-entry-point $flags
-  fi
-done
-# shellcheck disable=SC2086
-odin check model/gpt2 -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/gpt2/metal -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check model/fetch -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check cmd/konbu-model $flags
-# shellcheck disable=SC2086
-odin check settings -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check imk -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check app/konbu $flags
-# shellcheck disable=SC2086
-odin check worker -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check panel -no-entry-point $flags
-# shellcheck disable=SC2086
-odin check app/konbu-ui $flags
-# shellcheck disable=SC2086
-odin check tests/panel_bench $flags
+python -B scripts/verify_safety_checks.py
 python -B scripts/odin-build.py test "$safety/examples" -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 '''
 
 [tasks."verify:packages"]
 description = "Enforce konbu package import boundaries and Darwin import placement from scripts/packages.json"
 depends = ["builds:prepare"]
-run = "python -B scripts/verify_packages.py --workers 1"
+run = "python -B scripts/verify_packages.py --workers 2"
 
 [tasks."verify:gekko"]
-description = "Check and test the new and changed gekko packages (overlay, native_menu, popup)"
+description = "Check and test the gekko packages Konbu relies on most (overlay, native_menu, popup, window)"
 depends = ["build:cli"]
 run = '''
 set -eu
@@ -572,9 +509,10 @@ python -B "$deps" vendor/gekko/native_menu \
   --forbid vendor/gekko/overlay --forbid vendor/gekko/popup \
   --forbid-tests-under vendor/gekko/native_menu
 (cd vendor/gekko && python -B ../../.agents/odin-safety/check.py --strict overlay native_menu popup/list.odin popup/list_test.odin)
+(cd vendor/gekko && python -B ../../.agents/odin-safety/check.py window/types.odin window/session.odin window/backend.odin window/appkit.odin window/unattended_darwin.odin window/window_test.odin)
 
 # Ensure no product-specific names appear in general gekko packages.
-if grep -rni "konbu" vendor/gekko/overlay vendor/gekko/native_menu vendor/gekko/popup; then
+if grep -rni "konbu" vendor/gekko/overlay vendor/gekko/native_menu vendor/gekko/popup vendor/gekko/window; then
   echo "Product-specific name found in vendor/gekko" >&2
   exit 1
 fi
@@ -586,6 +524,8 @@ odin check vendor/gekko/overlay -no-entry-point $cflags
 odin check vendor/gekko/native_menu -no-entry-point $cflags
 # shellcheck disable=SC2086
 odin check vendor/gekko/popup -no-entry-point $cflags
+# shellcheck disable=SC2086
+odin check vendor/gekko/window -no-entry-point $cflags
 
 # Generate Lean placement oracle rows for popup/place_test.odin.
 mkdir -p "$RAVEN_OUTPUT_DIR"/gekko/popup/olean
@@ -597,6 +537,8 @@ python -B scripts/verification.py --input vendor/gekko/popup/Place.lean --input 
 python -B scripts/odin-build.py test vendor/gekko/overlay $tflags -define:ODIN_TEST_INLINE=true
 # shellcheck disable=SC2086
 python -B scripts/odin-build.py test vendor/gekko/native_menu $tflags -define:ODIN_TEST_INLINE=true
+# shellcheck disable=SC2086
+python -B scripts/odin-build.py test vendor/gekko/window $tflags -define:ODIN_TEST_INLINE=true
 # shellcheck disable=SC2086
 POPUP_PLACE_ORACLE="$RAVEN_OUTPUT_DIR"/gekko/popup/rows.txt python -B scripts/odin-build.py test vendor/gekko/popup $tflags -define:ODIN_TEST_THREADS=1
 # shellcheck disable=SC2086

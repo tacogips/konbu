@@ -11,17 +11,14 @@ See:
 - [docs/settings.md](docs/settings.md) — `settings.json` options (including `context_range` and `"line"` trade-offs)
 - [docs/adapters.md](docs/adapters.md) — model adapter contract for adding a new model family
 - [design-docs/measurements.md](design-docs/measurements.md) — recorded quality, latency, memory, soak, and coverage measurements
-- [design-docs/gekko-changes.md](design-docs/gekko-changes.md) — general-purpose additions to `vendor/gekko`
+- [design-docs/gekko-changes.md](design-docs/gekko-changes.md) — what Konbu added to Gekko
 
 ## Quick start
 
-For a fresh checkout, initialize the pinned Gekko dependency and apply the
-[UI extensions](design-docs/gekko-changes.md) once. Skip these two commands
-if the checkout already contains those extensions.
+For a fresh checkout, fetch the pinned [Gekko](https://github.com/tacogips/gekko) once:
 
 ```sh
 git submodule update --init -- vendor/gekko
-git -C vendor/gekko apply ../../patches/gekko.patch
 ```
 
 Run from the repository root in a trusted `mise` checkout:
@@ -160,9 +157,10 @@ Language models are never bundled in `Konbu.app` and are downloaded explicitly b
 - `mise run verify:packages` — enforces package dependency boundaries from `scripts/packages.json` (`core/*` imports only `raven:spec`, no concrete model engine imports in `engine`/`correct`/`worker`/`imk`, portable Darwin import placement).
 - `mise run verify:safety` — runs static memory/thread safety checks and strict `odin check` across all packages.
 - `mise run verify:sanitizers` — runs sanitizer test suites across `worker` (ASan + TSan), `engine` (ASan), `imk` (debug + ASan + release), and `panel` (ASan).
-- `mise run verify:gekko` — verifies the general `vendor/gekko` additions (`overlay`, `native_menu`, `popup`).
+- `mise run verify:gekko` — tests the Gekko packages Konbu relies on most (`overlay`, `native_menu`, `popup`, `window`) at the pinned revision.
 - `mise run verify:ui` — tests `settings`, `model/fetch`, and `app/konbu-ui` (Settings, Models, Check pages) in gekko unattended mode without showing a window or writing to `~/Library`.
-- `mise run coverage` / `mise run coverage:full` — runs the 7-step formal assurance pipeline (`scripts/coverage.py`; `coverage:full` disables all check/mutant caches with `--no-cache`) and writes `coverage/report.json` in the Raven output directory.
+- `mise run coverage` / `mise run coverage:full` — runs `bin/raven verify` (extractions, Lean proofs, Quint models, exhaustive Veil checks for all 10 invariants, all 35 witnesses, vectors, and replay) and adds core mapping, Lean theorem/obligation audits, fault probes, branch-instrumented replay, and mutants (`scripts/coverage.py`; `coverage:full` passes `--no-cache` and `raven verify --fresh`), writing `coverage/report.json` in the Raven output directory.
+- `bin/raven verify` — runs the project's formal verification plan from `raven.json` directly with content-addressed reuse.
 
 ### Data, models, release bundle, and evaluation
 
@@ -183,7 +181,7 @@ All pure decision logic lives under `core/`, verified directly from Odin source 
   - `core/dict` (`proofs/DictProofs.lean`) — dictionary hashing, binary/block search, v3 packed tokens/POS pairs/reverse index, compact connection lookup (`popcount64` / `edge_cost_compact`)
   - `core/kana` (`proofs/KanaProofs.lean`) — romaji automaton, JIS X 6002 / macOS kana table, number-key lookup, and dakuten/handakuten voicing
   - `core/lattice` (`proofs/LatticeProofs.lean`) — lattice construction, Viterbi relaxation, dual feasibility certificate (`feasible`), `path_ok`, `path_cost`, heap, N-best
-  - `core/segs` (`proofs/SegsProofs.lean`) — segment splitting, sticky surfaces, monotonic settling, commit boundaries, resizing, long-text chunk cuts
+  - `core/segs` (`proofs/SegsProofs.lean`) — segment splitting, sticky surfaces, 24-kana settling threshold (`can_settle_reading`), monotonic settling, commit boundaries, resizing, long-text chunk cuts
   - `core/rank` (`proofs/RankProofs.lean`) — fixed-point score mixing, admissibility, selection, effective dictionary weight, 5-beam generation gating
   - `core/verify` (`proofs/VerifyProofs.lean`) — reading verifier for generated candidates (kana, dictionary readings, rendaku/sokuonbin, protected ASCII spans, numbers/dates/counters/fractions)
 - **Quint models + native branch-instrumented replay** (`specs/*_spec.qnt`, `specs/extracted/*.qnt`, `replay/*`):

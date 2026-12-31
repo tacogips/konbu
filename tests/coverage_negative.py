@@ -2242,6 +2242,308 @@ class CoverageNegativeTests(unittest.TestCase):
             self.assertEqual(len(nd_muts), 1)
             self.assertFalse(nd_muts[0].get("functional_killed"))
 
+    # 33. Quint mutant with distinct verify_modules falls through from simulation-module
+    #     refute Veil no-verdict to verify_modules Veil checks, returning not_decided only
+    #     when verify_modules itself gives Veil no verdict.
+    def test_33_quint_mutant_verify_modules_fallback(self):
+        real_quint = shutil.which("quint")
+        self.assertIsNotNone(real_quint)
+
+        qmini_check_mod = """
+module qmini_check_spec {
+  import qmini as m from "./extracted/qmini"
+
+  type CheckAction =
+    | CInit
+    | CBump
+    | CReset
+
+  pure val Z: m::State = { count: 0 }
+
+  var st: m::State
+  var prev: m::State
+  var last: CheckAction
+  var ret_val: int
+  var faulted: bool
+
+  action init = all {
+    st' = Z,
+    prev' = Z,
+    last' = CInit,
+    ret_val' = 0,
+    faulted' = false,
+  }
+
+  action do_bump = {
+    val r = m::bump(st)
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = CBump,
+      ret_val' = r.ret,
+      faulted' = (faulted or r.fault),
+    }
+  }
+
+  action do_reset = {
+    val r = m::reset(st)
+    all {
+      st' = if (r.fault) st else r.st,
+      prev' = st,
+      last' = CReset,
+      ret_val' = r.ret,
+      faulted' = (faulted or r.fault),
+    }
+  }
+
+  action step = any { do_bump, do_reset }
+
+  val safe = and {
+    not(faulted),
+    st.count >= 0 and st.count <= 10,
+    match last {
+      | CInit => st.count == 0
+      | CBump =>
+          if (prev.count < 10) (st.count == prev.count + 1 and ret_val == st.count)
+          else (st.count == 10 and ret_val == 10)
+      | CReset => st.count == 0 and ret_val == 0
+    },
+  }
+}
+"""
+
+        def setup_proj(sub: Path) -> Path:
+            proj = make_fixture("quint", sub)
+            sp = proj / "specs" / "qmini_spec.qnt"
+            sp.write_text(sp.read_text(encoding="utf-8") + "\n" + qmini_check_mod, encoding="utf-8")
+            regen_quint_codegen(proj)
+            mp = proj / "coverage" / "map.json"
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            data["packages"]["qmini"]["verify_modules"] = [{"module": "qmini_check_spec"}]
+            mp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return proj
+
+        def make_fake_quint(sub: Path, marker_file: Path, *, fail_check_mod: bool) -> Path:
+            fake_quint = sub / ("fake_quint_both_nv.sh" if fail_check_mod else "fake_quint_sim_nv.sh")
+            check_branch = (
+                'if grep -q "import qmini_spec " "$2" || grep -q "import qmini_check_spec " "$2"; then'
+                if fail_check_mod
+                else 'if grep -q "import qmini_spec " "$2"; then'
+            )
+            fake_quint.write_text(
+                f'#!/bin/sh\n'
+                f'case "$2" in\n'
+                f'  */mut/*)\n'
+                f'    mut_id=$(echo "$2" | sed \'s|.*/mut/\\([^/]*\\)/.*|\\1|\')\n'
+                f'    out_file=""\n'
+                f'    prev=""\n'
+                f'    for a in "$@"; do\n'
+                f'      if [ "$prev" = "--out" ]; then out_file="$a"; fi\n'
+                f'      prev="$a"\n'
+                f'    done\n'
+                f'    if [ "$1" = "run" ]; then\n'
+                f'      if [ ! -f "{marker_file}" ] && grep -q "count: 0" "$(dirname "$2")/extracted/qmini.qnt"; then\n'
+                f'        echo "$mut_id" > "{marker_file}"\n'
+                f'      fi\n'
+                f'      if [ -f "{marker_file}" ] && [ "$mut_id" = "$(cat "{marker_file}")" ]; then\n'
+                f'        if [ -n "$out_file" ]; then printf \'{{"status":"ok","errors":[]}}\\n\' > "$out_file"; fi\n'
+                f'        exit 0\n'
+                f'      fi\n'
+                f'    fi\n'
+                f'    if [ "$1" = "verify" ] && [ -f "{marker_file}" ] && [ "$mut_id" = "$(cat "{marker_file}")" ]; then\n'
+                f'      {check_branch}\n'
+                f'        if [ -n "$out_file" ]; then\n'
+                f'          printf \'{{"status":"error","errors":[{{"explanation":"Veil could not build a model checker for the spec: maximum recursion depth has been reached"}}]}}\\n\' > "$out_file"\n'
+                f'        fi\n'
+                f'        exit 1\n'
+                f'      fi\n'
+                f'    fi\n'
+                f'    ;;\n'
+                f'esac\n'
+                f'exec "{real_quint}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_quint.chmod(0o755)
+            return fake_quint
+
+        # 33a. Simulator misses mutant and Veil hits maxRecDepth on qmini_spec,
+        #      but verify_modules (qmini_check_spec) runs real Veil and kills it cleanly.
+        with self.subTest(case="verify_modules_decides_mutant"):
+            sub = self.tmp / "v1_mut_vm_kill"
+            sub.mkdir()
+            proj = setup_proj(sub)
+            marker_file = sub / "chosen_mut.txt"
+            fake_quint = make_fake_quint(sub, marker_file, fail_check_mod=False)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_QUINT": str(fake_quint),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertEqual(rc, 0, f"verify_modules should decide mutant cleanly:\n{out}")
+            self.assertTrue(rep.get("passed"))
+            self.assertEqual(rep.get("counts", {}).get("mutants_not_decided"), 0)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed"), 5)
+            self.assertEqual(rep.get("counts", {}).get("mutants_counted"), 5)
+            all_muts = [m for mlist in rep.get("mutants", {}).values() for m in mlist]
+            self.assertTrue(
+                any("qmini_check_spec.safe" in m.get("detail", "") for m in all_muts),
+                f"expected at least one mutant decided by qmini_check_spec.safe: {all_muts}",
+            )
+
+        # 33b. When verify_modules itself also hits Veil no verdict, mutant is still not_decided.
+        with self.subTest(case="verify_modules_no_verdict_returns_not_decided"):
+            sub = self.tmp / "v1_mut_vm_nv"
+            sub.mkdir()
+            proj = setup_proj(sub)
+            marker_file = sub / "chosen_mut.txt"
+            fake_quint = make_fake_quint(sub, marker_file, fail_check_mod=True)
+            rc, out, rep = run_cov(
+                proj,
+                sub / "work",
+                isolate_cache=True,
+                env_overrides={
+                    "RAVEN_TOOL_QUINT": str(fake_quint),
+                    "KONBU_EVIDENCE_DIR": str(sub / "evidence"),
+                },
+            )
+            self.assertEqual(rc, 0, f"4/5 killed + 1 verify_modules not_decided should pass 80%:\n{out}")
+            self.assertEqual(rep.get("counts", {}).get("mutants_not_decided"), 1)
+            self.assertEqual(rep.get("counts", {}).get("mutants_killed"), 4)
+            all_muts = [m for mlist in rep.get("mutants", {}).values() for m in mlist]
+            nd_muts = [m for m in all_muts if m.get("status") == "not_decided"]
+            self.assertEqual(len(nd_muts), 1)
+            self.assertIn("qmini_check_spec.safe", nd_muts[0].get("detail", ""))
+
+    # 34. Changing packages.<pkg>.module invalidates probe_cache.json and mutant_cache.json.
+    def test_34_probe_and_mutant_cache_module_invalidation(self):
+        sub = self.tmp / "probe_mod_inv"
+        sub.mkdir()
+        proj = make_fixture("quint", sub)
+        sp = proj / "specs" / "qmini_spec.qnt"
+        sp.write_text(
+            sp.read_text(encoding="utf-8")
+            + "\nmodule qmini_noop {\n"
+            + '  import qmini as m from "./extracted/qmini"\n'
+            + "  var dummy: int\n"
+            + "  action init = dummy' = 0\n"
+            + "  action step = dummy' = 0\n"
+            + "  val safe = true\n"
+            + "}\n",
+            encoding="utf-8",
+        )
+        regen_quint_codegen(proj)
+        work = sub / "work"
+        mut_cache = sub / "mut_cache.json"
+        cc_dir = sub / "check_cache"
+        # Baseline run populates probe_cache.json and mutant_cache.json for module=qmini_spec.
+        rc1, out1, rep1 = run_cov(proj, work, cache_file=mut_cache, check_cache_dir=cc_dir)
+        self.assertEqual(rc1, 0, f"baseline probe_cache run failed:\n{out1}")
+        self.assertEqual(rep1.get("counts", {}).get("obligations_covered"), 2)
+        self.assertTrue((work / "probe_cache.json").is_file())
+
+        # Switch packages.qmini.module to qmini_noop with cache still enabled:
+        # neither probe_cache.json nor mutant_cache.json may return stale hits.
+        mp = proj / "coverage" / "map.json"
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        data["packages"]["qmini"]["module"] = "qmini_noop"
+        data["packages"]["qmini"]["witnesses"] = []
+        mp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+        rc2, out2, rep2 = run_cov(proj, work, cache_file=mut_cache, check_cache_dir=cc_dir)
+        self.assertNotEqual(rc2, 0, f"switching module to qmini_noop must fail fault probes:\n{out2}")
+        self.assertEqual(rep2.get("counts", {}).get("obligations_covered"), 0)
+        failures = "\n".join(rep2.get("failures", []))
+        self.assertIn("fault probe not caught", failures)
+        all_muts = [m for mlist in rep2.get("mutants", {}).values() for m in mlist]
+        self.assertGreater(len(all_muts), 0)
+        self.assertTrue(
+            all(not m.get("cached") for m in all_muts),
+            f"mutant_cache.json returned stale hit after module change: {all_muts}",
+        )
+
+    # 35. Direct Lean mutant compilation recompiles intermediate proof modules importing the mutated extraction.
+    def test_35_lean_mutant_intermediate_module_recompiled(self):
+        import coverage as cov_mod
+
+        # 35a. Unit check of topological dependent discovery.
+        graph_root = self.tmp / "lean_dep_graph"
+        (graph_root / "proofs" / "extracted").mkdir(parents=True)
+        (graph_root / "proofs" / "extracted" / "Ext.lean").write_text("def extFn : Nat := 1\n", encoding="utf-8")
+        (graph_root / "proofs" / "Mid.lean").write_text(
+            "import proofs.extracted.Ext\ndef midFn : Nat := extFn\n", encoding="utf-8"
+        )
+        (graph_root / "proofs" / "Other.lean").write_text("def otherFn : Nat := 2\n", encoding="utf-8")
+        (graph_root / "proofs" / "Proof.lean").write_text(
+            "import proofs.Mid\nimport proofs.Other\ndef proofFn : Nat := midFn + otherFn\n", encoding="utf-8"
+        )
+        order = cov_mod._lean_dependents_in_topo_order(
+            graph_root, "proofs/Proof.lean", "proofs/extracted/Ext.lean"
+        )
+        self.assertEqual(
+            order,
+            ["proofs/extracted/Ext.lean", "proofs/Mid.lean", "proofs/Proof.lean"],
+        )
+
+        # 35b. End-to-end Lean fixture with intermediate helper importing proofs.extracted.Tiny.
+        sub = self.tmp / "lean_mid_mut"
+        sub.mkdir()
+        proj = make_fixture("lean", sub)
+        (proj / "proofs" / "TinyMid.lean").write_text(
+            "import proofs.extracted.Tiny\n\n"
+            "namespace Tiny\n\n"
+            "private theorem add_ok_mid {a b : UInt32} (h : a.toNat + b.toNat < 4294967296) :\n"
+            "    raven_add_u32 a b = .ok (a + b) := by\n"
+            "  unfold raven_add_u32; simp [h]\n\n"
+            "theorem inc_mid_lemma (x : UInt32) (hx : x.toNat < 1000) :\n"
+            "    inc x = .ok (if x < 100 then x + 1 else 100) := by\n"
+            "  unfold inc\n"
+            "  by_cases h : x < 100\n"
+            "  · have h1 : (1 : UInt32).toNat = 1 := by decide\n"
+            "    have ha : raven_add_u32 x 1 = .ok (x + 1) := add_ok_mid (by omega)\n"
+            "    simp [h, ha]\n"
+            "  · simp [h, pure, Except.pure]\n\n"
+            "end Tiny\n",
+            encoding="utf-8",
+        )
+        (proj / "proofs" / "TinyUnrelated.lean").write_text(
+            "namespace Tiny\ndef unrelatedConst : Nat := 7\nend Tiny\n",
+            encoding="utf-8",
+        )
+        pf = proj / "proofs" / "TinyProofs.lean"
+        pf_text = pf.read_text(encoding="utf-8")
+        pf_text = "import proofs.TinyMid\nimport proofs.TinyUnrelated\n" + pf_text
+        old_inc_spec = (
+            "theorem inc_spec (x : UInt32) (hx : x.toNat < 1000) :\n"
+            "    inc x = .ok (if x < 100 then x + 1 else 100) := by\n"
+            "  unfold inc\n"
+            "  by_cases h : x < 100\n"
+            "  · have h1 : (1 : UInt32).toNat = 1 := by decide\n"
+            "    have ha : raven_add_u32 x 1 = .ok (x + 1) := add_ok (by omega)\n"
+            "    simp [h, ha]\n"
+            "  · simp [h, pure, Except.pure]"
+        )
+        new_inc_spec = (
+            "theorem inc_spec (x : UInt32) (hx : x.toNat < 1000) :\n"
+            "    inc x = .ok (if x < 100 then x + 1 else 100) :=\n"
+            "  inc_mid_lemma x hx"
+        )
+        self.assertIn(old_inc_spec, pf_text)
+        pf.write_text(pf_text.replace(old_inc_spec, new_inc_spec), encoding="utf-8")
+
+        rc, out, rep = run_cov(proj, sub / "work", isolate_cache=True)
+        self.assertEqual(rc, 0, f"Lean mutant with intermediate proof module failed:\n{out}")
+        self.assertTrue(rep.get("passed"))
+        inc_muts = [m for m in rep.get("mutants", {}).get("tiny.inc", []) if m.get("status") != "invalid"]
+        self.assertGreater(len(inc_muts), 0)
+        self.assertTrue(
+            all(m.get("status") == "killed" and m.get("functional_killed") for m in inc_muts),
+            f"expected all tiny.inc mutants functionally killed via TinyMid.lean: {inc_muts}",
+        )
+
 
 def run_alone(name: str) -> bool:
     start = time.monotonic()
@@ -2259,9 +2561,28 @@ def run_alone(name: str) -> bool:
     return ok
 
 
+# Longest tests run first (LPT scheduling) so the 2-worker pool finishes without a long tail.
+SLOW_TESTS_FIRST = (
+    "test_23_check_reuse_quint_invalidation_and_broken_invariant",
+    "test_31_bounded_fallback_verdicts",
+    "test_16_safe_without_no_fault",
+    "test_34_probe_and_mutant_cache_module_invalidation",
+    "test_24_check_reuse_lean_invalidation_and_always_audit",
+    "test_08_unreached_action",
+    "test_25_check_reuse_damaged_store_and_failures_not_stored",
+    "test_32_quint_mutant_no_verdict_not_decided",
+    "test_29_le10_compose_witness_provenance",
+    "test_33_quint_mutant_verify_modules_fallback",
+    "test_10_violated_invariant",
+    "test_22_quint_tool_crash_timeout_and_cannot_start",
+    "test_26_le2_crashed_and_failed_mutant_checkers",
+)
+
+
 def run_all() -> int:
-    names = unittest.TestLoader().getTestCaseNames(CoverageNegativeTests)
-    # Run the longest checks last so the short checks can finish first.
+    names = list(unittest.TestLoader().getTestCaseNames(CoverageNegativeTests))
+    rank = {name: i for i, name in enumerate(SLOW_TESTS_FIRST)}
+    names.sort(key=lambda n: (rank.get(n, len(SLOW_TESTS_FIRST)), n))
     with ThreadPoolExecutor(WORKERS) as pool:
         results = list(pool.map(run_alone, names))
     print(f"Ran {len(results)} tests, {results.count(False)} failed")

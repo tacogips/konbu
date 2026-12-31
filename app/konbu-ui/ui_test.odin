@@ -1942,3 +1942,68 @@ test_u3_localize_all_model_fetch_errors_and_glyphs :: proc(t: ^testing.T) {
 		verify_ui_glyphs_present(t, got, 12.5)
 	}
 }
+
+@(test)
+test_waker_delivers_download_and_empty_click_is_clean :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	app: App
+	testing.expect(t, app_init(&app, App_Config{
+		initial_page  = .Models,
+		manifest_path = fx.manifest_ok,
+		base_url      = fx.base_url,
+		unattended    = true,
+	}), "app_init")
+	defer app_destroy(&app)
+
+	// Clicking empty background space must not mark the scene dirty or rebuild.
+	gen_before := app.generation
+	app_handle_pointer(&app, window.Pointer{kind = .Down, x = 2, y = 2, click_count = 1})
+	app_handle_pointer(&app, window.Pointer{kind = .Up, x = 2, y = 2, click_count = 1})
+	testing.expect_value(t, app.generation, gen_before)
+	testing.expect(t, !app.dirty)
+
+	// Attach a real window.Waker and verify background download completion signals it
+	// without any polling timer.
+	Wake_State :: struct {
+		wakes: int,
+		app:   ^App,
+	}
+	ws := Wake_State{app = &app}
+	on_wake :: proc(_: ^window.Waker, user: rawptr) {
+		s := (^Wake_State)(user)
+		s.wakes += 1
+		_ = app_poll_download(s.app)
+	}
+	waker: window.Waker
+	testing.expect_value(t, window.waker_start(&waker, on_wake, &ws, common_modes = true), window.Waker_Error.None)
+	defer {
+		download_set_waker(&app.downloads, nil)
+		download_cancel_and_join(&app.downloads)
+		testing.expect_value(t, window.waker_release(&waker), window.Waker_Error.None)
+	}
+	download_set_waker(&app.downloads, &waker)
+	testing.expect(t, download_start(&app.downloads, Download_Request{
+		model_index   = 0,
+		model_name    = app.models[0].entry.name,
+		out_dir       = app.paths.models_dir,
+		manifest_path = fx.manifest_ok,
+		base_url      = fx.base_url,
+	}), "start download")
+
+	deadline := time.tick_add(time.tick_now(), 10 * time.Second)
+	for time.tick_diff(time.tick_now(), deadline) > 0 {
+		_ = window.waker_poll(&waker)
+		if app.dl_snap.result_ok && !app.dl_snap.active {
+			break
+		}
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, ws.wakes > 0, "download worker must signal window.Waker")
+	testing.expect(t, app.dl_snap.result_ok && !app.dl_snap.active, "download completed via waker")
+	testing.expect(t, app.models[0].installed, "installed state refreshed on waker completion")
+}
