@@ -1100,8 +1100,15 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 	app.width = 720.0
 	app.height = 320.0
 	app.page = .Settings
+	app.scroll_y[.Settings] = 0
 	testing.expect(t, app_rebuild_scene(&app), "rebuild settings 720x320")
-	_ = app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_END})
+	// Scroll until the punctuation row is in view (it sits above Space-after-English and Latin-keys).
+	for _ in 0 ..< 24 {
+		if r, ok := app_control_rect(&app, ID_PUNCT_COMMA_PERIOD); ok && r.height >= 20.0 {
+			break
+		}
+		_ = app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_DOWN})
+	}
 	testing.expect(t, app_click_control(&app, ID_PUNCT_COMMA_PERIOD), "click scrolled-into-view punctuation button")
 	testing.expect_value(t, app.cfg.punctuation, settings.Punctuation.Comma_Period)
 
@@ -1672,13 +1679,24 @@ test_u1_konbu_ui_320px_truncation_overlap_3digit_and_glyphs :: proc(t: ^testing.
 		testing.expect(t, app_rebuild_scene(&app))
 		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Settings top")
 		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_SETTINGS), "Settings tab untruncated")
+		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_KEYS), "Keys tab untruncated")
 		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_MODELS), "Models tab untruncated")
 		testing.expect(t, app_has_label_containing(&app, TEXT_TAB_CHECK), "Check tab untruncated")
-		app_set_scroll(&app, app_max_scroll(&app))
-		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Settings bottom")
+		app_set_scroll(&app, min(app_max_scroll(&app), 320.0))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Settings mid")
 		testing.expect(t, app_has_label_containing(&app, "200文字/側"), "3-digit context range value untruncated")
 		testing.expect(t, app_has_label_containing(&app, "-10"), "-10 button untruncated")
 		testing.expect(t, app_has_label_containing(&app, "+10"), "+10 button untruncated")
+		app_set_scroll(&app, app_max_scroll(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Settings bottom")
+
+		// Also verify Keys page at 320 px and 720 px (top and bottom).
+		app.page = .Keys
+		app.scroll_y[.Keys] = 0
+		testing.expect(t, app_rebuild_scene(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Keys top")
+		app_set_scroll(&app, app_max_scroll(&app))
+		verify_scene_no_overlap_and_no_unellipsized_cut(t, &app, w, "Keys bottom")
 	}
 
 	// Check Models page at 320 px with 3-digit download progress, 3-digit cleanup preview (105 items),
@@ -2006,4 +2024,257 @@ test_waker_delivers_download_and_empty_click_is_clean :: proc(t: ^testing.T) {
 	testing.expect(t, ws.wakes > 0, "download worker must signal window.Waker")
 	testing.expect(t, app.dl_snap.result_ok && !app.dl_snap.active, "download completed via waker")
 	testing.expect(t, app.models[0].installed, "installed state refreshed on waker completion")
+}
+
+// Verify `space_after_english` toggle persists to settings.json and all 9 punctuation styles +
+// 4 top-bar tabs lay out with zero overlap and zero truncation at small and normal window sizes.
+@(test)
+test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	sf_path, _ := filepath.join({fx.konbu_home, "settings.json"}, context.allocator)
+	defer delete(sf_path)
+
+	app: App
+	testing.expect(t, app_init(&app, App_Config{
+		initial_page  = .Settings,
+		manifest_path = fx.manifest_ok,
+		unattended    = true,
+	}))
+	defer app_destroy(&app)
+
+	// Default space_after_english is true; clicking toggle saves false, clicking again saves true.
+	testing.expect_value(t, app.cfg.space_after_english, true)
+	app_set_scroll(&app, app_max_scroll(&app))
+	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_SPACE_EN_TITLE))
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
+	testing.expect_value(t, app.cfg.space_after_english, false)
+	lr := settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr.status, settings.Load_Status.Ok)
+	testing.expect_value(t, lr.settings.space_after_english, false)
+
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
+	testing.expect_value(t, app.cfg.space_after_english, true)
+	lr = settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr.settings.space_after_english, true)
+
+	// Check 4 top-bar tabs & 9 punctuation styles at small and normal window sizes.
+	rects_overlap :: proc(a, b: ui.Rect) -> bool {
+		return a.left < b.left + b.width && b.left < a.left + a.width &&
+		       a.top < b.top + b.height && b.top < a.top + a.height
+	}
+
+	Size :: struct { w, h: f64 }
+	sizes := [?]Size{{320, 240}, {420, 300}, {560, 320}, {564, 320}, {720, 560}}
+	tab_ids := [?]ui.ID{ID_TAB_SETTINGS, ID_TAB_KEYS, ID_TAB_MODELS, ID_TAB_CHECK}
+	for sz in sizes {
+		app.width = sz.w
+		app.height = sz.h
+		app.scroll_y[.Settings] = 0
+		testing.expect(t, app_rebuild_scene(&app))
+
+		// Top bar: all 4 tabs visible, non-overlapping, zero truncation.
+		tab_rects: [4]ui.Rect
+		for tid, ti in tab_ids {
+			r, ok := app_control_rect(&app, tid)
+			testing.expectf(t, ok, "tab %d missing at %.0fx%.0f", ti, sz.w, sz.h)
+			tab_rects[ti] = r
+			testing.expectf(t, r.left >= 0 && r.left + r.width <= f32(sz.w), "tab %d out of bounds at %.0fx%.0f", ti, sz.w, sz.h)
+		}
+		for i in 0 ..< 4 {
+			for j in i + 1 ..< 4 {
+				testing.expectf(t, !rects_overlap(tab_rects[i], tab_rects[j]), "tabs %d/%d overlap at %.0fx%.0f", i, j, sz.w, sz.h)
+			}
+		}
+		testing.expectf(t, app_has_label_containing(&app, TEXT_TAB_SETTINGS), "tab settings truncated at %.0fx%.0f", sz.w, sz.h)
+		testing.expectf(t, app_has_label_containing(&app, TEXT_TAB_KEYS), "tab keys truncated at %.0fx%.0f", sz.w, sz.h)
+		testing.expectf(t, app_has_label_containing(&app, TEXT_TAB_MODELS), "tab models truncated at %.0fx%.0f", sz.w, sz.h)
+		testing.expectf(t, app_has_label_containing(&app, TEXT_TAB_CHECK), "tab check truncated at %.0fx%.0f", sz.w, sz.h)
+
+		// Scroll down to punctuation card and verify all 9 buttons fit without overlap or truncation.
+		app_set_scroll(&app, min(app_max_scroll(&app), 420.0))
+		// Keep scrolling in steps until all 9 are visible simultaneously (or verify each).
+		found_all := false
+		for sc := 0.0; sc <= app_max_scroll(&app) + 1.0; sc += 40.0 {
+			app_set_scroll(&app, sc)
+			p_rects: [9]ui.Rect
+			all_vis := true
+			for pi in 0 ..< 9 {
+				r, ok := app_control_rect(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi))
+				if !ok || r.height < 28.0 {
+					all_vis = false
+					break
+				}
+				p_rects[pi] = r
+			}
+			if all_vis {
+				found_all = true
+				for i in 0 ..< 9 {
+					testing.expectf(t, p_rects[i].left >= 0 && p_rects[i].left + p_rects[i].width <= f32(sz.w), "punct %d out of bounds at %.0fx%.0f", i, sz.w, sz.h)
+					lbl := settings.punctuation_label(settings.Punctuation(i))
+					testing.expectf(t, app_has_label_containing(&app, lbl), "punct %q truncated at %.0fx%.0f", lbl, sz.w, sz.h)
+					for j in i + 1 ..< 9 {
+						testing.expectf(t, !rects_overlap(p_rects[i], p_rects[j]), "punct %d/%d overlap at %.0fx%.0f", i, j, sz.w, sz.h)
+					}
+				}
+				break
+			}
+		}
+		testing.expectf(t, found_all, "could not view all 9 punct buttons at %.0fx%.0f", sz.w, sz.h)
+	}
+
+	// Verify clicking all 9 punctuation styles saves each to settings.json.
+	app.width = 720
+	app.height = 560
+	app_set_scroll(&app, app_max_scroll(&app))
+	for pi in 0 ..< 9 {
+		testing.expect(t, app_click_control(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi)))
+		loaded := settings.load(sf_path, context.allocator)
+		testing.expect_value(t, loaded.settings.punctuation, settings.Punctuation(pi))
+	}
+}
+
+// Verify Keys page (`キー`): all 12 actions, record/change/add/remove/reset, Konbu duplicate
+// refusal, plain-typing/reserved-basic refusal, macOS 60/61 conflict warning, notes, and invalid_keys.
+@(test)
+test_keys_page_record_conflicts_and_invalid_banner :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	sf_path, _ := filepath.join({fx.konbu_home, "settings.json"}, context.allocator)
+	defer delete(sf_path)
+
+	// 1. Test invalid_keys banner without overwriting file.
+	bad_raw := `{"live": true, "keys": {"erase": ["a"], "unknown_action": ["ctrl+z"]}}`
+	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)bad_raw) == nil)
+
+	sys_hk := [2]settings.System_Hotkey{
+		{id = 60, enabled = true, chord = settings.Key_Chord{keycode = settings.VK_SPACE, mods = {.Control}}},
+		{id = 61, enabled = true, chord = settings.Key_Chord{keycode = settings.VK_O, mods = {.Control}}},
+	}
+
+	app: App
+	testing.expect(t, app_init(&app, App_Config{
+		initial_page                 = .Keys,
+		manifest_path                = fx.manifest_ok,
+		unattended                   = true,
+		has_system_hotkeys_override  = true,
+		system_hotkeys_override      = sys_hk,
+		system_hotkey_count_override = 2,
+	}))
+	defer app_destroy(&app)
+
+	testing.expect(t, app.invalid_keys)
+	testing.expect(t, app_has_label_containing(&app, "keys に無効"))
+	testing.expect(t, app_has_label_containing(&app, "Karabiner"))
+	testing.expect(t, app_has_label_containing(&app, "settings.json"))
+	// File untouched before any user save.
+	raw_after, rerr := os.read_entire_file_from_path(sf_path, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	testing.expect_value(t, string(raw_after), bad_raw)
+	delete(raw_after)
+
+	// 2. Verify all 12 action titles appear when scrolling through the Keys page.
+	for act in settings.Key_Action {
+		want_lbl := key_action_label_ja(act)
+		seen := false
+		for sc := 0.0; sc <= app_max_scroll(&app) + 1.0; sc += 120.0 {
+			app_set_scroll(&app, sc)
+			if app_has_label_containing(&app, want_lbl) {
+				seen = true
+				break
+			}
+		}
+		testing.expectf(t, seen, "Keys page missing action %v (%q)", act, want_lbl)
+	}
+
+	// 3. Click `変更` on Next_Candidate slot 1 (`Ctrl+N`), ignore modifier-only key,
+	//    record `Ctrl+O` (which conflicts with macOS 61 override -> saves + warns!).
+	scroll_to_control :: proc(a: ^App, id: ui.ID) -> bool {
+		for sc := 0.0; sc <= a.content_height[a.page] + 1.0; sc += 80.0 {
+			app_set_scroll(a, sc)
+			if r, ok := app_control_rect(a, id); ok && r.height >= 20.0 {
+				return true
+			}
+			if sc >= app_max_scroll(a) {
+				break
+			}
+		}
+		return false
+	}
+
+	testing.expect(t, scroll_to_control(&app, keys_change_control_id(.Next_Candidate, 1)))
+	testing.expect(t, app_click_control(&app, keys_change_control_id(.Next_Candidate, 1)))
+	testing.expect(t, app.keys_recording)
+	// Modifier-only key must be ignored (stays recording).
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_CONTROL, modifiers = {.Control}}))
+	testing.expect(t, app.keys_recording)
+	// Press Ctrl+O -> saves, clears invalid_keys, warns about macOS 61 conflict!
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_O, modifiers = {.Control}}))
+	testing.expect(t, !app.keys_recording)
+	testing.expect(t, !app.invalid_keys)
+	testing.expect_value(t, app.cfg.keys[.Next_Candidate].chords[1], settings.Key_Chord{keycode = settings.VK_O, mods = {.Control}})
+	testing.expect(t, strings.contains(app.keys_msg, "競合"))
+	// Inline macOS conflict badge appears on the card too.
+	testing.expect(t, app_has_label_containing(&app, TEXT_KEYS_SYS_CONFLICT_61))
+	// Only differing action ("next_candidate") is saved in settings.json!
+	saved_bytes, serr := os.read_entire_file_from_path(sf_path, context.allocator)
+	testing.expect_value(t, serr, nil)
+	saved_str := string(saved_bytes)
+	testing.expect(t, strings.contains(saved_str, `"next_candidate"`))
+	testing.expect(t, strings.contains(saved_str, `"ctrl+o"`))
+	testing.expect(t, !strings.contains(saved_str, `"prev_candidate"`))
+	delete(saved_bytes)
+
+	// 4. Konbu duplicate refusal: trying to add `Ctrl+O` to Prev_Candidate is refused!
+	testing.expect(t, scroll_to_control(&app, keys_add_control_id(.Prev_Candidate)))
+	testing.expect(t, app_click_control(&app, keys_add_control_id(.Prev_Candidate)))
+	testing.expect(t, app.keys_recording)
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_O, modifiers = {.Control}}))
+	testing.expect(t, !app.keys_recording)
+	testing.expect(t, app.keys_msg_is_error)
+	testing.expect(t, strings.contains(app.keys_msg, "Konbu 内"))
+	testing.expect_value(t, app.cfg.keys[.Prev_Candidate].count, 2)
+
+	// 5. Plain typing refusal (`a`) and reserved basic key refusal (`space` on Prev_Candidate).
+	testing.expect(t, app_click_control(&app, keys_add_control_id(.Prev_Candidate)))
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_A, modifiers = {}}))
+	testing.expect(t, app.keys_msg_is_error)
+	testing.expect(t, strings.contains(app.keys_msg, "修飾キーなし"))
+
+	testing.expect(t, app_click_control(&app, keys_add_control_id(.Prev_Candidate)))
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_SPACE, modifiers = {}}))
+	testing.expect(t, app.keys_msg_is_error)
+	testing.expect(t, strings.contains(app.keys_msg, "基本機能"))
+
+	// 6. Escape cancels recording cleanly.
+	testing.expect(t, app_click_control(&app, keys_add_control_id(.Prev_Candidate)))
+	testing.expect(t, app.keys_recording)
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_ESCAPE, modifiers = {}}))
+	testing.expect(t, !app.keys_recording)
+	testing.expect_value(t, app.cfg.keys[.Prev_Candidate].count, 2)
+
+	// 7. Add `Opt+P` to Prev_Candidate, then remove it, then Reset to defaults.
+	testing.expect(t, app_click_control(&app, keys_add_control_id(.Prev_Candidate)))
+	testing.expect(t, app_handle_key(&app, window.Key{kind = .Down, key_code = window.KEY_P, modifiers = {.Option}}))
+	testing.expect_value(t, app.cfg.keys[.Prev_Candidate].count, 3)
+
+	testing.expect(t, scroll_to_control(&app, keys_remove_control_id(.Prev_Candidate, 2)))
+	testing.expect(t, app_click_control(&app, keys_remove_control_id(.Prev_Candidate, 2)))
+	testing.expect_value(t, app.cfg.keys[.Prev_Candidate].count, 2)
+
+	app_set_scroll(&app, 0)
+	testing.expect(t, app_click_control(&app, ID_KEYS_RESET))
+	testing.expect_value(t, app.cfg.keys, settings.default_keys())
+	reset_bytes, rrerr := os.read_entire_file_from_path(sf_path, context.allocator)
+	testing.expect_value(t, rrerr, nil)
+	testing.expect(t, !strings.contains(string(reset_bytes), `"keys"`))
+	delete(reset_bytes)
 }

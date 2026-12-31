@@ -522,11 +522,14 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 	st.settings_loaded = false
 	st.settings_broken = false
 	st.settings_invalid_context_range = false
+	st.settings_invalid_keys = false
 	st.settings_has_mtime = false
 	st.settings_mtime = {}
 	st.settings_cur = settings.defaults()
 	st.punctuation_default = engine_punctuation(st.settings_cur.punctuation)
 	st.latin_keys = st.settings_cur.latin_keys
+	st.space_after_english = st.settings_cur.space_after_english
+	st.keys = st.settings_cur.keys
 	ok = true
 	return true
 }
@@ -549,6 +552,11 @@ engine_punctuation :: proc "contextless" (p: settings.Punctuation) -> engine.Pun
 	case .Comma_Period: return .Comma_Period
 	case .Kuten_Period: return .Kuten_Period
 	case .Comma_Touten: return .Comma_Touten
+	case .Ascii_Comma_Touten: return .Ascii_Comma_Touten
+	case .Ascii_Comma_Period: return .Ascii_Comma_Period
+	case .Kuten_Ascii_Period: return .Kuten_Ascii_Period
+	case .Comma_Ascii_Period: return .Comma_Ascii_Period
+	case .Ascii_Comma_Ascii_Period: return .Ascii_Comma_Ascii_Period
 	}
 	return .Kuten_Touten
 }
@@ -605,17 +613,24 @@ apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_r
 	st.settings_has_mtime = lr.has_mtime
 	st.settings_broken = (lr.status == .Broken)
 	st.settings_invalid_context_range = lr.invalid_context_range
+	st.settings_invalid_keys = lr.invalid_keys
 	st.settings_loaded = true
 
 	st.live_default = lr.settings.live
 	st.use_context = lr.settings.use_context
 	st.context_range = model_context_range(lr.settings.context_range)
 	st.latin_keys = lr.settings.latin_keys
+	st.space_after_english = lr.settings.space_after_english
+	st.keys = lr.settings.keys
 	punct := engine_punctuation(lr.settings.punctuation)
 	st.punctuation_default = punct
 	for _, e in st.entries {
 		if e != nil && !e.closed && e.has_sess {
 			engine.session_set_punctuation(&e.sess, punct)
+			if e.sess.comp.mode == .Empty && e.sess.kana_state.pending_len == 0 {
+				e.active_keys = lr.settings.keys
+				engine.session_set_space_after_english(&e.sess, lr.settings.space_after_english)
+			}
 		}
 	}
 	if !lr.settings.use_context {
@@ -1063,7 +1078,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 
 	if entry.sess.comp.mode == .Choose {
 		if entry.sess.choose_touched {
-			if entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND {
+			if entry.active_ticket != 0 && (entry.active_round == ENGLISH_ROUND || entry.active_round == ENGLISH_BASE_ROUND) {
 				invalidate_entry_request(st, entry)
 			}
 			return
@@ -1073,6 +1088,12 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 			if entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND && entry.rank_gen == entry.sess.comp.gen {
 				clear_entry_round2_cands(st, entry)
 				clear_entry_english_pending(entry)
+				return
+			}
+			if entry.active_ticket != 0 && entry.active_round == ENGLISH_BASE_ROUND && entry.rank_gen == entry.sess.comp.gen {
+				clear_entry_round2_cands(st, entry)
+				// Keep entry.english_pending_* intact so Space pressed while ENGLISH_BASE_ROUND
+				// runs still delivers the 95% leader decision once while the list is untouched.
 				return
 			}
 			wait_for_r1 := !entry.sess.kana_mode && !out.effect.cancel &&
@@ -1615,6 +1636,56 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		p_jp := string(p_jp_buf[:p_jp_len])
 		p_en := string(p_en_buf[:p_en_len])
 
+		// If Space opened Choose while ENGLISH_BASE_ROUND was in flight, still cache `b` if valid
+		// and apply the 95% list-leader decision once while the list remains untouched.
+		if entry.sess.comp.mode == .Choose {
+			if p_valid && p_gen == res.meta.gen && !entry.sess.comp.secure {
+				if res.delivery == .Scores && res.status == .Scores &&
+				   res.job != nil && len(res.job.candidates) == 2 &&
+				   res.job.candidates[0] == p_jp && res.job.candidates[1] == p_en {
+					sc := worker.result_scores(res)
+					if len(sc) == 2 {
+						if base_diff, base_ok := engine.english_self_lm_diff(sc[0], sc[1]); base_ok {
+							english_base_cache_store(st, p_jp, p_en, base_diff)
+						}
+					}
+				}
+				lead_ascii := len(en_word) > 0 && p_en == en_word &&
+					engine.should_lead_kana_letters_list(p_jp_sc, p_en_sc)
+				lead_pair := p_has_pair && len(pair_surf) > 0 &&
+					engine.should_prefer_kana_letters(p_jp_sc, p_pair_sc)
+				if lead_ascii && lead_pair {
+					if d_a, aok := engine.english_self_lm_diff(p_jp_sc, p_en_sc); aok {
+						if d_p, pok := engine.english_self_lm_diff(p_jp_sc, p_pair_sc); pok {
+							if d_p >= d_a { lead_ascii = false } else { lead_pair = false }
+						}
+					}
+				}
+				engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, lead_ascii, lead_pair)
+				if (lead_ascii || lead_pair) && !entry.sess.choose_touched && !entry.sess.kana_list_reordered {
+					if engine.session_reorder_kana_letters_first(&entry.sess) {
+						buf: [4096]u8
+						if text, valid := capture_real_marked(entry, buf[:]); valid {
+							mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
+							if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
+								return
+							}
+							if accepted && mstat != .Refused {
+								_ = calm_sync_from_real(st, entry)
+							}
+							sync_panel_for_session(st, entry, gc, .Char)
+							entry.model_revisions += 1
+							st.model_results_applied += 1
+							engine.session_scrub_buffers(&entry.sess)
+						}
+					}
+				}
+				return
+			}
+			st.model_results_ignored += 1
+			return
+		}
+
 		prefer_en := false
 		prefer_pair := false
 		if p_valid && p_gen == res.meta.gen &&
@@ -1647,7 +1718,11 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 					}
 				}
 				if lead_ascii && lead_pair {
-					lead_ascii = false
+					if d_a, aok := engine.english_self_lm_diff(p_jp_sc, p_en_sc); aok {
+						if d_p, pok := engine.english_self_lm_diff(p_jp_sc, p_pair_sc); pok {
+							if d_p >= d_a { lead_ascii = false } else { lead_pair = false }
+						}
+					}
 				}
 			}
 			engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, lead_ascii, lead_pair)

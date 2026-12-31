@@ -73,14 +73,28 @@ For English words, digits, symbols, and enclosing marks in both Japanese modes (
   candidate list after their half-width counterparts, and an explicit user
   choice of a full-width form is respected only where chosen. Real Japanese
   marks (`、 。 「 」 『 』 ・ ー 〜` and small kana) stay as they are and first.
-- **Single symbols, digits, voicing keys, and bidirectional counterparts**:
+- **Single symbols, digits, voicing keys, bidirectional counterparts, and closing bracket that fits first**:
   typing one symbol, digit, or standalone/unapplicable voicing key keeps the
   kana or mark first (or the symbol itself when shown, such as `"` or `?`) and
   offers the typed half-width character second (first when already shown),
   followed by its full-width form and related Japanese/typographic forms from
-  one bidirectional table (for example `「` offers `[` and `"`, `。` offers `.`,
-  `、` offers `,`, `・` offers `/`, and `"` / `'` puts `」` before `「` when an
-  unclosed `「` precedes the cursor on the same line). No automatic switch
+  one shared table (`SYMBOL_EQUIV_TABLE` / `BRACKET_TABLE`). Every bracket key
+  (`(`, `[`, `{`, `<`, `"`, `'`, closing keys, direct Japanese brackets, and
+  pairs `()` `[]` `{}` `<>` `""` `''` empty or around text) offers all 12
+  Japanese bracket kinds (`（ 「 『 【 〔 ［ ｛ 〈 《 ＜ “ ‘`, closing and pairs
+  in the same order, no duplicates) in both modes. A fixed-size open-bracket
+  stack (no text stored) tracks all 19 openable bracket kinds on the current
+  line across left context, own committed text, and earlier segments (ignoring
+  apostrophes between letters and mismatched closing marks, resetting at line
+  breaks): when a closing mark is typed while a bracket is open, the closing
+  form of the innermost open bracket comes first (before half-width-first) and
+  is shown immediately without conversion in Romaji mode and for unambiguous
+  Kana mark keys (`」`, `"`); nested opening marks inside `「` offer `『` before
+  `「`; in Kana mode a lone closing-mark key (`を`, `゜`, `」`, `。`, `け`)
+  with an open bracket puts the fitting closing mark first after Space; and the
+  readings `かっこ`, `かぎかっこ`, and `とじかっこ` draw all kinds from the same
+  table (putting the fitting closing mark first while a bracket is open, and
+  keeping dictionary words first when nothing is open). No automatic switch
   happens for a single key.
 - **Enclosing marks around Japanese**: matched pairs from one 7-pair table
   (`( )`, `[ ]`, `{ }`, `< >`, `" "`, `' '`, `` ` ` ``) — including nested/multiple
@@ -104,6 +118,7 @@ For English words, digits, symbols, and enclosing marks in both Japanese modes (
   offered at index 0 unless Japanese is at least 95% certain (`d <= -0.5 * ln(19)`),
   in which case Japanese stays first and typed ASCII is second (replacing the
   older Romaji last-of-page-1 slot).
+- **Setting `space_after_english`**: `true` (default) or `false` in `settings.json` and Settings (`英語のあとに空白を入れる`). When enabled, committing text whose last character is an ASCII letter or a digit of a typed English word containing at least one ASCII letter (`konbu`, `mp3`, `foo-bar`, Romaji or Kana) appends one half-width space in the same insertion (never after any ASCII symbol such as `c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`, and skipped for digits/symbols only, URLs/paths/mail with `/` or `@`, Japanese, full-width letters, secure fields, same-key line breaks, or when space/closing punctuation already follows). Typing closing punctuation (`, . ; : ! ? ) ] }` or `、 。 」`) right after removes that space safely where the client supports document replacement; Undo removes word and space together.
 - **Setting `latin_keys`**: `"event"` (default) or `"us"` in `settings.json`
   and Settings (`かな入力の英数キー`). With `"us"`, Karabiner US-as-JIS chords
   stay kana while logging the physical US character (`0x5E` ろ → `` ` ``,
@@ -135,7 +150,7 @@ candidate without closing the multiword panel. While composing, Control with H, 
 like Backspace, Down, Up and Escape; Down and Control+N also open the candidates like Space.
 Control+J and Control+K go to the word on the left and right, Control+B and Control+F shrink and
 extend the chosen word. Escape cancels the current
-preview. Return commits the composition.
+preview. Return commits the composition. All 12 editing, candidate, range-check, and undo bindings can be customized in **設定… → キー** (`konbu-ui`) or `settings.json` (`keys`), with Return, Space, Escape, Backspace, and arrows always keeping their basic functions (see [docs/settings.md](docs/settings.md)).
 
 When a model is available, pinning starts background scoring of each column
 against the surrounding text. The top 16 candidates participate. Pinned and
@@ -158,7 +173,7 @@ Language models are never bundled in `Konbu.app` and are downloaded explicitly b
 - `mise run verify:safety` — runs static memory/thread safety checks and strict `odin check` across all packages.
 - `mise run verify:sanitizers` — runs sanitizer test suites across `worker` (ASan + TSan), `engine` (ASan), `imk` (debug + ASan + release), and `panel` (ASan).
 - `mise run verify:gekko` — tests the Gekko packages Konbu relies on most (`overlay`, `native_menu`, `popup`, `window`) at the pinned revision.
-- `mise run verify:ui` — tests `settings`, `model/fetch`, and `app/konbu-ui` (Settings, Models, Check pages) in gekko unattended mode without showing a window or writing to `~/Library`.
+- `mise run verify:ui` — tests `settings`, `model/fetch`, and `app/konbu-ui` (Settings, Keys, Models, Check pages) in gekko unattended mode without showing a window or writing to `~/Library`.
 - `mise run coverage` / `mise run coverage:full` — runs `bin/raven verify` (extractions, Lean proofs, Quint models, exhaustive Veil checks for all 10 invariants, all 35 witnesses, vectors, and replay) and adds core mapping, Lean theorem/obligation audits, fault probes, branch-instrumented replay, and mutants (`scripts/coverage.py`; `coverage:full` passes `--no-cache` and `raven verify --fresh`), writing `coverage/report.json` in the Raven output directory.
 - `bin/raven verify` — runs the project's formal verification plan from `raven.json` directly with content-addressed reuse.
 

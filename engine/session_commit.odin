@@ -110,8 +110,12 @@ stage_prefix_text :: proc(
 	reserve_undo := false,
 	extra_surf := "",
 	extra_read := "",
+	append_space := false,
 ) -> (seg_cut: int, covered: u16, err: runtime.Allocator_Error) {
 	surf_bytes, read_bytes := measure_prefix_text(s, boundary, extra_surf, extra_read)
+	if append_space {
+		surf_bytes += 1
+	}
 	if rerr := reserve_commit_buffers(s, surf_bytes, read_bytes, stage_pending, reserve_undo); rerr != .None {
 		return 0, 0, rerr
 	}
@@ -119,7 +123,10 @@ stage_prefix_text :: proc(
 	if stage_pending {
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
+		s.pending_commit_auto_space = false
+		s.pending_commit_left_brackets = s.left_brackets
 	}
+	prev_inserted_len := len(s.out_inserted.buf)
 
 	last_rid := s.bos_rid
 	if boundary > 0 && boundary <= s.comp.reading {
@@ -167,7 +174,21 @@ stage_prefix_text :: proc(
 		}
 	}
 
-	if reset_bos || len(extra_surf) > 0 || (boundary == s.comp.reading && ends_with_sentence_end(s)) {
+	if append_space {
+		_ = append_builder_exact(&s.out_inserted, " ")
+		if stage_pending {
+			_ = append_builder_exact(&s.pending_commit_surface, " ")
+			s.pending_commit_auto_space = true
+		}
+		s.step_auto_space = true
+		last_rid = 0
+	}
+
+	if len(s.out_inserted.buf) > prev_inserted_len {
+		s.left_brackets = bracket_stack_advance(s.left_brackets, string(s.out_inserted.buf[prev_inserted_len:]))
+	}
+
+	if reset_bos || len(extra_surf) > 0 || append_space || (boundary == s.comp.reading && ends_with_sentence_end(s)) {
 		s.bos_rid = 0
 	} else {
 		s.bos_rid = last_rid
@@ -178,7 +199,7 @@ stage_prefix_text :: proc(
 // Commit the whole composition plus any pending romaji atomically without reconverting
 // the already-displayed prefix (LT2 & LT3).
 @(private = "package")
-finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compose.Effect) -> Error {
+finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compose.Effect, line_break_same_key := false) -> Error {
 	probe_kana := s.kana_state
 	buf: [MAX_KANA_EMIT_BYTES]u8
 	out_len := 0
@@ -315,21 +336,27 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		// Japanese reading for undo. A zero boundary keeps Japanese segments out of the surface.
 		boundary := s.comp.reading
 		surface, reading := flushed_str, flushed_str
+		is_whole_typed := false
 		word_reading: [int(compose.MAX_READING) * 4 + MAX_KANA_EMIT_BYTES]u8
 		if s.english.visible {
 			boundary = 0
 			surface = english_word(s)
+			is_whole_typed = !s.english.pair_visible
 			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
 			copy(word_reading[s.reading_bytes:], buf[:out_len])
 			reading = string(word_reading[:s.reading_bytes + out_len])
 		} else if s.comp.mode == .Choose && s.whole_comp_preview &&
 		          s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+			wc := s.seg_cands[s.focused_cand]
 			boundary = 0
-			surface = s.seg_cands[s.focused_cand].surface
+			surface = wc.surface
+			is_whole_typed = wc.pair_form == 0 && (wc.kind == .Halfwidth_Ascii || wc.typed_slot != .None)
 			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
 			copy(word_reading[s.reading_bytes:], buf[:out_len])
 			reading = string(word_reading[:s.reading_bytes + out_len])
 		}
+		allow_space := trigger == .Enter && !line_break_same_key
+		append_space := commit_should_append_space(s, boundary, surface, is_whole_typed, allow_space)
 		saved_keys: Typed_Keys
 		if stage_pending && trigger == .Enter {
 			saved_keys = s.typed
@@ -339,7 +366,7 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 			}
 		}
 		_, _, serr := stage_prefix_text(
-			s, boundary, trigger == .Secure, stage_pending, reserve_undo, surface, reading,
+			s, boundary, trigger == .Secure, stage_pending, reserve_undo, surface, reading, append_space,
 		)
 		if serr != .None do return .Out_Of_Memory
 		s.kana_state = probe_kana

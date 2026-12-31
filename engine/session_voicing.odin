@@ -10,7 +10,7 @@ import "konbu:core/segs"
 encode_direct_char :: proc(key: Key, style: Punctuation) -> ([4]u8, int) {
 	buf, n := utf8.encode_rune(key.r)
 	if key.jis_kana && n > 0 {
-		apply_punctuation_to_emit(style, buf[:n])
+		n = apply_punctuation_to_emit(style, buf[:n])
 	}
 	return buf, n
 }

@@ -24,7 +24,7 @@ is_json_ws :: proc "contextless" (b: u8) -> bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-@(private = "file")
+@(private)
 skip_ws :: proc "contextless" (data: []u8, pos: int) -> int {
 	p := pos
 	for p < len(data) && is_json_ws(data[p]) {
@@ -61,7 +61,7 @@ parse_hex4 :: proc "contextless" (data: []u8, pos: int) -> (u16, bool) {
 	return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3, true
 }
 
-@(private = "file")
+@(private)
 scan_json_string :: proc(data: []u8, pos: int) -> (end: int, ok: bool) {
 	if pos >= len(data) || data[pos] != '"' {
 		return pos, false
@@ -106,7 +106,7 @@ scan_json_string :: proc(data: []u8, pos: int) -> (end: int, ok: bool) {
 	return p, false
 }
 
-@(private = "file")
+@(private)
 decode_json_string :: proc(tok: []u8, allocator: runtime.Allocator) -> (string, bool) {
 	if len(tok) < 2 || tok[0] != '"' || tok[len(tok) - 1] != '"' {
 		return "", false

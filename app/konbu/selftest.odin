@@ -1097,7 +1097,13 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 			return passed, total, false
 		}
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if panel.is_open(p) || fc.has_marked || imk.fake_client_text(&fc) != expected_commit {
+		got_commit := imk.fake_client_text(&fc)
+		commit_ok := (got_commit == expected_commit) ||
+			(st.space_after_english && cand1_whole && engine.trailing_typed_english_gets_space(cand1_surf) &&
+			 len(got_commit) == len(expected_commit) + 1 &&
+			 strings.has_prefix(got_commit, expected_commit) &&
+			 got_commit[len(expected_commit)] == ' ')
+		if panel.is_open(p) || fc.has_marked || !commit_ok {
 			fmt.eprintln("self-test FAIL: panel scenario 1o (one-Return commit from Choose)")
 			return passed, total, false
 		}
@@ -1278,9 +1284,14 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 			return passed, total, false
 		}
 		defer delete(want_f)
+		cand_f1_typed := cands_f[1].whole_comp || cands_f[1].typed_slot != .None || cands_f[1].kind == .Halfwidth_Ascii
 		_ = send_key_event(ctrl, engine.Key{kind = .Down})
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if fc.has_marked || imk.fake_client_text(&fc) != want_f || panel.is_overlay_visible(p) {
+		got_f := imk.fake_client_text(&fc)
+		ok_f := (got_f == want_f) ||
+			(st.space_after_english && cand_f1_typed && engine.trailing_typed_english_gets_space(want_f) &&
+			 len(got_f) == len(want_f) + 1 && strings.has_prefix(got_f, want_f) && got_f[len(want_f)] == ' ')
+		if fc.has_marked || !ok_f || panel.is_overlay_visible(p) {
 			fmt.eprintln("self-test FAIL: panel scenario 3h (keyboard selection failed after draw error)")
 			return passed, total, false
 		}
@@ -1338,10 +1349,20 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 			return passed, total, false
 		}
 		defer delete(want_u)
+		cand_u1_typed := cands_u[1].whole_comp || cands_u[1].typed_slot != .None || cands_u[1].kind == .Halfwidth_Ascii
+		cand_u1_surf, err_u1s := strings.clone(cands_u[1].surface)
+		if err_u1s != .None {
+			return passed, total, false
+		}
+		defer delete(cand_u1_surf)
 		_ = send_key_event(ctrl, engine.Key{kind = .Down})
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})
-		if fc.has_marked || imk.fake_client_text(&fc) != want_u {
-			fmt.eprintf("self-test FAIL: panel scenario 4d (re-commit after undo, imk_mode=%v got=%q want=%q)\n", imk_mode, imk.fake_client_text(&fc), want_u)
+		got_u := imk.fake_client_text(&fc)
+		ok_u := (got_u == want_u) ||
+			(st.space_after_english && cand_u1_typed && engine.trailing_typed_english_gets_space(cand_u1_surf) &&
+			 len(got_u) == len(want_u) + 1 && strings.has_prefix(got_u, want_u) && got_u[len(want_u)] == ' ')
+		if fc.has_marked || !ok_u {
+			fmt.eprintf("self-test FAIL: panel scenario 4d (re-commit after undo, imk_mode=%v got=%q want=%q)\n", imk_mode, got_u, want_u)
 			return passed, total, false
 		}
 		passed += 1

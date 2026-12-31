@@ -26,10 +26,10 @@ MIN_WIDTH      :: 320.0
 MIN_HEIGHT     :: 240.0
 TOP_BAR_HEIGHT :: 48.0
 
-MAX_SCENE_QUADS  :: 1024
-MAX_SCENE_LABELS :: 512
+MAX_SCENE_QUADS  :: 2048
+MAX_SCENE_LABELS :: 1024
 MAX_MODELS       :: 8
-MAX_CONTROLS     :: 256
+MAX_CONTROLS     :: 512
 MAX_UI_FONTS     :: 16
 
 UI_Font_Slot :: struct {
@@ -39,6 +39,7 @@ UI_Font_Slot :: struct {
 
 Page :: enum u8 {
 	Settings,
+	Keys,
 	Models,
 	Check,
 }
@@ -48,6 +49,7 @@ Page :: enum u8 {
 ID_TAB_SETTINGS         :: ui.ID(1)
 ID_TAB_MODELS           :: ui.ID(2)
 ID_TAB_CHECK            :: ui.ID(3)
+ID_TAB_KEYS             :: ui.ID(4)
 ID_TOGGLE_LIVE          :: ui.ID(10)
 ID_MODEL_GENMAI_90M     :: ui.ID(20)
 ID_MODEL_GENMAI_310M    :: ui.ID(21)
@@ -66,9 +68,15 @@ ID_PUNCT_KUTEN_TOUTEN   :: ui.ID(40)
 ID_PUNCT_COMMA_PERIOD   :: ui.ID(41)
 ID_PUNCT_KUTEN_PERIOD   :: ui.ID(42)
 ID_PUNCT_COMMA_TOUTEN   :: ui.ID(43)
-ID_LATIN_KEYS_EVENT     :: ui.ID(44)
-ID_LATIN_KEYS_US        :: ui.ID(45)
-ID_MODEL_ACTION_BASE    :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
+ID_PUNCT_ASCII_COMMA_TOUTEN :: ui.ID(44)
+ID_PUNCT_ASCII_COMMA_PERIOD :: ui.ID(45)
+ID_PUNCT_KUTEN_ASCII_PERIOD :: ui.ID(46)
+ID_PUNCT_COMMA_ASCII_PERIOD :: ui.ID(47)
+ID_PUNCT_ASCII_COMMA_ASCII_PERIOD :: ui.ID(48)
+ID_LATIN_KEYS_EVENT           :: ui.ID(50)
+ID_LATIN_KEYS_US              :: ui.ID(51)
+ID_TOGGLE_SPACE_AFTER_ENGLISH :: ui.ID(52)
+ID_MODEL_ACTION_BASE          :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
 ID_MODEL_CLEAN_SCAN     :: ui.ID(260) // Scan & show unused model files (deletes nothing)
 ID_MODEL_CLEAN_CONFIRM  :: ui.ID(261) // Confirm deletion of the shown cleanup list
@@ -84,7 +92,12 @@ ID_CHECK_CLEAR          :: ui.ID(406)
 ID_CHECK_FIELD          :: ui.ID(407)
 ID_CHECK_APPLY_ONE_BASE :: ui.ID(500) // Apply finding i (500 .. 531)
 ID_CHECK_ALT_BASE       :: ui.ID(600) // Select alt k of finding i (600 + i*8 + k)
-ID_CHECK_ROW_BASE       :: ui.ID(900) // Focus finding i (900 .. 931)
+ID_CHECK_ROW_BASE       :: ui.ID(900)  // Focus finding i (900 .. 931)
+ID_KEYS_RESET           :: ui.ID(1000) // Reset keys to defaults
+ID_KEYS_RECORD_CANCEL   :: ui.ID(1001) // Cancel active key recording
+ID_KEYS_ADD_BASE        :: ui.ID(1010) // Add chord to action a (1010 .. 1021)
+ID_KEYS_CHANGE_BASE     :: ui.ID(1100) // Change chord (a, s) (1100 + a*8 + s)
+ID_KEYS_REMOVE_BASE     :: ui.ID(1200) // Remove chord (a, s) (1200 + a*8 + s)
 
 check_alt_control_id :: proc "contextless" (finding_idx, alt_idx: int) -> ui.ID {
 	return ui.ID(u64(ID_CHECK_ALT_BASE) + u64(finding_idx) * 8 + u64(alt_idx))
@@ -133,21 +146,35 @@ App_Config :: struct {
 	has_check_adapter:    bool,
 	check_adapter:        model.Adapter,
 	check_model_dir:      string,
-	has_check_thresholds: bool,
-	check_thresholds:     correct.Thresholds,
+	has_check_thresholds:         bool,
+	check_thresholds:             correct.Thresholds,
+	// Optional macOS symbolic hotkeys override for deterministic offline tests (never reads real ~/Library).
+	has_system_hotkeys_override:  bool,
+	system_hotkeys_override:      [2]settings.System_Hotkey,
+	system_hotkey_count_override: int,
 }
 
 App :: struct {
-	allocator:          runtime.Allocator,
-	config:             App_Config,
-	paths:              settings.Paths,
-	page:               Page,
+	allocator:             runtime.Allocator,
+	config:                App_Config,
+	paths:                 settings.Paths,
+	page:                  Page,
 	cfg:                   settings.Settings,
 	load_status:           settings.Load_Status,
 	legacy_model:          settings.Legacy_Model,
 	invalid_context_range: bool,
+	invalid_keys:          bool,
 	save_error:            settings.Error,
-	status_msg:         string,
+	status_msg:            string,
+	// Keys page state (macOS input source conflicts & interactive chord recording)
+	system_hotkeys:        [2]settings.System_Hotkey,
+	system_hotkey_count:   int,
+	keys_recording:        bool,
+	keys_recording_action: settings.Key_Action,
+	keys_recording_slot:   int,
+	keys_recording_add:    bool,
+	keys_msg:              string,
+	keys_msg_is_error:     bool,
 	manifest_error:     bool,
 	models:             [MAX_MODELS]Model_View,
 	model_count:        int,
@@ -492,12 +519,13 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 		return false
 	}
 
-	// Load settings without overwriting broken, legacy-model, or invalid-context_range files.
+	// Load settings without overwriting broken, legacy-model, invalid-context_range, or invalid-keys files.
 	lr := settings.load(app.paths.settings_file, allocator)
 	app.cfg = lr.settings
 	app.load_status = lr.status
 	app.legacy_model = lr.legacy_model
 	app.invalid_context_range = lr.invalid_context_range
+	app.invalid_keys = lr.invalid_keys
 	switch lr.status {
 	case .Ok:
 		if lr.legacy_model != .None && lr.invalid_context_range {
@@ -506,6 +534,8 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 			set_status(app, TEXT_STATUS_LEGACY)
 		} else if lr.invalid_context_range {
 			set_status(app, TEXT_STATUS_BAD_CTX)
+		} else if lr.invalid_keys {
+			set_status(app, TEXT_STATUS_BAD_KEYS)
 		} else {
 			set_status(app, TEXT_STATUS_LOADED)
 		}
@@ -513,6 +543,13 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 		set_status(app, TEXT_STATUS_DEFAULTS)
 	case .Broken:
 		set_status(app, TEXT_STATUS_BROKEN)
+	}
+
+	if cfg.has_system_hotkeys_override {
+		app.system_hotkeys = cfg.system_hotkeys_override
+		app.system_hotkey_count = clamp(cfg.system_hotkey_count_override, 0, len(app.system_hotkeys))
+	} else if !cfg.unattended {
+		app.system_hotkeys, app.system_hotkey_count = load_macos_input_source_hotkeys(allocator)
 	}
 
 	// Load model catalogue from models.json, hiding retired legacy models from the Models page
@@ -598,6 +635,10 @@ app_destroy :: proc(app: ^App) {
 		delete(app.status_msg, app.allocator)
 		app.status_msg = ""
 	}
+	if len(app.keys_msg) > 0 {
+		delete(app.keys_msg, app.allocator)
+		app.keys_msg = ""
+	}
 	settings.destroy_paths(&app.paths, app.allocator)
 	app^ = {}
 }
@@ -620,6 +661,8 @@ rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
 	switch app.page {
 	case .Settings:
 		content_h = build_settings_page(app, w, h, scroll)
+	case .Keys:
+		content_h = build_keys_page(app, w, h, scroll)
 	case .Models:
 		content_h = build_models_page(app, w, h, scroll)
 	case .Check:
@@ -633,16 +676,20 @@ rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
 	_ = ui.add_decoration(&app.scene, ui.Rect{0, 0, w, f32(TOP_BAR_HEIGHT)}, .Ordinary, COLOR_BAR)
 	_ = ui.add_decoration(&app.scene, ui.Rect{0, f32(TOP_BAR_HEIGHT) - 1, w, 1}, .Ordinary, COLOR_BORDER)
 
-	tab_w := min(f32(84 if w < 420 else 104), max((w - 52) / 3.0, 40))
-	tab_settings := ui.Rect{16, 9, tab_w, 30}
-	tab_models := ui.Rect{16 + tab_w + 8, 9, tab_w, 30}
-	tab_check := ui.Rect{16 + (tab_w + 8) * 2, 9, tab_w, 30}
+	bar_pad := f32(12 if w < 460 else 16)
+	bar_gap := f32(6 if w < 460 else 8)
+	tab_w := min(f32(80 if w < 460 else 96), max((w - bar_pad * 2 - bar_gap * 3) / 4.0, 48))
+	tab_settings := ui.Rect{bar_pad, 9, tab_w, 30}
+	tab_keys     := ui.Rect{bar_pad + (tab_w + bar_gap) * 1, 9, tab_w, 30}
+	tab_models   := ui.Rect{bar_pad + (tab_w + bar_gap) * 2, 9, tab_w, 30}
+	tab_check    := ui.Rect{bar_pad + (tab_w + bar_gap) * 3, 9, tab_w, 30}
 	draw_bar_button(app, ID_TAB_SETTINGS, tab_settings, TEXT_TAB_SETTINGS, app.page == .Settings)
-	draw_bar_button(app, ID_TAB_MODELS, tab_models, TEXT_TAB_MODELS, app.page == .Models)
-	draw_bar_button(app, ID_TAB_CHECK, tab_check, TEXT_TAB_CHECK, app.page == .Check)
+	draw_bar_button(app, ID_TAB_KEYS,     tab_keys,     TEXT_TAB_KEYS,     app.page == .Keys)
+	draw_bar_button(app, ID_TAB_MODELS,   tab_models,   TEXT_TAB_MODELS,   app.page == .Models)
+	draw_bar_button(app, ID_TAB_CHECK,    tab_check,    TEXT_TAB_CHECK,    app.page == .Check)
 
-	if app.dl_snap.active && w >= 520 {
-		push_label(app, TEXT_TOP_DOWNLOADING, 11.5, COLOR_ACCENT, f64(w) - 180, 16, 160, 20)
+	if app.dl_snap.active && w >= 600 {
+		push_label(app, TEXT_TOP_DOWNLOADING, 11.5, COLOR_ACCENT, f64(w) - 150, 16, 138, 20)
 	}
 
 	_, cerr := ui.commit_frame(&app.scene)
@@ -673,7 +720,7 @@ app_rebuild_scene :: proc(app: ^App) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 save_settings :: proc(app: ^App, want: settings.Settings, changed: settings.Fields) {
 	merged, err := settings.save_fields(app.paths.settings_file, want, changed, app.allocator)
 	app.save_error = err
@@ -682,6 +729,9 @@ save_settings :: proc(app: ^App, want: settings.Settings, changed: settings.Fiel
 		app.load_status = .Ok
 		app.legacy_model = .None
 		app.invalid_context_range = false
+		if .Keys in changed {
+			app.invalid_keys = false
+		}
 		set_status(app, TEXT_STATUS_SAVED)
 	} else {
 		set_status(app, TEXT_STATUS_SAVE_FAILED)
@@ -743,15 +793,22 @@ is_check_row_id :: proc "contextless" (id: ui.ID, count: int) -> (int, bool) {
 activate_control :: proc(app: ^App, id: ui.ID) {
 	switch id {
 	case ID_TAB_SETTINGS:
+		keys_cancel_recording(app, show_note = false)
 		app.page = .Settings
 		sync_check_slot(app)
 		app.dirty = true
+	case ID_TAB_KEYS:
+		app.page = .Keys
+		sync_check_slot(app)
+		app.dirty = true
 	case ID_TAB_MODELS:
+		keys_cancel_recording(app, show_note = false)
 		app.page = .Models
 		sync_check_slot(app)
 		refresh_installed_flags(app)
 		app.dirty = true
 	case ID_TAB_CHECK:
+		keys_cancel_recording(app, show_note = false)
 		app.page = .Check
 		sync_check_slot(app)
 		check_sync_model(app)
@@ -793,24 +850,17 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want.context_range = next_context_range_for_control(app.cfg.context_range, id)
 		save_settings(app, want, {.Context_Range})
 		app.dirty = true
-	case ID_PUNCT_KUTEN_TOUTEN:
+	case ID_PUNCT_KUTEN_TOUTEN,
+	     ID_PUNCT_COMMA_PERIOD,
+	     ID_PUNCT_KUTEN_PERIOD,
+	     ID_PUNCT_COMMA_TOUTEN,
+	     ID_PUNCT_ASCII_COMMA_TOUTEN,
+	     ID_PUNCT_ASCII_COMMA_PERIOD,
+	     ID_PUNCT_KUTEN_ASCII_PERIOD,
+	     ID_PUNCT_COMMA_ASCII_PERIOD,
+	     ID_PUNCT_ASCII_COMMA_ASCII_PERIOD:
 		want := app.cfg
-		want.punctuation = .Kuten_Touten
-		save_settings(app, want, {.Punctuation})
-		app.dirty = true
-	case ID_PUNCT_COMMA_PERIOD:
-		want := app.cfg
-		want.punctuation = .Comma_Period
-		save_settings(app, want, {.Punctuation})
-		app.dirty = true
-	case ID_PUNCT_KUTEN_PERIOD:
-		want := app.cfg
-		want.punctuation = .Kuten_Period
-		save_settings(app, want, {.Punctuation})
-		app.dirty = true
-	case ID_PUNCT_COMMA_TOUTEN:
-		want := app.cfg
-		want.punctuation = .Comma_Touten
+		want.punctuation = settings.Punctuation(id - ID_PUNCT_KUTEN_TOUTEN)
 		save_settings(app, want, {.Punctuation})
 		app.dirty = true
 	case ID_LATIN_KEYS_EVENT:
@@ -823,6 +873,15 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want.latin_keys = .US
 		save_settings(app, want, {.Latin_Keys})
 		app.dirty = true
+	case ID_TOGGLE_SPACE_AFTER_ENGLISH:
+		want := app.cfg
+		want.space_after_english = !want.space_after_english
+		save_settings(app, want, {.Space_After_English})
+		app.dirty = true
+	case ID_KEYS_RESET:
+		keys_reset_defaults(app)
+	case ID_KEYS_RECORD_CANCEL:
+		keys_cancel_recording(app, show_note = true)
 	case ID_MODEL_CLEAN_SCAN:
 		start_clean_preview(app)
 		app.dirty = true
@@ -898,6 +957,12 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 				app.check.fix.cursor = u8(row_idx)
 				app.dirty = true
 			}
+		} else if add_act, is_kadd := is_keys_add_id(id); is_kadd {
+			keys_start_add(app, add_act)
+		} else if chg_act, chg_slot, is_kchg := is_keys_change_id(id); is_kchg {
+			keys_start_change(app, chg_act, chg_slot)
+		} else if rem_act, rem_slot, is_krem := is_keys_remove_id(id); is_krem {
+			keys_remove_chord(app, rem_act, rem_slot)
 		}
 	}
 }
@@ -1067,6 +1132,9 @@ app_handle_key :: proc(app: ^App, e: window.Key) -> bool {
 	if app == nil || e.kind != .Down {
 		return false
 	}
+	if app.page == .Keys && app.keys_recording {
+		return keys_handle_key(app, e)
+	}
 	if .Command in e.modifiers && (e.key_code == window.KEY_W || e.key_code == window.KEY_Q) {
 		if app.win != nil {
 			window.request_close(app.win)
@@ -1079,8 +1147,10 @@ app_handle_key :: proc(app: ^App, e: window.Key) -> bool {
 	case window.KEY_1:
 		activate_control(app, ID_TAB_SETTINGS)
 	case window.KEY_2:
-		activate_control(app, ID_TAB_MODELS)
+		activate_control(app, ID_TAB_KEYS)
 	case window.KEY_3:
+		activate_control(app, ID_TAB_MODELS)
+	case window.KEY_4:
 		activate_control(app, ID_TAB_CHECK)
 	case window.KEY_DOWN:
 		if app.page == .Check && app.check.fix.phase == .Showing && app.check.fix.count > 0 {

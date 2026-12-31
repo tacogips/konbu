@@ -200,21 +200,21 @@ test_bidirectional_symbol_table_and_kagi_direction :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 2. Context-aware `"` and `'` direction (`「` vs `」`):
+	// 2. Context-aware `"` and `'` direction (`「` vs `」`, plus D.2/D.3/D.4):
 	//    - No unclosed `「` -> `「` before `」`
-	//    - Unclosed `「` in left context (same line) -> `」` before `「`
-	//    - Newline resets depth -> `「` before `」`
-	//    - Unclosed `「` in earlier segment of current composition -> `」` before `「`
+	//    - Unclosed `「` in left context (same line) -> `」` displayed directly and first, `『` before `「`
+	//    - Newline resets stack -> `「` before `」`
+	//    - Unclosed `「` in earlier segment of current composition -> `」` displayed directly and first
 	{
-		testing.expect_value(t, kagi_depth_on_line("前「中"), u8(1))
-		testing.expect_value(t, kagi_depth_on_line("前「中」後"), u8(0))
-		testing.expect_value(t, kagi_depth_on_line("前「中\n新しい行"), u8(0))
+		testing.expect_value(t, bracket_stack_on_line("前「中").len, u8(1))
+		testing.expect_value(t, bracket_stack_on_line("前「中」後").len, u8(0))
+		testing.expect_value(t, bracket_stack_on_line("前「中\n新しい行").len, u8(0))
 
 		s, _ := session_init(&eng, live = true, model_off = true)
 		defer session_destroy(&s)
 
 		// Closed context -> `「` comes before `」` for `"`.
-		session_set_left_kagi_depth(&s, 0)
+		session_set_left_brackets(&s, {})
 		_, _ = session_key(&s, Key{kind = .Char, r = '"', latin = '"'})
 		_, _ = session_key(&s, Key{kind = .Space})
 		c0, _ := session_seg_candidates(&s)
@@ -224,26 +224,30 @@ test_bidirectional_symbol_table_and_kagi_direction :: proc(t: ^testing.T) {
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 
-		// Open `「` on same line -> `」` comes before `「` for `"` and `'`.
-		session_set_left_kagi_depth(&s, 1)
+		// Open `「` on same line -> `」` is displayed directly and FIRST for `"` and `'`, and `『` precedes `「`.
+		session_set_left_brackets(&s, bracket_stack_on_line("前「中"))
 		for q in ([2]u8{'"', '\''}) {
-			_, _ = session_key(&s, Key{kind = .Char, r = rune(q), latin = q})
+			out_q, _ := session_key(&s, Key{kind = .Char, r = rune(q), latin = q})
+			testing.expect_value(t, out_q.marked, "」")
 			_, _ = session_key(&s, Key{kind = .Space})
 			cq, _ := session_seg_candidates(&s)
-			testing.expect(t, index_of(cq, "」") > 0 && index_of(cq, "」") < index_of(cq, "「"))
+			testing.expect_value(t, index_of(cq, "」"), 0)
+			testing.expect(t, index_of(cq, "『") > 0 && index_of(cq, "『") < index_of(cq, "「"))
 			_, _ = session_key(&s, Key{kind = .Escape})
 			_, _ = session_key(&s, Key{kind = .Escape})
 			_, _ = session_key(&s, Key{kind = .Escape})
 		}
 
-		// Present composition has `「` in segment 0, focus moves to `"` in segment 1 -> `」` first!
-		session_set_left_kagi_depth(&s, 0)
+		// Present composition has `「` in segment 0, typing `"` in segment 1 -> `」` displayed and first!
+		session_set_left_brackets(&s, {})
 		_, _ = session_key(&s, Key{kind = .Char, r = '「', latin = '['})
-		_, _ = session_key(&s, Key{kind = .Char, r = '"', latin = '"'})
+		out_in, _ := session_key(&s, Key{kind = .Char, r = '"', latin = '"'})
+		testing.expect_value(t, out_in.marked, "「」")
 		_, _ = session_key(&s, Key{kind = .Space})
 		_, _ = session_key(&s, Key{kind = .Right})
 		c_in, _ := session_seg_candidates(&s)
-		testing.expect(t, index_of(c_in, "」") > 0 && index_of(c_in, "」") < index_of(c_in, "「"))
+		testing.expect_value(t, index_of(c_in, "」"), 0)
+		testing.expect(t, index_of(c_in, "」") < index_of(c_in, "「"))
 	}
 
 	// 3. Standalone voicing keys `゛` / `゜` offer `[` / `]` (US) or `@` / `[` (JIS).
@@ -967,6 +971,649 @@ test_review_fixes_pairs_digits_empty_pairs_and_halfwidth :: proc(t: ^testing.T) 
 			list_after := word_candidates(&s, 0)
 			testing.expect(t, index_of(list_after, "?") < index_of(list_after, "？"))
 			testing.expect(t, s.display_segs[0].surface != "？")
+		}
+	}
+}
+
+// TASK.md Section D (D.1–D.8):
+//   - Bounded open-bracket stack for all 19 openable kinds, straight quotes parity,
+//     apostrophe-between-letters exclusion, mismatched close closes nothing, newline reset
+//   - Closing mark puts innermost open bracket's closing form first (before half-width-first)
+//     and displays directly without conversion in Romaji & unambiguous Kana mode
+//   - Nested opening (`「` -> `『` before `「`, `"` still closes `」` first)
+//   - Lifecycle: after commit, inside one composition, across line break, Backspace over open, undo
+//   - Kana lone closing-mark keys (`を`, `゜`, `」`, `。`, `け`) put fitting closing mark first after Space
+//   - Shared-table bracket readings `かっこ`, `かぎかっこ`, `とじかっこ`
+//   - >= 24-row unit table for D.6
+@(test)
+test_section_d_closing_bracket_stack_and_table :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"かり", "仮", 3, 3, 1800},
+		{"ほん", "本", 3, 3, 1800},
+		{"かっこ", "括弧", 3, 3, 1500},
+		{"かっこ", "格好", 3, 3, 1700},
+		{"かぎかっこ", "鉤括弧", 3, 3, 1500},
+		{"かぎかっこ", "かぎ括弧", 3, 3, 1700},
+		{"とじかっこ", "閉じ括弧", 3, 3, 1500},
+		{"を", "を", 5, 5, 900},
+		{"ょ", "ょ", 5, 5, 900},
+		{"は", "は", 5, 5, 900},
+		{"ぱ", "ぱ", 5, 5, 900},
+		{"゛", "゛", 5, 5, 900},
+		{"゜", "゜", 5, 5, 900},
+		{"「", "「", 5, 5, 900},
+		{"」", "」", 5, 5, 900},
+		{"、", "、", 5, 5, 900},
+		{"。", "。", 5, 5, 900},
+		{"け", "け", 5, 5, 900},
+	}
+	romaji := [?]Sess_Mock_Romaji{
+		{"a", "あ", ""}, {"i", "い", ""}, {"u", "う", ""}, {"e", "え", ""}, {"o", "お", ""},
+		{"ka", "か", ""}, {"ki", "き", ""}, {"ku", "く", ""}, {"ke", "け", ""}, {"ko", "こ", ""},
+		{"gi", "ぎ", ""}, {"to", "と", ""}, {"ji", "じ", ""}, {"ri", "り", ""}, {"ho", "ほ", ""},
+		{"wo", "を", ""}, {"nn", "ん", ""}, {"kk", "っ", "k"},
+		{"[", "「", ""}, {"]", "」", ""}, {"-", "ー", ""}, {",", "、", ""}, {".", "。", ""},
+	}
+	mock := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&mock)
+
+	eng, err := init(mock.view)
+	if !testing.expect_value(t, err, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+
+	index_of :: proc(list: []Seg_Candidate, surf: string) -> int {
+		for c, i in list {
+			if c.surface == surf do return i
+		}
+		return -1
+	}
+	no_dups :: proc(t: ^testing.T, list: []Seg_Candidate, label: string) {
+		for a, i in list {
+			for b in list[i + 1:] {
+				if a.whole_comp == b.whole_comp {
+					testing.expect(t, a.surface != b.surface, label)
+				}
+			}
+		}
+	}
+
+	// 1. D.1 stack unit tests: all 19 openable kinds, straight quotes, apostrophes, mismatch, newline, overflow.
+	{
+		for ent in BRACKET_TABLE {
+			st := bracket_stack_on_line(ent.open)
+			top, ok := bracket_stack_top(st)
+			testing.expect(t, ok, ent.open)
+			testing.expect_value(t, top, ent.kind)
+
+			closed_str, _ := strings.concatenate({ent.open, "中身", ent.close}, context.allocator)
+			defer delete(closed_str)
+			st_closed := bracket_stack_on_line(closed_str)
+			testing.expect_value(t, st_closed.len, u8(0))
+		}
+		// Apostrophe between letters is NOT a quote; quote before contraction stays open!
+		testing.expect_value(t, bracket_stack_on_line("don't it's O'Brien").len, u8(0))
+		st_q := bracket_stack_on_line("'it's ")
+		top_q, ok_q := bracket_stack_top(st_q)
+		testing.expect(t, ok_q && top_q == .Straight_SQuote)
+		testing.expect_value(t, bracket_stack_on_line(`"odd`).len, u8(1))
+		testing.expect_value(t, bracket_stack_on_line(`"even"`).len, u8(0))
+		// Mismatched closing marks close nothing!
+		st_mm1 := bracket_stack_on_line("（テスト]")
+		top_mm1, ok_mm1 := bracket_stack_top(st_mm1)
+		testing.expect(t, ok_mm1 && top_mm1 == .Full_Paren && st_mm1.len == 1)
+		st_mm2 := bracket_stack_on_line("（テスト「中）")
+		top_mm2, ok_mm2 := bracket_stack_top(st_mm2)
+		testing.expect(t, ok_mm2 && top_mm2 == .Kagi && st_mm2.len == 2)
+		testing.expect_value(t, bracket_stack_on_line("テスト）").len, u8(0))
+		// Across line breaks (\n and \r): nothing open!
+		testing.expect_value(t, bracket_stack_on_line("（テスト\n新しい行").len, u8(0))
+		testing.expect_value(t, bracket_stack_on_line("『テスト\r新しい行").len, u8(0))
+		// Fixed-size stack overflow keeps innermost brackets intact.
+		deep: strings.Builder
+		strings.builder_init(&deep)
+		defer strings.builder_destroy(&deep)
+		for _ in 0 ..< 40 {
+			strings.write_string(&deep, "（")
+		}
+		strings.write_string(&deep, "【")
+		st_deep := bracket_stack_on_line(strings.to_string(deep))
+		testing.expect_value(t, st_deep.len, u8(MAX_OPEN_BRACKETS))
+		top_deep, ok_deep := bracket_stack_top(st_deep)
+		testing.expect(t, ok_deep && top_deep == .Sumi)
+	}
+
+	// 2. D.6 >= 24-row unit table covering every kind, nested, straight quotes, apostrophe,
+	//    newline, mismatched close, Romaji & Kana modes, and Kana lone closing keys.
+	Bracket_Row :: struct {
+		label:       string,
+		left:        string,
+		kana_mode:   bool,
+		key:         Key,
+		want_direct: string, // expected marked text without conversion
+		want_c0:     string, // expected cands[0] after Space
+		want_c1:     string, // optional expected cands[1] ("" = skip check)
+	}
+	rows := [?]Bracket_Row{
+		{"half_paren",       "a(",          false, Key{kind = .Char, r = ']', latin = ']'},  ")",  ")",  ""},
+		{"half_bracket",     "a[",          false, Key{kind = .Char, r = ')', latin = ')'},  "]",  "]",  ""},
+		{"half_brace",       "a{",          false, Key{kind = .Char, r = ')', latin = ')'},  "}",  "}",  ""},
+		{"half_angle",       "a<",          false, Key{kind = .Char, r = ')', latin = ')'},  ">",  ">",  ""},
+		{"full_paren",       "前（中",       false, Key{kind = .Char, r = ')', latin = ')'},  "）", "）", ")"},
+		{"full_bracket",     "前［中",       false, Key{kind = .Char, r = ')', latin = ')'},  "］", "］", ")"},
+		{"full_brace",       "前｛中",       false, Key{kind = .Char, r = ')', latin = ')'},  "｝", "｝", ")"},
+		{"full_angle",       "前＜中",       false, Key{kind = .Char, r = ')', latin = ')'},  "＞", "＞", ")"},
+		{"kagi",             "前「中",       false, Key{kind = .Char, r = ')', latin = ')'},  "」", "」", ")"},
+		{"double_kagi",      "前『中",       false, Key{kind = .Char, r = ']', latin = ']'},  "』", "』", "]"},
+		{"sumi",             "前【中",       false, Key{kind = .Char, r = ')', latin = ')'},  "】", "】", ")"},
+		{"tortoise",         "前〔中",       false, Key{kind = .Char, r = ')', latin = ')'},  "〕", "〕", ")"},
+		{"angle_ja",         "前〈中",       false, Key{kind = .Char, r = ')', latin = ')'},  "〉", "〉", ")"},
+		{"double_angle",     "前《中",       false, Key{kind = .Char, r = ')', latin = ')'},  "》", "》", ")"},
+		{"curly_dquote",     "前“中",       false, Key{kind = .Char, r = '"', latin = '"'},  "”",  "”",  "\""},
+		{"curly_squote",     "前‘中",       false, Key{kind = .Char, r = '\'', latin = '\''}, "’", "’",  "'"},
+		{"double_prime",     "前〝中",       false, Key{kind = .Char, r = '"', latin = '"'},  "〟", "〟", "\""},
+		{"straight_dquote",  `say "hi`,     false, Key{kind = .Char, r = ')', latin = ')'},  `"`,  `"`,  ""},
+		{"straight_squote",  "say 'it's",   false, Key{kind = .Char, r = ')', latin = ')'},  `'`,  `'`,  ""},
+		{"nested_kagi_in_fp","（テスト「中", false, Key{kind = .Char, r = ')', latin = ')'},  "」", "」", "）"},
+		{"newline_reset",    "（テスト\n次", false, Key{kind = .Char, r = ')', latin = ')'},  ")",  ")",  "）"},
+		{"apostrophe_none",  "don't ",      false, Key{kind = .Char, r = ')', latin = ')'},  ")",  ")",  "）"},
+		{"mismatch_keeps",   "【重要]",      false, Key{kind = .Char, r = ')', latin = ')'},  "】", "】", ")"},
+		{"kana_kagi_close",  "前（中",       true,  Key{kind = .Char, r = '」', latin = '+', jis_kana = true}, "）", "）", ""},
+		{"kana_lone_wo",     "前【中",       true,  Key{kind = .Char, r = 'を', latin = ')', jis_kana = true}, "を", "】", "を"},
+		{"kana_lone_handak", "前『中",       true,  Key{kind = .Char, r = '゜', latin = ']', jis_kana = true}, "゜", "』", "゜"},
+		{"kana_lone_kuten",  "前（中",       true,  Key{kind = .Char, r = '。', latin = '>', jis_kana = true}, "。", "）", "。"},
+		{"kana_lone_wo_none","前なし",       true,  Key{kind = .Char, r = 'を', latin = ')', jis_kana = true}, "を", "を", ")"},
+	}
+	testing.expect(t, len(rows) >= 20)
+	for row in rows {
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.kana_mode = row.kana_mode
+		session_set_left_brackets(&s, bracket_stack_on_line(row.left))
+		out, _ := session_key(&s, row.key)
+		testing.expect_value(t, out.marked, row.want_direct)
+		_, _ = session_key(&s, Key{kind = .Space})
+		cands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(cands) >= 2, row.label)
+		testing.expect_value(t, cands[0].surface, row.want_c0)
+		if len(row.want_c1) > 0 {
+			testing.expect_value(t, cands[1].surface, row.want_c1)
+		}
+		no_dups(t, cands, row.label)
+	}
+
+	// 3. D.3: Kana `を` inside a multi-kana composition (`ほんを`) and voicing `は゜` (`ぱ`)
+	//    stay Japanese even while a bracket is open; on segment `を`, fitting mark leads among marks.
+	{
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		session_set_left_brackets(&s, bracket_stack_on_line("前（中"))
+
+		// `は` + `゜` -> voices into `ぱ` (stays Japanese!)
+		_, _ = session_key(&s, Key{kind = .Char, r = 'は', latin = 'f', jis_kana = true})
+		out_v, _ := session_key(&s, Key{kind = .Char, r = '゜', latin = ']', jis_kana = true})
+		testing.expect_value(t, out_v.marked, "ぱ")
+		_, _ = session_key(&s, Key{kind = .Escape}); _, _ = session_key(&s, Key{kind = .Escape})
+
+		// `ほんを` -> `を` stays Japanese (`本を`); shrinking to segment `を` keeps `を` at 0 and puts fitting `）` first among marks!
+		_, _ = session_key(&s, Key{kind = .Char, r = 'ほ', latin = '-', jis_kana = true})
+		_, _ = session_key(&s, Key{kind = .Char, r = 'ん', latin = 'y', jis_kana = true})
+		out_w, _ := session_key(&s, Key{kind = .Char, r = 'を', latin = ')', jis_kana = true})
+		testing.expect_value(t, out_w.marked, "本を")
+		_, _ = session_key(&s, Key{kind = .Left, mods = {.Shift}})
+		_, _ = session_key(&s, Key{kind = .Right})
+		_, _ = session_key(&s, Key{kind = .Space})
+		cw, _ := session_seg_candidates(&s)
+		testing.expect_value(t, cw[0].surface, "を")
+		testing.expect_value(t, cw[1].surface, "）")
+	}
+
+	// 4. D.4: Opening nesting inside `「`: `[`, `「`, `"` offer `『` before `「` (`"` still offers `」` first).
+	{
+		for kana_m in ([2]bool{false, true}) {
+			s, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s)
+			s.kana_mode = kana_m
+			session_set_left_brackets(&s, bracket_stack_on_line("前「中"))
+
+			if kana_m {
+				_, _ = session_key(&s, Key{kind = .Char, r = '゛', latin = '[', jis_kana = true})
+			} else {
+				_, _ = session_key(&s, Key{kind = .Char, r = '[', latin = '['})
+			}
+			_, _ = session_key(&s, Key{kind = .Space})
+			cb, _ := session_seg_candidates(&s)
+			testing.expect(t, index_of(cb, "『") >= 0 && index_of(cb, "「") > index_of(cb, "『"))
+			_, _ = session_key(&s, Key{kind = .Escape}); _, _ = session_key(&s, Key{kind = .Escape}); _, _ = session_key(&s, Key{kind = .Escape})
+
+			_, _ = session_key(&s, Key{kind = .Char, r = '"', latin = '"'})
+			_, _ = session_key(&s, Key{kind = .Space})
+			cq, _ := session_seg_candidates(&s)
+			testing.expect_value(t, cq[0].surface, "」")
+			testing.expect(t, index_of(cq, "『") > 0 && index_of(cq, "「") > index_of(cq, "『"))
+		}
+	}
+
+	// 5. D.6 lifecycle: after commit, inside one composition, Backspace over open, undo, across newline.
+	{
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+
+		// After commit: commit `（`, then type `)` -> `）` directly!
+		_, _ = session_key(&s, Key{kind = .Char, r = '(', latin = '('})
+		_, _ = session_key(&s, Key{kind = .Space})
+		idx_fp := -1
+		c0, _ := session_seg_candidates(&s)
+		for c, ci in c0 {
+			if c.surface == "（" { idx_fp = ci; break }
+		}
+		testing.expect(t, idx_fp >= 0)
+		_, _ = session_choose(&s, idx_fp)
+		fin_open, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, fin_open.inserted, "（")
+
+		out_cl, _ := session_key(&s, Key{kind = .Char, r = ')', latin = ')'})
+		testing.expect_value(t, out_cl.marked, "）")
+		fin_cl, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, fin_cl.inserted, "）")
+		// Now closed: next `)` stays half-width `)`.
+		out_hw, _ := session_key(&s, Key{kind = .Char, r = ')', latin = ')'})
+		testing.expect_value(t, out_hw.marked, ")")
+		_, _ = session_key(&s, Key{kind = .Escape}); _, _ = session_key(&s, Key{kind = .Escape})
+
+		// Commit `「`, then Undo -> restored to composition, Backspace removes it, then `)` stays half-width `)`!
+		_, _ = session_key(&s, Key{kind = .Char, r = '[', latin = '['})
+		fin_k, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, fin_k.inserted, "「")
+		_, _ = session_key(&s, Key{kind = .Undo})
+		_, _ = session_key(&s, Key{kind = .Backspace})
+		out_after_undo, _ := session_key(&s, Key{kind = .Char, r = ')', latin = ')'})
+		testing.expect_value(t, out_after_undo.marked, ")")
+		_, _ = session_key(&s, Key{kind = .Escape}); _, _ = session_key(&s, Key{kind = .Escape})
+
+		// Inside one composition: `「` + `kari` + `)` -> `「仮」` without conversion!
+		_, _ = session_key(&s, Key{kind = .Char, r = '[', latin = '['})
+		for ch in "kari" {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		out_one, _ := session_key(&s, Key{kind = .Char, r = ')', latin = ')'})
+		testing.expect_value(t, out_one.marked, "「仮」")
+		// Backspace over `」`, `り`, `か`, `「`, then `)` -> half-width `)`.
+		for _ in 0 ..< 4 {
+			_, _ = session_key(&s, Key{kind = .Backspace})
+		}
+		out_after_bs, _ := session_key(&s, Key{kind = .Char, r = ')', latin = ')'})
+		testing.expect_value(t, out_after_bs.marked, ")")
+	}
+
+	// 6. D.8 readings `かっこ`, `かぎかっこ`, `とじかっこ`: dictionary word first when nothing open,
+	//    fitting closing mark first when a bracket is open, all 12 Japanese kinds from shared table.
+	{
+		Reading_Case :: struct {
+			rd:        string,
+			dict_top:  string,
+			want_pair: bool,
+			want_open: bool,
+		}
+		rcases := [?]Reading_Case{
+			{"かっこ",     "括弧",     true,  true},
+			{"かぎかっこ", "鉤括弧",   false, true},
+			{"とじかっこ", "閉じ括弧", false, false},
+		}
+		for rc in rcases {
+			// Nothing open: dictionary word keeps index 0, all 12 Japanese kinds reachable.
+			s0, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s0)
+			for r in rc.rd {
+				_, _ = session_key(&s0, Key{kind = .Char, r = r})
+			}
+			_, _ = session_key(&s0, Key{kind = .Space})
+			c0, _ := session_seg_candidates(&s0)
+			testing.expect(t, len(c0) > 12, rc.rd)
+			testing.expect_value(t, c0[0].surface, rc.dict_top)
+			no_dups(t, c0, rc.rd)
+			for ent in BRACKET_TABLE {
+				if !ent.jp_kind do continue
+				testing.expect(t, index_of(c0, ent.close) >= 0, rc.rd)
+				if rc.want_open {
+					testing.expect(t, index_of(c0, ent.open) >= 0, rc.rd)
+				}
+				if rc.want_pair {
+					testing.expect(t, index_of(c0, ent.pair) >= 0, rc.rd)
+				}
+			}
+
+			// Bracket open (`【`): fitting closing mark `】` is FIRST (index 0, before dictionary word)!
+			s1, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s1)
+			session_set_left_brackets(&s1, bracket_stack_on_line("前【中"))
+			for r in rc.rd {
+				_, _ = session_key(&s1, Key{kind = .Char, r = r})
+			}
+			_, _ = session_key(&s1, Key{kind = .Space})
+			c1, _ := session_seg_candidates(&s1)
+			testing.expect_value(t, c1[0].surface, "】")
+			testing.expect(t, index_of(c1, rc.dict_top) > 0, rc.rd)
+			no_dups(t, c1, rc.rd)
+		}
+	}
+}
+
+// TASK.md D.7: Every bracket key (`(`, `[`, `{`, `<`, `"`, `'`, closing keys, direct Japanese
+// brackets, empty pairs, and pairs around text) offers EVERY ONE of the 12 Japanese bracket kinds
+// (`（ 「 『 【 〔 ［ ｛ 〈 《 ＜ “ ‘`, closing and pairs in the same order, no duplicates) in
+// BOTH Romaji and Kana modes.
+@(test)
+test_section_d7_every_key_against_every_japanese_bracket_kind :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"かり", "仮", 3, 3, 1800},
+		{"ょ", "ょ", 5, 5, 900},
+		{"を", "を", 5, 5, 900},
+		{"゛", "゛", 5, 5, 900},
+		{"゜", "゜", 5, 5, 900},
+		{"「", "「", 5, 5, 900},
+		{"」", "」", 5, 5, 900},
+		{"、", "、", 5, 5, 900},
+		{"。", "。", 5, 5, 900},
+		{"け", "け", 5, 5, 900},
+	}
+	romaji := [?]Sess_Mock_Romaji{
+		{"ka", "か", ""}, {"ri", "り", ""}, {"[", "「", ""}, {"]", "」", ""},
+	}
+	mock := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&mock)
+
+	eng, err := init(mock.view)
+	if !testing.expect_value(t, err, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+
+	has_cand :: proc(list: []Seg_Candidate, surf: string) -> bool {
+		for c in list {
+			if c.surface == surf do return true
+		}
+		return false
+	}
+	check_no_dups :: proc(t: ^testing.T, list: []Seg_Candidate, label: string) {
+		for a, i in list {
+			for b in list[i + 1:] {
+				if a.whole_comp == b.whole_comp {
+					testing.expect(t, a.surface != b.surface, label)
+				}
+			}
+		}
+	}
+
+	// 1. Single keys (opening, closing, quotes, and direct Japanese brackets) in BOTH modes.
+	Single_Case :: struct {
+		label:     string,
+		kana_mode: bool,
+		key:       Key,
+		want_open: bool,
+		want_close: bool,
+	}
+	single_cases := [?]Single_Case{
+		// Romaji single keys
+		{"rom_(",  false, Key{kind = .Char, r = '(', latin = '('},   true,  false},
+		{"rom_[",  false, Key{kind = .Char, r = '[', latin = '['},   true,  false},
+		{"rom_{",  false, Key{kind = .Char, r = '{', latin = '{'},   true,  false},
+		{"rom_<",  false, Key{kind = .Char, r = '<', latin = '<'},   true,  false},
+		{"rom_)",  false, Key{kind = .Char, r = ')', latin = ')'},   false, true},
+		{"rom_]",  false, Key{kind = .Char, r = ']', latin = ']'},   false, true},
+		{"rom_}",  false, Key{kind = .Char, r = '}', latin = '}'},   false, true},
+		{"rom_>",  false, Key{kind = .Char, r = '>', latin = '>'},   false, true},
+		{"rom_dq", false, Key{kind = .Char, r = '"', latin = '"'},   true,  true},
+		{"rom_sq", false, Key{kind = .Char, r = '\'', latin = '\''}, true,  true},
+		// Kana single keys
+		{"kana_(",  true, Key{kind = .Char, r = 'ょ', latin = '(', jis_kana = true},  true,  false},
+		{"kana_[",  true, Key{kind = .Char, r = '゛', latin = '[', jis_kana = true},  true,  false},
+		{"kana_{",  true, Key{kind = .Char, r = '゛', latin = '{', jis_kana = true},  true,  false},
+		{"kana_<",  true, Key{kind = .Char, r = '、', latin = '<', jis_kana = true},  true,  false},
+		{"kana_)",  true, Key{kind = .Char, r = 'を', latin = ')', jis_kana = true},  false, true},
+		{"kana_]",  true, Key{kind = .Char, r = '゜', latin = ']', jis_kana = true},  false, true},
+		{"kana_>",  true, Key{kind = .Char, r = '。', latin = '>', jis_kana = true},  false, true},
+		{"kana_dq", true, Key{kind = .Char, r = '"',  latin = '"'},                   true,  true},
+		{"kana_sq", true, Key{kind = .Char, r = 'け', latin = '\'', jis_kana = true}, true,  true},
+		{"kana_「", true, Key{kind = .Char, r = '「', latin = '}', jis_kana = true},  true,  false},
+		{"kana_」", true, Key{kind = .Char, r = '」', latin = '+', jis_kana = true},  false, true},
+		// Direct Japanese brackets
+		{"dir_（",  false, Key{kind = .Char, r = '（'}, true,  false},
+		{"dir_『",  false, Key{kind = .Char, r = '『'}, true,  false},
+		{"dir_【",  false, Key{kind = .Char, r = '【'}, true,  false},
+		{"dir_）",  false, Key{kind = .Char, r = '）'}, false, true},
+		{"dir_』",  false, Key{kind = .Char, r = '』'}, false, true},
+		{"dir_】",  false, Key{kind = .Char, r = '】'}, false, true},
+	}
+	for sc in single_cases {
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.kana_mode = sc.kana_mode
+		_, _ = session_key(&s, sc.key)
+		_, _ = session_key(&s, Key{kind = .Space})
+		cands, _ := session_seg_candidates(&s)
+		check_no_dups(t, cands, sc.label)
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind do continue
+			if sc.want_open {
+				testing.expect(t, has_cand(cands, ent.open), sc.label)
+			}
+			if sc.want_close {
+				testing.expect(t, has_cand(cands, ent.close), sc.label)
+			}
+		}
+	}
+
+	// 2. Pairs `()` `[]` `{}` `<>` `""` `''` + direct `「」`, empty AND around text (`仮`), in BOTH modes!
+	Pair_Case :: struct {
+		label:     string,
+		kana_mode: bool,
+		open_key:  Key,
+		close_key: Key,
+	}
+	pair_cases := [?]Pair_Case{
+		{"rom_()",  false, Key{kind = .Char, r = '(', latin = '('},  Key{kind = .Char, r = ')', latin = ')'}},
+		{"rom_[]",  false, Key{kind = .Char, r = '[', latin = '['},  Key{kind = .Char, r = ']', latin = ']'}},
+		{"rom_{}",  false, Key{kind = .Char, r = '{', latin = '{'},  Key{kind = .Char, r = '}', latin = '}'}},
+		{"rom_<>",  false, Key{kind = .Char, r = '<', latin = '<'},  Key{kind = .Char, r = '>', latin = '>'}},
+		{"rom_dq",  false, Key{kind = .Char, r = '"', latin = '"'},  Key{kind = .Char, r = '"', latin = '"'}},
+		{"rom_sq",  false, Key{kind = .Char, r = '\'', latin = '\''}, Key{kind = .Char, r = '\'', latin = '\''}},
+		{"kana_()", true,  Key{kind = .Char, r = 'ょ', latin = '(', jis_kana = true},  Key{kind = .Char, r = 'を', latin = ')', jis_kana = true}},
+		{"kana_[]", true,  Key{kind = .Char, r = '゛', latin = '[', jis_kana = true},  Key{kind = .Char, r = '゜', latin = ']', jis_kana = true}},
+		{"kana_{}", true,  Key{kind = .Char, r = '゛', latin = '{', jis_kana = true},  Key{kind = .Char, r = '「', latin = '}', jis_kana = true}},
+		{"kana_<>", true,  Key{kind = .Char, r = '、', latin = '<', jis_kana = true},  Key{kind = .Char, r = '。', latin = '>', jis_kana = true}},
+		{"kana_dq", true,  Key{kind = .Char, r = '"',  latin = '"'},                   Key{kind = .Char, r = '"',  latin = '"'}},
+		{"kana_sq", true,  Key{kind = .Char, r = 'け', latin = '\'', jis_kana = true}, Key{kind = .Char, r = 'け', latin = '\'', jis_kana = true}},
+		{"kana_「」", true, Key{kind = .Char, r = '「', latin = '}', jis_kana = true},  Key{kind = .Char, r = '」', latin = '+', jis_kana = true}},
+	}
+	for pc in pair_cases {
+		for around_text in ([2]bool{false, true}) {
+			s, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s)
+			s.kana_mode = pc.kana_mode
+			_, _ = session_key(&s, pc.open_key)
+			if around_text {
+				if pc.kana_mode {
+					_, _ = session_key(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+					_, _ = session_key(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+				} else {
+					for ch in "kari" {
+						_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+					}
+				}
+			}
+			_, _ = session_key(&s, pc.close_key)
+			_, _ = session_key(&s, Key{kind = .Space})
+			cands, _ := session_seg_candidates(&s)
+			check_no_dups(t, cands, pc.label)
+			mid := "仮" if around_text else ""
+			for ent in BRACKET_TABLE {
+				if !ent.jp_kind do continue
+				want, _ := strings.concatenate({ent.open, mid, ent.close}, context.allocator)
+				defer delete(want)
+				testing.expect(t, has_cand(cands, want), pc.label)
+			}
+		}
+	}
+}
+
+// Regression test (TASK.md D.8 / REVIEW.md High #2): against the real Mozc dictionary,
+// `とじかっこ` is NOT a single dictionary entry and Viterbi splits it into two segments
+// (`とじ` -> `閉じ` + `かっこ` -> `括弧`). Verify both nothing-open (dictionary word stays
+// first, all 12 Japanese closing brackets offered with `whole_comp = true`, choosing one
+// replaces the entire `とじかっこ`) and open-bracket (`【` -> `】` at index 0 with
+// `whole_comp = true` and `First_Whole`, previewed as `】`, Enter commits `】`; `（` -> `）`
+// ahead of `)`; nested `（` + `「` -> `」` then `）`), in both Romaji and Kana modes.
+@(test)
+test_section_d8_multisegment_tojikakko :: proc(t: ^testing.T) {
+	// Intentionally omit `"とじかっこ"` so Viterbi splits it into `"とじ"` + `"かっこ"`,
+	// matching the real Mozc dictionary (`konbu.dict`).
+	entries := [?]Sess_Mock_Entry{
+		{"とじ",   "閉じ", 3, 3, 1200},
+		{"とじ",   "綴じ", 3, 3, 1800},
+		{"かっこ", "括弧", 3, 3, 1200},
+		{"かっこ", "格好", 3, 3, 1800},
+	}
+	romaji := [?]Sess_Mock_Romaji{
+		{"to", "と", ""},
+		{"ji", "じ", ""},
+		{"ka", "か", ""},
+		{"ko", "こ", ""},
+		{"kk", "っ", "k"},
+	}
+	mock := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&mock)
+
+	eng, err := init(mock.view)
+	if !testing.expect_value(t, err, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+
+	type_tojikakko :: proc(s: ^Session, kana_mode: bool) {
+		if kana_mode {
+			// JIS Kana keys for `と`, `し`+`゛` (`じ`), `か`, `っ`, `こ`
+			keys := [?]Key{
+				{kind = .Char, r = 'と', latin = 's', jis_kana = true},
+				{kind = .Char, r = 'し', latin = 'd', jis_kana = true},
+				{kind = .Char, r = '゛', latin = '@', jis_kana = true},
+				{kind = .Char, r = 'か', latin = 't', jis_kana = true},
+				{kind = .Char, r = 'っ', latin = 'Z', jis_kana = true},
+				{kind = .Char, r = 'こ', latin = 'b', jis_kana = true},
+			}
+			for k in keys {
+				_, _ = session_key(s, k)
+			}
+		} else {
+			for ch in "tojikakko" {
+				_, _ = session_key(s, Key{kind = .Char, r = ch, latin = u8(ch)})
+			}
+		}
+	}
+
+	find_whole :: proc(list: []Seg_Candidate, surf: string) -> int {
+		for c, i in list {
+			if c.surface == surf && c.whole_comp {
+				return i
+			}
+		}
+		return -1
+	}
+
+	for kana_mode in ([2]bool{false, true}) {
+		// 1. Nothing open: splits into 2 segments (`閉じ` + `括弧`); Space keeps `閉じ` at index 0,
+		//    offers all 12 Japanese closing brackets with `whole_comp = true`, and committing one
+		//    replaces the entire `とじかっこ`.
+		{
+			s, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s)
+			s.kana_mode = kana_mode
+			type_tojikakko(&s, kana_mode)
+			testing.expect_value(t, len(s.display_segs), 2)
+			testing.expect_value(t, s.display_segs[0].reading, "とじ")
+			testing.expect_value(t, s.display_segs[1].reading, "かっこ")
+
+			_, _ = session_key(&s, Key{kind = .Space})
+			cands, _ := session_seg_candidates(&s)
+			testing.expect(t, len(cands) > 12)
+			testing.expect_value(t, cands[0].surface, "閉じ")
+			// No duplicates within the same replacement scope.
+			for i in 0 ..< len(cands) {
+				for j in i + 1 ..< len(cands) {
+					if cands[i].whole_comp == cands[j].whole_comp {
+						testing.expect(t, cands[i].surface != cands[j].surface)
+					}
+				}
+			}
+			for ent in BRACKET_TABLE {
+				if !ent.jp_kind do continue
+				testing.expect(t, find_whole(cands, ent.close) >= 0, ent.close)
+			}
+			// Navigate Down to `】` and commit via Enter -> replaces whole `とじかっこ` with `】`!
+			sumi_idx := find_whole(cands, "】")
+			testing.expect(t, sumi_idx > 0)
+			for _ in 0 ..< sumi_idx {
+				_, _ = session_key(&s, Key{kind = .Down})
+			}
+			fin, ferr := session_key(&s, Key{kind = .Enter})
+			testing.expect_value(t, ferr, Error.None)
+			testing.expect_value(t, fin.inserted, "】")
+			testing.expect_value(t, fin.inserted_reading, "とじかっこ")
+		}
+
+		// 2. Bracket `【` open: Space puts `】` FIRST (index 0, `whole_comp = true`, `First_Whole`),
+		//    previews `】` immediately, and Enter commits `】` replacing all of `とじかっこ`.
+		{
+			s, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s)
+			s.kana_mode = kana_mode
+			session_set_left_brackets(&s, bracket_stack_on_line("前【中"))
+			type_tojikakko(&s, kana_mode)
+			testing.expect_value(t, len(s.display_segs), 2)
+
+			sp_out, _ := session_key(&s, Key{kind = .Space})
+			cands, _ := session_seg_candidates(&s)
+			testing.expect(t, len(cands) > 12)
+			testing.expect_value(t, cands[0].surface, "】")
+			testing.expect_value(t, cands[0].whole_comp, true)
+			testing.expect_value(t, cands[0].typed_slot, Typed_Slot.First_Whole)
+			testing.expect_value(t, cands[1].surface, "閉じ")
+			testing.expect_value(t, sp_out.marked, "】")
+
+			fin, ferr := session_key(&s, Key{kind = .Enter})
+			testing.expect_value(t, ferr, Error.None)
+			testing.expect_value(t, fin.inserted, "】")
+			testing.expect_value(t, fin.inserted_reading, "とじかっこ")
+		}
+
+		// 3. Full-width `（` open: fitting `）` stays at index 0 ahead of half-width `)`.
+		{
+			s, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s)
+			s.kana_mode = kana_mode
+			session_set_left_brackets(&s, bracket_stack_on_line("前（中"))
+			type_tojikakko(&s, kana_mode)
+
+			sp_out, _ := session_key(&s, Key{kind = .Space})
+			cands, _ := session_seg_candidates(&s)
+			testing.expect_value(t, cands[0].surface, "）")
+			testing.expect_value(t, cands[0].whole_comp, true)
+			testing.expect_value(t, sp_out.marked, "）")
+			testing.expect(t, find_whole(cands, ")") > 0)
+		}
+
+		// 4. Nested `（` + `「` open: innermost `」` at 0, outer `）` at 1, `閉じ` at 2.
+		{
+			s, _ := session_init(&eng, live = true, model_off = true)
+			defer session_destroy(&s)
+			s.kana_mode = kana_mode
+			session_set_left_brackets(&s, bracket_stack_on_line("（テスト「中"))
+			type_tojikakko(&s, kana_mode)
+
+			sp_out, _ := session_key(&s, Key{kind = .Space})
+			cands, _ := session_seg_candidates(&s)
+			testing.expect_value(t, cands[0].surface, "」")
+			testing.expect_value(t, cands[0].whole_comp, true)
+			testing.expect_value(t, cands[1].surface, "）")
+			testing.expect_value(t, cands[1].whole_comp, true)
+			testing.expect_value(t, cands[2].surface, "閉じ")
+			testing.expect_value(t, sp_out.marked, "」")
 		}
 	}
 }

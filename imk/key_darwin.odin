@@ -7,6 +7,7 @@ import NS "core:sys/darwin/Foundation"
 import ObjC "core:sys/darwin/ObjectiveC"
 import "konbu:core/kana"
 import "konbu:engine"
+import "konbu:settings"
 
 // AppKit NSEventType and NSEventModifierFlags constants.
 NSEVENT_TYPE_KEY_DOWN :: NS.UInteger(10)
@@ -194,7 +195,7 @@ us_key_ascii :: proc "contextless" (kc: u16, shifted: bool, event_r: rune = 0) -
 	return 0
 }
 
-// Translate an AppKit NSEvent into an engine.Key.
+// Translate an AppKit NSEvent into an engine.Key using the single configurable action table.
 // Returns `ok = false` for non-keyDown events or system/function keys that should pass through untouched.
 translate_nsevent :: proc(
 	event: rawptr,
@@ -202,6 +203,9 @@ translate_nsevent :: proc(
 	choose_digits := false,
 	fix_showing := false,
 	us_latin_keys := false,
+	keys: ^settings.Key_Map = nil,
+	composing := true,
+	list_open := true,
 ) -> (key: engine.Key, ok: bool) {
 	if event == nil {
 		return engine.Key{}, false
@@ -214,17 +218,22 @@ translate_nsevent :: proc(
 
 	flags := intrinsics.objc_send(NS.UInteger, ev, "modifierFlags")
 	mods: engine.Key_Mods
+	smods: settings.Key_Mods
 	if (flags & NSEVENT_MOD_SHIFT) != 0 {
 		mods += {.Shift}
+		smods += {.Shift}
 	}
 	if (flags & NSEVENT_MOD_CONTROL) != 0 {
 		mods += {.Control}
+		smods += {.Control}
 	}
 	if (flags & NSEVENT_MOD_OPTION) != 0 {
 		mods += {.Option}
+		smods += {.Option}
 	}
 	if (flags & NSEVENT_MOD_COMMAND) != 0 {
 		mods += {.Command}
+		smods += {.Command}
 	}
 
 	kc := intrinsics.objc_send(u16, ev, "keyCode")
@@ -234,32 +243,81 @@ translate_nsevent :: proc(
 		return engine.Key{}, false
 	}
 
-	// Command or Control combinations: Control + Backspace is Undo (design 7.3);
-	// Control + Shift + R is range correction (design 10, S10). Control alone with H, N, P and G
-	// means Backspace, Down, Up and Escape; J / K go to the word on the left / right and B / F shrink /
-	// extend the chosen word; with nothing composed the event itself passes to the application.
-	if .Command in mods || .Control in mods {
-		if kc == KEYCODE_DELETE && .Control in mods && !(.Command in mods) {
-			return engine.Key{kind = .Undo, mods = mods}, true
-		}
-		if mods == {.Control} {
-			switch kc {
-			case KEYCODE_H: return engine.Key{kind = .Backspace}, true
-			case KEYCODE_N: return engine.Key{kind = .Down}, true
-			case KEYCODE_P: return engine.Key{kind = .Up}, true
-			case KEYCODE_J: return engine.Key{kind = .Left}, true
-			case KEYCODE_K: return engine.Key{kind = .Right}, true
-			case KEYCODE_B: return engine.Key{kind = .Left, mods = {.Shift}}, true
-			case KEYCODE_F: return engine.Key{kind = .Right, mods = {.Shift}}, true
-			case KEYCODE_G: return engine.Key{kind = .Escape}, true
+	km := keys^ if keys != nil else settings.default_keys()
+	norm_kc := settings.VK_RETURN if kc == KEYCODE_ENTER_PAD else kc
+	chord := settings.Key_Chord{keycode = norm_kc, mods = smods}
+
+	// Global / idle-capable actions from the configurable table (Undo, Range_Check).
+	if settings.action_has_chord(km[.Undo], chord) {
+		return engine.Key{kind = .Undo, mods = mods}, true
+	}
+	if settings.action_has_chord(km[.Range_Check], chord) {
+		return CHECK_SHORTCUT_KEY, true
+	}
+
+	// With nothing composed (and findings panel not open), every chord bound to a
+	// composition-only action passes straight through to the application (TASK.md A.4).
+	if !composing && !fix_showing {
+		for act in settings.Key_Action {
+			if act == .Undo || act == .Range_Check {
+				continue
+			}
+			if settings.action_has_chord(km[act], chord) {
+				return engine.Key{}, false
 			}
 		}
-		if kc == KEYCODE_R && .Control in mods && .Shift in mods && !(.Command in mods) && !(.Option in mods) {
-			return engine.Key{kind = .Pass_Mod, r = 'r', mods = mods}, true
+	}
+
+	// Composition actions from the configurable table (only while composing).
+	if composing {
+		if list_open {
+			if settings.action_has_chord(km[.Next_Candidate], chord) {
+				return engine.Key{kind = .Down}, true
+			}
+			if settings.action_has_chord(km[.Prev_Candidate], chord) {
+				return engine.Key{kind = .Up}, true
+			}
+			if settings.action_has_chord(km[.Open_Candidates], chord) {
+				return engine.Key{kind = .Space}, true
+			}
+		} else {
+			if settings.action_has_chord(km[.Open_Candidates], chord) {
+				return engine.Key{kind = .Space}, true
+			}
+		}
+		if settings.action_has_chord(km[.Word_Left], chord) {
+			return engine.Key{kind = .Left}, true
+		}
+		if settings.action_has_chord(km[.Word_Right], chord) {
+			return engine.Key{kind = .Right}, true
+		}
+		if settings.action_has_chord(km[.Shrink_Word], chord) {
+			return engine.Key{kind = .Left, mods = {.Shift}}, true
+		}
+		if settings.action_has_chord(km[.Extend_Word], chord) {
+			return engine.Key{kind = .Right, mods = {.Shift}}, true
+		}
+		if settings.action_has_chord(km[.Erase], chord) {
+			return engine.Key{kind = .Backspace}, true
+		}
+		if settings.action_has_chord(km[.Cancel], chord) {
+			return engine.Key{kind = .Escape}, true
+		}
+		if settings.action_has_chord(km[.Take_Prediction], chord) {
+			// No action until predictions exist (TASK-predict point 5).
+			return engine.Key{}, false
+		}
+	}
+
+	// Unbound Command or Control combinations commit active composition and pass through.
+	if .Command in mods || .Control in mods {
+		if kc == KEYCODE_RETURN || kc == KEYCODE_ENTER_PAD {
+			return engine.Key{kind = .Pass_Mod, r = '\n', mods = mods}, true
 		}
 		return engine.Key{kind = .Pass_Mod, mods = mods}, true
 	}
 
+	// Basic keys always keep their basic function so nobody can lock themselves out.
 	switch kc {
 	case KEYCODE_RETURN, KEYCODE_ENTER_PAD:
 		return engine.Key{kind = .Enter, mods = mods}, true
@@ -270,12 +328,24 @@ translate_nsevent :: proc(
 	case KEYCODE_SPACE:
 		return engine.Key{kind = .Space, mods = mods}, true
 	case KEYCODE_LEFT:
+		if .Shift in mods {
+			return engine.Key{}, false
+		}
 		return engine.Key{kind = .Left, mods = mods}, true
 	case KEYCODE_RIGHT:
+		if .Shift in mods {
+			return engine.Key{}, false
+		}
 		return engine.Key{kind = .Right, mods = mods}, true
 	case KEYCODE_UP:
+		if mods != {} {
+			return engine.Key{}, false
+		}
 		return engine.Key{kind = .Up, mods = mods}, true
 	case KEYCODE_DOWN:
+		if mods != {} {
+			return engine.Key{}, false
+		}
 		return engine.Key{kind = .Down, mods = mods}, true
 	case KEYCODE_PAGE_UP:
 		return engine.Key{kind = .Page_Up, mods = mods}, true

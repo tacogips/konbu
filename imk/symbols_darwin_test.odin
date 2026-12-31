@@ -367,7 +367,7 @@ test_pause_once_english_round_latin_keys_reload_and_kagi_context :: proc(t: ^tes
 		if cand.surface == "」" && close_i < 0 do close_i = ci
 		if cand.surface == "「" && open_i < 0 do open_i = ci
 	}
-	testing.expect(t, close_i > 0 && open_i > close_i)
+	testing.expect(t, close_i == 0 && open_i > close_i)
 }
 
 // Review Finding #3 & Finding #4C:

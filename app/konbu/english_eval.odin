@@ -176,7 +176,7 @@ drive_romaji_app_row :: proc(
 	_ = imk.session_handle_key(st, id, &c, engine.Key{kind = .Enter})
 	doc := imk.fake_client_text(&fc)
 	if len(doc) >= len(left) + len(right) && strings.has_prefix(doc, left) && strings.has_suffix(doc, right) {
-		mid := doc[len(left):len(doc) - len(right)]
+		mid := engine.strip_auto_space(doc[len(left):len(doc) - len(right)], entry.auto_space_available)
 		surface, _ = strings.clone(mid)
 	}
 	return surface, final_en, passing_en, settle_ns

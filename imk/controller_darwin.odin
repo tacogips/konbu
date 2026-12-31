@@ -559,10 +559,18 @@ imp_handle_event :: proc "c" (
 	// Preserve candidate number shortcuts in Choose and A/Z commands while Showing findings or a notice.
 	use_kana := current.input_mode == .Kana
 	us_latin := g_session_table.latin_keys == .US
-	choose_digits := current.has_sess && current.sess.comp.mode == .Choose && !fix_is_open(current)
+	composing := current.has_sess && (current.sess.comp.mode != .Empty || current.sess.kana_state.pending_len > 0)
+	if !composing {
+		current.active_keys = g_session_table.keys
+		if current.has_sess {
+			engine.session_set_space_after_english(&current.sess, g_session_table.space_after_english)
+		}
+	}
+	list_open := current.has_sess && current.sess.comp.mode == .Choose
+	choose_digits := list_open && !fix_is_open(current)
 	fix_keys := current.fix_state.sm.phase == .Showing ||
 		(current.fix_state.sm.phase == .Idle && current.fix_state.notice_open)
-	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin)
+	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin, &current.active_keys, composing, list_open)
 	if !key_ok {
 		// Unhandled keyDown events (Tab, ForwardDelete, Home, End, JIS mode keys, function or
 		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3),
@@ -579,12 +587,12 @@ imp_handle_event :: proc "c" (
 	fb_key: engine.Key
 	fb_ptr: ^engine.Key = nil
 	if use_kana && fix_keys {
-		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false, us_latin); fk_ok {
+		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false, us_latin, &current.active_keys, composing, list_open); fk_ok {
 			fb_key = fk
 			fb_ptr = &fb_key
 		}
 	}
-	return session_handle_key(&g_session_table, id, client, key, fb_ptr)
+	return session_handle_key(&g_session_table, id, client, key, fb_ptr, from_event = true)
 }
 
 @(private = "file")
@@ -772,7 +780,7 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	model_buf: [256]u8
 	model_label := format_model_status_label(&g_session_table, model_buf[:])
 
-	rows: [16]native_menu.Row
+	rows: [20]native_menu.Row
 	n := 0
 	if g_session_table.dict_error {
 		rows[n] = native_menu.Row{
@@ -793,15 +801,27 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 		n += 1
 		rows[n] = native_menu.Row{separator = true}
 		n += 1
-	} else if g_session_table.settings_invalid_context_range {
-		rows[n] = native_menu.Row{
-			title   = TEXT_MENU_SETTINGS_BAD_CTX_RNG,
-			tag     = int(Menu_Tag.Settings_Broken),
-			enabled = false,
+	} else {
+		if g_session_table.settings_invalid_context_range {
+			rows[n] = native_menu.Row{
+				title   = TEXT_MENU_SETTINGS_BAD_CTX_RNG,
+				tag     = int(Menu_Tag.Settings_Broken),
+				enabled = false,
+			}
+			n += 1
+			rows[n] = native_menu.Row{separator = true}
+			n += 1
 		}
-		n += 1
-		rows[n] = native_menu.Row{separator = true}
-		n += 1
+		if g_session_table.settings_invalid_keys {
+			rows[n] = native_menu.Row{
+				title   = TEXT_MENU_SETTINGS_BAD_KEYS,
+				tag     = int(Menu_Tag.Settings_Broken),
+				enabled = false,
+			}
+			n += 1
+			rows[n] = native_menu.Row{separator = true}
+			n += 1
+		}
 	}
 	rows[n] = native_menu.Row{
 		title   = TEXT_MENU_MODE_ROMAJI,

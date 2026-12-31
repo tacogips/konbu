@@ -29,7 +29,7 @@ test_defaults_and_roundtrip_all_variants :: proc(t: ^testing.T) {
 
 	// Round-trip every combination of live, model, use_context, punctuation, and context_range samples.
 	models := [?]Model_Choice{.Genmai_90M, .Genmai_310M, .None}
-	puncts := [?]Punctuation{.Kuten_Touten, .Comma_Period, .Kuten_Period, .Comma_Touten}
+	puncts := [?]Punctuation{.Kuten_Touten, .Comma_Period, .Kuten_Period, .Comma_Touten, .Ascii_Comma_Touten, .Ascii_Comma_Period, .Kuten_Ascii_Period, .Comma_Ascii_Period, .Ascii_Comma_Ascii_Period}
 	ranges := [?]Context_Range{
 		{kind = .Chars, chars = 1},
 		default_context_range(),
@@ -612,4 +612,251 @@ test_latin_keys_setting_roundtrip_merge_and_validation :: proc(t: ^testing.T) {
 		testing.expect_value(t, br.status, Load_Status.Broken)
 		testing.expect_value(t, br.settings.latin_keys, Latin_Keys.Event)
 	}
+}
+
+@(test)
+test_space_after_english_setting_roundtrip :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "konbu-settings-space-*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	sf, _ := filepath.join({dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// Default is true.
+	testing.expect_value(t, defaults().space_after_english, true)
+
+	// Missing field in existing file defaults to true.
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)string(`{"live": true, "keep_me": 42}`)) == nil)
+	lr0 := load(sf, context.allocator)
+	testing.expect_value(t, lr0.status, Load_Status.Ok)
+	testing.expect_value(t, lr0.settings.space_after_english, true)
+
+	// Save false via save_fields preserves unknown keys and reloads as false.
+	cfg := defaults()
+	cfg.space_after_english = false
+	merged, serr := save_fields(sf, cfg, {.Space_After_English}, context.allocator)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, merged.space_after_english, false)
+
+	lr1 := load(sf, context.allocator)
+	testing.expect_value(t, lr1.status, Load_Status.Ok)
+	testing.expect_value(t, lr1.settings.space_after_english, false)
+	raw1, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(raw1)
+	testing.expect(t, strings.contains(string(raw1), `"space_after_english": false`))
+	testing.expect(t, strings.contains(string(raw1), `"keep_me": 42`))
+
+	// Invalid non-bool produces Broken without overwriting.
+	bad := `{"space_after_english": "yes"}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)bad) == nil)
+	br := load(sf, context.allocator)
+	testing.expect_value(t, br.status, Load_Status.Broken)
+	after_bad, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(after_bad)
+	testing.expect_value(t, string(after_bad), bad)
+}
+
+@(test)
+test_keys_table_defaults_roundtrip_and_refusals :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "konbu-settings-keys-*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	sf, _ := filepath.join({dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// 1. Defaults are valid and match every default action in TASK.md A.1.
+	defs := default_keys()
+	testing.expect(t, key_map_valid(defs), "default key map is valid")
+	testing.expect(t, action_has_chord(defs[.Next_Candidate], Key_Chord{keycode = VK_DOWN}))
+	testing.expect(t, action_has_chord(defs[.Next_Candidate], Key_Chord{keycode = VK_N, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Prev_Candidate], Key_Chord{keycode = VK_UP}))
+	testing.expect(t, action_has_chord(defs[.Prev_Candidate], Key_Chord{keycode = VK_P, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Open_Candidates], Key_Chord{keycode = VK_SPACE}))
+	testing.expect(t, action_has_chord(defs[.Open_Candidates], Key_Chord{keycode = VK_DOWN}))
+	testing.expect(t, action_has_chord(defs[.Open_Candidates], Key_Chord{keycode = VK_N, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Word_Left], Key_Chord{keycode = VK_LEFT}))
+	testing.expect(t, action_has_chord(defs[.Word_Left], Key_Chord{keycode = VK_J, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Word_Right], Key_Chord{keycode = VK_RIGHT}))
+	testing.expect(t, action_has_chord(defs[.Word_Right], Key_Chord{keycode = VK_K, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Shrink_Word], Key_Chord{keycode = VK_LEFT, mods = {.Shift}}))
+	testing.expect(t, action_has_chord(defs[.Shrink_Word], Key_Chord{keycode = VK_B, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Extend_Word], Key_Chord{keycode = VK_RIGHT, mods = {.Shift}}))
+	testing.expect(t, action_has_chord(defs[.Extend_Word], Key_Chord{keycode = VK_F, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Erase], Key_Chord{keycode = VK_BACKSPACE}))
+	testing.expect(t, action_has_chord(defs[.Erase], Key_Chord{keycode = VK_H, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Cancel], Key_Chord{keycode = VK_ESCAPE}))
+	testing.expect(t, action_has_chord(defs[.Cancel], Key_Chord{keycode = VK_G, mods = {.Control}}))
+	testing.expect(t, action_has_chord(defs[.Take_Prediction], Key_Chord{keycode = VK_TAB}))
+	testing.expect(t, action_has_chord(defs[.Range_Check], Key_Chord{keycode = VK_R, mods = {.Control, .Shift}}))
+	testing.expect(t, action_has_chord(defs[.Undo], Key_Chord{keycode = VK_BACKSPACE, mods = {.Control}}))
+
+	// 2. Chord parser/formatter roundtrip.
+	for tc in ([?]struct {
+		text: string,
+		want: Key_Chord,
+		disp: string,
+	}{
+		{"ctrl+n", Key_Chord{keycode = VK_N, mods = {.Control}}, "Control+N"},
+		{"shift+right", Key_Chord{keycode = VK_RIGHT, mods = {.Shift}}, "Shift+Right"},
+		{"ctrl+shift+r", Key_Chord{keycode = VK_R, mods = {.Control, .Shift}}, "Control+Shift+R"},
+		{"ctrl+backspace", Key_Chord{keycode = VK_BACKSPACE, mods = {.Control}}, "Control+Backspace"},
+		{"opt+cmd+f7", Key_Chord{keycode = VK_F7, mods = {.Option, .Command}}, "Option+Command+F7"},
+		{"tab", Key_Chord{keycode = VK_TAB}, "Tab"},
+	}) {
+		c, ok := parse_chord(tc.text)
+		testing.expect(t, ok, tc.text)
+		testing.expect_value(t, c, tc.want)
+		buf: [64]u8
+		f, fok := format_chord(c, buf[:])
+		testing.expect(t, fok && f == tc.text, tc.text)
+		d, dok := format_chord_display(c, buf[:])
+		testing.expect(t, dok && d == tc.disp, tc.disp)
+	}
+
+	// 3. Only differing actions are written to settings.json; swapping a chord between two actions round-trips.
+	cfg := defaults()
+	cfg.keys[.Erase] = Key_Binding{chords = {0 = {keycode = VK_BACKSPACE}}, count = 1}
+	cfg.keys[.Cancel] = Key_Binding{
+		chords = {0 = {keycode = VK_ESCAPE}, 1 = {keycode = VK_H, mods = {.Control}}},
+		count = 2,
+	}
+	cfg.keys[.Undo] = Key_Binding{chords = {0 = {keycode = VK_U, mods = {.Control}}}, count = 1}
+	testing.expect_value(t, save(sf, cfg, context.allocator), Error.None)
+
+	raw_saved, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(raw_saved)
+	raw_s := string(raw_saved)
+	testing.expect(t, strings.contains(raw_s, `"erase": ["backspace"]`))
+	testing.expect(t, strings.contains(raw_s, `"cancel": ["escape", "ctrl+h"]`))
+	testing.expect(t, strings.contains(raw_s, `"undo": ["ctrl+u"]`))
+	testing.expect(t, !strings.contains(raw_s, `"next_candidate"`), "unchanged defaults omitted")
+
+	lr := load(sf, context.allocator)
+	testing.expect_value(t, lr.status, Load_Status.Ok)
+	testing.expect_value(t, lr.invalid_keys, false)
+	testing.expect(t, key_map_equal(lr.settings.keys, cfg.keys), "custom keys round-tripped")
+
+	// Resetting to defaults omits "keys".
+	def_cfg := defaults()
+	_, serr_rst := save_fields(sf, def_cfg, {.Keys}, context.allocator)
+	testing.expect_value(t, serr_rst, Error.None)
+	raw_def, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(raw_def)
+	testing.expect(t, !strings.contains(string(raw_def), `"keys"`), "default keys omitted from JSON")
+
+	// 4. Unknown action, unreadable chord, plain typing, reserved basic hijack, and duplicates
+	//    are refused with invalid_keys=true, defaults of refused actions stay, file is NOT overwritten.
+	refusal_cases := [?]struct {
+		name:     string,
+		json_str: string,
+		check_a:  Key_Action,
+	}{
+		{"unknown_action", `{"keys": {"fly_away": ["ctrl+x"]}}`, .Next_Candidate},
+		{"unreadable_chord", `{"keys": {"undo": ["ctrl+bogus"]}}`, .Undo},
+		{"plain_letter", `{"keys": {"undo": ["a"]}}`, .Undo},
+		{"shift_letter", `{"keys": {"undo": ["shift+a"]}}`, .Undo},
+		{"plain_digit", `{"keys": {"undo": ["1"]}}`, .Undo},
+		{"plain_symbol", `{"keys": {"undo": ["/"]}}`, .Undo},
+		{"reserved_return", `{"keys": {"cancel": ["return"]}}`, .Cancel},
+		{"reserved_space_wrong", `{"keys": {"cancel": ["space"]}}`, .Cancel},
+		{"reserved_escape_wrong", `{"keys": {"erase": ["escape"]}}`, .Erase},
+		{"reserved_backspace_wrong", `{"keys": {"cancel": ["backspace"]}}`, .Cancel},
+		{"reserved_left_wrong", `{"keys": {"word_right": ["left"]}}`, .Word_Right},
+		{"dup_in_action", `{"keys": {"undo": ["ctrl+u", "ctrl+u"]}}`, .Undo},
+		{"dup_with_default", `{"keys": {"cancel": ["escape", "ctrl+h"]}}`, .Cancel},
+		{"dup_two_custom", `{"keys": {"undo": ["ctrl+q"], "range_check": ["ctrl+q"]}}`, .Undo},
+		{"non_object_keys", `{"keys": ["ctrl+n"]}`, .Next_Candidate},
+	}
+	for rc in refusal_cases {
+		testing.expect(t, os.write_entire_file(sf, transmute([]u8)rc.json_str) == nil, rc.name)
+		res := load(sf, context.allocator)
+		testing.expect_value(t, res.status, Load_Status.Ok)
+		testing.expect(t, res.invalid_keys, rc.name)
+		testing.expect(t, key_binding_equal(res.settings.keys[rc.check_a], defs[rc.check_a]), rc.name)
+		// File MUST NOT be overwritten on load.
+		after, _ := os.read_entire_file_from_path(sf, context.allocator)
+		testing.expect_value(t, string(after), rc.json_str)
+		delete(after)
+	}
+
+	// 5. Partial validity: valid action keeps custom chords while invalid sibling keeps default.
+	partial := `{"keys": {"undo": ["ctrl+u"], "cancel": ["a"]}}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)partial) == nil)
+	pr := load(sf, context.allocator)
+	testing.expect_value(t, pr.status, Load_Status.Ok)
+	testing.expect(t, pr.invalid_keys)
+	testing.expect(t, action_has_chord(pr.settings.keys[.Undo], Key_Chord{keycode = VK_U, mods = {.Control}}))
+	testing.expect(t, key_binding_equal(pr.settings.keys[.Cancel], defs[.Cancel]))
+
+	// Saving an unrelated field preserves raw "keys" verbatim without overwriting it.
+	unrel := pr.settings
+	unrel.live = false
+	_, uerr := save_fields(sf, unrel, {.Live}, context.allocator)
+	testing.expect_value(t, uerr, Error.None)
+	raw_after_unrel, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(raw_after_unrel)
+	testing.expect(t, strings.contains(string(raw_after_unrel), `"cancel": ["a"]`))
+
+	// 6. Open_Candidates and Next_Candidate may share a custom chord (disjoint phases).
+	shared_ok := `{"keys": {"open_candidates": ["space", "ctrl+o"], "next_candidate": ["down", "ctrl+o"]}}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)shared_ok) == nil)
+	sr := load(sf, context.allocator)
+	testing.expect_value(t, sr.status, Load_Status.Ok)
+	testing.expect_value(t, sr.invalid_keys, false)
+	testing.expect(t, action_has_chord(sr.settings.keys[.Open_Candidates], Key_Chord{keycode = VK_O, mods = {.Control}}))
+	testing.expect(t, action_has_chord(sr.settings.keys[.Next_Candidate], Key_Chord{keycode = VK_O, mods = {.Control}}))
+}
+
+@(test)
+test_parse_macos_symbolic_hotkeys_60_61 :: proc(t: ^testing.T) {
+	sample := `{
+		"AppleSymbolicHotKeys": {
+			"60": {
+				"enabled": true,
+				"value": { "parameters": [32, 49, 262144], "type": "standard" }
+			},
+			"61": {
+				"enabled": true,
+				"value": { "parameters": [32, 49, 786432], "type": "standard" }
+			},
+			"64": {
+				"enabled": true,
+				"value": { "parameters": [32, 49, 1048576], "type": "standard" }
+			}
+		}
+	}`
+	hks, cnt := parse_symbolic_hotkeys_json(transmute([]u8)sample, context.allocator)
+	testing.expect_value(t, cnt, 2)
+	testing.expect_value(t, hks[0].id, 60)
+	testing.expect_value(t, hks[0].chord, Key_Chord{keycode = VK_SPACE, mods = {.Control}})
+	testing.expect_value(t, hks[1].id, 61)
+	testing.expect_value(t, hks[1].chord, Key_Chord{keycode = VK_SPACE, mods = {.Control, .Option}})
+
+	cid, hit := find_system_hotkey_conflict(hks[:cnt], Key_Chord{keycode = VK_SPACE, mods = {.Control}})
+	testing.expect(t, hit && cid == 60)
+	cid2, hit2 := find_system_hotkey_conflict(hks[:cnt], Key_Chord{keycode = VK_SPACE, mods = {.Control, .Option}})
+	testing.expect(t, hit2 && cid2 == 61)
+	_, hit3 := find_system_hotkey_conflict(hks[:cnt], Key_Chord{keycode = VK_N, mods = {.Control}})
+	testing.expect(t, !hit3)
+
+	// Disabled 60 is ignored; enabled 61 still detected.
+	disabled_sample := `{
+		"AppleSymbolicHotKeys": {
+			"60": { "enabled": false, "value": { "parameters": [32, 49, 262144], "type": "standard" } },
+			"61": { "enabled": 1, "value": { "parameters": [32, 49, 786432], "type": "standard" } }
+		}
+	}`
+	hks2, cnt2 := parse_symbolic_hotkeys_json(transmute([]u8)disabled_sample, context.allocator)
+	testing.expect_value(t, cnt2, 1)
+	testing.expect_value(t, hks2[0].id, 61)
+
+	// Broken JSON returns 0 cleanly.
+	_, cnt_bad := parse_symbolic_hotkeys_json(transmute([]u8)string("{broken"), context.allocator)
+	testing.expect_value(t, cnt_bad, 0)
 }

@@ -40,6 +40,11 @@ Punctuation :: enum u8 {
 	Comma_Period, // ，．
 	Kuten_Period, // 、．
 	Comma_Touten, // ，。
+	Ascii_Comma_Touten, // ,。
+	Ascii_Comma_Period, // ,．
+	Kuten_Ascii_Period, // 、.
+	Comma_Ascii_Period, // ，.
+	Ascii_Comma_Ascii_Period, // ,.
 }
 
 Key :: struct {
@@ -69,6 +74,7 @@ Session_Segment :: struct {
 	has_proper_noun: bool,
 	fixed:           bool,
 	model_covered:   bool,
+	is_typed_ascii:  bool,
 	unchanged_count: u8,
 }
 
@@ -87,6 +93,7 @@ Step_Output :: struct {
 	pass:                    bool,
 	started_new_composition: bool,
 	prefix_committed:        bool,
+	auto_space:              bool,
 	erased_kana:             u16,
 	erased_pending:          u8,
 	restored_kana:           u16,
@@ -149,17 +156,20 @@ Session :: struct {
 	kana_list_gen:            u32,
 	kana_list_reordered:      bool,
 	choose_touched:           bool,
-	left_kagi_depth:          u8, // unclosed '「' depth on the current line before composition (zero text stored)
+	left_brackets:            Bracket_Stack, // open bracket kinds on the current line before composition (zero text stored)
 	pre_list_valid:           bool,
 	pre_list_seg_idx:         int,
 	pre_list_surface:         string,
 	pre_list_first_lid:       u16,
 	pre_list_last_rid:        u16,
 	pre_list_has_proper_noun: bool,
+	pre_list_is_typed_ascii:  bool,
 
 	// Mode flags & boundary tracking.
 	model_off:              bool,
 	staged_commits:         bool,
+	space_after_english:    bool,
+	right_blocks_space:     bool,
 	punctuation:            Punctuation,
 	bos_rid:                u16,
 	last_lattice_epoch:     u64,
@@ -167,17 +177,22 @@ Session :: struct {
 	last_path_ok_fails:     u32,
 	step_started_new_comp:  bool,
 	step_prefix_committed:  bool,
+	step_auto_space:        bool,
 	step_trim_cut:          u16,
 
 	// Saved staged commit awaiting client confirmation (synchronized with comp.pending_insert).
-	pending_commit_reading: strings.Builder,
-	pending_commit_surface: strings.Builder,
-	pending_commit_keys:    Typed_Keys,
+	pending_commit_reading:       strings.Builder,
+	pending_commit_surface:       strings.Builder,
+	pending_commit_keys:          Typed_Keys,
+	pending_commit_auto_space:    bool,
+	pending_commit_left_brackets: Bracket_Stack,
 
 	// Saved last confirmed Enter commit (for one-shot undo: Control + Backspace).
-	last_commit_reading:    strings.Builder,
-	last_commit_surface:    strings.Builder,
-	last_commit_keys:       Typed_Keys,
+	last_commit_reading:          strings.Builder,
+	last_commit_surface:          strings.Builder,
+	last_commit_keys:             Typed_Keys,
+	last_commit_auto_space:       bool,
+	last_commit_left_brackets:    Bracket_Stack,
 
 	// Reusable output builders (borrowed by Step_Output).
 	out_inserted:        strings.Builder,
@@ -249,6 +264,7 @@ clear_pre_list_snapshot :: proc(s: ^Session) {
 	s.pre_list_first_lid = 0
 	s.pre_list_last_rid = 0
 	s.pre_list_has_proper_noun = false
+	s.pre_list_is_typed_ascii = false
 }
 
 @(private = "package")
@@ -637,7 +653,11 @@ session_reset :: proc(s: ^Session) {
 	s.english = {}
 	s.typed = {}
 	s.pending_commit_keys = {}
+	s.pending_commit_auto_space = false
+	s.pending_commit_left_brackets = {}
 	s.last_commit_keys = {}
+	s.last_commit_auto_space = false
+	s.last_commit_left_brackets = {}
 	s.whole_comp_preview = false
 	s.kana_list_decided = false
 	s.kana_list_lead = false
@@ -645,7 +665,9 @@ session_reset :: proc(s: ^Session) {
 	s.kana_list_gen = 0
 	s.kana_list_reordered = false
 	s.choose_touched = false
-	s.left_kagi_depth = 0
+	s.left_brackets = {}
+	s.right_blocks_space = false
+	s.step_auto_space = false
 	live := s.comp.live
 	secure := s.comp.secure
 	next_g := s.comp.gen
@@ -688,7 +710,8 @@ session_reset :: proc(s: ^Session) {
 session_clear_field_context :: proc(s: ^Session) {
 	if s == nil do return
 	s.bos_rid = 0
-	s.left_kagi_depth = 0
+	s.left_brackets = {}
+	s.right_blocks_space = false
 	if s.comp.mode == .Empty && s.kana_state.pending_len == 0 {
 		reset(s.eng)
 	}
@@ -713,11 +736,13 @@ session_scrub_buffers :: proc(s: ^Session) {
 		strings.builder_reset(&s.last_commit_reading)
 		strings.builder_reset(&s.last_commit_surface)
 		s.last_commit_keys = {}
+		s.last_commit_auto_space = false
 	}
 	if s.comp.pending_insert == 0 {
 		strings.builder_reset(&s.pending_commit_reading)
 		strings.builder_reset(&s.pending_commit_surface)
 		s.pending_commit_keys = {}
+		s.pending_commit_auto_space = false
 	}
 }
 
@@ -792,32 +817,47 @@ session_commit_done :: proc(s: ^Session, status: compose.Commit_Result) -> compo
 				_ = append_builder_exact(&s.last_commit_surface, psurf)
 				_ = append_builder_exact(&s.last_commit_reading, pread)
 				s.last_commit_keys = s.pending_commit_keys
+				s.last_commit_auto_space = s.pending_commit_auto_space
+				s.last_commit_left_brackets = s.pending_commit_left_brackets
 			} else {
 				strings.builder_reset(&s.last_commit_surface)
 				strings.builder_reset(&s.last_commit_reading)
 				s.last_commit_keys = {}
+				s.last_commit_auto_space = false
+				s.last_commit_left_brackets = {}
 				s.comp.undo = 0
 			}
 		} else {
 			strings.builder_reset(&s.last_commit_surface)
 			strings.builder_reset(&s.last_commit_reading)
 			s.last_commit_keys = {}
+			s.last_commit_auto_space = false
+			s.last_commit_left_brackets = {}
 		}
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
 		s.pending_commit_keys = {}
+		s.pending_commit_auto_space = false
+		s.pending_commit_left_brackets = {}
 	case .Failed:
 		// Keep pending_commit_surface and pending_commit_reading intact for retry; undo is not offered.
+		s.left_brackets = s.pending_commit_left_brackets
 		strings.builder_reset(&s.last_commit_surface)
 		strings.builder_reset(&s.last_commit_reading)
 		s.last_commit_keys = {}
+		s.last_commit_auto_space = false
+		s.last_commit_left_brackets = {}
 	case .Unknown:
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
 		s.pending_commit_keys = {}
+		s.pending_commit_auto_space = false
+		s.pending_commit_left_brackets = {}
 		strings.builder_reset(&s.last_commit_surface)
 		strings.builder_reset(&s.last_commit_reading)
 		s.last_commit_keys = {}
+		s.last_commit_auto_space = false
+		s.last_commit_left_brackets = {}
 	}
 	return eff
 }
@@ -1101,6 +1141,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 		has_proper_noun := tsg.has_proper_noun
 		unchanged: u8 = 0
 		model_cov := false
+		is_typed_ascii := false
 		fixed := tsg.end <= s.settled_end
 		for c in s.constraints {
 			if c.value != "" && c.start == tsg.start && c.end == tsg.end {
@@ -1118,6 +1159,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 				last_rid = prev_sg.last_rid
 				has_proper_noun = prev_sg.has_proper_noun
 				model_cov = prev_sg.model_covered
+				is_typed_ascii = prev_sg.is_typed_ascii
 				fixed = fixed || prev_sg.fixed
 				unchanged = prev_sg.unchanged_count + 1 if prev_sg.unchanged_count < 255 else 255
 			}
@@ -1140,6 +1182,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 			has_proper_noun = has_proper_noun,
 			fixed           = fixed,
 			model_covered   = model_cov,
+			is_typed_ascii  = is_typed_ascii,
 			unchanged_count = unchanged,
 		}); aerr != .None {
 			delete(rc, s.allocator)
@@ -1147,6 +1190,8 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 			return {}, .Out_Of_Memory
 		}
 	}
+
+	preserve_fitting_closing_brackets_in_segs(s, next_disp[:])
 
 	if !display_segs_valid(s, next_disp[:]) {
 		disp, rerr := build_raw_fallback(s, rd, pend_n)
@@ -1443,7 +1488,7 @@ clear_active_composition_buffers :: proc(s: ^Session) {
 	reset(s.eng)
 }
 
-// Set the punctuation style applied to emitted `,` (`、` / `，`) and `.` (`。` / `．`).
+// Set the punctuation pair used by Japanese keyboard input.
 session_set_punctuation :: proc(s: ^Session, p: Punctuation) {
 	if s == nil {
 		return
@@ -1451,37 +1496,61 @@ session_set_punctuation :: proc(s: ^Session, p: Punctuation) {
 	s.punctuation = p
 }
 
-// Rewrite emitted `、` (E3 80 81) -> `，` (EF BC 8C) and `。` (E3 80 82) -> `．` (EF BC 8E)
-// in-place according to the configured punctuation style. Both source and target are 3-byte
-// single UTF-8 runes, so byte length and rune count stay unchanged.
-@(private = "package")
-apply_punctuation_to_emit :: proc(p: Punctuation, buf: []u8) {
-	if p == .Kuten_Touten || len(buf) < 3 {
+// Enable or disable automatic half-width space after commits ending with typed English.
+session_set_space_after_english :: proc(s: ^Session, on: bool) {
+	if s == nil {
 		return
 	}
-	use_comma := p == .Comma_Period || p == .Comma_Touten
-	use_period := p == .Comma_Period || p == .Kuten_Period
-	i := 0
-	for i < len(buf) {
-		if i + 3 <= len(buf) && buf[i] == 0xE3 && buf[i + 1] == 0x80 {
-			if use_comma && buf[i + 2] == 0x81 {
-				buf[i] = 0xEF
-				buf[i + 1] = 0xBC
-				buf[i + 2] = 0x8C
-				i += 3
-				continue
-			}
-			if use_period && buf[i + 2] == 0x82 {
-				buf[i] = 0xEF
-				buf[i + 1] = 0xBC
-				buf[i + 2] = 0x8E
-				i += 3
-				continue
+	s.space_after_english = on
+}
+
+// Record whether the text immediately after the cursor already starts with a space or
+// closing punctuation (zero text stored in engine).
+session_set_right_blocks_space :: proc(s: ^Session, blocked: bool) {
+	if s == nil {
+		return
+	}
+	s.right_blocks_space = blocked
+}
+
+@(private)
+punctuation_pair :: proc "contextless" (style: Punctuation) -> (rune, rune) {
+	switch style {
+	case .Kuten_Touten: return '、', '。'
+	case .Comma_Period: return '，', '．'
+	case .Kuten_Period: return '、', '．'
+	case .Comma_Touten: return '，', '。'
+	case .Ascii_Comma_Touten: return ',', '。'
+	case .Ascii_Comma_Period: return ',', '．'
+	case .Kuten_Ascii_Period: return '、', '.'
+	case .Comma_Ascii_Period: return '，', '.'
+	case .Ascii_Comma_Ascii_Period: return ',', '.'
+	}
+	return '、', '。'
+}
+
+// A Japanese mark occupies three bytes. The replacement is at most three,
+// so compaction never overwrites unread bytes and the rune count is stable.
+@(private = "package")
+apply_punctuation_to_emit :: proc(p: Punctuation, buf: []u8) -> int {
+	if p == .Kuten_Touten || len(buf) < 3 do return len(buf)
+	comma, period := punctuation_pair(p)
+	read, written := 0, 0
+	for read < len(buf) {
+		r, width := utf8.decode_rune(buf[read:])
+		if r == '、' || r == '。' {
+			bytes, n := utf8.encode_rune(comma if r == '、' else period)
+			copy(buf[written:written+n], bytes[:n])
+			written += n
+		} else {
+			for j in 0 ..< max(1,width) {
+				buf[written] = buf[read+j]
+				written += 1
 			}
 		}
-		_, w := utf8.decode_rune(buf[i:])
-		i += max(w, 1)
+		read += max(1,width)
 	}
+	return written
 }
 
 @(private = "package")
@@ -1493,12 +1562,8 @@ ends_with_sentence_end :: proc(s: ^Session) -> bool {
 	if text.sentence_end(s.reading_buf[:s.reading_bytes], last_off) > 0 {
 		return true
 	}
-	if s.punctuation == .Comma_Period || s.punctuation == .Kuten_Period {
-		tail := s.reading_buf[last_off:s.reading_bytes]
-		if len(tail) == 3 && tail[0] == 0xEF && tail[1] == 0xBC && tail[2] == 0x8E {
-			return true
-		}
-	}
-	return false
+	_, period := punctuation_pair(s.punctuation)
+	last, _ := utf8.decode_rune(s.reading_buf[last_off:s.reading_bytes])
+	return last == period
 }
 

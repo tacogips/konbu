@@ -283,20 +283,22 @@ romaji_forms_complete_kana :: proc(s: ^Session) -> bool {
 	if len(rd) == 0 {
 		return false
 	}
+	comma_r, period_r := punctuation_pair(s.punctuation)
 	pos := 0
 	for pos < len(rd) {
 		r, w := utf8.decode_rune_in_string(rd[pos:])
 		if w <= 0 || (r == utf8.RUNE_ERROR && w == 1) {
 			return false
 		}
-		if (r == '。' || r == '．') && pos + w < len(rd) {
+		if (r == '。' || r == '．' || r == '.') && pos + w < len(rd) {
 			// A sentence period in the interior of a single composition indicates a dotted
 			// ASCII token (e.g. `main.odin`, `foo.bar`), not a single Japanese word.
 			return false
 		}
 		is_jp := (r >= 0x3041 && r <= 0x3096) || (r >= 0x30A1 && r <= 0x30FA) ||
 			r == 0x30FC || r == '、' || r == '。' || r == '・' || r == '〜' ||
-			r == '「' || r == '」' || r == '，' || r == '．'
+			r == '「' || r == '」' || r == '，' || r == '．' ||
+			(comma_r == ',' && r == ',') || (period_r == '.' && r == '.')
 		if !is_jp {
 			return false
 		}
@@ -976,6 +978,7 @@ apply_whole_comp_choice :: proc(s: ^Session, cand: Seg_Candidate) -> Error {
 		last_rid        = cand.last_rid,
 		has_proper_noun = cand.has_proper_noun,
 		fixed           = true,
+		is_typed_ascii  = cand.pair_form == 0 && (cand.kind == .Halfwidth_Ascii || cand.typed_slot != .None),
 	}); aerr != .None {
 		delete(rd_clone, s.allocator)
 		delete(surf_clone, s.allocator)
@@ -1122,6 +1125,12 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	   s.words.preview || s.focused_cand != 0 || s.cand_scroll != 0 ||
 	   len(s.display_segs) == 0 || s.focused_seg < 0 || s.focused_seg >= len(s.display_segs) {
 		return false
+	}
+	if len(s.seg_cands) > 0 {
+		open_st := session_open_brackets_at_focus(s)
+		if open_st.len > 0 && bracket_stack_closes_surface(open_st, s.seg_cands[0].surface) {
+			return false
+		}
 	}
 	want_pair := pair_should_lead(s)
 	want_typed := kana_letters_should_lead(s)
@@ -1291,15 +1300,6 @@ ascii_run_to_fullwidth_into :: proc(word: string, buf: []u8) -> (string, bool) {
 	return string(buf[:pos]), pos > 0
 }
 
-@(private = "package")
-is_ascii_alnum :: proc "contextless" (c: u8) -> bool {
-	switch c {
-	case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9':
-		return true
-	}
-	return false
-}
-
 // Ensure typed ASCII text (letters, digits, symbols), also of one key, symbol/digit bidirectional
 // counterparts, and enclosing-mark paired candidates are offered in `s.seg_cands` at their
 // required positions in both Kana and Romaji modes, with no duplicates and Half-width first.
@@ -1314,15 +1314,18 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 	one_buf: [8]u8
 	fw_buf: [MAX_TYPED_KEYS * 3]u8
 
-	// 1. Single-key symbol/digit or single Japanese mark segment: offer typed character second
-	//    (first when already displayed) followed by full-width and bidirectional counterparts.
+	// 1. Single-key symbol/digit or single Japanese mark segment: offer fitting closing mark
+	//    first when a bracket is open (D.2/D.8), nested opening first inside `「` (D.4), typed
+	//    character second, followed by full-width, bidirectional counterparts, and all 12 Japanese
+	//    bracket kinds (D.7).
+	open_stack := session_open_brackets_at_focus(s)
 	if sg.end == sg.start + 1 && len(s.seg_cands) > 0 {
 		one_word, _, has_one := typed_keys_span(s, sg.start, sg.end, one_buf[:], min_len = 1)
 		typed_ascii := one_word[0] if (has_one && len(one_word) == 1 && is_ascii_symbol_or_digit(one_word[0])) else u8(0)
 		displayed := s.seg_cands[0].surface
-		kagi_open := session_kagi_open_at_focus(s)
-		syms: [48]string
-		n_syms := collect_single_symbol_counterparts(displayed, typed_ascii, kagi_open, syms[:])
+		is_lone := len(s.display_segs) == 1 && sg.start == 0 && sg.end == s.comp.reading && s.comp.reading == 1
+		syms: [64]string
+		n_syms, n_lead := collect_single_symbol_counterparts(displayed, sg.reading, typed_ascii, s.kana_mode, is_lone, open_stack, syms[:])
 		// Converting one key alone asks for its letter or digit: that leads, whatever the key.
 		// Within a longer text (particles) and after an undo the Japanese stays first.
 		one_alnum := has_one && len(one_word) == 1 && is_ascii_alnum(one_word[0])
@@ -1335,20 +1338,68 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 			}
 		}
 		if n_syms > 0 {
-			for si in 0 ..< n_syms {
+			for li in 0 ..< n_lead {
+				cand_s := syms[li]
+				slot := Typed_Slot.First_Seg if li == 0 else Typed_Slot.None
+				kind := Seg_Candidate_Kind.Halfwidth_Ascii if (len(cand_s) == 1 && is_printable_ascii(cand_s[0])) else Seg_Candidate_Kind.Symbol
+				if err := place_typed_candidate(s, cand_s, li, slot, false, 0, kind); err != .None {
+					return err
+				}
+			}
+			// Place non-leading counterparts right after `displayed` (which now sits at index `n_lead`).
+			after_base := 1 + n_lead
+			for si in n_lead ..< n_syms {
 				cand_s := syms[si]
 				if si == 0 && one_alnum {
 					continue
 				}
-				slot := Typed_Slot.Second_Seg if (si == 0 && typed_ascii != 0) else Typed_Slot.None
+				slot := Typed_Slot.Second_Seg if (si == n_lead && typed_ascii != 0 && n_lead == 0) else Typed_Slot.None
 				kind := Seg_Candidate_Kind.Halfwidth_Ascii if (len(cand_s) == 1 && is_printable_ascii(cand_s[0])) else Seg_Candidate_Kind.Symbol
-				if err := place_typed_candidate(s, cand_s, 1 + si, slot, false, 0, kind); err != .None {
+				if err := place_typed_candidate(s, cand_s, after_base + (si - n_lead), slot, false, 0, kind); err != .None {
 					return err
 				}
 			}
 		}
-		if len(s.display_segs) == 1 && sg.start == 0 && sg.end == s.comp.reading && s.comp.reading == 1 && (!has_one || len(one_word) == 1) {
+		if is_lone && (!has_one || len(one_word) == 1) {
 			return .None
+		}
+	}
+
+	// 1b. Bracket readings (`かっこ`, `かぎかっこ`, `とじかっこ`, TASK.md D.8):
+	//     shared table lookup in one place; fitting closing mark first while a bracket is open,
+	//     dictionary words keep first place when nothing is open.
+	//     Check the focused segment reading first; when the focused segment is 0 and the
+	//     dictionary split a reading such as `とじかっこ` into multiple segments (`とじ` + `かっこ`),
+	//     also check `active_reading(s)` and emit `whole_comp = true` candidates.
+	bracket_reading_lead := 0
+	if len(s.seg_cands) > 0 {
+		br_syms: [64]string
+		br_n, br_lead, br_ok := collect_bracket_reading_candidates(sg.reading, open_stack, br_syms[:])
+		br_whole := false
+		if !br_ok && s.focused_seg == 0 && sg.start == 0 && s.settled_end == 0 && s.comp.reading > 0 {
+			whole_rd := active_reading(s)
+			if whole_rd != sg.reading {
+				br_n, br_lead, br_ok = collect_bracket_reading_candidates(whole_rd, open_stack, br_syms[:])
+				br_whole = br_ok
+			}
+		}
+		if br_ok && br_n > 0 {
+			bracket_reading_lead = br_lead
+			for li in 0 ..< br_lead {
+				cand_s := br_syms[li]
+				slot := (Typed_Slot.First_Whole if br_whole else Typed_Slot.First_Seg) if li == 0 else Typed_Slot.None
+				kind := Seg_Candidate_Kind.Halfwidth_Ascii if (len(cand_s) == 1 && is_printable_ascii(cand_s[0])) else Seg_Candidate_Kind.Symbol
+				if err := place_typed_candidate(s, cand_s, li, slot, br_whole, 0, kind); err != .None {
+					return err
+				}
+			}
+			for bi in br_lead ..< br_n {
+				cand_s := br_syms[bi]
+				kind := Seg_Candidate_Kind.Halfwidth_Ascii if (len(cand_s) == 1 && is_printable_ascii(cand_s[0])) else Seg_Candidate_Kind.Symbol
+				if err := place_typed_candidate(s, cand_s, len(s.seg_cands), .None, br_whole, 0, kind); err != .None {
+					return err
+				}
+			}
 		}
 	}
 
@@ -1360,7 +1411,7 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 	seg_word, _, has_seg := typed_keys_span(s, sg.start, sg.end, seg_buf[:], min_len = 2)
 
 	lead_pair := pair_should_lead(s)
-	lead_typed := !lead_pair && kana_letters_should_lead(s)
+	lead_typed := !lead_pair && bracket_reading_lead == 0 && kana_letters_should_lead(s)
 	single_seg := len(s.display_segs) == 1 && sg.start == 0 && sg.end == s.comp.reading
 
 	// 2. Enclosing marks around Japanese (on segment 0, both Kana and Romaji modes).
@@ -1438,7 +1489,7 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 			}
 			return .None
 		}
-		target := next_after_pair if (has_pair_inserted && lead_pair) else 1
+		target := next_after_pair if (has_pair_inserted && lead_pair) else (bracket_reading_lead + 1 if bracket_reading_lead > 0 else 1)
 		if err := place_typed_candidate(s, seg_word, target, .Second_Seg, false); err != .None {
 			return err
 		}
@@ -1450,9 +1501,9 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 		return .None
 	}
 
-	seg_target := 1
+	seg_target := bracket_reading_lead + 1 if bracket_reading_lead > 0 else 1
 	if s.focused_seg == 0 && has_whole {
-		whole_idx := 0 if lead_typed else (next_after_pair if has_pair_inserted else 1)
+		whole_idx := 0 if lead_typed else (next_after_pair if has_pair_inserted else (bracket_reading_lead + 1 if bracket_reading_lead > 0 else 1))
 		whole_slot := Typed_Slot.First_Whole if lead_typed else Typed_Slot.Second_Whole
 		if err := place_typed_candidate(s, whole_word, whole_idx, whole_slot, true); err != .None {
 			return err
@@ -1481,4 +1532,196 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 		}
 	}
 	return .None
+}
+
+// ---- Automatic half-width space after typed English (TASK.md Part B) ------------------
+
+// Exact closing punctuation set for TASK.md B.3:
+// `, . ; : ! ? ) ] }` or `、 。 」` (plus full-width `，` `．` produced by punctuation styles).
+is_closing_punct_rune :: proc "contextless" (r: rune) -> bool {
+	switch r {
+	case ',', '.', ';', ':', '!', '?', ')', ']', '}', '、', '。', '」', '，', '．':
+		return true
+	}
+	return false
+}
+
+// True iff the character immediately after the cursor already starts with whitespace
+// or closing punctuation (so no automatic space should be appended after English).
+right_context_blocks_auto_space :: proc(right_ctx: string) -> bool {
+	if len(right_ctx) == 0 {
+		return false
+	}
+	r, w := utf8.decode_rune_in_string(right_ctx)
+	if w <= 0 {
+		return false
+	}
+	if r == ' ' || r == '\t' || r == 0x3000 || r == 0x00A0 {
+		return true
+	}
+	if is_closing_punct_rune(r) {
+		return true
+	}
+	switch r {
+	case '，', '．', '；', '：', '！', '？', '）', '］', '｝', '』':
+		return true
+	}
+	return false
+}
+
+// True iff `b` is an ASCII letter (`a-z`, `A-Z`) or ASCII digit (`0-9`).
+@(private = "package")
+is_ascii_alnum :: proc "contextless" (b: u8) -> bool {
+	return is_ascii_letter(b) || (b >= '0' && b <= '9')
+}
+
+// True iff `surface` ends with an ASCII letter or an ASCII digit of a printable ASCII word
+// (0x21..0x7E) that contains at least one ASCII letter (`konbu`, `mp3`, `foo-bar`), and is
+// NOT a URL, path, or mail address (contains `/`, `@`, or `://`).
+// Never returns true after any of the 32 printable ASCII symbols (`c++`, `foo-`, `C#`, `foo_`,
+// `ok!`, `(ok)`), digits/symbols-only (`80`, `()`, `+`), Japanese, full-width letters, spaces,
+// newlines, or a single letter.
+trailing_typed_english_gets_space :: proc "contextless" (surface: string) -> bool {
+	if len(surface) == 0 {
+		return false
+	}
+	last_b := surface[len(surface) - 1]
+	if !is_ascii_alnum(last_b) {
+		return false
+	}
+	start := len(surface)
+	for start > 0 && is_printable_ascii(surface[start - 1]) {
+		start -= 1
+	}
+	tok := surface[start:]
+	if len(tok) < 2 { // one letter (`t`, a variable or key) is no word
+		return false
+	}
+	has_letter := false
+	for i in 0 ..< len(tok) {
+		c := tok[i]
+		if c == '/' || c == '@' {
+			return false
+		}
+		if is_ascii_letter(c) {
+			has_letter = true
+		}
+	}
+	return has_letter
+}
+
+// Return the committed word without the automatic trailing space (for learning / word extraction).
+strip_auto_space :: proc "contextless" (surface: string, had_auto_space: bool) -> string {
+	if had_auto_space && len(surface) > 0 && surface[len(surface) - 1] == ' ' {
+		return surface[:len(surface) - 1]
+	}
+	return surface
+}
+
+// Decide whether committing `[0, boundary)` (or `extra_surf`) on `s` should append one
+// half-width space in the same insertion (TASK.md B.1, B.2, B.5, B.6).
+@(private = "package")
+commit_should_append_space :: proc(
+	s: ^Session,
+	boundary: u16,
+	extra_surf: string,
+	is_whole_typed: bool,
+	allow_space: bool,
+) -> bool {
+	if !allow_space || s == nil || !s.space_after_english || s.comp.secure || s.right_blocks_space {
+		return false
+	}
+	if is_whole_typed {
+		return trailing_typed_english_gets_space(extra_surf)
+	}
+	if len(extra_surf) > 0 {
+		// Unchosen flushed pending suffix (not an English decision or whole-comp choice).
+		return false
+	}
+	if boundary == 0 || boundary > s.comp.reading {
+		return false
+	}
+	// Collect the contiguous trailing printable-ASCII run across display_segs ending at `boundary`
+	// (e.g. `mp3` split by Viterbi into `["mp", "3"]` must be evaluated as `"mp3"`).
+	end_idx := -1
+	for i in 0 ..< len(s.display_segs) {
+		if s.display_segs[i].end <= boundary {
+			end_idx = i
+		} else {
+			break
+		}
+	}
+	if end_idx < 0 || s.display_segs[end_idx].end != boundary {
+		return false
+	}
+	last_sg := &s.display_segs[end_idx]
+	if len(last_sg.surface) == 0 {
+		return false
+	}
+	last_b := last_sg.surface[len(last_sg.surface) - 1]
+	if !is_ascii_alnum(last_b) {
+		return false
+	}
+	// Walk backwards over contiguous ASCII segments forming the trailing token.
+	has_letter := false
+	run_len := 0
+	seg_is_typed_ascii :: proc(s: ^Session, sg: ^Session_Segment) -> bool {
+		if sg.is_typed_ascii || sg.reading == sg.surface {
+			return true
+		}
+		buf: [MAX_TYPED_KEYS]u8
+		if w, _, wok := typed_keys_span(s, sg.start, sg.end, buf[:], min_len = 1); wok && w == sg.surface {
+			return true
+		}
+		return false
+	}
+	for i := end_idx; i >= 0; i -= 1 {
+		sg := &s.display_segs[i]
+		if len(sg.surface) == 0 {
+			break
+		}
+		if !is_printable_ascii(sg.surface[len(sg.surface) - 1]) {
+			break
+		}
+		if !seg_is_typed_ascii(s, sg) {
+			return false
+		}
+		all_ascii := true
+		for j := len(sg.surface) - 1; j >= 0; j -= 1 {
+			c := sg.surface[j]
+			if !is_printable_ascii(c) {
+				all_ascii = false
+				break
+			}
+			run_len += 1
+			if c == '/' || c == '@' {
+				return false
+			}
+			if is_ascii_letter(c) {
+				has_letter = true
+			}
+		}
+		if !all_ascii {
+			break
+		}
+	}
+	if !has_letter || run_len < 2 { // one letter alone is no word
+		return false
+	}
+	// Also refuse URL/path/mail when `/` or `@` appeared in the contiguous typed ASCII run
+	// ending at `boundary` (e.g. `a@b.c` partially converted to `あ@b。c`).
+	if !s.typed.overflowed && s.typed.count > 0 {
+		idx := int(s.typed.count) - 1
+		for idx >= 0 && u16(s.typed.entries[idx].reading) > boundary {
+			idx -= 1
+		}
+		for idx >= 0 && is_printable_ascii(s.typed.entries[idx].latin) {
+			c := s.typed.entries[idx].latin
+			if c == '/' || c == '@' {
+				return false
+			}
+			idx -= 1
+		}
+	}
+	return true
 }

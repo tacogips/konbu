@@ -10,10 +10,42 @@ Settings are stored in `~/Library/Application Support/konbu/settings.json` (or `
 | `model` | `"genmai-90M"`, `"genmai-310M"`, `"none"` | `"genmai-90M"` | Language model for ranking and range correction. Retired model names load as `"genmai-90M"` with a note and are not overwritten until saved. |
 | `context` | `true`, `false` | `true` | Read surrounding text before and after the cursor when the app supports document access (never read under secure input or in Microsoft Word / Excel / PowerPoint). In apps without document access (such as many Electron apps and terminals), falls back to text konbu itself just confirmed-committed in the same session (trimmed to `context_range`, dropped on focus/client change, 60 s privacy timeout, any pass-through key, or secure input; real document context always wins). When `false`, no surrounding text is read, retained, or sent regardless of `context_range`. |
 | `context_range` | integer `1..=200` or `"line"` | `40` | Amount of surrounding text per side passed to the model and range correction check. See details and latency cost below. |
-| `punctuation` | `"kuten_touten"`, `"comma_period"`, `"kuten_period"`, `"comma_touten"` | `"kuten_touten"` | Punctuation style (`、。`, `，．`, `、．`, `，。`). |
+| `punctuation` | `"kuten_touten"`, `"comma_period"`, `"kuten_period"`, `"comma_touten"`, `"ascii_comma_touten"`, `"ascii_comma_period"`, `"kuten_ascii_period"`, `"comma_ascii_period"`, `"ascii_comma_ascii_period"` | `"kuten_touten"` | Punctuation style (`、。`, `，．`, `、．`, `，。`, `,。`, `,．`, `、.`, `，.`, `,.`). |
+| `space_after_english` | `true`, `false` | `true` | Append one half-width space in the same insertion when a commit ends with an ASCII letter or a digit of a typed English word containing at least one ASCII letter (`konbu`, `mp3`, `foo-bar`, Romaji and Kana alike). No space after any ASCII symbol (`c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`), for digits/symbols only (`80`, `()`, `+`), URLs/paths/mail (`/` or `@` or `://`), Japanese, full-width letters, secure fields, same-key line breaks, or when a space or closing punctuation already follows the cursor. |
 | `latin_keys` | `"event"`, `"us"` | `"event"` | How Kana mode logs the typed ASCII character for each keystroke: `"event"` reads the event's character; `"us"` reads the physical key code and Shift as a US keyboard while keeping Karabiner US-as-JIS kana chords (`0x5E` ろ → `` ` ``, `0x5D` ー → `_`, `Shift+0x2A` 」 → `+`, `Option+Shift+0x21` 「 → `|`, `Option+Shift+0x2C` → `?`, `Option+Shift+0x27` → `"`). |
+| `keys` | object mapping action name to list of chords (strings) | see table below | Custom key bindings for Konbu actions. Only actions that differ from their defaults need to be written. Changes take effect at the next composition without restarting. |
 
 Missing keys fall back to their defaults. An invalid `context_range` value (outside `1..=200`, non-integer, or string other than `"line"`) falls back to `40` with a note in Settings and the input menu without overwriting `settings.json` until you save a change. Unknown keys are preserved when saving.
+
+## Key Configuration (`keys`)
+
+All configurable actions live in one table (`settings/keys.odin`) and can be edited from **設定… → キー** (`konbu-ui`) or directly in `settings.json`:
+
+| Action | Default chords | Notes |
+|---|---|---|
+| `next_candidate` | `["down", "ctrl+n"]` | Next candidate while the list is open |
+| `prev_candidate` | `["up", "ctrl+p"]` | Previous candidate while the list is open |
+| `open_candidates` | `["space", "down", "ctrl+n"]` | Open candidate list while composing |
+| `word_left` | `["left", "ctrl+j"]` | Previous phrase / word |
+| `word_right` | `["right", "ctrl+k"]` | Next phrase / word |
+| `shrink_word` | `["shift+left", "ctrl+b"]` | Shrink focused phrase |
+| `extend_word` | `["shift+right", "ctrl+f"]` | Extend focused phrase |
+| `erase` | `["backspace", "ctrl+h"]` | Delete one character or pending romaji byte |
+| `cancel` | `["escape", "ctrl+g"]` | Close candidate list / revert to kana / clear |
+| `take_prediction` | `["tab"]` | Reserved for predictions (no action until predictions exist) |
+| `range_check` | `["ctrl+shift+r"]` | Start range check (active even when idle) |
+| `undo` | `["ctrl+backspace"]` | Undo last confirmed commit (active when idle) |
+
+- **Chord syntax**: optional modifiers (`ctrl+`, `opt+`, `shift+`, `cmd+`) followed by a key name (`a`–`z`, `0`–`9`, `space`, `return`, `escape`, `backspace`, `tab`, `left`, `right`, `up`, `down`, `page_up`, `page_down`, `home`, `end`, `delete`, `f1`–`f12`, `-`, `=`, `[`, `]`, `\`, `;`, `'`, `,`, `.`, `/`, `` ` ``). Up to 8 chords per action.
+- **Validation & safety**: unknown action names, unreadable chords, duplicate chords across actions (other than `open_candidates` and `next_candidate` sharing a chord such as `down` / `ctrl+n`), plain typing keys (letters, digits, or symbols without Control, Option, or Command), and assigning reserved basic keys to unrelated actions are refused with a note in Settings and the input menu; refused actions stay on their defaults and `settings.json` is never overwritten.
+- **Basic keys always work**: unmodified Return, Space, Escape, Backspace, and arrow keys always keep their basic function so you cannot lock yourself out. With nothing composed, every chord passes to the application unchanged except `range_check` and `undo`.
+- **External conflicts**: **キー** checks macOS input source switch shortcuts (`com.apple.symbolichotkeys` 60 and 61, read-only) and warns plainly when a chord overlaps. Other programs (such as window managers or Karabiner) may still intercept a chord before Konbu receives it; any chord that cannot be recorded in the window can be written directly under `keys` in `settings.json`.
+
+## Space After English (`space_after_english`)
+
+- When `space_after_english` is `true` (default, toggled via **英語のあとに空白を入れる** in Settings), committing text whose last character is an ASCII letter or a digit of a typed English word containing at least one ASCII letter (`konbu`, `mp3`, `foo-bar`, whether chosen from candidates or decided by Konbu, in Romaji or Kana mode) inserts the text and one half-width space in a single insertion. A single letter gets none.
+- No space is appended after any ASCII symbol (`c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`), for digits or symbols only (`80`, `()`, `+`), URLs, paths, or mail addresses (anything containing `/` or `@` or `://`), Japanese text, full-width letters, English in the middle of a longer composition (`これはkonbuです`), secure fields, when a line break is inserted by the same key, or when the character immediately after the cursor is already a space or closing punctuation.
+- If the very next key after such an automatic space is closing punctuation (`, . ; : ! ? ) ] }` or `、 。 」`), Konbu removes the automatic space using the same verified safe-replacement check as Undo when the client supports document access and replacement ranges; otherwise the space stays cleanly. Plain Backspace directly after commit passes through to remove only the space; Undo (`Control+Backspace` or the configured `undo` chord) removes both the word and the space together and restores composition.
 
 ## `context_range` Behavior and Cost of `"line"`
 

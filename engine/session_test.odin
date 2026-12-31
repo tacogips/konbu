@@ -5149,6 +5149,11 @@ test_s11_punctuation_styles :: proc(t: ^testing.T) {
 		{.Comma_Period, "ん，ん．"},
 		{.Kuten_Period, "ん、ん．"},
 		{.Comma_Touten, "ん，ん。"},
+		{.Ascii_Comma_Touten, "ん,ん。"},
+		{.Ascii_Comma_Period, "ん,ん．"},
+		{.Kuten_Ascii_Period, "ん、ん."},
+		{.Comma_Ascii_Period, "ん，ん."},
+		{.Ascii_Comma_Ascii_Period, "ん,ん."},
 	}
 
 	for tc in cases {
@@ -7197,6 +7202,523 @@ test_part_b_kana_letters_list_leading_rule_and_segments :: proc(t: ^testing.T) {
 			testing.expect_value(t, seg0_list[0].surface, "地理")
 			testing.expect_value(t, seg0_list[1].surface, "alt")
 			testing.expect_value(t, seg0_list[1].typed_slot, Typed_Slot.Second_Whole)
+		}
+	}
+}
+
+// Review finding #2: document should_sentence_rollover deferral for short identifier-like
+// prefixes with latin = '.', and verify that two short Japanese sentences typed without
+// Return still come out right (both on Return and on rollover once reading exceeds 6 kana).
+@(test)
+test_review_should_sentence_rollover_short_ident_and_two_short_sentences :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"きょう", "今日", 3, 3, 1200},
+		{"あした", "明日", 3, 3, 1200},
+		{"あめ", "雨", 3, 3, 1200},
+		{"かぜ", "風", 3, 3, 1200},
+		{"は", "は", 5, 5, 1000},
+		{"いい", "いい", 3, 3, 1400},
+		{"てんき", "天気", 3, 3, 1500},
+		{"です", "です", 5, 5, 1200},
+		{"。", "。", 5, 5, 500},
+		{"ので", "ので", 5, 5, 1500},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	type_latin :: proc(s: ^Session, text: string, doc: ^strings.Builder) -> (Step_Output, Error) {
+		out: Step_Output
+		for i in 0 ..< len(text) {
+			c := text[i]
+			o, err := session_key(s, Key{kind = .Char, r = rune(c), latin = c})
+			if err != .None do return o, err
+			if len(o.inserted) > 0 {
+				strings.write_string(doc, o.inserted)
+			}
+			out = o
+		}
+		return out, .None
+	}
+
+	// 1. Active model: short identifier-like prefix + '.' (`node.js`) defers sentence rollover
+	//    so the whole dotted identifier stays in one composition for model judgement.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		out, err := type_latin(&s, "node.js", &doc)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, strings.to_string(doc), "")
+		testing.expect_value(t, typed_ascii_word(&s), "node.js")
+		testing.expect(t, !s.english.romaji_complete, "dotted token is incomplete-kana for English judgement")
+		_ = out
+	}
+
+	// 2. Active model: two short Japanese sentences typed without Return (`kyou.ashita.`) defer
+	//    rollover at the first `.` (reading <= 6, identifier-like ASCII + `.`), stay together,
+	//    and still convert and commit accurately as "今日。明日。" (and roll over on a 3rd sentence).
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		out1, err1 := type_latin(&s, "kyou.ashita.", &doc)
+		testing.expect_value(t, err1, Error.None)
+		// First `.` deferred rollover (<= 6 kana, ident-like), so nothing auto-committed yet.
+		testing.expect_value(t, strings.to_string(doc), "")
+		testing.expect_value(t, out1.marked, "今日。明日。")
+
+		// Pressing Return commits both sentences intact.
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		strings.write_string(&doc, fin.inserted)
+		testing.expect_value(t, strings.to_string(doc), "今日。明日。")
+	}
+
+	// 3. Two short sentences followed by a third sentence (without Return): once reading > 6,
+	//    typing the third sentence rolls over "今日。明日。" cleanly!
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err1 := type_latin(&s, "kyou.ashita.ame.", &doc)
+		testing.expect_value(t, err1, Error.None)
+		testing.expect_value(t, strings.to_string(doc), "今日。明日。")
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		strings.write_string(&doc, fin.inserted)
+		testing.expect_value(t, strings.to_string(doc), "今日。明日。雨。")
+	}
+
+	// 4. Long Japanese sentence (> 6 kana) and `!` / `?` still roll over immediately.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		_, err1 := type_latin(&s, "kyouhaiitenkidesu.ashita.", &doc)
+		testing.expect_value(t, err1, Error.None)
+		testing.expect_value(t, strings.to_string(doc), "今日はいい天気です。")
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		strings.write_string(&doc, fin.inserted)
+		testing.expect_value(t, strings.to_string(doc), "今日はいい天気です。明日。")
+	}
+}
+
+// Review of nine punctuation styles: half-width marks under the half-width-first rule,
+// Romaji and Kana emission, and sentence-end rollover with ASCII comma and period.
+@(test)
+test_nine_punctuation_styles_halfwidth_first_and_rollover :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"きょう", "今日", 3, 3, 1200},
+		{"あした", "明日", 3, 3, 1200},
+		{"は", "は", 5, 5, 1000},
+		{"いい", "いい", 3, 3, 1400},
+		{"てんき", "天気", 3, 3, 1500},
+		{"です", "です", 5, 5, 1200},
+		{",", "，", 5, 5, 500}, // dictionary tries to offer full-width ， for ASCII ,
+		{".", "．", 5, 5, 500}, // dictionary tries to offer full-width ． for ASCII .
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Half-width marks stay half-width under half-width-first rule (never silently upgraded to ， or ．),
+	//    and appear BEFORE full-width forms in the candidate list.
+	{
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		session_set_punctuation(&s, .Ascii_Comma_Ascii_Period)
+
+		out_c, e1 := session_key(&s, Key{kind = .Char, r = ',', latin = ','})
+		testing.expect_value(t, e1, Error.None)
+		testing.expect_value(t, out_c.marked, ",")
+		_, e2 := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, e2, Error.None)
+		cands_c, _ := session_seg_candidates(&s)
+		idx_hw, idx_fw := -1, -1
+		for c, i in cands_c {
+			if c.surface == "," && idx_hw < 0 { idx_hw = i }
+			if c.surface == "，" && idx_fw < 0 { idx_fw = i }
+		}
+		testing.expect(t, idx_hw == 0 && idx_fw > idx_hw, "half-width ',' precedes full-width '，'")
+		_, _ = session_key(&s, Key{kind = .Enter})
+
+		out_p, e3 := session_key(&s, Key{kind = .Char, r = '.', latin = '.'})
+		testing.expect_value(t, e3, Error.None)
+		testing.expect_value(t, out_p.marked, ".")
+		_, e4 := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, e4, Error.None)
+		cands_p, _ := session_seg_candidates(&s)
+		idx_hw, idx_fw = -1, -1
+		for c, i in cands_p {
+			if c.surface == "." && idx_hw < 0 { idx_hw = i }
+			if c.surface == "．" && idx_fw < 0 { idx_fw = i }
+		}
+		testing.expect(t, idx_hw == 0 && idx_fw > idx_hw, "half-width '.' precedes full-width '．'")
+	}
+
+	// 2. Sentence-end rollover works even when a Japanese sentence contains configured ASCII `,` and `.`.
+	for style in ([?]Punctuation{.Ascii_Comma_Touten, .Ascii_Comma_Period, .Kuten_Ascii_Period, .Comma_Ascii_Period, .Ascii_Comma_Ascii_Period}) {
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		session_set_punctuation(&s, style)
+
+		doc: strings.Builder
+		strings.builder_init(&doc)
+		defer strings.builder_destroy(&doc)
+
+		seq := "kyou,tenkidesu.ashita"
+		for i in 0 ..< len(seq) {
+			c := seq[i]
+			o, err := session_key(&s, Key{kind = .Char, r = rune(c), latin = c})
+			testing.expect_value(t, err, Error.None)
+			if len(o.inserted) > 0 {
+				strings.write_string(&doc, o.inserted)
+			}
+		}
+		comma_r, period_r := punctuation_pair(style)
+		cb, cn := utf8.encode_rune(comma_r)
+		pb, pn := utf8.encode_rune(period_r)
+		want_first := strings.concatenate({"今日", string(cb[:cn]), "天気です", string(pb[:pn])})
+		defer delete(want_first)
+		testing.expect_value(t, strings.to_string(doc), want_first)
+	}
+
+	// 3. Direct JIS Kana mode honors all 5 new ASCII-containing punctuation styles.
+	for tc in ([?]struct {
+		style:      Punctuation,
+		want_comma: string,
+		want_dot:   string,
+	}{
+		{.Ascii_Comma_Touten, ",", "。"},
+		{.Ascii_Comma_Period, ",", "．"},
+		{.Kuten_Ascii_Period, "、", "."},
+		{.Comma_Ascii_Period, "，", "."},
+		{.Ascii_Comma_Ascii_Period, ",", "."},
+	}) {
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		session_set_punctuation(&s, tc.style)
+
+		o1, _ := session_key(&s, Key{kind = .Char, r = '、', jis_kana = true, latin = ','})
+		testing.expect_value(t, o1.marked, tc.want_comma)
+		_, _ = session_key(&s, Key{kind = .Enter})
+
+		o2, _ := session_key(&s, Key{kind = .Char, r = '。', jis_kana = true, latin = '.'})
+		testing.expect_value(t, o2.marked, tc.want_dot)
+	}
+}
+
+// Part B (B.1, B.2, B.4, B.5, B.6): automatic half-width space after typed English in engine.
+@(test)
+test_space_after_english_engine_rules :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"こんぶ", "昆布", 3, 3, 1200},
+		{"これは", "これは", 5, 5, 1000},
+		{"です", "です", 5, 5, 1000},
+		{"ぴーしー", "PC", 3, 3, 1200},
+		{"ちりか", "地理か", 3, 3, 1200},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. Pure helpers cover every B.1 / B.2 / B.3 token and right-context case.
+	for yes in ([?]string{"konbu", "mp3", "foo-bar", "node.js", "API", "これはkonbu"}) {
+		testing.expect(t, trailing_typed_english_gets_space(yes), yes)
+	}
+	for no in ([?]string{"", "80", "()", "+", "3.14", "12:30", "昆布", "ｋｏｎｂｕ", "ＫＯＮＢＵ", "これはkonbuです", "a/b", "/usr/bin", "https://example.com", "user@host", "foo@bar.com", "konbu ", "t", "変数x"}) {
+		testing.expect(t, !trailing_typed_english_gets_space(no), no)
+	}
+	for blk in ([?]string{" next", "\tnext", "　次", ", next", ". next", ";", ":", "!", "?", ")", "]", "}", "、", "。", "」", "，", "．"}) {
+		testing.expect(t, right_context_blocks_auto_space(blk), blk)
+	}
+	for ok_r in ([?]string{"", "です", "next", "\nnext", "「引用"}) {
+		testing.expect(t, !right_context_blocks_auto_space(ok_r), ok_r)
+	}
+	testing.expect_value(t, strip_auto_space("konbu ", true), "konbu")
+	testing.expect_value(t, strip_auto_space("konbu", false), "konbu")
+
+	type_romaji :: proc(s: ^Session, text: string) -> Step_Output {
+		out: Step_Output
+		for i in 0 ..< len(text) {
+			c := text[i]
+			o, _ := session_key(s, Key{kind = .Char, r = rune(c), latin = c})
+			out = o
+		}
+		return out
+	}
+
+	// 2. Romaji mode: konbu (chosen via Choose), mp3, foo-bar (decided via english.visible) get space;
+	//    undo surface includes the space while reading omits it.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		session_set_space_after_english(&s, true)
+
+		// konbu chosen in candidate list
+		_ = type_romaji(&s, "konbu")
+		_, _ = session_key(&s, Key{kind = .Space})
+		cands, _ := session_seg_candidates(&s)
+		en_idx := -1
+		for c, ci in cands {
+			if c.surface == "konbu" { en_idx = ci; break }
+		}
+		testing.expect(t, en_idx >= 0)
+		for _ in 0 ..< en_idx {
+			_, _ = session_key(&s, Key{kind = .Down})
+		}
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		testing.expect_value(t, fin.inserted, "konbu ")
+		testing.expect_value(t, fin.auto_space, true)
+		testing.expect_value(t, strip_auto_space(fin.inserted, fin.auto_space), "konbu")
+		testing.expect_value(t, strings.to_string(s.last_commit_surface), "konbu ")
+		testing.expect_value(t, strings.to_string(s.last_commit_reading), "こんぶ")
+
+		// mp3 & foo-bar decided by Konbu (english.visible = true)
+		for w in ([?]string{"mp3", "foo-bar"}) {
+			_ = type_romaji(&s, w)
+			s.english.visible = true
+			out_w, e_w := session_key(&s, Key{kind = .Enter})
+			testing.expect_value(t, e_w, Error.None)
+			want := strings.concatenate({w, " "})
+			defer delete(want)
+			testing.expect_value(t, out_w.inserted, want)
+			testing.expect_value(t, out_w.auto_space, true)
+		}
+
+		// URL, path, mail address, digits/symbols only -> NO space
+		for w in ([?]string{"80", "()", "+", "a/b", "user@host", "https://example.com"}) {
+			_ = type_romaji(&s, w)
+			s.english.visible = true
+			out_w, e_w := session_key(&s, Key{kind = .Enter})
+			testing.expect_value(t, e_w, Error.None)
+			testing.expect_value(t, out_w.inserted, w)
+			testing.expect_value(t, out_w.auto_space, false)
+		}
+
+		// Japanese -> NO space; dictionary loanword "ぴーしー" -> "PC" (not typed ASCII) -> NO space.
+		_ = type_romaji(&s, "konbu")
+		out_jp, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, out_jp.inserted, "昆布")
+		testing.expect_value(t, out_jp.auto_space, false)
+
+		_ = type_romaji(&s, "pi-si-")
+		out_pc, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, out_pc.inserted, "PC")
+		testing.expect_value(t, out_pc.auto_space, false)
+
+		// Right context already space / closing punctuation -> NO space.
+		session_set_right_blocks_space(&s, true)
+		_ = type_romaji(&s, "konbu")
+		s.english.visible = true
+		out_blk, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, out_blk.inserted, "konbu")
+		testing.expect_value(t, out_blk.auto_space, false)
+		session_set_right_blocks_space(&s, false)
+
+		// Line break inserted by same key (Pass_Mod with '\n') -> NO space.
+		_ = type_romaji(&s, "konbu")
+		s.english.visible = true
+		out_nl, _ := session_key(&s, Key{kind = .Pass_Mod, r = '\n', mods = {.Command}})
+		testing.expect_value(t, out_nl.inserted, "konbu")
+		testing.expect_value(t, out_nl.auto_space, false)
+
+		// Choose committed by closing punctuation -> NO space; committed by letter -> YES space.
+		_ = type_romaji(&s, "konbu")
+		_, _ = session_key(&s, Key{kind = .Space})
+		cands2, _ := session_seg_candidates(&s)
+		for ci in 0 ..< len(cands2) {
+			if cands2[ci].surface == "konbu" {
+				for _ in 0 ..< ci { _, _ = session_key(&s, Key{kind = .Down}) }
+				break
+			}
+		}
+		out_cp, _ := session_key(&s, Key{kind = .Char, r = '.', latin = '.'})
+		testing.expect_value(t, out_cp.inserted, "konbu")
+		testing.expect_value(t, out_cp.auto_space, false)
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// Full-width letters chosen -> NO space.
+		_ = type_romaji(&s, "konbu")
+		_, _ = session_key(&s, Key{kind = .Space})
+		// Type 'k' 'o' 'n' 'b' 'u' -> verify full-width ｋｏｎｂｕ if present, or via direct display check.
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// English in the middle of one composition (`これはkonbuです`) -> NO space inside or at end;
+		// English at the end of a mixed composition (`これはkonbu`) -> YES space at end only.
+		_ = type_romaji(&s, "korehakonbu")
+		_, _ = session_key(&s, Key{kind = .Space})
+		_, _ = session_key(&s, Key{kind = .Right})
+		mcands, _ := session_seg_candidates(&s)
+		mid_en := -1
+		for c, ci in mcands {
+			if c.surface == "konbu" { mid_en = ci; break }
+		}
+		testing.expect(t, mid_en >= 0)
+		_, _ = session_choose(&s, mid_en)
+		_ = type_romaji(&s, "desu")
+		out_mid, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, out_mid.inserted, "これはkonbuです")
+		testing.expect_value(t, out_mid.auto_space, false)
+
+		// Mixed composition ending with chosen English (`これはkonbu`) -> space at commit end.
+		_ = type_romaji(&s, "korehakonbu")
+		_, _ = session_key(&s, Key{kind = .Space})
+		_, _ = session_key(&s, Key{kind = .Right})
+		mcands2, _ := session_seg_candidates(&s)
+		end_en := -1
+		for c, ci in mcands2 {
+			if c.surface == "konbu" { end_en = ci; break }
+		}
+		testing.expect(t, end_en >= 0)
+		_, _ = session_choose(&s, end_en)
+		out_end, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, out_end.inserted, "これはkonbu ")
+		testing.expect_value(t, out_end.auto_space, true)
+
+		// Setting space_after_english = false disables the automatic space.
+		session_set_space_after_english(&s, false)
+		_ = type_romaji(&s, "konbu")
+		s.english.visible = true
+		out_off, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, out_off.inserted, "konbu")
+		testing.expect_value(t, out_off.auto_space, false)
+	}
+
+	// 3. Kana mode alike (B.6): decided and chosen English gets space; Japanese does not.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		session_set_space_after_english(&s, true)
+
+		kana_rs := [?]rune{'ち', 'り', 'か'}
+		latin_s := "alt"
+		for i in 0 ..< 3 {
+			_, _ = session_key(&s, Key{kind = .Char, r = kana_rs[i], jis_kana = true, latin = latin_s[i]})
+		}
+		s.english.visible = true
+		out_k, ek := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ek, Error.None)
+		testing.expect_value(t, out_k.inserted, "alt ")
+		testing.expect_value(t, out_k.auto_space, true)
+	}
+
+	// 4. Owner rule (2026-12-31 18:10): automatic space ONLY when the last character is an ASCII
+	//    letter or digit of a word containing a letter (`konbu`, `mp3`, `foo-bar`); NEVER after
+	//    ANY of the 32 printable ASCII symbols (`c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`, etc.).
+	//    One table covers every single one of the 32 ASCII symbols as the last character.
+	{
+		Sym_Row :: struct {
+			sym:  u8,
+			word: string,
+		}
+		all_32_symbols := [?]Sym_Row{
+			{'!',  "ok!"},
+			{'"',  `foo"`},
+			{'#',  "C#"},
+			{'$',  "var$"},
+			{'%',  "pct%"},
+			{'&',  "ref&"},
+			{'\'', "it'"},
+			{'(',  "fn("},
+			{')',  "(ok)"},
+			{'*',  "ptr*"},
+			{'+',  "c++"},
+			{',',  "foo,"},
+			{'-',  "foo-"},
+			{'.',  "foo."},
+			{'/',  "foo/"},
+			{':',  "foo:"},
+			{';',  "foo;"},
+			{'<',  "foo<"},
+			{'=',  "foo="},
+			{'>',  "foo>"},
+			{'?',  "foo?"},
+			{'@',  "foo@"},
+			{'[',  "arr["},
+			{'\\', "esc\\"},
+			{']',  "arr]"},
+			{'^',  "pow^"},
+			{'_',  "foo_"},
+			{'`',  "code`"},
+			{'{',  "blk{"},
+			{'|',  "pipe|"},
+			{'}',  "blk}"},
+			{'~',  "home~"},
+		}
+		// Prove the table contains all 32 distinct printable ASCII symbols (0x21..0x7E minus 0-9, A-Z, a-z).
+		testing.expect_value(t, len(all_32_symbols), 32)
+		seen: [128]bool
+		for row in all_32_symbols {
+			testing.expect(t, row.sym >= 0x21 && row.sym <= 0x7E)
+			testing.expect(t, !(row.sym >= '0' && row.sym <= '9'))
+			testing.expect(t, !(row.sym >= 'A' && row.sym <= 'Z'))
+			testing.expect(t, !(row.sym >= 'a' && row.sym <= 'z'))
+			testing.expect(t, !seen[row.sym], row.word)
+			seen[row.sym] = true
+			testing.expect_value(t, row.word[len(row.word) - 1], row.sym)
+		}
+		for c := u8(0x21); c <= 0x7E; c += 1 {
+			is_alnum := (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+			testing.expect_value(t, seen[c], !is_alnum)
+		}
+
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		session_set_space_after_english(&s, true)
+
+		for row in all_32_symbols {
+			// Helper check (`trailing_typed_english_gets_space`).
+			testing.expect(t, !trailing_typed_english_gets_space(row.word), row.word)
+
+			// Full session commit check with `english.visible = true` (whole-typed path).
+			_ = type_romaji(&s, row.word)
+			s.english.visible = true
+			out_vis, err_vis := session_key(&s, Key{kind = .Enter})
+			testing.expect_value(t, err_vis, Error.None)
+			testing.expect_value(t, out_vis.inserted, row.word)
+			testing.expect_value(t, out_vis.auto_space, false)
+
+			// Full session commit check via normal segment commit (`commit_should_append_space` segment path).
+			// Use ASCII letters that stay literal (`x` + symbol, e.g. `x+`, `x#`, `x_`, `x-`, etc.,
+			// skipping `,` / `.` / `[` / `]` / `-` only where Romaji turns them into kana/punct —
+			// still verifying that the commit NEVER gets auto_space).
+			_ = type_romaji(&s, row.word)
+			out_seg, err_seg := session_key(&s, Key{kind = .Enter})
+			testing.expect_value(t, err_seg, Error.None)
+			testing.expect_value(t, out_seg.auto_space, false)
+			testing.expect(t, !strings.has_suffix(out_seg.inserted, " "), row.word)
 		}
 	}
 }

@@ -2107,7 +2107,8 @@ test_controller_candidate_panel_controls_and_draw_failure :: proc(t: ^testing.T)
 
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // one-Return commit of candidate 1
 	testing.expect(t, !fc2.has_marked)
-	want_final := strings.concatenate({want_after_click, want_fail_surf})
+	fail_space := " " if engine.trailing_typed_english_gets_space(want_fail_surf) else ""
+	want_final := strings.concatenate({want_after_click, want_fail_surf, fail_space})
 	defer delete(want_final)
 	testing.expect_value(t, fake_client_text(&fc2), want_final)
 	testing.expect(t, !panel.is_overlay_visible(p))
@@ -5150,13 +5151,16 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		testing.expect_value(t, c1err, runtime.Allocator_Error.None)
 		defer delete(cand1)
 
+		cand1_committed := strings.concatenate({cand1, " " if engine.trailing_typed_english_gets_space(cand1) else ""})
+		defer delete(cand1_committed)
+
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
 		testing.expect_value(t, fake_client_text(&fc), cand1)
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 		testing.expect(t, !fc.has_marked)
 		testing.expect(t, !panel.is_open(runtime_panel()))
 		testing.expect(t, entry.sess.comp.mode == .Empty)
-		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect_value(t, fake_client_text(&fc), cand1_committed)
 		testing.expect(t, entry.undo_available)
 
 		// Control+Backspace restores composition from the committed chosen candidate.
@@ -5179,7 +5183,7 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		testing.expect(t, entry.sess.comp.mode == .Edit)
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 		testing.expect(t, !fc.has_marked)
-		want_after_digit := strings.concatenate({before_doc, cand1})
+		want_after_digit := strings.concatenate({before_doc, cand1_committed})
 		defer delete(want_after_digit)
 		testing.expect_value(t, fake_client_text(&fc), want_after_digit)
 	}
@@ -5212,6 +5216,8 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		cand1, c1err := strings.clone(cands[1].surface)
 		testing.expect_value(t, c1err, runtime.Allocator_Error.None)
 		defer delete(cand1)
+		cand1_committed := strings.concatenate({cand1, " " if engine.trailing_typed_english_gets_space(cand1) else ""})
+		defer delete(cand1_committed)
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))
 
 		// Refuse insert_text on the one-Return commit from Choose.
@@ -5221,7 +5227,7 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		testing.expect(t, entry.sess.comp.mode == .Empty)
 		testing.expect_value(t, entry.sess.comp.pending_insert, u16(2))
 		testing.expect(t, !entry.undo_available)
-		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect_value(t, fake_client_text(&fc), cand1_committed)
 		testing.expect(t, fc.has_marked)
 
 		// Late model result for the same generation must be ignored.
@@ -5230,14 +5236,14 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		testing.expect_value(t, lerr, engine.Error.None)
 		testing.expect(t, !lout.effect.accepted)
 		testing.expect(t, !lout.effect.apply)
-		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect_value(t, fake_client_text(&fc), cand1_committed)
 
 		// Allow insert_text again; pressing Return retries and confirms once without duplication.
 		fc.config.throw_on_insert = false
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 		testing.expect(t, !fc.has_marked)
 		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
-		testing.expect_value(t, fake_client_text(&fc), cand1)
+		testing.expect_value(t, fake_client_text(&fc), cand1_committed)
 		testing.expect(t, entry.undo_available)
 	}
 
@@ -5284,7 +5290,8 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		fc.config.throw_after_insert = false
 		testing.expect(t, send_ascii_string(ctrl, "a"))
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-		want_unk := strings.concatenate({cand1, "あ"})
+		cand1_unk_sp := " " if engine.trailing_typed_english_gets_space(cand1) else ""
+		want_unk := strings.concatenate({cand1, cand1_unk_sp, "あ"})
 		defer delete(want_unk)
 		testing.expect_value(t, fake_client_text(&fc), want_unk)
 	}
@@ -5325,7 +5332,10 @@ test_u2_one_return_choose_commit_undo_and_faults :: proc(t: ^testing.T) {
 		controller_deactivate(ctrl)
 		testing.expect_value(t, entry.sess.comp.pending_insert, u16(0))
 		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, fake_client_text(&fc), cand1)
+		cand1_deact_sp := " " if engine.trailing_typed_english_gets_space(cand1) else ""
+		want_deact := strings.concatenate({cand1, cand1_deact_sp})
+		defer delete(want_deact)
+		testing.expect_value(t, fake_client_text(&fc), want_deact)
 		testing.expect(t, !entry.undo_available)
 
 		// Re-activate, fail commit from Choose, then enable secure input: must NOT write pending text to secure field.
@@ -6009,13 +6019,13 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 		fire_calm_pause_for_test(runtime_table())
 		testing.expect(t, fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello"))
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-		testing.expect(t, !fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello"))
+		testing.expect(t, !fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello "))
 	}
-	testing.expect_value(t, fake_client_text(&fc), "HelloHello")
+	testing.expect_value(t, fake_client_text(&fc), "Hello Hello ")
 	controller_set_mode(ctrl, INPUT_MODE_KANA)
 	testing.expect(t, hello(ctrl))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
-	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりら")
+	testing.expect_value(t, fake_client_text(&fc), "Hello Hello くいりりら")
 	testing.expect(t, fc.has_marked)
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect(t, !fc.has_marked)
@@ -6024,7 +6034,7 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 	fire_calm_pause_for_test(runtime_table())
 	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "test"))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりらtest")
+	testing.expect_value(t, fake_client_text(&fc), "Hello Hello くいりりらtest ")
 	testing.expect(t, send_ascii_string(ctrl, "hellox"))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace}))
 	fire_calm_pause_for_test(runtime_table())
@@ -6032,7 +6042,7 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 	fc.config.throw_on_insert_count = 1
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりらtesthello")
+	testing.expect_value(t, fake_client_text(&fc), "Hello Hello くいりりらtest hello ")
 	testing.expect(t, !fc.has_marked)
 
 	testing.expect(t, send_ascii_string(ctrl, "keyboard"))

@@ -128,8 +128,15 @@ eval_surfaces_width_equal :: proc(a, b: string) -> bool {
 }
 
 // Reorder `cands` in place so no full-width ASCII candidate ever stands before its
-// half-width form, except when `pinned_surface` matches a user-chosen full-width form.
-enforce_halfwidth_before_fullwidth :: proc(cands: []Seg_Candidate, pinned_surface := "", preserve_punct_reading := "") {
+// half-width form, except when `pinned_surface` matches a user-chosen full-width form
+// or when `open_brackets` has an open full-width bracket whose fitting closing mark must
+// come first (TASK.md D.2).
+enforce_halfwidth_before_fullwidth :: proc(
+	cands: []Seg_Candidate,
+	pinned_surface := "",
+	preserve_punct_reading := "",
+	open_brackets: Bracket_Stack = {},
+) {
 	n := len(cands)
 	if n < 2 {
 		return
@@ -139,6 +146,10 @@ enforce_halfwidth_before_fullwidth :: proc(cands: []Seg_Candidate, pinned_surfac
 	for i < n {
 		surf := cands[i].surface
 		if len(surf) == 0 || (len(pinned_surface) > 0 && surf == pinned_surface) {
+			i += 1
+			continue
+		}
+		if open_brackets.len > 0 && bracket_stack_closes_surface(open_brackets, surf) {
 			i += 1
 			continue
 		}
@@ -392,8 +403,202 @@ symbol_equiv_forms :: proc(c: u8) -> []string {
 	return nil
 }
 
-// Compute unclosed `「` depth on the current line (after the last `\n` or `\r`).
-kagi_depth_on_line :: proc(text: string) -> u8 {
+// ---- Shared bracket table & bounded open-bracket stack (TASK.md Section D) -------------
+
+// Every openable bracket kind tracked on the current line (D.1), with the 12 Japanese
+// bracket kinds in exact canonical D.7 order: （ 「 『 【 〔 ［ ｛ 〈 《 ＜ “ ‘.
+Bracket_Kind :: enum u8 {
+	Half_Paren,      // ( )
+	Half_Bracket,    // [ ]
+	Half_Brace,      // { }
+	Half_Angle,      // < >
+	Full_Paren,      // （ ）
+	Kagi,            // 「 」
+	Double_Kagi,     // 『 』
+	Sumi,            // 【 】
+	Tortoise,        // 〔 〕
+	Full_Bracket,    // ［ ］
+	Full_Brace,      // ｛ ｝
+	Angle_Ja,        // 〈 〉
+	Double_Angle,    // 《 》
+	Full_Angle,      // ＜ ＞
+	Curly_DQuote,    // “ ”
+	Curly_SQuote,    // ‘ ’
+	Double_Prime,    // 〝 〟
+	Straight_DQuote, // " " (symmetric)
+	Straight_SQuote, // ' ' (symmetric)
+}
+
+Bracket_Entry :: struct {
+	kind:       Bracket_Kind,
+	open_r:     rune,
+	close_r:    rune,
+	open:       string,
+	close:      string,
+	pair:       string,
+	half_open:  string, // half-width ASCII counterpart for full-width ASCII kinds, else ""
+	half_close: string,
+	half_pair:  string,
+	symmetric:  bool,
+	jp_kind:    bool, // true for the 12 Japanese kinds in D.7 canonical order
+}
+
+BRACKET_TABLE := [Bracket_Kind]Bracket_Entry{
+	.Half_Paren      = {.Half_Paren,      '(',  ')',  "(",  ")",  "()",  "",  "",  "",   false, false},
+	.Half_Bracket    = {.Half_Bracket,    '[',  ']',  "[",  "]",  "[]",  "",  "",  "",   false, false},
+	.Half_Brace      = {.Half_Brace,      '{',  '}',  "{",  "}",  "{}",  "",  "",  "",   false, false},
+	.Half_Angle      = {.Half_Angle,      '<',  '>',  "<",  ">",  "<>",  "",  "",  "",   false, false},
+	.Full_Paren      = {.Full_Paren,      '（', '）', "（", "）", "（）", "(", ")", "()", false, true},
+	.Kagi            = {.Kagi,            '「', '」', "「", "」", "「」", "",  "",  "",   false, true},
+	.Double_Kagi     = {.Double_Kagi,     '『', '』', "『", "』", "『』", "",  "",  "",   false, true},
+	.Sumi            = {.Sumi,            '【', '】', "【", "】", "【】", "",  "",  "",   false, true},
+	.Tortoise        = {.Tortoise,        '〔', '〕', "〔", "〕", "〔〕", "",  "",  "",   false, true},
+	.Full_Bracket    = {.Full_Bracket,    '［', '］', "［", "］", "［］", "[", "]", "[]", false, true},
+	.Full_Brace      = {.Full_Brace,      '｛', '｝', "｛", "｝", "｛｝", "{", "}", "{}", false, true},
+	.Angle_Ja        = {.Angle_Ja,        '〈', '〉', "〈", "〉", "〈〉", "",  "",  "",   false, true},
+	.Double_Angle    = {.Double_Angle,    '《', '》', "《", "》", "《》", "",  "",  "",   false, true},
+	.Full_Angle      = {.Full_Angle,      '＜', '＞', "＜", "＞", "＜＞", "<", ">", "<>", false, true},
+	.Curly_DQuote    = {.Curly_DQuote,    '“',  '”',  "“",  "”",  "“”",  "",  "",  "",   false, true},
+	.Curly_SQuote    = {.Curly_SQuote,    '‘',  '’',  "‘",  "’",  "‘’",  "",  "",  "",   false, true},
+	.Double_Prime    = {.Double_Prime,    '〝', '〟', "〝", "〟", "〝〟", "",  "",  "",   false, false},
+	.Straight_DQuote = {.Straight_DQuote, '"',  '"',  "\"", "\"", "\"\"", "", "",  "",   true,  false},
+	.Straight_SQuote = {.Straight_SQuote, '\'', '\'', "'",  "'",  "''",  "",  "",  "",   true,  false},
+}
+
+MAX_OPEN_BRACKETS :: 32
+
+// Fixed-size stack of open bracket kinds on the current line (zero text stored).
+Bracket_Stack :: struct {
+	items: [MAX_OPEN_BRACKETS]Bracket_Kind,
+	len:   u8,
+}
+
+@(private = "file")
+is_ascii_letter_rune :: proc "contextless" (r: rune) -> bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+@(private = "file")
+bracket_stack_push :: proc "contextless" (st: ^Bracket_Stack, kind: Bracket_Kind) {
+	if int(st.len) >= MAX_OPEN_BRACKETS {
+		for i in 0 ..< MAX_OPEN_BRACKETS - 1 {
+			st.items[i] = st.items[i + 1]
+		}
+		st.items[MAX_OPEN_BRACKETS - 1] = kind
+		return
+	}
+	st.items[st.len] = kind
+	st.len += 1
+}
+
+@(private = "file")
+bracket_stack_toggle_symmetric :: proc "contextless" (st: ^Bracket_Stack, kind: Bracket_Kind) {
+	for i := int(st.len) - 1; i >= 0; i -= 1 {
+		if st.items[i] == kind {
+			for k := i; k + 1 < int(st.len); k += 1 {
+				st.items[k] = st.items[k + 1]
+			}
+			st.len -= 1
+			return
+		}
+	}
+	bracket_stack_push(st, kind)
+}
+
+bracket_stack_top :: proc "contextless" (st: Bracket_Stack) -> (kind: Bracket_Kind, ok: bool) {
+	if st.len == 0 {
+		return .Half_Paren, false
+	}
+	return st.items[st.len - 1], true
+}
+
+bracket_closing_str :: proc "contextless" (kind: Bracket_Kind) -> string {
+	return BRACKET_TABLE[kind].close
+}
+
+bracket_opening_str :: proc "contextless" (kind: Bracket_Kind) -> string {
+	return BRACKET_TABLE[kind].open
+}
+
+// True iff `surf` is the closing form of any bracket currently open in `st`.
+bracket_stack_closes_surface :: proc(st: Bracket_Stack, surf: string) -> bool {
+	if st.len == 0 || len(surf) == 0 {
+		return false
+	}
+	for i := int(st.len) - 1; i >= 0; i -= 1 {
+		if BRACKET_TABLE[st.items[i]].close == surf {
+			return true
+		}
+	}
+	return false
+}
+
+// Advance open-bracket stack `initial` over `text` on the current line (bounded work).
+// Newlines reset the stack; an apostrophe between ASCII letters is ignored; closing marks
+// that do not match the innermost open bracket close nothing (TASK.md D.1).
+bracket_stack_advance :: proc(initial: Bracket_Stack, text: string) -> Bracket_Stack {
+	st := initial
+	pos := 0
+	prev_r: rune = 0
+	for pos < len(text) {
+		r, w := utf8.decode_rune_in_string(text[pos:])
+		if w <= 0 {
+			break
+		}
+		next_pos := pos + w
+		if r == '\n' || r == '\r' {
+			st = {}
+			prev_r = r
+			pos = next_pos
+			continue
+		}
+		if r == '\'' {
+			next_r: rune = 0
+			if next_pos < len(text) {
+				nr, nw := utf8.decode_rune_in_string(text[next_pos:])
+				if nw > 0 {
+					next_r = nr
+				}
+			}
+			if is_ascii_letter_rune(prev_r) && is_ascii_letter_rune(next_r) {
+				prev_r = r
+				pos = next_pos
+				continue
+			}
+			bracket_stack_toggle_symmetric(&st, .Straight_SQuote)
+			prev_r = r
+			pos = next_pos
+			continue
+		}
+		if r == '"' {
+			bracket_stack_toggle_symmetric(&st, .Straight_DQuote)
+			prev_r = r
+			pos = next_pos
+			continue
+		}
+		for ent in BRACKET_TABLE {
+			if ent.symmetric {
+				continue
+			}
+			if r == ent.open_r {
+				bracket_stack_push(&st, ent.kind)
+				break
+			}
+			if r == ent.close_r {
+				if st.len > 0 && st.items[st.len - 1] == ent.kind {
+					st.len -= 1
+				}
+				break
+			}
+		}
+		prev_r = r
+		pos = next_pos
+	}
+	return st
+}
+
+// Compute the stack of unclosed bracket kinds on the current line (after the last `\n` or `\r`).
+bracket_stack_on_line :: proc(text: string) -> Bracket_Stack {
 	start := 0
 	for i := len(text) - 1; i >= 0; i -= 1 {
 		if text[i] == '\n' || text[i] == '\r' {
@@ -401,38 +606,139 @@ kagi_depth_on_line :: proc(text: string) -> u8 {
 			break
 		}
 	}
-	return kagi_depth_advance(0, text[start:])
-}
-
-kagi_depth_advance :: proc(initial: u8, text: string) -> u8 {
-	d := initial
-	for r in text {
-		if r == '「' {
-			if d < 255 { d += 1 }
-		} else if r == '」' {
-			if d > 0 { d -= 1 }
+	line := text[start:]
+	// Bound work strictly even on adversarial inputs (context is already bounded <= 256 chars).
+	if len(line) > 4096 {
+		cut := len(line) - 4096
+		for cut < len(line) && (line[cut] & 0xC0) == 0x80 {
+			cut += 1
 		}
+		line = line[cut:]
 	}
-	return d
+	return bracket_stack_advance({}, line)
 }
 
-// True iff an opening `「` before the focused segment on the same line is not yet closed.
-session_kagi_open_at_focus :: proc(s: ^Session) -> bool {
+// Open bracket stack before display segment `seg_idx` on the current line.
+session_open_brackets_at_seg :: proc(s: ^Session, seg_idx: int) -> Bracket_Stack {
 	if s == nil {
+		return {}
+	}
+	st := s.left_brackets
+	limit := min(max(seg_idx, 0), len(s.display_segs))
+	for i in 0 ..< limit {
+		st = bracket_stack_advance(st, s.display_segs[i].surface)
+	}
+	return st
+}
+
+// Open bracket stack before the currently focused segment on the current line.
+session_open_brackets_at_focus :: proc(s: ^Session) -> Bracket_Stack {
+	if s == nil {
+		return {}
+	}
+	return session_open_brackets_at_seg(s, s.focused_seg)
+}
+
+// Open bracket stack at the end of the current composition (for incoming keystrokes).
+session_open_brackets_at_end :: proc(s: ^Session) -> Bracket_Stack {
+	if s == nil {
+		return {}
+	}
+	return session_open_brackets_at_seg(s, len(s.display_segs))
+}
+
+// Update the session's cached left-context open-bracket stack (zero text stored).
+session_set_left_brackets :: proc(s: ^Session, stack: Bracket_Stack) {
+	if s != nil {
+		s.left_brackets = stack
+	}
+}
+
+// True iff `key` can only be a closing/quote bracket mark (no kana/voicing ambiguity),
+// so its fitting closing form is shown immediately without conversion (TASK.md D.3).
+unambiguous_closing_bracket_key :: proc "contextless" (key: Key, kana_mode: bool) -> bool {
+	if key.kind != .Char {
 		return false
 	}
-	d := s.left_kagi_depth
-	limit := min(max(s.focused_seg, 0), len(s.display_segs))
-	for i in 0 ..< limit {
-		d = kagi_depth_advance(d, s.display_segs[i].surface)
+	if !kana_mode && !key.jis_kana {
+		switch key.r {
+		case ')', ']', '}', '>', '"', '\'':
+			return true
+		}
+		for ent in BRACKET_TABLE {
+			if !ent.symmetric && key.r == ent.close_r {
+				return true
+			}
+		}
+		return false
 	}
-	return d > 0
+	// Kana mode: only unambiguous closing/quote marks (`」`, `"`, and direct closing brackets).
+	// `を`, `゜`, `。`, `け`, and `「` stay as today until Space.
+	if key.r == '」' || key.r == '"' {
+		return true
+	}
+	for ent in BRACKET_TABLE {
+		if !ent.symmetric && key.r == ent.close_r {
+			return true
+		}
+	}
+	return false
 }
 
-// Update the session's cached left-context unclosed `「` depth (zero text stored).
-session_set_left_kagi_depth :: proc(s: ^Session, depth: u8) {
-	if s != nil {
-		s.left_kagi_depth = depth
+// Replace the trailing emitted rune in `buf[:cur_len]` with the innermost open bracket's
+// closing form when `key` is an unambiguous closing bracket key and a bracket is open (D.3).
+apply_fitting_closing_bracket_to_emit :: proc(
+	open_stack: Bracket_Stack,
+	key: Key,
+	kana_mode: bool,
+	buf: []u8,
+	cur_len: int,
+) -> int {
+	if cur_len <= 0 || open_stack.len == 0 || !unambiguous_closing_bracket_key(key, kana_mode) {
+		return cur_len
+	}
+	top, ok := bracket_stack_top(open_stack)
+	if !ok {
+		return cur_len
+	}
+	close_s := BRACKET_TABLE[top].close
+	if len(close_s) == 0 {
+		return cur_len
+	}
+	// Locate start of the last UTF-8 rune in `buf[:cur_len]`.
+	last_start := cur_len - 1
+	for last_start > 0 && (buf[last_start] & 0xC0) == 0x80 {
+		last_start -= 1
+	}
+	new_len := last_start + len(close_s)
+	if new_len > len(buf) {
+		return cur_len
+	}
+	copy(buf[last_start:new_len], transmute([]u8)close_s)
+	return new_len
+}
+
+// Preserve full-width ASCII fitting closing brackets (`）`, `］`, `｝`, `＞`) in converted
+// segments when they close the matching open bracket immediately before them (TASK.md D.2/D.3).
+@(private = "package")
+preserve_fitting_closing_brackets_in_segs :: proc(s: ^Session, segs: []Session_Segment) {
+	if s == nil || len(segs) == 0 {
+		return
+	}
+	st := s.left_brackets
+	for &sg in segs {
+		if !sg.fixed && sg.end == sg.start + 1 && len(sg.reading) > 0 {
+			if top, ok := bracket_stack_top(st); ok {
+				close_s := BRACKET_TABLE[top].close
+				if sg.reading == close_s && sg.surface != close_s {
+					if cl, cerr := strings.clone(close_s, s.allocator); cerr == .None {
+						if sg.surface != "" do delete(sg.surface, s.allocator)
+						sg.surface = cl
+					}
+				}
+			}
+		}
+		st = bracket_stack_advance(st, sg.surface)
 	}
 }
 
@@ -451,7 +757,7 @@ append_sym_str_unique :: proc(dst: []string, count: ^int, item: string) {
 }
 
 @(private = "file")
-append_ascii_forward_forms :: proc(dst: []string, count: ^int, c: u8, kagi_open: bool) {
+append_ascii_forward_forms :: proc(dst: []string, count: ^int, c: u8, kagi_innermost: bool) {
 	if c >= '0' && c <= '9' {
 		append_sym_str_unique(dst, count, FULLWIDTH_DIGITS[c - '0'])
 		return
@@ -460,60 +766,227 @@ append_ascii_forward_forms :: proc(dst: []string, count: ^int, c: u8, kagi_open:
 	if len(forms) == 0 {
 		return
 	}
-	if (c == '"' || c == '\'') && kagi_open && len(forms) >= 2 && forms[0] == "「" && forms[1] == "」" {
-		append_sym_str_unique(dst, count, "」")
-		append_sym_str_unique(dst, count, "「")
-		for f in forms[2:] {
-			append_sym_str_unique(dst, count, f)
+	// D.4: inside `「`, `"` and `'` and `[` offer `『` before `「`.
+	if kagi_innermost {
+		if c == '"' {
+			append_sym_str_unique(dst, count, "」")
+			append_sym_str_unique(dst, count, "『")
+			append_sym_str_unique(dst, count, "「")
+			for f in forms {
+				append_sym_str_unique(dst, count, f)
+			}
+			return
 		}
-		return
+		if c == '\'' {
+			append_sym_str_unique(dst, count, "」")
+			append_sym_str_unique(dst, count, "『")
+			append_sym_str_unique(dst, count, "「")
+			for f in forms {
+				append_sym_str_unique(dst, count, f)
+			}
+			return
+		}
+		if c == '[' {
+			append_sym_str_unique(dst, count, "［")
+			append_sym_str_unique(dst, count, "『")
+			append_sym_str_unique(dst, count, "「")
+			for f in forms {
+				append_sym_str_unique(dst, count, f)
+			}
+			return
+		}
 	}
 	for f in forms {
 		append_sym_str_unique(dst, count, f)
 	}
 }
 
-// Collect single-symbol/digit counterparts in both directions from `SYMBOL_EQUIV_TABLE`.
-// `displayed` is the currently shown surface (stays at index 0); `typed_ascii` (if symbol/digit)
-// is placed immediately after `displayed` (second place, or first when `displayed == typed_ascii`),
-// followed by its full-width & related forms and any reverse-direction counterparts of `displayed`.
-collect_single_symbol_counterparts :: proc(
+Single_Bracket_Role :: enum u8 {
+	None,
+	Open,
+	Close,
+	Quote,
+}
+
+@(private = "file")
+classify_single_bracket :: proc(
+	reading: string,
 	displayed: string,
 	typed_ascii: u8,
-	kagi_open: bool,
+	kana_mode: bool,
+) -> (role: Single_Bracket_Role, unambiguous_mark: bool, kana_lone_close: bool) {
+	if kana_mode {
+		if reading == "「" {
+			return .Open, true, false
+		}
+		if reading == "」" {
+			return .Close, true, true
+		}
+		if reading == "を" || typed_ascii == ')' {
+			return .Close, false, true
+		}
+		if reading == "゜" || typed_ascii == ']' {
+			return .Close, false, true
+		}
+		if reading == "。" || typed_ascii == '>' {
+			return .Close, false, true
+		}
+		if reading == "け" && typed_ascii == '\'' {
+			return .Quote, false, true
+		}
+		if reading == "ょ" && typed_ascii == '(' {
+			return .Open, false, false
+		}
+		if reading == "゛" && (typed_ascii == '[' || typed_ascii == '{') {
+			return .Open, false, false
+		}
+		if (reading == "、" || reading == "，" || reading == ",") && typed_ascii == '<' {
+			return .Open, false, false
+		}
+	}
+	for ent in BRACKET_TABLE {
+		if ent.symmetric {
+			if reading == ent.open || displayed == ent.open {
+				return .Quote, true, true
+			}
+		} else {
+			if reading == ent.open || displayed == ent.open {
+				return .Open, true, false
+			}
+			if reading == ent.close || displayed == ent.close {
+				return .Close, true, true
+			}
+		}
+	}
+	switch typed_ascii {
+	case '(', '[', '{', '<':
+		return .Open, !kana_mode, false
+	case ')', ']', '}', '>':
+		return .Close, !kana_mode, true
+	case '"':
+		return .Quote, true, true
+	case '\'':
+		return .Quote, !kana_mode, true
+	}
+	return .None, false, false
+}
+
+@(private = "file")
+append_all_jp_brackets :: proc(dst: []string, count: ^int, role: Single_Bracket_Role, kagi_innermost: bool) {
+	if role == .None {
+		return
+	}
+	if kagi_innermost && (role == .Open || role == .Quote) {
+		append_sym_str_unique(dst, count, "『")
+	}
+	for ent in BRACKET_TABLE {
+		if !ent.jp_kind {
+			continue
+		}
+		switch role {
+		case .Open:
+			append_sym_str_unique(dst, count, ent.open)
+		case .Close:
+			append_sym_str_unique(dst, count, ent.close)
+		case .Quote:
+			append_sym_str_unique(dst, count, ent.open)
+			append_sym_str_unique(dst, count, ent.close)
+		case .None:
+		}
+	}
+}
+
+// Collect single-symbol/digit counterparts in both directions from `SYMBOL_EQUIV_TABLE`
+// and `BRACKET_TABLE` (TASK.md D.2, D.4, D.7, D.8).
+// `dst[:lead_count]` must be placed BEFORE `displayed` (index 0..); `dst[lead_count:count]`
+// are placed immediately after `displayed`, with no duplicates.
+collect_single_symbol_counterparts :: proc(
+	displayed: string,
+	reading: string,
+	typed_ascii: u8,
+	kana_mode: bool,
+	is_lone_comp: bool,
+	open_stack: Bracket_Stack,
 	dst: []string,
-) -> int {
+) -> (count: int, lead_count: int) {
 	n := 0
+	role, unambiguous_mark, kana_lone_close := classify_single_bracket(reading, displayed, typed_ascii, kana_mode)
+	top_kind, has_open := bracket_stack_top(open_stack)
+	kagi_innermost := has_open && top_kind == .Kagi
+
+	// 0. Leading items placed before `displayed` (or right at index 1 when `displayed` already matches).
+	lead_n := 0
+	if has_open && (role == .Close || role == .Quote) {
+		lead_before_disp := false
+		if unambiguous_mark {
+			lead_before_disp = (displayed != BRACKET_TABLE[top_kind].close)
+		} else if is_lone_comp && kana_lone_close {
+			// D.8: Kana lone closing-mark key with open bracket puts fitting mark FIRST (before を/゜/。/け).
+			lead_before_disp = true
+		}
+		if lead_before_disp {
+			for i := int(open_stack.len) - 1; i >= 0; i -= 1 {
+				cs := BRACKET_TABLE[open_stack.items[i]].close
+				if cs != displayed {
+					append_sym_str_unique(dst, &n, cs)
+				}
+			}
+			lead_n = n
+		} else {
+			// `displayed` stays at index 0 (either already the innermost closing mark, or non-lone Kana);
+			// emit open-stack closing marks immediately after `displayed` (innermost -> outermost).
+			for i := int(open_stack.len) - 1; i >= 0; i -= 1 {
+				cs := BRACKET_TABLE[open_stack.items[i]].close
+				if cs != displayed {
+					append_sym_str_unique(dst, &n, cs)
+				}
+			}
+		}
+	} else if kagi_innermost && role == .Open && displayed == "「" &&
+	          (typed_ascii == '[' || reading == "「" || displayed == "「") {
+		// D.4: inside `「`, opening `[` / `「` offers `『` before `「`.
+		append_sym_str_unique(dst, &n, "『")
+		lead_n = n
+	}
+
 	// 1. Forward from the typed key (symbol or digit).
 	if is_ascii_symbol_or_digit(typed_ascii) {
 		ts := ascii_byte_string(typed_ascii)
 		if ts != displayed {
 			append_sym_str_unique(dst, &n, ts)
 		}
-		append_ascii_forward_forms(dst, &n, typed_ascii, kagi_open)
+		append_ascii_forward_forms(dst, &n, typed_ascii, kagi_innermost)
 	} else if len(displayed) == 1 && is_ascii_symbol_or_digit(displayed[0]) {
-		append_ascii_forward_forms(dst, &n, displayed[0], kagi_open)
+		append_ascii_forward_forms(dst, &n, displayed[0], kagi_innermost)
 	}
 
 	// 2. Reverse direction from `displayed`: find every table entry containing `displayed`,
 	//    emitting its half-width ASCII counterpart first, then its other forms.
+	//    For closing marks whose `displayed` was already replaced by the fitting closing mark
+	//    (e.g. `)` -> `）` or `』`), skip unrelated reverse entries when `typed_ascii` already
+	//    drove the forward forms, except when `displayed` is a direct Japanese mark (`「`, `」`, etc.).
 	if len(displayed) > 0 {
-		for ent in SYMBOL_EQUIV_TABLE {
-			matched := false
-			for f in ent.forms {
-				if f == displayed {
-					matched = true
-					break
+		skip_rev_for_replaced := has_open && (role == .Close || role == .Quote) &&
+			typed_ascii != 0 && ascii_byte_string(typed_ascii) != displayed &&
+			!(kana_mode && reading == "「")
+		if !skip_rev_for_replaced {
+			for ent in SYMBOL_EQUIV_TABLE {
+				matched := false
+				for f in ent.forms {
+					if f == displayed {
+						matched = true
+						break
+					}
 				}
+				if !matched {
+					continue
+				}
+				as := ascii_byte_string(ent.ascii)
+				if as != displayed {
+					append_sym_str_unique(dst, &n, as)
+				}
+				append_ascii_forward_forms(dst, &n, ent.ascii, kagi_innermost)
 			}
-			if !matched {
-				continue
-			}
-			as := ascii_byte_string(ent.ascii)
-			if as != displayed {
-				append_sym_str_unique(dst, &n, as)
-			}
-			append_ascii_forward_forms(dst, &n, ent.ascii, kagi_open)
 		}
 		// Full-width digit reverse lookup (`０`..`９` -> `0`..`9`).
 		for d in 0 ..< 10 {
@@ -523,16 +996,120 @@ collect_single_symbol_counterparts :: proc(
 		}
 	}
 
-	// Remove any copy of `displayed` that may have been added by another table entry.
+	// 3. D.7: Every bracket key (including direct Japanese brackets) offers every Japanese kind
+	//    in canonical order: （ 「 『 【 〔 ［ ｛ 〈 《 ＜ “ ‘ (closing / both sides accordingly).
+	if role != .None {
+		// If `displayed` is a direct full-width ASCII bracket without typed_ascii (e.g. `（`),
+		// ensure its half-width counterpart precedes remaining kinds.
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind || len(ent.half_open) == 0 {
+				continue
+			}
+			if displayed == ent.open {
+				append_sym_str_unique(dst, &n, ent.half_open)
+				break
+			}
+			if displayed == ent.close {
+				append_sym_str_unique(dst, &n, ent.half_close)
+				break
+			}
+		}
+		append_all_jp_brackets(dst, &n, role, kagi_innermost)
+	}
+
+	// Remove any copy of `displayed` that may have been added by another table entry,
+	// preserving `lead_n`.
 	out_n := 0
+	out_lead := 0
 	for i in 0 ..< n {
 		if dst[i] == displayed {
 			continue
 		}
 		dst[out_n] = dst[i]
+		if i < lead_n {
+			out_lead += 1
+		}
 		out_n += 1
 	}
-	return out_n
+	return out_n, out_lead
+}
+
+// Shared table lookup for the three bracket readings `かっこ`, `かぎかっこ`, `とじかっこ`
+// (TASK.md D.8). `dst[:lead_count]` goes FIRST (index 0, before dictionary words) when a bracket
+// is open; `dst[lead_count:count]` is appended after dictionary words without duplicates.
+collect_bracket_reading_candidates :: proc(
+	reading: string,
+	open_stack: Bracket_Stack,
+	dst: []string,
+) -> (count: int, lead_count: int, matched: bool) {
+	is_kakko := reading == "かっこ"
+	is_kagi := reading == "かぎかっこ"
+	is_toji := reading == "とじかっこ"
+	if !is_kakko && !is_kagi && !is_toji {
+		return 0, 0, false
+	}
+	n := 0
+	lead_n := 0
+	if open_stack.len > 0 {
+		for i := int(open_stack.len) - 1; i >= 0; i -= 1 {
+			append_sym_str_unique(dst, &n, BRACKET_TABLE[open_stack.items[i]].close)
+		}
+		lead_n = n
+	}
+
+	if is_kakko {
+		// Empty pairs of all kinds (half-width before full-width ASCII + all 12 Japanese kinds).
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind do continue
+			if len(ent.half_pair) > 0 {
+				append_sym_str_unique(dst, &n, ent.half_pair)
+			}
+			append_sym_str_unique(dst, &n, ent.pair)
+		}
+		// Opening marks of all kinds.
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind do continue
+			if len(ent.half_open) > 0 {
+				append_sym_str_unique(dst, &n, ent.half_open)
+			}
+			append_sym_str_unique(dst, &n, ent.open)
+		}
+		// Closing marks of all kinds.
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind do continue
+			if len(ent.half_close) > 0 {
+				append_sym_str_unique(dst, &n, ent.half_close)
+			}
+			append_sym_str_unique(dst, &n, ent.close)
+		}
+	} else if is_kagi {
+		// Start with corner brackets `「`, `」`, `『`, `』`, then all remaining kinds from the table.
+		append_sym_str_unique(dst, &n, BRACKET_TABLE[.Kagi].open)
+		append_sym_str_unique(dst, &n, BRACKET_TABLE[.Kagi].close)
+		append_sym_str_unique(dst, &n, BRACKET_TABLE[.Double_Kagi].open)
+		append_sym_str_unique(dst, &n, BRACKET_TABLE[.Double_Kagi].close)
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind do continue
+			if len(ent.half_open) > 0 {
+				append_sym_str_unique(dst, &n, ent.half_open)
+			}
+			append_sym_str_unique(dst, &n, ent.open)
+			if len(ent.half_close) > 0 {
+				append_sym_str_unique(dst, &n, ent.half_close)
+			}
+			append_sym_str_unique(dst, &n, ent.close)
+		}
+	} else {
+		// `とじかっこ`: all closing marks from the same table (half-width before full-width ASCII).
+		for ent in BRACKET_TABLE {
+			if !ent.jp_kind do continue
+			if len(ent.half_close) > 0 {
+				append_sym_str_unique(dst, &n, ent.half_close)
+			}
+			append_sym_str_unique(dst, &n, ent.close)
+		}
+	}
+	return n, lead_n, true
 }
 
 // ---- Enclosing marks around Japanese (one pair table) ----------------------------------
@@ -559,6 +1136,9 @@ Pair_Spec :: struct {
 	forms:       []Pair_Form,
 }
 
+// Each bracket pair offers: half-width pair, own full-width form, usual relatives in present
+// order, then all remaining 12 Japanese kinds in canonical D.7 order:
+// （ 「 『 【 〔 ［ ｛ 〈 《 ＜ “ ‘ — both sides together, no duplicates.
 @(private = "file")
 PAIR_FORMS_PAREN := [?]Pair_Form{
 	{"(", ")"},
@@ -566,46 +1146,102 @@ PAIR_FORMS_PAREN := [?]Pair_Form{
 	{"「", "」"},
 	{"『", "』"},
 	{"【", "】"},
+	{"〔", "〕"},
+	{"［", "］"},
+	{"｛", "｝"},
+	{"〈", "〉"},
+	{"《", "》"},
+	{"＜", "＞"},
+	{"“", "”"},
+	{"‘", "’"},
 }
 
 @(private = "file")
 PAIR_FORMS_BRACKET := [?]Pair_Form{
 	{"[", "]"},
+	{"［", "］"},
 	{"「", "」"},
 	{"『", "』"},
 	{"【", "】"},
 	{"〔", "〕"},
-	{"［", "］"},
+	{"（", "）"},
+	{"｛", "｝"},
+	{"〈", "〉"},
+	{"《", "》"},
+	{"＜", "＞"},
+	{"“", "”"},
+	{"‘", "’"},
 }
 
 @(private = "file")
 PAIR_FORMS_BRACE := [?]Pair_Form{
 	{"{", "}"},
 	{"｛", "｝"},
+	{"（", "）"},
+	{"「", "」"},
+	{"『", "』"},
+	{"【", "】"},
+	{"〔", "〕"},
+	{"［", "］"},
+	{"〈", "〉"},
+	{"《", "》"},
+	{"＜", "＞"},
+	{"“", "”"},
+	{"‘", "’"},
 }
 
 @(private = "file")
 PAIR_FORMS_ANGLE := [?]Pair_Form{
 	{"<", ">"},
+	{"＜", "＞"},
 	{"〈", "〉"},
 	{"《", "》"},
-	{"＜", "＞"},
+	{"（", "）"},
+	{"「", "」"},
+	{"『", "』"},
+	{"【", "】"},
+	{"〔", "〕"},
+	{"［", "］"},
+	{"｛", "｝"},
+	{"“", "”"},
+	{"‘", "’"},
 }
 
 @(private = "file")
 PAIR_FORMS_DQUOTE := [?]Pair_Form{
 	{"\"", "\""},
+	{"＂", "＂"},
 	{"「", "」"},
 	{"『", "』"},
 	{"“", "”"},
+	{"〝", "〟"},
+	{"（", "）"},
+	{"【", "】"},
+	{"〔", "〕"},
+	{"［", "］"},
+	{"｛", "｝"},
+	{"〈", "〉"},
+	{"《", "》"},
+	{"＜", "＞"},
+	{"‘", "’"},
 }
 
 @(private = "file")
 PAIR_FORMS_SQUOTE := [?]Pair_Form{
 	{"'", "'"},
+	{"＇", "＇"},
 	{"「", "」"},
 	{"‘", "’"},
-	{"＇", "＇"},
+	{"（", "）"},
+	{"『", "』"},
+	{"【", "】"},
+	{"〔", "〕"},
+	{"［", "］"},
+	{"｛", "｝"},
+	{"〈", "〉"},
+	{"《", "》"},
+	{"＜", "＞"},
+	{"“", "”"},
 }
 
 @(private = "file")
@@ -811,6 +1447,23 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 		}
 		return false
 	}
+	classify_jp_pair_rune :: proc "contextless" (r: rune) -> (kind: Pair_Kind, is_open: bool, is_close: bool, ok: bool) {
+		switch r {
+		case '（': return .Paren, true, false, true
+		case '）': return .Paren, false, true, true
+		case '「', '『', '【', '〔', '［': return .Bracket, true, false, true
+		case '」', '』', '】', '〕', '］': return .Bracket, false, true, true
+		case '｛': return .Brace, true, false, true
+		case '｝': return .Brace, false, true, true
+		case '〈', '《', '＜': return .Angle, true, false, true
+		case '〉', '》', '＞': return .Angle, false, true, true
+		case '“', '〝': return .DQuote, true, false, true
+		case '”', '〟': return .DQuote, false, true, true
+		case '‘': return .SQuote, true, false, true
+		case '’': return .SQuote, false, true, true
+		}
+		return .Paren, false, false, false
+	}
 	romaji_mark_rune_matches :: proc "contextless" (r: rune, latin: u8) -> bool {
 		if r == rune(latin) {
 			return true
@@ -821,17 +1474,29 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 		if latin == ']' && r == '」' {
 			return true
 		}
+		if latin == 0 {
+			_, _, _, ok := classify_jp_pair_rune(r)
+			return ok
+		}
+		// Allow any closing bracket emitted by the D.3 fitting-closing rule.
+		if latin == ')' || latin == ']' || latin == '}' || latin == '>' || latin == '"' || latin == '\'' {
+			for ent in BRACKET_TABLE {
+				if r == ent.close_r {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	stack: [MAX_PAIR_MARKS]Stack_Item
 	sp := 0
 
-	// Helper to convert typed key entry i into a Pair_Mark if its `latin` is a pair char
-	// inside the unsettled tail `[tail_start, s.comp.reading)`.
-	make_mark :: proc(s: ^Session, i: int, kind: Pair_Kind, role: Pair_Mark_Role, tail_start: u16) -> (Pair_Mark, bool) {
+	// Helper to convert typed key entry i into a Pair_Mark if its `latin` or direct Japanese
+	// bracket rune is a pair mark inside the unsettled tail `[tail_start, s.comp.reading)`.
+	make_mark :: proc(s: ^Session, i: int, kind: Pair_Kind, role: Pair_Mark_Role, tail_start: u16, direct_jp := false) -> (Pair_Mark, bool) {
 		e := s.typed.entries[i]
 		if e.is_voicing {
-			if e.prev_reading == 0 || e.prev_reading > u8(s.comp.reading) {
+			if direct_jp || e.prev_reading == 0 || e.prev_reading > u8(s.comp.reading) {
 				return {}, false
 			}
 			rpos := u16(e.prev_reading - 1)
@@ -861,7 +1526,7 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 		if rpos < tail_start {
 			return {}, false
 		}
-		if !e.jis_kana {
+		if !e.jis_kana && !direct_jp {
 			b0 := int(s.rune_offs[rpos])
 			b1 := int(s.rune_offs[rpos + 1])
 			if b0 < 0 || b1 <= b0 || b1 > s.reading_bytes {
@@ -882,9 +1547,49 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 		}, true
 	}
 
+	reading_rune_at_entry :: proc(s: ^Session, e: Typed_Key, tail_start: u16) -> (r: rune, ok: bool) {
+		if e.is_voicing || e.pending != 0 || e.reading <= e.prev_reading || e.reading > u8(s.comp.reading) {
+			return 0, false
+		}
+		rpos := u16(e.reading - 1)
+		if rpos < tail_start {
+			return 0, false
+		}
+		b0 := int(s.rune_offs[rpos])
+		b1 := int(s.rune_offs[rpos + 1])
+		if b0 < 0 || b1 <= b0 || b1 > s.reading_bytes {
+			return 0, false
+		}
+		rr, rw := utf8.decode_rune_in_string(string(s.reading_buf[b0:b1]))
+		if rw <= 0 {
+			return 0, false
+		}
+		return rr, true
+	}
+
 	for i in 0 ..< s.typed.count {
 		e := s.typed.entries[i]
 		kind, is_open, is_close, is_pair := classify_pair_char(e.latin)
+		direct_jp := false
+		// Direct Japanese brackets (e.g. Kana `「`/`」` or direct `（`/`）`): use the reading
+		// rune when `e.latin` does not match an open ASCII brace (`゛なまえ「` still matches `{}`).
+		if rr, rok := reading_rune_at_entry(s, e, tail_start); rok {
+			if jk, jo, jc, jok := classify_jp_pair_rune(rr); jok {
+				has_open_latin_match := false
+				if is_pair && is_close && !is_open {
+					for k := sp - 1; k >= 0; k -= 1 {
+						if stack[k].mark.kind == kind {
+							has_open_latin_match = true
+							break
+						}
+					}
+				}
+				if !is_pair || (!has_open_latin_match && is_close && jo) {
+					kind, is_open, is_close, is_pair = jk, jo, jc, true
+					direct_jp = true
+				}
+			}
+		}
 		if !is_pair {
 			continue
 		}
@@ -898,7 +1603,7 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 				}
 			}
 			if found_sp >= 0 {
-				close_m, cm_ok := make_mark(s, i, kind, .Close, tail_start)
+				close_m, cm_ok := make_mark(s, i, kind, .Close, tail_start, direct_jp)
 				if cm_ok && plan.mark_count + 2 <= MAX_PAIR_MARKS {
 					open_m := stack[found_sp].mark
 					if close_m.key_idx > open_m.key_idx {
@@ -916,7 +1621,7 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 					}
 				}
 			} else if sp < len(stack) {
-				if open_m, om_ok := make_mark(s, i, kind, .Open, tail_start); om_ok {
+				if open_m, om_ok := make_mark(s, i, kind, .Open, tail_start, direct_jp); om_ok {
 					stack[sp] = Stack_Item{mark = open_m}
 					sp += 1
 				}
@@ -925,7 +1630,7 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 		}
 		if is_open {
 			if sp < len(stack) {
-				if open_m, om_ok := make_mark(s, i, kind, .Open, tail_start); om_ok {
+				if open_m, om_ok := make_mark(s, i, kind, .Open, tail_start, direct_jp); om_ok {
 					stack[sp] = Stack_Item{mark = open_m, natural_kana = mark_is_natural_kana(s, open_m, tail_start)}
 					sp += 1
 				}
@@ -949,7 +1654,7 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 				}
 			}
 			if found_sp >= 0 {
-				close_m, cm_ok := make_mark(s, i, kind, .Close, tail_start)
+				close_m, cm_ok := make_mark(s, i, kind, .Close, tail_start, direct_jp)
 				if cm_ok && plan.mark_count + 2 <= MAX_PAIR_MARKS {
 					open_m := stack[found_sp].mark
 					if close_m.key_idx > open_m.key_idx {

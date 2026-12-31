@@ -11,11 +11,13 @@ import "core:strings"
 import "konbu:correct"
 import "konbu:dictfile"
 import model_fetch "konbu:model/fetch"
+import "konbu:settings"
 
 // ---- Window & top bar -----------------------------------------------------------------
 
 TEXT_WINDOW_TITLE            :: "Konbu"
 TEXT_TAB_SETTINGS            :: "設定"
+TEXT_TAB_KEYS                :: "キー"
 TEXT_TAB_MODELS              :: "モデル"
 TEXT_TAB_CHECK               :: "チェック"
 TEXT_TOP_DOWNLOADING         :: "ダウンロード中…"
@@ -25,6 +27,7 @@ TEXT_TOP_DOWNLOADING         :: "ダウンロード中…"
 TEXT_SETTINGS_BROKEN_BANNER  :: "settings.json が破損しているため既定値を表示しています（変更を保存するまで上書きしません）。"
 TEXT_SETTINGS_LEGACY_FMT     :: "旧モデル %s は廃止されたため genmai-90M として読み込みました（保存するまで上書きしません）。"
 TEXT_SETTINGS_BAD_CTX_BANNER :: "settings.json の context_range が無効なため既定値 40 を使用しています（保存するまで上書きしません）。"
+TEXT_SETTINGS_BAD_KEYS_BANNER :: "settings.json の keys に無効な指定があるため該当操作は既定値を使用しています（保存するまで上書きしません）。"
 
 TEXT_SETTINGS_LIVE_TITLE     :: "ライブ変換"
 TEXT_SETTINGS_LIVE_SUB       :: "入力中にひらがなを自動で変換します（既定: オン）"
@@ -45,6 +48,9 @@ TEXT_SETTINGS_CTX_RNG_FMT    :: "%d文字/側"
 
 TEXT_SETTINGS_PUNCT_TITLE    :: "句読点"
 
+TEXT_SETTINGS_SPACE_EN_TITLE :: "英語のあとに空白を入れる"
+TEXT_SETTINGS_SPACE_EN_SUB   :: "英単語を確定した直後に半角空白を1つ入れます（既定: オン）。記号のみ・日本語・URL・パス・メールアドレスのあとには入れません。"
+
 TEXT_SETTINGS_LATIN_TITLE    :: "かな入力の英数キー"
 TEXT_SETTINGS_LATIN_SUB      :: "かな入力で記録する英数字・記号の文字（既定: イベントの文字／US 配列はキーコードと Shift から取得）"
 TEXT_SETTINGS_LATIN_EVENT    :: "イベントの文字"
@@ -54,10 +60,34 @@ TEXT_STATUS_LOADED           :: "設定を読み込みました"
 TEXT_STATUS_LEGACY_AND_BAD   :: "旧モデルを genmai-90M に置き換え、無効な context_range を 40 に戻しました（未保存）"
 TEXT_STATUS_LEGACY           :: "旧モデルを genmai-90M に置き換えました（未保存）"
 TEXT_STATUS_BAD_CTX          :: "無効な context_range のため既定値 40 を使用中（未保存）"
+TEXT_STATUS_BAD_KEYS         :: "無効な keys の項目を既定値で読み込みました（未保存）"
 TEXT_STATUS_DEFAULTS         :: "既定値を使用中"
 TEXT_STATUS_BROKEN           :: "settings.json が破損: 既定値を使用中（未上書き）"
 TEXT_STATUS_SAVED            :: "settings.json に保存しました"
 TEXT_STATUS_SAVE_FAILED      :: "settings.json の保存に失敗しました"
+
+// ---- Keys page ------------------------------------------------------------------------
+
+TEXT_KEYS_RESET_BTN          :: "初期設定に戻す"
+TEXT_KEYS_CHANGE_BTN         :: "変更"
+TEXT_KEYS_ADD_BTN            :: "追加"
+TEXT_KEYS_REMOVE_BTN         :: "削除"
+TEXT_KEYS_CANCEL_REC_BTN     :: "キャンセル"
+TEXT_KEYS_UNBOUND            :: "未割り当て"
+TEXT_KEYS_RECORD_PROMPT_FMT  :: "「%s」に割り当てるキーを押してください（Esc でキャンセル）。"
+TEXT_KEYS_RECORD_CANCELLED   :: "キーの変更をキャンセルしました。"
+TEXT_KEYS_RESET_DONE         :: "キー設定を初期設定に戻しました。"
+TEXT_KEYS_REMOVED            :: "キー割り当てを削除しました。"
+TEXT_KEYS_DUP_KONBU_FMT      :: "「%s」はすでに Konbu 内の「%s」で使われています。"
+TEXT_KEYS_ERR_PLAIN          :: "修飾キーなしの文字・数字・記号キーは割り当てられません（Control・Option・Command と組み合わせてください）。"
+TEXT_KEYS_ERR_RESERVED       :: "Return・Space・Escape・Backspace・矢印キーの基本機能は他の操作に割り当てられません。"
+TEXT_KEYS_ERR_UNSUPPORTED    :: "このキーは割り当てに対応していません。"
+TEXT_KEYS_ERR_FULL           :: "この操作にはこれ以上キーを追加できません（最大8件）。"
+TEXT_KEYS_SYS_CONFLICT_60    :: "macOS「前の入力ソースを選択」と競合"
+TEXT_KEYS_SYS_CONFLICT_61    :: "macOS「入力メニューの次のソースを選択」と競合"
+TEXT_KEYS_SYS_CONFLICT_SAVED_FMT :: "保存しました（注意: %s は %s しています）。"
+TEXT_KEYS_NOTE_BASIC         :: "Return・Space・Escape・Backspace・矢印キーは常に基本機能を保ちます。未変換中のキーは「範囲チェック」「確定を元に戻す」を除きアプリにそのまま渡されます。"
+TEXT_KEYS_NOTE_OTHER_APPS    :: "ウィンドウマネージャーや Karabiner などの他アプリが Konbu より先にキーを受け取る場合があります。この画面で記録できないキーは settings.json の keys に直接記述できます。"
 
 // ---- Models page ----------------------------------------------------------------------
 
@@ -479,4 +509,37 @@ dict_error_label_ja :: proc "contextless" (err: dictfile.Error) -> string {
 		return "辞書データの範囲が不正です"
 	}
 	return "辞書ファイルエラー"
+}
+
+@(private)
+key_action_label_ja :: proc "contextless" (act: settings.Key_Action) -> string {
+	switch act {
+	case .Next_Candidate:  return "次の候補"
+	case .Prev_Candidate:  return "前の候補"
+	case .Open_Candidates: return "候補を開く"
+	case .Word_Left:       return "左の文節へ"
+	case .Word_Right:      return "右の文節へ"
+	case .Shrink_Word:     return "文節を縮める"
+	case .Extend_Word:     return "文節を伸ばす"
+	case .Erase:           return "1文字消す"
+	case .Cancel:          return "取り消し"
+	case .Take_Prediction: return "予測を採用"
+	case .Range_Check:     return "範囲チェック"
+	case .Undo:            return "確定を元に戻す"
+	}
+	return ""
+}
+
+@(private)
+key_action_desc_ja :: proc "contextless" (act: settings.Key_Action) -> string {
+	switch act {
+	case .Take_Prediction: return "予測候補が追加されるまで動作しません"
+	case .Range_Check:     return "未変換中でも有効"
+	case .Undo:            return "確定直後に未変換中でも有効"
+	case .Next_Candidate, .Prev_Candidate, .Open_Candidates,
+	     .Word_Left, .Word_Right, .Shrink_Word, .Extend_Word,
+	     .Erase, .Cancel:
+		return ""
+	}
+	return ""
 }

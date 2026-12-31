@@ -210,7 +210,7 @@ is_wrap_break_rune :: proc "contextless" (r: rune) -> bool {
 	return r == ' ' || r == '/' || r == '-' || r == ',' || r == '、' || r == '。' || r == '）' || r == '」'
 }
 
-@(private = "file")
+@(private)
 push_wrapped_content_text :: proc(
 	app: ^App,
 	text: string,
@@ -314,7 +314,7 @@ clip_rect_y :: proc "contextless" (r: ui.Rect, min_y, max_y: f32) -> (ui.Rect, b
 	return ui.Rect{r.left, top, r.width, bot - top}, true
 }
 
-@(private = "file")
+@(private)
 add_content_decoration :: proc(app: ^App, r_content: ui.Rect, color: ui.Color, scroll, view_h: f32) {
 	shifted := ui.Rect{r_content.left, r_content.top - scroll, r_content.width, r_content.height}
 	if clipped, ok := clip_rect_y(shifted, f32(TOP_BAR_HEIGHT), view_h); ok {
@@ -329,12 +329,13 @@ draw_bar_button :: proc(app: ^App, id: ui.ID, r: ui.Rect, label: string, active:
 	_ = ui.add_decoration(&app.scene, ui.Rect{r.left - 1, r.top - 1, r.width + 2, r.height + 2}, .Ordinary, COLOR_BORDER)
 	_ = ui.add_target(&app.scene, id, r, .Ordinary, true, bg)
 	record_control(app, id, r)
-	pad_x := 10.0 if r.width >= 60.0 else 4.0
+	pad_x := 10.0 if r.width >= 82.0 else 5.0
+	font_pt := 12.5 if r.width >= 82.0 else 11.5
 	pad_y := max((f64(r.height) - 16.0) * 0.5, 2.0)
-	push_label(app, label, 12.5, fg, f64(r.left) + pad_x, f64(r.top) + pad_y, max(f64(r.width) - pad_x * 2, 4.0), f64(r.height) - 4)
+	push_label(app, label, font_pt, fg, f64(r.left) + pad_x, f64(r.top) + pad_y, max(f64(r.width) - pad_x * 2, 4.0), f64(r.height) - 4)
 }
 
-@(private = "file")
+@(private)
 draw_content_button :: proc(
 	app: ^App,
 	id: ui.ID,
@@ -438,6 +439,12 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
 		y += bh + 10
 	}
+	if app.load_status != .Broken && app.invalid_keys {
+		text_h := push_wrapped_content_text(app, TEXT_SETTINGS_BAD_KEYS_BANNER, 11.5, COLOR_WARN_TEXT, f64(pad) + 12, f64(y) + 8, f64(card_w) - 24, 18.0, scroll_f, h_f)
+		bh := max(text_h + 14, 34)
+		add_content_decoration(app, ui.Rect{pad, y, card_w, bh}, COLOR_WARN_BG, scroll, h)
+		y += bh + 10
+	}
 
 	// Row 1: Live conversion
 	r1_text_w := max(f64(card_w) - 116, 48)
@@ -532,16 +539,30 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	y += r3b_h + 12
 
 	// Row 4: Punctuation
-	r4_h := f32(86)
+	cols := 9 if card_w >= 520 else 3
+	r4_h := f32(86 + (9/cols-1)*36)
 	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r4_h + 2}, COLOR_BORDER, scroll, h)
 	add_content_decoration(app, ui.Rect{pad, y, card_w, r4_h}, COLOR_CARD, scroll, h)
 	push_content_label(app, TEXT_SETTINGS_PUNCT_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
-	pw := (card_w - 56) / 4
-	draw_content_button(app, ID_PUNCT_KUTEN_TOUTEN, ui.Rect{pad + 16, y + 42, pw, 30}, "、。", app.cfg.punctuation == .Kuten_Touten, scroll, h)
-	draw_content_button(app, ID_PUNCT_COMMA_PERIOD, ui.Rect{pad + 24 + pw, y + 42, pw, 30}, "，．", app.cfg.punctuation == .Comma_Period, scroll, h)
-	draw_content_button(app, ID_PUNCT_KUTEN_PERIOD, ui.Rect{pad + 32 + pw * 2, y + 42, pw, 30}, "、．", app.cfg.punctuation == .Kuten_Period, scroll, h)
-	draw_content_button(app, ID_PUNCT_COMMA_TOUTEN, ui.Rect{pad + 40 + pw * 3, y + 42, pw, 30}, "，。", app.cfg.punctuation == .Comma_Touten, scroll, h)
+	pw := (card_w - 32 - 6*f32(cols-1)) / f32(cols)
+	for i in 0 ..< 9 {
+		style := settings.Punctuation(i)
+		x := pad + 16 + f32(i%cols)*(pw+6)
+		top := y + 42 + f32(i/cols)*36
+		draw_content_button(app, ID_PUNCT_KUTEN_TOUTEN+ui.ID(i), ui.Rect{x, top, pw, 30}, settings.punctuation_label(style), app.cfg.punctuation == style, scroll, h)
+	}
 	y += r4_h + 12
+
+	// Row 4b: Space after English
+	r4b_text_w := max(f64(card_w) - 116, 48)
+	r4b_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_SPACE_EN_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r4b_text_w, 18.0, scroll_f, h_f)
+	r4b_h := max(38 + r4b_sub_h + 12, f32(72))
+	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r4b_h + 2}, COLOR_BORDER, scroll, h)
+	add_content_decoration(app, ui.Rect{pad, y, card_w, r4b_h}, COLOR_CARD, scroll, h)
+	push_content_label(app, TEXT_SETTINGS_SPACE_EN_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r4b_text_w, 22, scroll_f, h_f)
+	sp_btn := ui.Rect{pad + card_w - 92, y + 20, 76, 32}
+	draw_content_button(app, ID_TOGGLE_SPACE_AFTER_ENGLISH, sp_btn, TEXT_ON if app.cfg.space_after_english else TEXT_OFF, app.cfg.space_after_english, scroll, h)
+	y += r4b_h + 12
 
 	// Row 5: Latin keys in Kana mode ("event" or "us")
 	r5_sub_h := push_wrapped_content_text(

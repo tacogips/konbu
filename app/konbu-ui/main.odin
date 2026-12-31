@@ -226,18 +226,23 @@ run_smoke_step :: proc(app: ^App, w: ^window.Window) {
 	switch app.smoke_stage {
 	case 0:
 		if app.draws >= 1 && snap.finished >= 1 {
-			_ = app_click_control(app, ID_TAB_MODELS)
+			_ = app_click_control(app, ID_TAB_KEYS)
 			app.smoke_stage = 1
 		}
 	case 1:
 		if app.draws >= 2 && snap.finished >= 2 {
-			_ = app_click_control(app, ID_TAB_CHECK)
+			_ = app_click_control(app, ID_TAB_MODELS)
 			app.smoke_stage = 2
 		}
 	case 2:
 		if app.draws >= 3 && snap.finished >= 3 {
-			window.request_close(w)
+			_ = app_click_control(app, ID_TAB_CHECK)
 			app.smoke_stage = 3
+		}
+	case 3:
+		if app.draws >= 4 && snap.finished >= 4 {
+			window.request_close(w)
+			app.smoke_stage = 4
 		}
 	}
 }
@@ -339,6 +344,8 @@ main :: proc() {
 			switch args[i] {
 			case "settings":
 				cfg.initial_page = .Settings
+			case "keys":
+				cfg.initial_page = .Keys
 			case "models":
 				cfg.initial_page = .Models
 			case "check":

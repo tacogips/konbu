@@ -2697,9 +2697,9 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect_value(t, host_marked_text(&fc), "make")
 		testing.expect(t, entry.sess.english.visible)
 
-		// Enter commits "make"; Undo (Ctrl+Backspace) restores "まけ" -> "負け".
+		// Enter commits "make "; Undo (Ctrl+Backspace) removes text and space together and restores "まけ" -> "負け".
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmakeコマンド")
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmake コマンド")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Undo}))
 		testing.expect(t, fc.has_marked)
 		testing.expect_value(t, host_marked_text(&fc), "負け")
@@ -2874,7 +2874,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		fc.config.throw_on_insert_count = 1
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmakemake")
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmakemake ")
 	}
 
 	// 7. Kana mode with active model (Point 7): both "Hello" (くいりりら) and "you" (んらな)
@@ -2921,7 +2921,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect_value(t, host_marked_text(&fc), "you")
 		testing.expect_value(t, ctrl.english_base_score_calls, base_calls_before)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはyou")
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはyou ")
 		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 	}
 
@@ -3592,9 +3592,9 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 		testing.expect_value(t, host_marked_text(&fc), "konbu")
 
-		// Return commits "konbu"; Undo gives Japanese back and stays Japanese; Space offers both!
+		// Return commits "konbu "; Undo removes text and space together and gives Japanese back!
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "konbu")
+		testing.expect_value(t, fake_client_text(&fc), "konbu ")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Undo}))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
@@ -3690,7 +3690,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc_ctx), "ok")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc_ctx), "ターミナルでok")
+		testing.expect_value(t, fake_client_text(&fc_ctx), "ターミナルでok ")
 	}
 
 	// 4. Japanese word typed with letter keys only (`はし` via f,d): stays Japanese (`橋`).
@@ -3779,7 +3779,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect_value(t, host_marked_text(&fc), "地理か")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "橋。alt")
+		testing.expect_value(t, fake_client_text(&fc), "橋。alt ")
 
 		// (b) Sentence-end rollover with leading `"`: `はし。` + `"alt` -> MUST keep `"` and NOT switch to "alt".
 		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
@@ -3792,7 +3792,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "\"地理か")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "橋。alt橋。\"地理か")
+		testing.expect_value(t, fake_client_text(&fc), "橋。alt 橋。\"地理か")
 
 		// (c) `.Choose` rollover: open list on `はし`, then type `alt` -> tracks "alt" completely.
 		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
@@ -3805,7 +3805,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "alt")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "橋。alt橋。\"地理か橋alt")
+		testing.expect_value(t, fake_client_text(&fc), "橋。alt 橋。\"地理か橋alt ")
 
 		// (d) Cap-trim (> 40 kana) in Kana mode through real controller: triggering key 'a' is preserved!
 		fc_cap: Fake_Client
@@ -4033,9 +4033,9 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 		testing.expect_value(t, f_after, 0)
 		testing.expect(t, len(c_after) >= 2 && c_after[0].surface == "ok" && c_after[1].surface == "らの")
 		testing.expect_value(t, host_marked_text(&fc), "ok")
-		// Return commits "ok".
+		// Return commits "ok ".
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "ok")
+		testing.expect_value(t, fake_client_text(&fc), "ok ")
 	}
 
 	// 4. Scores arrive AFTER Space while Round 1 was still in flight (multi-segment `konbu`):
@@ -4184,7 +4184,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 		oc, _ := engine.session_seg_candidates(&entry.sess)
 		testing.expect(t, len(oc) >= 2 && oc[0].surface == "ok" && oc[1].surface == "らの")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc_own), "ok")
+		testing.expect_value(t, fake_client_text(&fc_own), "ok ")
 	}
 
 	// 8. Regression (High Finding #1): multi-segment `alt` (`ちり` + `か`) with First_Whole leading

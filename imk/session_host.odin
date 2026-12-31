@@ -194,6 +194,18 @@ Session_Entry :: struct {
 	english_pending_has_pair: bool,
 	english_pending_pair_sc:  model.Score,
 
+	// Active key map snapshotted when idle so changes take effect at the next composition.
+	active_keys:               settings.Key_Map,
+
+	// One-shot automatic space after English tracking (TASK.md Part B.3, cleared on focus/60s/next key).
+	auto_space_available:      bool,
+	auto_space_commit_ns:      i64,
+	auto_space_privacy_gen:    u64,
+	auto_space_range:          UTF16_Range,
+	has_auto_space_range:      bool,
+	auto_space_client_data:    rawptr,
+	auto_space_client_insert_fn: proc(data: rawptr, text: string, replacement: UTF16_Range) -> (ok: bool),
+
 	// Range correction flow state (design 10.1–10.4, 11.1).
 	fix_state:          Fix_State,
 }
@@ -236,8 +248,11 @@ Session_Table :: struct {
 	context_range:                  model.Context_Range,
 	punctuation_default:            engine.Punctuation,
 	latin_keys:                     settings.Latin_Keys,
+	space_after_english:            bool,
+	keys:                           settings.Key_Map,
 	settings_broken:                bool,
 	settings_invalid_context_range: bool,
+	settings_invalid_keys:          bool,
 	settings_loaded:                bool,
 	settings_cur:            settings.Settings,
 	settings_mtime:          time.Time,
@@ -337,9 +352,11 @@ session_table_init :: proc(
 		privacy_expire_ns = PRIVACY_EXPIRE_NS,
 		calm_pause_ns     = CALM_PAUSE_MS * 1_000_000,
 		calm_fallback_ns  = CALM_MODEL_FALLBACK_MS * 1_000_000,
-		use_context       = true,
-		context_range     = model.default_context_range(),
-		rank_params       = engine.default_rank_params(),
+		use_context         = true,
+		context_range       = model.default_context_range(),
+		space_after_english = true,
+		keys                = settings.default_keys(),
+		rank_params         = engine.default_rank_params(),
 	}
 	return true
 }
@@ -426,7 +443,8 @@ clear_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	entry.context_read_ns = 0
 	entry.ctx_privacy_gen = 0
 	if entry.has_sess {
-		engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.own_left) if len(entry.own_left) > 0 else 0)
+		engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.own_left) if len(entry.own_left) > 0 else {})
+		engine.session_set_right_blocks_space(&entry.sess, false)
 	}
 }
 
@@ -444,7 +462,7 @@ clear_entry_own_left :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	entry.own_left_client_data = nil
 	entry.own_left_insert_fn = nil
 	if entry.has_sess && !entry.has_context {
-		engine.session_set_left_kagi_depth(&entry.sess, 0)
+		engine.session_set_left_brackets(&entry.sess, {})
 	}
 }
 
@@ -527,7 +545,7 @@ append_entry_own_left :: proc(st: ^Session_Table, entry: ^Session_Entry, client:
 	entry.own_left_ns = now
 	entry.own_left_privacy_gen = next_privacy_token(st)
 	if entry.has_sess && !entry.has_context {
-		engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.own_left))
+		engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.own_left))
 	}
 	schedule_privacy_timer(st, entry.id, entry.own_left_privacy_gen)
 }
@@ -548,6 +566,9 @@ trim_entry_own_left_to_range :: proc(st: ^Session_Table, entry: ^Session_Entry) 
 	}
 	delete(entry.own_left, st.allocator)
 	entry.own_left = trimmed
+	if entry.has_sess && !entry.has_context {
+		engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.own_left))
+	}
 }
 
 @(private = "file")
@@ -562,6 +583,9 @@ correct_own_left_after_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, u
 		} else if cloned, err := strings.clone(rem, st.allocator); err == .None {
 			delete(entry.own_left, st.allocator)
 			entry.own_left = cloned
+			if entry.has_sess && !entry.has_context {
+				engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.own_left))
+			}
 		} else {
 			clear_entry_own_left(st, entry)
 		}
@@ -633,10 +657,41 @@ session_note_passthrough_key :: proc(st: ^Session_Table, id: Session_ID) {
 	if !ok || entry.in_flight > 0 {
 		return
 	}
+	cleared := false
 	if len(entry.own_left) > 0 {
 		clear_entry_own_left(st, entry)
+		cleared = true
+	}
+	if entry.auto_space_available {
+		clear_entry_auto_space(entry)
+		cleared = true
+	}
+	if cleared {
 		sync_privacy_timer_after_clear(st)
 	}
+}
+
+@(private = "file")
+clear_entry_auto_space :: proc(entry: ^Session_Entry) {
+	if entry == nil {
+		return
+	}
+	entry.auto_space_available = false
+	entry.auto_space_commit_ns = 0
+	entry.auto_space_privacy_gen = 0
+	entry.auto_space_range = NOT_FOUND_RANGE
+	entry.has_auto_space_range = false
+	entry.auto_space_client_data = nil
+	entry.auto_space_client_insert_fn = nil
+}
+
+@(private = "file")
+same_auto_space_client :: proc(entry: ^Session_Entry, client: ^Client) -> bool {
+	if entry == nil || client == nil || client.insert_text == nil {
+		return false
+	}
+	return entry.auto_space_client_data == client.data &&
+		entry.auto_space_client_insert_fn == client.insert_text
 }
 
 @(private = "file")
@@ -934,7 +989,7 @@ has_any_pending_privacy :: proc(st: ^Session_Table) -> bool {
 		return true
 	}
 	for _, entry in st.entries {
-		if entry.undo_available || entry.has_context || len(entry.own_left) > 0 {
+		if entry.undo_available || entry.has_context || len(entry.own_left) > 0 || entry.auto_space_available {
 			return true
 		}
 	}
@@ -980,9 +1035,11 @@ set_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry, ctx: Contex
 	entry.has_context = ctx.supported
 	if entry.has_sess {
 		if ctx.supported {
-			engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.ctx_left))
+			engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.ctx_left))
+			engine.session_set_right_blocks_space(&entry.sess, engine.right_context_blocks_auto_space(entry.ctx_right))
 		} else {
-			engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.own_left) if len(entry.own_left) > 0 else 0)
+			engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.own_left) if len(entry.own_left) > 0 else {})
+			engine.session_set_right_blocks_space(&entry.sess, false)
 		}
 	}
 	if ctx.supported {
@@ -1037,7 +1094,7 @@ advance_entry_left_context :: proc(st: ^Session_Table, entry: ^Session_Entry, in
 	}
 	entry.ctx_left = next_left
 	if entry.has_sess {
-		engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.ctx_left))
+		engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.ctx_left))
 	}
 	entry.context_read_ns = now
 	entry.ctx_privacy_gen = next_privacy_token(st)
@@ -1060,6 +1117,7 @@ clear_entry_privacy :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	clear_entry_context(st, entry)
 	clear_entry_undo(entry)
 	clear_entry_own_left(st, entry)
+	clear_entry_auto_space(entry)
 }
 
 @(private = "file")
@@ -1103,6 +1161,8 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 	st.next_id += 1
 	id := Session_ID(st.next_id)
 	entry.id = id
+	entry.active_keys = st.keys
+	entry.auto_space_range = NOT_FOUND_RANGE
 	entry.undo_commit_range = NOT_FOUND_RANGE
 	entry.undo_target_range = NOT_FOUND_RANGE
 	entry.undo_expected_marked = NOT_FOUND_RANGE
@@ -1141,6 +1201,7 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 		entry.sess.word_navigation = true
 		entry.sess.english_lookup = likely_english
 		entry.sess.punctuation = st.punctuation_default
+		entry.sess.space_after_english = st.space_after_english
 		entry.has_sess = true
 	}
 
@@ -1228,6 +1289,9 @@ expire_privacy_if_needed :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if len(entry.own_left) > 0 && now - entry.own_left_ns >= expire_ns {
 		clear_entry_own_left(st, entry)
 	}
+	if entry.auto_space_available && now - entry.auto_space_commit_ns >= expire_ns {
+		clear_entry_auto_space(entry)
+	}
 }
 
 // Fire one generation-tagged privacy timer for session `id` (LL5).
@@ -1256,6 +1320,10 @@ session_privacy_timer_fire :: proc(st: ^Session_Table, id: Session_ID, gen: u64)
 	}
 	if len(entry.own_left) > 0 && entry.own_left_privacy_gen == gen && now - entry.own_left_ns >= expire_ns {
 		clear_entry_own_left(st, entry)
+		cleared = true
+	}
+	if entry.auto_space_available && entry.auto_space_privacy_gen == gen && now - entry.auto_space_commit_ns >= expire_ns {
+		clear_entry_auto_space(entry)
 		cleared = true
 	}
 	return cleared
@@ -1289,6 +1357,14 @@ session_expire_all_privacy :: proc(st: ^Session_Table) -> (next_delay_ns: i64, h
 		}
 		if len(entry.own_left) > 0 {
 			rem := expire_ns - (now - entry.own_left_ns)
+			if rem < 0 do rem = 0
+			if !found_pending || rem < min_rem {
+				min_rem = rem
+				found_pending = true
+			}
+		}
+		if entry.auto_space_available {
+			rem := expire_ns - (now - entry.auto_space_commit_ns)
 			if rem < 0 do rem = 0
 			if !found_pending || rem < min_rem {
 				min_rem = rem
@@ -1578,6 +1654,7 @@ flush_pending_commit :: proc(
 	}
 	defer delete(surf_copy, st.allocator)
 
+	was_auto_space := entry.sess.pending_commit_auto_space
 	committed_range := NOT_FOUND_RANGE
 	status := insert_text_checked(client, surf_copy, st.allocator, &committed_range)
 	if entry.closed {
@@ -1589,20 +1666,43 @@ flush_pending_commit :: proc(
 		clear_pending_client(entry)
 		// Confirmed insertText: always clears the client's marked range before any new mark is set (LP2).
 		clear_entry_mark(entry)
+		now := current_time_ns(st)
 		// Always record konbu's confirmed commit in own_left: clients that claim document access
 		// (yielding a valid committed_range) can still fail every stringFromRange read; whenever
 		// a client provides readable document context (or is truly empty at the cursor),
 		// read_or_fallback_context discards own_left and real document context wins.
-		append_entry_own_left(st, entry, client, surf_copy, current_time_ns(st))
+		append_entry_own_left(st, entry, client, surf_copy, now)
+		if was_auto_space && !entry.sess.comp.secure {
+			entry.auto_space_available = true
+			entry.auto_space_commit_ns = now
+			entry.auto_space_privacy_gen = next_privacy_token(st)
+			entry.auto_space_client_data = client.data
+			entry.auto_space_client_insert_fn = client.insert_text
+			if range_valid(committed_range) && committed_range.length >= 1 {
+				entry.auto_space_range = UTF16_Range{
+					location = committed_range.location + committed_range.length - 1,
+					length   = 1,
+				}
+				entry.has_auto_space_range = true
+			} else {
+				entry.auto_space_range = NOT_FOUND_RANGE
+				entry.has_auto_space_range = false
+			}
+			schedule_privacy_timer(st, entry.id, entry.auto_space_privacy_gen)
+		} else {
+			clear_entry_auto_space(entry)
+		}
 	case .Failed:
 		_ = engine.session_commit_done(&entry.sess, .Failed)
 		set_pending_client(entry, client)
+		clear_entry_auto_space(entry)
 	case .Unknown:
 		_ = engine.session_commit_done(&entry.sess, .Unknown)
 		clear_pending_client(entry)
 		clear_entry_marked_offset(entry)
 		clear_entry_last_marked(entry)
 		clear_entry_own_left(st, entry)
+		clear_entry_auto_space(entry)
 	}
 	sync_entry_undo(st, entry, status == .Confirmed, committed_range)
 	return status
@@ -2262,7 +2362,7 @@ panel_on_scroll :: proc(user: rawptr, first_visible: int) {
 	}
 	engine.session_set_cand_scroll(&entry.sess, first_visible)
 	engine.session_mark_choose_touched(&entry.sess)
-	if entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND {
+	if entry.active_ticket != 0 && (entry.active_round == ENGLISH_ROUND || entry.active_round == ENGLISH_BASE_ROUND) {
 		invalidate_entry_request(st, entry)
 	}
 }
@@ -2486,6 +2586,7 @@ apply_step_to_client :: proc(
 	was_composing: bool,
 	move_key: engine.Key_Kind = .Char,
 	pre_calm: Calm_Pre_Key = {},
+	replace_auto_space_range: UTF16_Range = NOT_FOUND_RANGE,
 ) {
 	if entry == nil || entry.closed {
 		return
@@ -2646,7 +2747,42 @@ apply_step_to_client :: proc(
 			}
 
 			had_mark_before := entry.mark_state == .Active && same_mark_client(entry, client)
-			mstat := set_client_marked_combined(st, entry, client, marked_to_draw)
+			replaced_auto_space := false
+			mstat: Mark_Outcome
+			if !had_mark_before && range_valid(replace_auto_space_range) && replace_auto_space_range.length == 1 {
+				space_ctx: Context_Result
+				space_ctx_ptr: ^Context_Result = &space_ctx if st.use_context else nil
+				ur := undo_commit(client, " ", marked_to_draw, st.allocator, space_ctx_ptr, replace_auto_space_range, st.context_range)
+				if entry.closed {
+					destroy_context_result(&space_ctx, st.allocator)
+					return
+				}
+				if ur.status == .Ok {
+					replaced_auto_space = true
+					mstat = .Applied
+					set_entry_mark(entry, client, .Active)
+					set_entry_marked_offset(entry, ur.marked_loc_offset)
+					if u16_n, u_ok := utf16_len_of_utf8(marked_to_draw); u_ok {
+						set_entry_last_marked(entry, marked_to_draw, word_selection(&entry.sess, u64(u16_n)))
+					}
+					correct_own_left_after_undo(st, entry, " ")
+					if st.use_context {
+						set_entry_context(st, entry, space_ctx, current_time_ns(st))
+					} else {
+						destroy_context_result(&space_ctx, st.allocator)
+					}
+				} else if ur.indeterminate {
+					destroy_context_result(&space_ctx, st.allocator)
+					replaced_auto_space = true
+					mstat = .Unknown
+					set_entry_mark(entry, client, .Unknown)
+				} else {
+					destroy_context_result(&space_ctx, st.allocator)
+				}
+			}
+			if !replaced_auto_space {
+				mstat = set_client_marked_combined(st, entry, client, marked_to_draw)
+			}
 			if entry.closed {
 				return
 			}
@@ -2727,6 +2863,7 @@ key_would_clear_composition :: proc(entry: ^Session_Entry, key: engine.Key) -> b
 
 @(private = "file")
 handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) -> bool {
+	clear_entry_auto_space(entry)
 	if !entry.undo_available || entry.sess.comp.undo == 0 {
 		return false
 	}
@@ -2863,6 +3000,7 @@ session_handle_key :: proc(
 	client: ^Client,
 	key: engine.Key,
 	fix_fallthrough_key: ^engine.Key = nil,
+	from_event := false,
 ) -> bool {
 	entry, ok := session_table_lookup(st, id)
 	if !ok || !entry.active || !entry.has_sess {
@@ -2881,6 +3019,10 @@ session_handle_key :: proc(
 	expire_privacy_if_needed(st, entry)
 	if len(entry.own_left) > 0 && !same_own_left_client(entry, gc) {
 		clear_entry_own_left(st, entry)
+		sync_privacy_timer_after_clear(st)
+	}
+	if entry.auto_space_available && !same_auto_space_client(entry, gc) {
+		clear_entry_auto_space(entry)
 		sync_privacy_timer_after_clear(st)
 	}
 
@@ -2946,9 +3088,15 @@ session_handle_key :: proc(
 	}
 
 	is_empty := entry.sess.comp.mode == .Empty && entry.sess.kana_state.pending_len == 0
+	if is_empty && entry.sess.comp.pending_insert == 0 {
+		entry.active_keys = st.keys
+		engine.session_set_space_after_english(&entry.sess, st.space_after_english)
+	}
 
-	// Down (and Control + N) opens the candidates like Space while the list is closed.
-	if !is_empty && key.kind == .Down && key.mods == {} && entry.sess.comp.mode != .Choose {
+	// Down (and Control + N) opens the candidates like Space while the list is closed
+	// (when called directly without translate_nsevent and Down is bound to Open_Candidates).
+	if !from_event && !is_empty && key.kind == .Down && key.mods == {} && entry.sess.comp.mode != .Choose &&
+	   settings.action_has_chord(entry.active_keys[.Open_Candidates], settings.Key_Chord{keycode = settings.VK_DOWN}) {
 		key = engine.Key{kind = .Space}
 	}
 
@@ -3057,6 +3205,18 @@ session_handle_key :: proc(
 		}
 	}
 
+	// Capture one-shot automatic space removal target before clearing auto_space_available on this key (B.3).
+	saved_auto_space_range := NOT_FOUND_RANGE
+	if is_empty && entry.sess.comp.pending_insert == 0 && entry.auto_space_available &&
+	   entry.has_auto_space_range && same_auto_space_client(entry, gc) &&
+	   entry.input_mode != .Roman && key.kind == .Char &&
+	   !(.Command in key.mods) && !(.Control in key.mods) {
+		saved_auto_space_range = entry.auto_space_range
+	}
+	if entry.auto_space_available {
+		clear_entry_auto_space(entry)
+	}
+
 	// Surrounding text is read once at the start of a composition, never while marked text exists (design 12).
 	starts_composition := is_empty && entry.sess.comp.pending_insert == 0 && key.kind == .Char && !(.Command in key.mods) && !(.Control in key.mods)
 	if starts_composition && gc != nil {
@@ -3132,10 +3292,32 @@ session_handle_key :: proc(
 		sync_calm_timer(st)
 		return false
 	}
+	replace_auto_space_range := NOT_FOUND_RANGE
+	if range_valid(saved_auto_space_range) {
+		is_closing := false
+		if entry.sess.kana_mode {
+			if key.jis_kana && engine.is_closing_punct_rune(key.r) {
+				is_closing = true
+			}
+			if !is_closing && len(out.marked) > 0 {
+				first_r, _ := utf8.decode_rune_in_string(out.marked)
+				is_closing = engine.is_closing_punct_rune(first_r) || first_r == '，' || first_r == '．'
+			}
+		} else {
+			is_closing = engine.is_closing_punct_rune(key.r)
+			if !is_closing && len(out.marked) > 0 {
+				first_r, _ := utf8.decode_rune_in_string(out.marked)
+				is_closing = engine.is_closing_punct_rune(first_r) || first_r == '，' || first_r == '．'
+			}
+		}
+		if is_closing {
+			replace_auto_space_range = saved_auto_space_range
+		}
+	}
 	entry.path_ok_failures += u64(out.path_ok_failures)
 	st.total_path_ok_failures += u64(out.path_ok_failures)
 
-	apply_step_to_client(st, entry, gc, out, !is_empty, key.kind, pre_calm)
+	apply_step_to_client(st, entry, gc, out, !is_empty, key.kind, pre_calm, replace_auto_space_range)
 	if entry.closed {
 		return false
 	}

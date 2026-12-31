@@ -110,6 +110,8 @@ apply_pending_model_to_display :: proc(s: ^Session) -> (applied: bool, err: Erro
 		}
 	}
 
+	preserve_fitting_closing_brackets_in_segs(s, next_disp[:])
+
 	// Require contiguous coverage of [0, reading) and exact reading reconstruction before publishing (LT1).
 	if !display_segs_valid(s, next_disp[:]) {
 		clear_pending_model(s)
@@ -152,6 +154,7 @@ capture_pre_list_snapshot :: proc(s: ^Session, seg_idx: int) -> Error {
 	s.pre_list_first_lid = sg.first_lid
 	s.pre_list_last_rid = sg.last_rid
 	s.pre_list_has_proper_noun = sg.has_proper_noun
+	s.pre_list_is_typed_ascii = sg.is_typed_ascii
 	return .None
 }
 
@@ -174,12 +177,14 @@ restore_pre_list_snapshot :: proc(s: ^Session) -> Error {
 	s.display_segs[idx].first_lid = s.pre_list_first_lid
 	s.display_segs[idx].last_rid = s.pre_list_last_rid
 	s.display_segs[idx].has_proper_noun = s.pre_list_has_proper_noun
+	s.display_segs[idx].is_typed_ascii = s.pre_list_is_typed_ascii
 	s.pre_list_surface = ""
 	s.pre_list_valid = false
 	s.pre_list_seg_idx = -1
 	s.pre_list_first_lid = 0
 	s.pre_list_last_rid = 0
 	s.pre_list_has_proper_noun = false
+	s.pre_list_is_typed_ascii = false
 	if old_surf != "" {
 		delete(old_surf, s.allocator)
 	}
@@ -398,7 +403,8 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 		s.focused_cand = focus_idx
 		s.cand_scroll = 0
 		pinned_surf := sg.surface if sg.fixed else ""
-		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading)
+		open_at_focus := session_open_brackets_at_focus(s)
+		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading, open_at_focus)
 		for c, ci in s.seg_cands {
 			if c.surface == sg.surface {
 				s.focused_cand = ci
@@ -411,7 +417,7 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 				clear_current_list(s)
 				return ierr
 			}
-			enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading)
+			enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading, open_at_focus)
 			if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
 			   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
 				if perr := preview_focused_candidate(s); perr != .None {
@@ -470,13 +476,14 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 	s.focused_cand = 0
 	s.cand_scroll = 0
 	pinned_surf2 := sg.surface if sg.fixed else ""
-	enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading)
+	open_at_focus2 := session_open_brackets_at_focus(s)
+	enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading, open_at_focus2)
 	if inject_typed {
 		if ierr := inject_typed_candidates(s); ierr != .None {
 			clear_current_list(s)
 			return ierr
 		}
-		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading)
+		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading, open_at_focus2)
 		if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
 		   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
 			if perr := preview_focused_candidate(s); perr != .None {
@@ -516,6 +523,7 @@ preview_focused_candidate :: proc(s: ^Session) -> Error {
 	s.display_segs[s.focused_seg].first_lid = cand.first_lid
 	s.display_segs[s.focused_seg].last_rid = cand.last_rid
 	s.display_segs[s.focused_seg].has_proper_noun = cand.has_proper_noun
+	s.display_segs[s.focused_seg].is_typed_ascii = cand.pair_form == 0 && (cand.kind == .Halfwidth_Ascii || cand.typed_slot != .None)
 	return .None
 }
 
@@ -532,6 +540,7 @@ feed_kana_to_compose :: proc(
 	next_kana_state: ^kana.State = nil,
 	prepared_raw_seg: ^Session_Segment = nil,
 	allow_abort_on_oom := true,
+	next_is_closing_punct := false,
 ) -> Error {
 	if n_runes <= 0 {
 		return .None
@@ -568,11 +577,15 @@ feed_kana_to_compose :: proc(
 		if s.comp.mode == .Choose && s.whole_comp_preview &&
 		   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
 			wc := s.seg_cands[s.focused_cand]
-			if _, _, serr := stage_prefix_text(s, 0, false, true, false, wc.surface, active_reading(s)); serr != .None {
+			is_wt := wc.pair_form == 0 && (wc.kind == .Halfwidth_Ascii || wc.typed_slot != .None)
+			append_sp := commit_should_append_space(s, 0, wc.surface, is_wt, !next_is_closing_punct)
+			if _, _, serr := stage_prefix_text(s, 0, false, true, false, wc.surface, active_reading(s), append_sp); serr != .None {
 				return .Out_Of_Memory
 			}
 		} else {
-			if _, _, serr := stage_prefix_text(s, eff.insert, false, true, false); serr != .None {
+			allow_sp := s.comp.mode == .Choose && !next_is_closing_punct
+			append_sp := commit_should_append_space(s, eff.insert, "", false, allow_sp)
+			if _, _, serr := stage_prefix_text(s, eff.insert, false, true, false, "", "", append_sp); serr != .None {
 				return .Out_Of_Memory
 			}
 		}
@@ -857,6 +870,7 @@ build_step_output :: proc(
 		pass                    = pass,
 		started_new_composition = s.step_started_new_comp,
 		prefix_committed        = s.step_prefix_committed,
+		auto_space              = s.step_auto_space,
 		erased_kana             = erased_kana,
 		erased_pending          = erased_pending,
 		restored_kana           = restored_kana,
@@ -871,6 +885,7 @@ begin_step :: proc(s: ^Session) {
 	s.last_path_ok_fails = 0
 	s.step_started_new_comp = false
 	s.step_prefix_committed = false
+	s.step_auto_space = false
 	s.step_trim_cut = 0
 }
 
@@ -1013,11 +1028,19 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				return false
 			}
 			if s.comp.reading >= 2 {
+				comma_r, _ := punctuation_pair(s.punctuation)
 				prefix_bytes := int(s.rune_offs[s.comp.reading - 1])
+				has_non_ascii := false
 				for bi in 0 ..< min(prefix_bytes, s.reading_bytes) {
-					if s.reading_buf[bi] < 0x80 {
+					b := s.reading_buf[bi]
+					if b >= 0x80 {
+						has_non_ascii = true
+					} else if !(comma_r == ',' && b == ',') {
 						return false
 					}
+				}
+				if !has_non_ascii {
+					return false
 				}
 			}
 			// With active model, keep short single-identifier ASCII prefixes followed by `.`
@@ -1046,6 +1069,7 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	}
 
 	if should_sentence_rollover(s, key) {
+		open_at_end := session_open_brackets_at_end(s)
 		// Prepare the next composition's tail segment and output buffers BEFORE committing
 		// the sentence-ended composition so OOM never discards the committed text (LT2).
 		if key.r >= 0 && key.r < 0x80 {
@@ -1056,7 +1080,8 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			if !kana_ok {
 				return Step_Output{}, .Bad_Romaji
 			}
-			apply_punctuation_to_emit(s.punctuation, pre_ascii_buf[:pre_ascii_len])
+			pre_ascii_len = apply_punctuation_to_emit(s.punctuation, pre_ascii_buf[:pre_ascii_len])
+			pre_ascii_len = apply_fitting_closing_bracket_to_emit(open_at_end, key, s.kana_mode, pre_ascii_buf[:], pre_ascii_len)
 			pend_n := int(min(pre_ascii_state.pending_len, kana.MAX_PENDING))
 			if pre_ascii_runes > 0 {
 				if pre_ascii_runes > int(compose.MAX_READING) || pre_ascii_len > len(s.reading_buf) {
@@ -1072,6 +1097,7 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			}
 		} else {
 			rbuf, rlen := encode_direct_char(key, s.punctuation)
+			rlen = apply_fitting_closing_bracket_to_emit(open_at_end, key, s.kana_mode, rbuf[:], rlen)
 			if rlen > 0 {
 				copy(pre_non_ascii_buf[:rlen], rbuf[:rlen])
 				pre_non_ascii_len = rlen
@@ -1101,12 +1127,18 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			if !kana_ok {
 				return Step_Output{}, .Bad_Romaji
 			}
-			apply_punctuation_to_emit(s.punctuation, out_buf[:out_len])
+			out_len = apply_punctuation_to_emit(s.punctuation, out_buf[:out_len])
+			choose_open := session_open_brackets_at_end(s)
+			if s.comp.mode == .Choose && s.whole_comp_preview &&
+			   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+				choose_open = bracket_stack_advance(s.left_brackets, s.seg_cands[s.focused_cand].surface)
+			}
+			out_len = apply_fitting_closing_bracket_to_emit(choose_open, key, s.kana_mode, out_buf[:], out_len)
 			if n_runes > 0 {
 				probe_comp := s.comp
 				peff := compose.type_kana(&probe_comp, u16(n_runes))
 				if !peff.pass && probe_comp.gen != s.comp.gen {
-					if ferr := feed_kana_to_compose(s, out_buf[:out_len], n_runes, &agg, true, &probe_state); ferr != .None {
+					if ferr := feed_kana_to_compose(s, out_buf[:out_len], n_runes, &agg, true, &probe_state, nil, true, is_closing_punct_rune(key.r)); ferr != .None {
 						return Step_Output{}, ferr
 					}
 				} else {
@@ -1121,14 +1153,18 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 						if rerr := reserve(&s.out_marked.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 						if rerr := reserve(&s.out_pending.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 					}
+					next_closing := is_closing_punct_rune(key.r)
 					if s.comp.mode == .Choose && s.whole_comp_preview &&
 					   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
 						wc := s.seg_cands[s.focused_cand]
-						if _, _, serr := stage_prefix_text(s, 0, false, true, false, wc.surface, active_reading(s)); serr != .None {
+						is_wt := wc.pair_form == 0 && (wc.kind == .Halfwidth_Ascii || wc.typed_slot != .None)
+						append_sp := commit_should_append_space(s, 0, wc.surface, is_wt, !next_closing)
+						if _, _, serr := stage_prefix_text(s, 0, false, true, false, wc.surface, active_reading(s), append_sp); serr != .None {
 							return Step_Output{}, .Out_Of_Memory
 						}
 					} else {
-						if _, _, serr := stage_prefix_text(s, feff.insert, false, true, false); serr != .None {
+						append_sp := commit_should_append_space(s, feff.insert, "", false, !next_closing)
+						if _, _, serr := stage_prefix_text(s, feff.insert, false, true, false, "", "", append_sp); serr != .None {
 							return Step_Output{}, .Out_Of_Memory
 						}
 					}
@@ -1165,7 +1201,8 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			if !kana_ok {
 				return Step_Output{}, .Bad_Romaji
 			}
-			apply_punctuation_to_emit(s.punctuation, out_buf[:out_len])
+			out_len = apply_punctuation_to_emit(s.punctuation, out_buf[:out_len])
+			out_len = apply_fitting_closing_bracket_to_emit(session_open_brackets_at_end(s), key, s.kana_mode, out_buf[:], out_len)
 		}
 		if n_runes > 0 {
 			probe_comp := s.comp
@@ -1224,6 +1261,12 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	}
 
 	rbuf, rlen := encode_direct_char(key, s.punctuation)
+	direct_open := session_open_brackets_at_end(s)
+	if s.comp.mode == .Choose && s.whole_comp_preview &&
+	   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+		direct_open = bracket_stack_advance(s.left_brackets, s.seg_cands[s.focused_cand].surface)
+	}
+	rlen = apply_fitting_closing_bracket_to_emit(direct_open, key, s.kana_mode, rbuf[:], rlen)
 	if s.kana_state.pending_len > 0 {
 		probe_kana := s.kana_state
 		fbuf: [MAX_KANA_EMIT_BYTES]u8
@@ -1248,7 +1291,7 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			s.kana_state = probe_kana
 		}
 	} else if rlen > 0 {
-		if ferr := feed_kana_to_compose(s, rbuf[:rlen], 1, &agg); ferr != .None {
+		if ferr := feed_kana_to_compose(s, rbuf[:rlen], 1, &agg, true, nil, nil, true, is_closing_punct_rune(key.r)); ferr != .None {
 			return Step_Output{}, ferr
 		}
 	}
@@ -1692,7 +1735,11 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 
 	if key.kind == .Pass_Mod || ((.Command in key.mods || .Control in key.mods) && key.kind != .Undo && !(key.kind == .Backspace && .Control in key.mods)) {
 		agg := compose.Effect{}
-		if ferr := finalize_whole_commit(s, .Pass_Mod, &agg); ferr != .None do return Step_Output{}, ferr
+		line_break := key.r == '\n' || key.r == '\r'
+		if ferr := finalize_whole_commit(s, .Pass_Mod, &agg, line_break); ferr != .None do return Step_Output{}, ferr
+		if line_break {
+			s.left_brackets = {}
+		}
 		agg.pass = true
 		return build_step_output(s, agg, true)
 	}
@@ -1743,6 +1790,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		agg := compose.Effect{}
 		if ferr := finalize_whole_commit(s, .Enter, &agg); ferr != .None do return Step_Output{}, ferr
 		if agg.pass && agg.insert == 0 {
+			s.left_brackets = {}
 			return build_step_output(s, agg, true)
 		}
 		return build_step_output(s, agg, false)
@@ -1846,6 +1894,7 @@ session_undo_done :: proc(s: ^Session, ok: bool) -> (Step_Output, Error) {
 
 	rd := strings.to_string(s.last_commit_reading)
 	restored_keys := s.last_commit_keys
+	s.left_brackets = s.last_commit_left_brackets
 	clear_active_composition_buffers(s)
 	if len(rd) <= len(s.reading_buf) {
 		copy(s.reading_buf[:len(rd)], transmute([]u8)rd)
@@ -2416,7 +2465,7 @@ session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 session_set_secure :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
 	if on {
-		s.left_kagi_depth = 0
+		s.left_brackets = {}
 		agg := compose.Effect{}
 		if ferr := finalize_whole_commit(s, .Secure, &agg); ferr != .None {
 			return Step_Output{}, ferr

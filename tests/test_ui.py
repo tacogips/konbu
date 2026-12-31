@@ -52,6 +52,19 @@ def main() -> int:
             print(f"FAIL: missing smoke marker in stdout: {r.stdout!r}", file=sys.stderr)
             return 1
 
+        # Verify --page keys --smoke also succeeds cleanly without touching HOME.
+        r_keys = subprocess.run(
+            [str(bin_path), "--page", "keys", "--smoke", "--manifest", str(ROOT / "models/models.json")],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r_keys.returncode != 0 or "konbu-ui smoke ok" not in r_keys.stdout:
+            print(f"FAIL: konbu-ui --page keys --smoke failed (rc={r_keys.returncode})\nstdout:\n{r_keys.stdout}\nstderr:\n{r_keys.stderr}", file=sys.stderr)
+            return 1
+
         # Verify --page check --smoke also succeeds cleanly without touching HOME.
         r_chk = subprocess.run(
             [str(bin_path), "--page", "check", "--smoke", "--manifest", str(ROOT / "models/models.json")],

@@ -44,6 +44,11 @@ Punctuation :: enum u8 {
 	Comma_Period, // "comma_period" -> "，．"
 	Kuten_Period, // "kuten_period" -> "、．"
 	Comma_Touten, // "comma_touten" -> "，。"
+	Ascii_Comma_Touten, // ,。
+	Ascii_Comma_Period, // ,．
+	Kuten_Ascii_Period, // 、.
+	Comma_Ascii_Period, // ，.
+	Ascii_Comma_Ascii_Period, // ,.
 }
 
 Latin_Keys :: enum u8 {
@@ -66,12 +71,14 @@ Context_Range :: struct {
 }
 
 Settings :: struct {
-	live:          bool,
-	model:         Model_Choice,
-	use_context:   bool, // serialized as JSON key "context"
-	context_range: Context_Range, // serialized as JSON key "context_range" (1..200 or "line")
-	punctuation:   Punctuation,
-	latin_keys:    Latin_Keys, // serialized as JSON key "latin_keys" ("event" or "us")
+	live:                bool,
+	model:               Model_Choice,
+	use_context:         bool, // serialized as JSON key "context"
+	context_range:       Context_Range, // serialized as JSON key "context_range" (1..200 or "line")
+	punctuation:         Punctuation,
+	latin_keys:          Latin_Keys, // serialized as JSON key "latin_keys" ("event" or "us")
+	space_after_english: bool, // serialized as JSON key "space_after_english" (default true)
+	keys:                Key_Map, // serialized as JSON key "keys" (only actions differing from defaults)
 }
 
 Field :: enum u8 {
@@ -81,11 +88,13 @@ Field :: enum u8 {
 	Context_Range,
 	Punctuation,
 	Latin_Keys,
+	Space_After_English,
+	Keys,
 }
 
-Fields :: bit_set[Field; u8]
+Fields :: bit_set[Field; u16]
 
-ALL_FIELDS :: Fields{.Live, .Model, .Context, .Context_Range, .Punctuation, .Latin_Keys}
+ALL_FIELDS :: Fields{.Live, .Model, .Context, .Context_Range, .Punctuation, .Latin_Keys, .Space_After_English, .Keys}
 
 Paths :: struct {
 	data_dir:      string,
@@ -104,6 +113,7 @@ Load_Result :: struct {
 	status:                Load_Status,
 	legacy_model:          Legacy_Model,
 	invalid_context_range: bool,
+	invalid_keys:          bool,
 	mod_time:              time.Time,
 	has_mtime:             bool,
 }
@@ -143,12 +153,14 @@ context_range_valid :: proc "contextless" (cr: Context_Range) -> bool {
 
 defaults :: proc "contextless" () -> Settings {
 	return Settings{
-		live          = true,
-		model         = .Genmai_90M,
-		use_context   = true,
-		context_range = default_context_range(),
-		punctuation   = .Kuten_Touten,
-		latin_keys    = .Event,
+		live                = true,
+		model               = .Genmai_90M,
+		use_context         = true,
+		context_range       = default_context_range(),
+		punctuation         = .Kuten_Touten,
+		latin_keys          = .Event,
+		space_after_english = true,
+		keys                = default_keys(),
 	}
 }
 
@@ -208,6 +220,16 @@ punctuation_name :: proc "contextless" (p: Punctuation) -> string {
 		return "kuten_period"
 	case .Comma_Touten:
 		return "comma_touten"
+	case .Ascii_Comma_Touten:
+		return "ascii_comma_touten"
+	case .Ascii_Comma_Period:
+		return "ascii_comma_period"
+	case .Kuten_Ascii_Period:
+		return "kuten_ascii_period"
+	case .Comma_Ascii_Period:
+		return "comma_ascii_period"
+	case .Ascii_Comma_Ascii_Period:
+		return "ascii_comma_ascii_period"
 	}
 	return "kuten_touten"
 }
@@ -222,6 +244,16 @@ punctuation_label :: proc "contextless" (p: Punctuation) -> string {
 		return "、．"
 	case .Comma_Touten:
 		return "，。"
+	case .Ascii_Comma_Touten:
+		return ",。"
+	case .Ascii_Comma_Period:
+		return ",．"
+	case .Kuten_Ascii_Period:
+		return "、."
+	case .Comma_Ascii_Period:
+		return "，."
+	case .Ascii_Comma_Ascii_Period:
+		return ",."
 	}
 	return "、。"
 }
@@ -236,6 +268,16 @@ parse_punctuation :: proc "contextless" (s: string) -> (Punctuation, bool) {
 		return .Kuten_Period, true
 	case "comma_touten":
 		return .Comma_Touten, true
+	case "ascii_comma_touten":
+		return .Ascii_Comma_Touten, true
+	case "ascii_comma_period":
+		return .Ascii_Comma_Period, true
+	case "kuten_ascii_period":
+		return .Kuten_Ascii_Period, true
+	case "comma_ascii_period":
+		return .Comma_Ascii_Period, true
+	case "ascii_comma_ascii_period":
+		return .Ascii_Comma_Ascii_Period, true
 	}
 	return .Kuten_Touten, false
 }
@@ -435,23 +477,24 @@ parse_context_range_raw :: proc(raw: string, allocator: runtime.Allocator) -> (C
 }
 
 @(private = "file")
-parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: runtime.Allocator) -> (Settings, Legacy_Model, bool, bool) {
+parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: runtime.Allocator) -> (Settings, Legacy_Model, bool, bool, bool) {
 	cfg := defaults()
 	legacy := Legacy_Model.None
 	invalid_ctx_range := false
+	invalid_keys := false
 	for m in members {
 		switch m.key {
 		case "live":
 			b, ok := parse_bool_raw(m.raw_value)
 			if !ok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			cfg.live = b
 		case "model":
 			s, sok := parse_string_raw(m.raw_value, allocator)
 			if !sok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			defer delete(s, allocator)
@@ -462,13 +505,13 @@ parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: r
 				cfg.model = .Genmai_90M
 				legacy = lm
 			} else {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 		case "context":
 			b, ok := parse_bool_raw(m.raw_value)
 			if !ok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			cfg.use_context = b
@@ -485,32 +528,43 @@ parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: r
 		case "punctuation":
 			s, sok := parse_string_raw(m.raw_value, allocator)
 			if !sok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			defer delete(s, allocator)
 			pv, pok := parse_punctuation(s)
 			if !pok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			cfg.punctuation = pv
 		case "latin_keys":
 			s, sok := parse_string_raw(m.raw_value, allocator)
 			if !sok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			defer delete(s, allocator)
 			lk, lkok := parse_latin_keys(s)
 			if !lkok {
-				if strict { return defaults(), .None, false, false }
+				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
 			cfg.latin_keys = lk
+		case "space_after_english":
+			b, ok := parse_bool_raw(m.raw_value)
+			if !ok {
+				if strict { return defaults(), .None, false, false, false }
+				continue
+			}
+			cfg.space_after_english = b
+		case "keys":
+			km, bad_k := parse_keys_raw(m.raw_value, allocator)
+			cfg.keys = km
+			invalid_keys = bad_k
 		}
 	}
-	return cfg, legacy, invalid_ctx_range, true
+	return cfg, legacy, invalid_ctx_range, invalid_keys, true
 }
 
 @(private = "file")
@@ -629,7 +683,7 @@ load :: proc(path: string, allocator := context.allocator) -> Load_Result {
 	}
 	defer destroy_raw_members(&members, allocator)
 
-	cfg, legacy, invalid_ctx_range, ok := parse_settings_members(members[:], true, allocator)
+	cfg, legacy, invalid_ctx_range, invalid_keys, ok := parse_settings_members(members[:], true, allocator)
 	if !ok {
 		res.status = .Broken
 		return res
@@ -637,6 +691,7 @@ load :: proc(path: string, allocator := context.allocator) -> Load_Result {
 	res.settings = cfg
 	res.legacy_model = legacy
 	res.invalid_context_range = invalid_ctx_range
+	res.invalid_keys = invalid_keys
 	res.status = .Ok
 	return res
 }
@@ -652,13 +707,17 @@ settings_valid :: proc "contextless" (s: Settings) -> bool {
 		return false
 	}
 	switch s.punctuation {
-	case .Kuten_Touten, .Comma_Period, .Kuten_Period, .Comma_Touten:
+	case .Kuten_Touten, .Comma_Period, .Kuten_Period, .Comma_Touten,
+	     .Ascii_Comma_Touten, .Ascii_Comma_Period, .Kuten_Ascii_Period, .Comma_Ascii_Period, .Ascii_Comma_Ascii_Period:
 	case:
 		return false
 	}
 	switch s.latin_keys {
 	case .Event, .US:
 	case:
+		return false
+	}
+	if !key_map_valid(s.keys) {
 		return false
 	}
 	return true
@@ -775,28 +834,38 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 		if pok {
 			members = parsed
 			has_members = true
-			base, _, _, _ = parse_settings_members(members[:], false, allocator)
+			base, _, _, _, _ = parse_settings_members(members[:], false, allocator)
 		}
 	}
 
 	merged = base
-	if .Live in fields          { merged.live = s.live }
-	if .Model in fields         { merged.model = s.model }
-	if .Context in fields       { merged.use_context = s.use_context }
-	if .Context_Range in fields { merged.context_range = s.context_range }
-	if .Punctuation in fields   { merged.punctuation = s.punctuation }
-	if .Latin_Keys in fields    { merged.latin_keys = s.latin_keys }
+	if .Live in fields                { merged.live = s.live }
+	if .Model in fields               { merged.model = s.model }
+	if .Context in fields             { merged.use_context = s.use_context }
+	if .Context_Range in fields       { merged.context_range = s.context_range }
+	if .Punctuation in fields         { merged.punctuation = s.punctuation }
+	if .Latin_Keys in fields          { merged.latin_keys = s.latin_keys }
+	if .Space_After_English in fields { merged.space_after_english = s.space_after_english }
+	if .Keys in fields                { merged.keys = s.keys }
 
 	Out_Entry :: struct {
 		key:       string,
 		raw_value: string,
 	}
-	out_entries := make([dynamic]Out_Entry, 0, len(members) + 6, allocator)
+	out_entries := make([dynamic]Out_Entry, 0, len(members) + 8, allocator)
 	defer delete(out_entries)
 
+	existing_keys_raw := ""
+	has_existing_keys_raw := false
 	if has_members {
 		for m in members {
-			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "context_range" || m.key == "punctuation" || m.key == "latin_keys" {
+			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "context_range" ||
+			   m.key == "punctuation" || m.key == "latin_keys" || m.key == "space_after_english" {
+				continue
+			}
+			if m.key == "keys" {
+				existing_keys_raw = m.raw_value
+				has_existing_keys_raw = true
 				continue
 			}
 			if _, aerr := append(&out_entries, Out_Entry{key = m.key, raw_value = m.raw_value}); aerr != nil {
@@ -819,13 +888,35 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	}
 	defer delete(ctx_range_json, allocator)
 
-	known := [6]Out_Entry{
-		{key = "live",          raw_value = "true" if merged.live else "false"},
-		{key = "model",         raw_value = model_json},
-		{key = "context",       raw_value = "true" if merged.use_context else "false"},
-		{key = "context_range", raw_value = ctx_range_json},
-		{key = "punctuation",   raw_value = punct_json},
-		{key = "latin_keys",    raw_value = latin_keys_json},
+	keys_json_owned := ""
+	defer if len(keys_json_owned) > 0 {
+		delete(keys_json_owned, allocator)
+	}
+	if .Keys in fields {
+		kj, has_diff, kok := format_keys_diff_json(merged.keys, allocator)
+		if !kok {
+			return defaults(), .Allocation
+		}
+		if has_diff {
+			keys_json_owned = kj
+			if _, aerr := append(&out_entries, Out_Entry{key = "keys", raw_value = keys_json_owned}); aerr != nil {
+				return defaults(), .Allocation
+			}
+		}
+	} else if has_existing_keys_raw {
+		if _, aerr := append(&out_entries, Out_Entry{key = "keys", raw_value = existing_keys_raw}); aerr != nil {
+			return defaults(), .Allocation
+		}
+	}
+
+	known := [7]Out_Entry{
+		{key = "live",                raw_value = "true" if merged.live else "false"},
+		{key = "model",               raw_value = model_json},
+		{key = "context",             raw_value = "true" if merged.use_context else "false"},
+		{key = "context_range",       raw_value = ctx_range_json},
+		{key = "punctuation",         raw_value = punct_json},
+		{key = "latin_keys",          raw_value = latin_keys_json},
+		{key = "space_after_english", raw_value = "true" if merged.space_after_english else "false"},
 	}
 	for k in known {
 		if _, aerr := append(&out_entries, k); aerr != nil {

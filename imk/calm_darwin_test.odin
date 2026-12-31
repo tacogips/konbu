@@ -498,7 +498,7 @@ test_calm_english_no_short_appearance_and_pause :: proc(t: ^testing.T) {
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = 's', latin = 's'}))
 	testing.expect_value(t, host_marked_text(&fc), "makers")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "makers")
+	testing.expect_value(t, fake_client_text(&fc), "makers ")
 
 	// 3. Typing "maker" and pressing Return BEFORE pause commits "maker" immediately!
 	for ch in "maker" {
@@ -506,7 +506,7 @@ test_calm_english_no_short_appearance_and_pause :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, host_marked_text(&fc), "まけr")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "makersmaker")
+	testing.expect_value(t, fake_client_text(&fc), "makers maker ")
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +616,7 @@ test_calm_ambiguous_english_model_decision_no_flash :: proc(t: ^testing.T) {
 	testing.expect(t, ctrl_en.english_score_calls >= 1, "model ENGLISH_ROUND must run at calm pause for 'make'")
 	testing.expect_value(t, host_marked_text(&fc_en), "make")
 	testing.expect(t, send_key(ctl_en, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc_en), "I want to make")
+	testing.expect_value(t, fake_client_text(&fc_en), "I want to make ")
 
 	// Before calm pause, Return commits Japanese without waiting for an English decision.
 	for ch in "make" {
@@ -625,7 +625,7 @@ test_calm_ambiguous_english_model_decision_no_flash :: proc(t: ^testing.T) {
 	testing.expect(t, pump_entry_idle(entry_en, 2 * time.Second))
 	testing.expect_value(t, host_marked_text(&fc_en), "まけ")
 	testing.expect(t, send_key(ctl_en, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc_en), "I want to make負け")
+	testing.expect_value(t, fake_client_text(&fc_en), "I want to make 負け")
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,7 +1076,7 @@ test_calm_post_pause_model_results_jp_and_english :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.model_results_applied, applied_before + 1)
 
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "I want to make")
+		testing.expect_value(t, fake_client_text(&fc), "I want to make ")
 	}
 }
 

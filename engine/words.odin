@@ -125,7 +125,7 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 			return ierr
 		}
 		sg_i := s.display_segs[i]
-		enforce_halfwidth_before_fullwidth(s.seg_cands, sg_i.surface if sg_i.fixed else "", sg_i.reading)
+		enforce_halfwidth_before_fullwidth(s.seg_cands, sg_i.surface if sg_i.fixed else "", sg_i.reading, session_open_brackets_at_seg(s, i))
 		if i != focus {
 			s.words.other[i] = s.seg_cands
 			s.seg_cands = nil
@@ -339,7 +339,7 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 		}
 	}
 
-	enforce_halfwidth_before_fullwidth(order[:n], sg.surface if sg.fixed else "", sg.reading)
+	enforce_halfwidth_before_fullwidth(order[:n], sg.surface if sg.fixed else "", sg.reading, session_open_brackets_at_seg(s, index))
 
 	changed := false
 	for item, i in order[:n] {
