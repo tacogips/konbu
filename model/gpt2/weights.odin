@@ -24,6 +24,8 @@ foreign libc {
 @(private = "file")
 LOCK_SH :: c.int(0x01)
 @(private = "file")
+LOCK_UN :: c.int(0x08)
+@(private = "file")
 LOCK_NB :: c.int(0x04)
 
 WEIGHTS_MAGIC :: [8]u8{'K', 'N', 'B', 'W', 'G', 'H', 'T', '1'}
@@ -425,6 +427,9 @@ close_weights :: proc(w: ^Mapped_Weights) {
 	unmap_region(&w.matrices_f16_map)
 	unmap_region(&w.tokenizer_map)
 	if w.has_lock_fd {
+		// Unlock explicitly: a process forked meanwhile may share the open file, and close alone
+		// would keep the weights locked until that process ends.
+		_ = flock(w.lock_fd, LOCK_UN)
 		_ = posix.close(w.lock_fd)
 		w.lock_fd = -1
 		w.has_lock_fd = false
@@ -455,6 +460,7 @@ open_weights :: proc(dir: string, allocator := context.allocator) -> (Mapped_Wei
 	}
 	fd_owned := false
 	defer if !fd_owned {
+		_ = flock(fd, LOCK_UN)
 		_ = posix.close(fd)
 	}
 	// Best-effort advisory shared lock while weights remain open so cleanup tools

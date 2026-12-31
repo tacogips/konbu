@@ -46,6 +46,8 @@ foreign clean_libc {
 CLEAN_LOCK_EX :: c.int(0x02)
 @(private = "file")
 CLEAN_LOCK_NB :: c.int(0x04)
+@(private = "file")
+CLEAN_LOCK_UN :: c.int(0x08)
 
 @(private = "file")
 MAX_STAGING_WALK_DEPTH :: 8
@@ -342,7 +344,10 @@ is_file_flock_busy :: proc(path: string, allocator: runtime.Allocator) -> bool {
 		// Symlink (ELOOP) or unreadable file: treat conservatively as busy/untouchable.
 		return true
 	}
-	defer _ = posix.close(fd)
+	defer {
+		_ = clean_flock(fd, CLEAN_LOCK_UN)
+		_ = posix.close(fd)
+	}
 
 	if clean_flock(fd, CLEAN_LOCK_EX | CLEAN_LOCK_NB) != 0 {
 		e := posix.errno()
@@ -1119,7 +1124,11 @@ delete_one_item :: proc(plan: ^Clean_Plan, item: Clean_Item, res: ^Clean_Delete_
 			delete(msg, al)
 			return false
 		}
-		defer _ = posix.close(wfd)
+		// Unlock explicitly: a process forked meanwhile may share the open file.
+		defer {
+			_ = clean_flock(wfd, CLEAN_LOCK_UN)
+			_ = posix.close(wfd)
+		}
 		if clean_flock(wfd, CLEAN_LOCK_EX | CLEAN_LOCK_NB) != 0 {
 			e := posix.errno()
 			if e == .EWOULDBLOCK || e == .EAGAIN {

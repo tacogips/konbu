@@ -203,6 +203,8 @@ wait_curl_proc :: proc(
 LOCK_EX :: c.int(0x02)
 @(private = "file")
 LOCK_NB :: c.int(0x04)
+@(private = "file")
+LOCK_UN :: c.int(0x08)
 
 @(private = "file")
 write_all_fd :: proc(fd: posix.FD, bytes: []u8) -> bool {
@@ -285,6 +287,7 @@ cleanup_stale_staging :: proc(model_dir: string, allocator: runtime.Allocator) {
 			delete(dir_path, allocator)
 		}
 		_ = posix.unlink(clock)
+		_ = flock(fd, LOCK_UN)
 		_ = posix.close(fd)
 		delete(clock, allocator)
 	}
@@ -413,6 +416,7 @@ destroy_locked_staging :: proc(st: ^Staging_Handle) {
 		delete(st.lock_path, st.allocator)
 	}
 	if st.lock_fd >= 0 {
+		_ = flock(st.lock_fd, LOCK_UN) // also when a process forked meanwhile shares the open file
 		_ = posix.close(st.lock_fd)
 	}
 	st^ = {lock_fd = -1}

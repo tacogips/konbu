@@ -412,7 +412,11 @@ test_clean_named_unused_model_and_guards :: proc(t: ^testing.T) {
 	testing.expect(t, p_open.ok && len(p_open.items) == 0 && len(p_open.skips) == 1, "open model skipped during plan")
 	destroy_clean_plan(&p_open)
 
-	// Close the model -> now plan lists genmai-310M weights + sources.
+	// Close the model -> now plan lists genmai-310M weights + sources. The second descriptor stands for
+	// a process forked while the model was open: it must not keep the weights locked.
+	shared := posix.dup(w310.lock_fd)
+	testing.expect(t, shared >= 0)
+	defer posix.close(shared)
 	gpt2.close_weights(&w310)
 	p_named := plan_clean(Clean_Options{
 		models_dir    = models_dir,
