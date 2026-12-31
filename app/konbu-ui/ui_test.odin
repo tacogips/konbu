@@ -979,7 +979,7 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 		}
 
 		// Scroll down with real scroll-wheel events to reach latin_keys & footer status.
-		for _ in 0 ..< 24 {
+		for _ in 0 ..< 32 {
 			app_handle_scroll(&app, window.Scroll{x = w * 0.5, y = h * 0.5, dy = -48.0, precise = true})
 		}
 		testing.expect(t, app.scroll_y[.Settings] == app_max_scroll(&app), "LP17: settings reaches exact max scroll")
@@ -2062,6 +2062,20 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 	testing.expect_value(t, app.cfg.space_after_english, true)
 	lr = settings.load(sf_path, context.allocator)
 	testing.expect_value(t, lr.settings.space_after_english, true)
+
+	// Default predict is true; clicking toggle saves false, clicking again saves true.
+	testing.expect_value(t, app.cfg.predict, true)
+	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_PREDICT_TITLE))
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_PREDICT))
+	testing.expect_value(t, app.cfg.predict, false)
+	lr = settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr.status, settings.Load_Status.Ok)
+	testing.expect_value(t, lr.settings.predict, false)
+
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_PREDICT))
+	testing.expect_value(t, app.cfg.predict, true)
+	lr = settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr.settings.predict, true)
 
 	// Check 4 top-bar tabs & 9 punctuation styles at small and normal window sizes.
 	rects_overlap :: proc(a, b: ui.Rect) -> bool {

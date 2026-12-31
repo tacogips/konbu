@@ -79,6 +79,7 @@ Settings :: struct {
 	punctuation:         Punctuation,
 	latin_keys:          Latin_Keys, // serialized as JSON key "latin_keys" ("event" or "us")
 	space_after_english: bool, // serialized as JSON key "space_after_english" (default true)
+	predict:             bool, // serialized as JSON key "predict" (default true)
 	keys:                Key_Map, // serialized as JSON key "keys" (only actions differing from defaults)
 }
 
@@ -91,17 +92,19 @@ Field :: enum u8 {
 	Punctuation,
 	Latin_Keys,
 	Space_After_English,
+	Predict,
 	Keys,
 }
 
 Fields :: bit_set[Field; u16]
 
-ALL_FIELDS :: Fields{.Live, .Model, .Auto_Download_Model, .Context, .Context_Range, .Punctuation, .Latin_Keys, .Space_After_English, .Keys}
+ALL_FIELDS :: Fields{.Live, .Model, .Auto_Download_Model, .Context, .Context_Range, .Punctuation, .Latin_Keys, .Space_After_English, .Predict, .Keys}
 
 Paths :: struct {
 	data_dir:      string,
 	settings_file: string,
 	models_dir:    string,
+	learning_file: string,
 }
 
 Load_Status :: enum u8 {
@@ -163,6 +166,7 @@ defaults :: proc "contextless" () -> Settings {
 		punctuation         = .Kuten_Touten,
 		latin_keys          = .Event,
 		space_after_english = true,
+		predict             = true,
 		keys                = default_keys(),
 	}
 }
@@ -330,10 +334,18 @@ paths_for_dir :: proc(data_dir: string, allocator := context.allocator) -> (Path
 		delete(dd, allocator)
 		return {}, .Allocation
 	}
+	lf, err4 := filepath.join({dd, "predict_learning.bin"}, allocator)
+	if err4 != nil {
+		delete(md, allocator)
+		delete(sf, allocator)
+		delete(dd, allocator)
+		return {}, .Allocation
+	}
 	return Paths{
 		data_dir      = dd,
 		settings_file = sf,
 		models_dir    = md,
+		learning_file = lf,
 	}, .None
 }
 
@@ -382,6 +394,9 @@ destroy_paths :: proc(p: ^Paths, allocator := context.allocator) {
 	}
 	if len(p.models_dir) > 0 {
 		delete(p.models_dir, allocator)
+	}
+	if len(p.learning_file) > 0 {
+		delete(p.learning_file, allocator)
 	}
 	p^ = {}
 }
@@ -568,6 +583,13 @@ parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: r
 				continue
 			}
 			cfg.space_after_english = b
+		case "predict":
+			b, ok := parse_bool_raw(m.raw_value)
+			if !ok {
+				if strict { return defaults(), .None, false, false, false }
+				continue
+			}
+			cfg.predict = b
 		case "keys":
 			km, bad_k := parse_keys_raw(m.raw_value, allocator)
 			cfg.keys = km
@@ -857,13 +879,14 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	if .Punctuation in fields         { merged.punctuation = s.punctuation }
 	if .Latin_Keys in fields          { merged.latin_keys = s.latin_keys }
 	if .Space_After_English in fields { merged.space_after_english = s.space_after_english }
+	if .Predict in fields             { merged.predict = s.predict }
 	if .Keys in fields                { merged.keys = s.keys }
 
 	Out_Entry :: struct {
 		key:       string,
 		raw_value: string,
 	}
-	out_entries := make([dynamic]Out_Entry, 0, len(members) + 9, allocator)
+	out_entries := make([dynamic]Out_Entry, 0, len(members) + 10, allocator)
 	defer delete(out_entries)
 
 	existing_keys_raw := ""
@@ -871,7 +894,7 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	if has_members {
 		for m in members {
 			if m.key == "live" || m.key == "model" || m.key == "auto_download_model" || m.key == "context" || m.key == "context_range" ||
-			   m.key == "punctuation" || m.key == "latin_keys" || m.key == "space_after_english" {
+			   m.key == "punctuation" || m.key == "latin_keys" || m.key == "space_after_english" || m.key == "predict" {
 				continue
 			}
 			if m.key == "keys" {
@@ -920,7 +943,7 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 		}
 	}
 
-	known := [8]Out_Entry{
+	known := [9]Out_Entry{
 		{key = "live",                raw_value = "true" if merged.live else "false"},
 		{key = "model",               raw_value = model_json},
 		{key = "auto_download_model", raw_value = "true" if merged.auto_download_model else "false"},
@@ -929,6 +952,7 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 		{key = "punctuation",         raw_value = punct_json},
 		{key = "latin_keys",          raw_value = latin_keys_json},
 		{key = "space_after_english", raw_value = "true" if merged.space_after_english else "false"},
+		{key = "predict",             raw_value = "true" if merged.predict else "false"},
 	}
 	for k in known {
 		if _, aerr := append(&out_entries, k); aerr != nil {

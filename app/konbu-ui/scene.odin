@@ -77,6 +77,7 @@ ID_PUNCT_ASCII_COMMA_ASCII_PERIOD :: ui.ID(48)
 ID_LATIN_KEYS_EVENT           :: ui.ID(50)
 ID_LATIN_KEYS_US              :: ui.ID(51)
 ID_TOGGLE_SPACE_AFTER_ENGLISH :: ui.ID(52)
+ID_TOGGLE_PREDICT             :: ui.ID(53)
 ID_MODEL_ACTION_BASE          :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
 ID_MODEL_DELETE_BASE    :: ui.ID(220) // Request delete of installed model i (220 .. 220+MAX_MODELS-1)
@@ -1028,6 +1029,11 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want := app.cfg
 		want.space_after_english = !want.space_after_english
 		save_settings(app, want, {.Space_After_English})
+		app.dirty = true
+	case ID_TOGGLE_PREDICT:
+		want := app.cfg
+		want.predict = !want.predict
+		save_settings(app, want, {.Predict})
 		app.dirty = true
 	case ID_KEYS_RESET:
 		keys_reset_defaults(app)

@@ -24,6 +24,7 @@ Panel_Mode :: enum u8 {
 	None,
 	Candidates,
 	Fix,
+	Predict,
 }
 
 // Per-finding document tracking owned by Fix_State.
@@ -1565,7 +1566,7 @@ fix_handle_key :: proc(
 		// Any other typed character ends the flow and begins normal typing.
 		fix_end_session(st, entry)
 		return false, false
-	case .Backspace, .Space, .Escape, .Commit, .Undo, .Pass_Mod:
+	case .Backspace, .Space, .Escape, .Commit, .Undo, .Pass_Mod, .Take_Prediction:
 		fix_end_session(st, entry)
 		return false, false
 	}

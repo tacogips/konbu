@@ -18,6 +18,7 @@ Session_Invariant_Error :: enum u8 {
 	English_Word_Mismatch,
 	Preview_State_Invalid,
 	Model_Reading_Empty,
+	Predict_State_Invalid,
 }
 
 // True iff `sp` lies inside `[0, s.comp.reading)` and, when it is an ASCII mixed span,
@@ -113,7 +114,8 @@ session_check_invariant :: proc(s: ^Session) -> (ok: bool, err: Session_Invarian
 	if s.comp.mode == .Empty && s.kana_state.pending_len == 0 {
 		if n_runes != 0 || s.reading_bytes != 0 || len(s.display_segs) != 0 ||
 		   s.decided_mixed_count != 0 || s.english.visible || s.english.pair_visible ||
-		   s.mixed_span_preview || s.whole_comp_preview {
+		   s.mixed_span_preview || s.whole_comp_preview ||
+		   s.predict.visible || len(s.predict.candidates) != 0 {
 			return false, .Empty_Mode_Dirty
 		}
 		return true, .None
@@ -283,6 +285,26 @@ session_check_invariant :: proc(s: ^Session) -> (ok: bool, err: Session_Invarian
 		return false, .Preview_State_Invalid
 	}
 
+	if s.predict.visible || len(s.predict.candidates) > 0 {
+		if s.comp.mode != .Edit || s.comp.secure || s.comp.escaped || s.comp.pending_insert > 0 ||
+		   s.predict.gen != s.comp.gen || len(s.predict.candidates) == 0 ||
+		   len(s.predict.candidates) > MAX_PREDICT_LIST || s.predict.replace_start > n_runes {
+			return false, .Predict_State_Invalid
+		}
+		if s.predict.visible {
+			top := s.predict.candidates[0]
+			if !s.predict.show_top1 || len(top.surface) == 0 {
+				return false, .Predict_State_Invalid
+			}
+			if !predict_meets_display_prefix_gate(top.source, int(s.predict.complete_kana), int(s.predict.typed_letters_len), default_predict_params()) {
+				return false, .Predict_State_Invalid
+			}
+			if top.source != .Learned_English && (s.predict.replace_start >= n_runes || int(n_runes - s.predict.replace_start) < PREDICT_MIN_COMPLETE_KANA) {
+				return false, .Predict_State_Invalid
+			}
+		}
+	}
+
 	if n_runes > 0 {
 		mrd_buf: [MAX_MIXED_SURF_BYTES]u8
 		if len(session_model_reading(s, mrd_buf[:])) == 0 {
@@ -301,6 +323,8 @@ session_guard_before_commit :: proc(s: ^Session) {
 	if s == nil || (s.comp.reading == 0 && s.kana_state.pending_len == 0) {
 		return
 	}
+	// Never let an active prediction survive into any non-Take_Prediction commit path.
+	session_predict_clear(s)
 	if inv_ok, _ := session_check_invariant(s); inv_ok {
 		return
 	}

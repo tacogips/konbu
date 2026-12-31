@@ -206,6 +206,7 @@ translate_nsevent :: proc(
 	keys: ^settings.Key_Map = nil,
 	composing := true,
 	list_open := true,
+	prediction_visible := false,
 ) -> (key: engine.Key, ok: bool) {
 	if event == nil {
 		return engine.Key{}, false
@@ -304,7 +305,11 @@ translate_nsevent :: proc(
 			return engine.Key{kind = .Escape}, true
 		}
 		if settings.action_has_chord(km[.Take_Prediction], chord) {
-			// No action until predictions exist (TASK-predict point 5).
+			// TASK point 5: Tab (or configured chord, never Shift+Tab) takes the top visible
+			// prediction; in every other state Tab passes through unchanged.
+			if prediction_visible && chord != (settings.Key_Chord{keycode = settings.VK_TAB, mods = {.Shift}}) {
+				return engine.Key{kind = .Take_Prediction, mods = mods}, true
+			}
 			return engine.Key{}, false
 		}
 	}
@@ -522,6 +527,9 @@ make_key_event :: proc(key: engine.Key) -> rawptr {
 		}
 	case .Commit:
 		return nil
+	case .Take_Prediction:
+		kc = KEYCODE_TAB
+		chars_str = "\t"
 	}
 
 	cls := Id(ObjC.objc_lookUpClass("NSEvent"))

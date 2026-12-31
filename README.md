@@ -10,6 +10,7 @@ Mac 用の日本語 IME（日本語入力ソフト）です。変換キーを押
 </p>
 
 - **前後の文脈を見て自動で変換** — 「手紙をかく」なら「書く」、「油絵をかく」なら「描く」のように、小さな言語モデルが文脈に合う候補を選びます。従来の Space 変換にも切り替えられます。
+- **打ちかけの語を静かに予測** — 2 かな以上打って少し手を止めると、確信度の高い語だけをカーソルのうしろに薄く表示し、`Tab` で確定できます（表示がないときの `Tab` はそのままアプリに渡ります）。`Space` の候補一覧にも最大 5 件の予測（「予測」）を並べます。**設定…** でオン／オフできます。
 - **日本語と英語を続けて打てる** — `imeの機能`、`このlaptopを買った` のような文を、入力モードを切り替えずに一気に打てます。どこが英語かを文脈から見分け、まわりの日本語も変換します。かな入力のほうが得意で、ローマ字入力では `ime`（いめ）のように日本語としても読める短い単語を見分けにくいことがあります。
 - **英単語や記号もモードを切り替えずに候補へ** — ローマ字入力でもかな入力でも、`git`、`mp3`、`README.md`、`(ok)` のような英単語や記号をそのまま打って候補から選べます。英単語を確定すると後ろに半角空白が1つ入ります（設定でオフにできます）。
 - **開いたかっこに合わせて閉じる** — `「` や `（` を開いたあと閉じかっこを打つと、対応する閉じかっこが先頭に出ます。`かっこ`、`かぎかっこ`、`とじかっこ` と読みで打って選ぶこともできます。
@@ -61,6 +62,7 @@ brew install --cask tacogips/tap/konbu && konbu setup
 |---|---|
 | そのまま打つ | 少し手を止めると自動で変換される（ライブ変換） |
 | `Return` | 変換を確定する（候補一覧を開いていても1回で確定） |
+| `Tab` | 薄く表示された予測候補を確定する（表示がないときはそのまま通過） |
 | `Space`、`↓`、`Control+N` | 候補一覧を開く・次の候補へ |
 | `↑`、`Control+P` | 前の候補へ |
 | `1`〜`9` | 候補一覧からその番号の候補を選ぶ |
@@ -98,13 +100,14 @@ Konbu が配置・保存するファイルは次のとおりです。
 | 内蔵辞書（アプリ同梱・ダウンロード不要・Mozc データから生成・編集不可） | `Konbu.app/Contents/Resources/konbu.dict` | 約 22 MB（本体に含む） | 置き換わる | 削除 | 削除 |
 | ライセンス表記 | `Konbu.app/Contents/Resources/licenses/` | 約 31 KB（本体に含む） | 置き換わる | 削除 | 削除 |
 | 設定ファイル | `~/Library/Application Support/konbu/settings.json` | 1 KB 未満 | 残る | 残る | 削除 |
+| 予測の学習回数 | `~/Library/Application Support/konbu/predict_learning.bin` | 数 KB 程度（権限 `0600`） | 残る | 残る | 削除 |
 | 言語モデル | `~/Library/Application Support/konbu/models/<モデル名>/` | `genmai-90M`: 約 76 MB（元ファイル 約 362 MB）／`genmai-310M`: 約 336 MB（元ファイル 約 336 MB） | 残る | 残る | 削除 |
 
 `~/Library/Application Support/konbu/models/<モデル名>/` の中では、変換に実際に使うファイルは `konbu.weights` のみで、`source/` にあるダウンロード元ファイル（`model.safetensors` / `model-8bit.safetensors`、`tokenizer.json`、`config.json`、`tokenizer_config.json`）は変換後に **設定… → モデル → 未使用ファイルを整理…** から削除できます。
 
 - **Finder で開く**: ターミナルで `open "$HOME/Library/Application Support/konbu"` を実行すると、設定とモデルのフォルダを Finder で開けます（設定を保存するかモデルをダウンロードすると作成されます）。
 - **別の Mac へ移す**: Konbu をインストールした別の Apple シリコン Mac に、`~/Library/Application Support/konbu/`（`settings.json` と各モデルの `konbu.weights`、またはフォルダごと）を同じ場所へコピーすればそのまま引き継げます。
-- **入力テキストの保存**: Konbu は入力した文字・変換履歴・学習データをディスクに一切保存せず、周囲の文脈や直前の確定もメモリ上だけで一時保持します（フォーカス移動や 60 秒経過で消去）。
+- **入力テキストの保存**: Konbu は入力した文章や変換履歴をディスクに保存せず、周囲の文脈や直前の確定もメモリ上だけで一時保持します（フォーカス移動や 60 秒経過で消去）。予測機能のために保存する `predict_learning.bin`（権限 `0600`）には、利用者が確定して選んだ語と読みの回数だけを記録し、打った文や入力履歴・ログは一切残しません。
 - **ログやキャッシュなど**: Konbu 自身が `~/Library/Logs`、`~/Library/Caches`、`~/Library/Preferences` などに別のファイルを作ることはありません（モデル取得中だけ `models/<モデル名>/` 内に一時ディレクトリ `.staging-*` を作り、完了時に削除します）。
 
 ## 更新とアンインストール
@@ -129,6 +132,7 @@ brew uninstall --zap --cask konbu   # 設定とダウンロード済みモデル
 - [docs/development.md](docs/development.md) — ビルド、テスト、形式検証の手順
 - [docs/install.md](docs/install.md) — 手元でビルドしたアプリの入れ方とリリース手順
 - [docs/typing.md](docs/typing.md) — ライブ変換、英数字・記号、かっこ、文節編集の仕様
+- [docs/predict.md](docs/predict.md) — 語の予測、ゴーストテキスト表示、Tab 確定、学習と測定
 - [docs/settings.md](docs/settings.md) — `settings.json` とキー割り当ての全項目
 - [docs/adapters.md](docs/adapters.md) — モデルアダプターの契約と追加方法
 - [docs/requirements-status.md](docs/requirements-status.md) — 要件ごとの自動検証・手動確認の状況

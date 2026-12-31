@@ -4,9 +4,11 @@ import "base:runtime"
 import "core:math"
 import "core:time"
 
-MAX_CANDIDATES   :: 16
-MAX_BEAMS        :: 5
-MAX_TRACE_PASSES :: 64
+MAX_CANDIDATES         :: 16
+MAX_PREDICT_CANDIDATES :: 24
+MAX_CONTINUE_TOKENS    :: 24
+MAX_BEAMS              :: 5
+MAX_TRACE_PASSES       :: 64
 
 Trace_Stage :: enum u8 {
 	None,
@@ -217,6 +219,63 @@ free_generated_candidates :: proc(cands: []Generated_Candidate, allocator := con
 	}
 }
 
+// Self-LM candidate scoring request for word prediction (up to MAX_PREDICT_CANDIDATES = 24).
+// Scores each candidate under causal P_LM(cand | left) and P_LM(right | left, cand) without
+// conditioning on a truncated KKC reading.
+LM_Request :: struct {
+	left:                   string,
+	right:                  string,
+	candidates:             []string,
+	deadline:               time.Tick,
+	trace:                  ^Trace,
+	context_range:          Context_Range,
+	context_reserve_tokens: u16,
+}
+
+LM_Score :: struct {
+	cand_log_prob:  f32, // log P_LM(cand | left), finite <= 0
+	right_log_prob: f32, // log P_LM(right | left, cand), finite <= 0 (0 when no right context scored)
+	token_count:    u16, // candidate BPE token count
+	right_tokens:   u16, // uniform right-context BPE token count scored for every candidate
+}
+
+// Causal LM continuation request from `left` (used for high-certainty endings and continuation eval).
+Continue_Request :: struct {
+	left:          string,
+	max_tokens:    int, // clamped to 1..MAX_CONTINUE_TOKENS
+	stop_at_punct: bool,
+	deadline:      time.Tick,
+	trace:         ^Trace,
+	context_range: Context_Range,
+}
+
+Continue_Token :: struct {
+	piece:    [16]u8,
+	len:      u8,
+	log_prob: f32, // log P_LM(token | left + previous tokens), finite <= 0
+}
+
+Continue_Result :: struct {
+	tokens:      [MAX_CONTINUE_TOKENS]Continue_Token,
+	token_count: int,
+	text:        string, // owned by caller; free via `free_continue_result`
+	total_lp:    f32,
+	stopped_eos: bool,
+}
+
+free_continue_result :: proc(res: ^Continue_Result, allocator := context.allocator) {
+	if res == nil {
+		return
+	}
+	if res.text != "" {
+		delete(res.text, allocator)
+		res.text = ""
+	}
+	res.token_count = 0
+	res.total_lp = 0
+	res.stopped_eos = false
+}
+
 Handle :: distinct rawptr
 
 Adapter :: struct {
@@ -233,6 +292,10 @@ Adapter :: struct {
 	// Optional beam candidate generator; nil when unsupported.
 	// Populates up to len(out) caller-owned surfaces allocated with `allocator`.
 	generate:         proc(h: Handle, r: Generate_Request, cancel: ^u32, out: []Generated_Candidate, allocator: runtime.Allocator) -> (int, Status),
+	// Optional Self-LM candidate scorer for word prediction (up to MAX_PREDICT_CANDIDATES = 24); nil when unsupported.
+	score_lm:         proc(h: Handle, r: LM_Request, cancel: ^u32, out: []LM_Score) -> Status,
+	// Optional causal LM continuation generator from `left`; nil when unsupported.
+	continue_lm:      proc(h: Handle, r: Continue_Request, cancel: ^u32, out: ^Continue_Result, allocator: runtime.Allocator) -> Status,
 }
 
 // quantize converts a log-probability into round(lp * 500) as i32.

@@ -564,6 +564,17 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	draw_content_button(app, ID_TOGGLE_SPACE_AFTER_ENGLISH, sp_btn, TEXT_ON if app.cfg.space_after_english else TEXT_OFF, app.cfg.space_after_english, scroll, h)
 	y += r4b_h + 12
 
+	// Row 4b2: Word prediction
+	r4p_text_w := max(f64(card_w) - 116, 48)
+	r4p_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_PREDICT_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r4p_text_w, 18.0, scroll_f, h_f)
+	r4p_h := max(38 + r4p_sub_h + 12, f32(72))
+	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r4p_h + 2}, COLOR_BORDER, scroll, h)
+	add_content_decoration(app, ui.Rect{pad, y, card_w, r4p_h}, COLOR_CARD, scroll, h)
+	push_content_label(app, TEXT_SETTINGS_PREDICT_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r4p_text_w, 22, scroll_f, h_f)
+	pred_btn := ui.Rect{pad + card_w - 92, y + 20, 76, 32}
+	draw_content_button(app, ID_TOGGLE_PREDICT, pred_btn, TEXT_ON if app.cfg.predict else TEXT_OFF, app.cfg.predict, scroll, h)
+	y += r4p_h + 12
+
 	// Row 4c: Automatic model download
 	r4c_text_w := max(f64(card_w) - 116, 48)
 	r4c_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_AUTODL_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, r4c_text_w, 17.0, scroll_f, h_f)

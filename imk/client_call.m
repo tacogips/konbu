@@ -260,6 +260,54 @@ bool konbu_client_set_marked_text(
 	}
 }
 
+bool konbu_client_set_marked_text_ghost(
+	void *client,
+	const char *utf8,
+	size_t utf8_len,
+	uint64_t sel_loc,
+	uint64_t sel_len,
+	uint64_t rep_loc,
+	uint64_t rep_len,
+	uint64_t ghost_loc,
+	uint64_t ghost_len
+) {
+	if (!client || (utf8_len > 0 && !utf8)) {
+		return false;
+	}
+	@autoreleasepool {
+		@try {
+			NSString *s = utf8_len == 0
+				? @""
+				: [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)utf8_len encoding:NSUTF8StringEncoding];
+			if (!s) {
+				return false;
+			}
+			id mark = s;
+			if (ghost_len > 0 && ghost_loc <= s.length && ghost_len <= s.length - ghost_loc) {
+				NSMutableAttributedString *styled = [[NSMutableAttributedString alloc] initWithString:s];
+				if (ghost_loc > 0) {
+					[styled addAttributes:@{
+						NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+					} range:NSMakeRange(0, (NSUInteger)ghost_loc)];
+				}
+				[styled addAttributes:@{
+					NSForegroundColorAttributeName: NSColor.placeholderTextColor,
+					NSUnderlineStyleAttributeName: @(NSUnderlineStyleNone),
+				} range:NSMakeRange((NSUInteger)ghost_loc, (NSUInteger)ghost_len)];
+				mark = styled;
+			}
+			[(__bridge id<IMKTextInput>)client
+				setMarkedText:mark
+				selectionRange:NSMakeRange((NSUInteger)sel_loc, (NSUInteger)sel_len)
+				replacementRange:NSMakeRange((NSUInteger)rep_loc, (NSUInteger)rep_len)];
+			return true;
+		} @catch (id e) {
+			(void)e;
+			return false;
+		}
+	}
+}
+
 bool konbu_client_select_input_mode(
 	void *client,
 	const char *utf8,

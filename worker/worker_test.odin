@@ -3061,3 +3061,187 @@ test_final_fixes_worker_gated_verified_scored_generation :: proc(t: ^testing.T) 
 	testing.expect_value(t, cap.gen_cnts[3], 0)
 	testing.expect_value(t, cap.statuses[4], Result_Status.Scores)
 }
+
+@(test)
+test_worker_publish_predict_scores_ending_and_cancel :: proc(t: ^testing.T) {
+	Predict_Mock_State :: struct {
+		mu:         sync.Mutex,
+		cond:       sync.Cond,
+		gate:       bool,
+		entered:    bool,
+		saw_cancel: bool,
+	}
+	@(static) pm_state: Predict_Mock_State
+	pm_state = {}
+
+	pm_open :: proc(dir: string, alloc: runtime.Allocator) -> (model.Handle, model.Error) {
+		_ = dir; _ = alloc
+		return model.Handle(&pm_state), .None
+	}
+	pm_close :: proc(h: model.Handle) { _ = h }
+	pm_info :: proc(h: model.Handle) -> model.Info {
+		_ = h
+		return model.Info{name = "pm-mock", backend = "mock", max_tokens = 256, rank_deadline_ms = 500}
+	}
+	pm_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+		_ = h; _ = r; _ = cancel
+		for i in 0 ..< len(out) { out[i] = model.Score{log_prob = -1.0} }
+		return .Done
+	}
+	pm_score_lm :: proc(h: model.Handle, r: model.LM_Request, cancel: ^u32, out: []model.LM_Score) -> model.Status {
+		st := (^Predict_Mock_State)(rawptr(h))
+		sync.mutex_lock(&st.mu)
+		st.entered = true
+		sync.cond_broadcast(&st.cond)
+		for st.gate {
+			if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+				st.saw_cancel = true
+				sync.mutex_unlock(&st.mu)
+				return .Cancelled
+			}
+			_ = sync.cond_wait_with_timeout(&st.cond, &st.mu, 5 * time.Millisecond)
+		}
+		sync.mutex_unlock(&st.mu)
+		for i in 0 ..< len(r.candidates) {
+			out[i] = model.LM_Score{
+				cand_log_prob  = -0.2 if i == 3 else -6.0,
+				right_log_prob = 0,
+				token_count    = 2,
+			}
+		}
+		return .Done
+	}
+	pm_continue_lm :: proc(
+		h: model.Handle,
+		r: model.Continue_Request,
+		cancel: ^u32,
+		out: ^model.Continue_Result,
+		alloc: runtime.Allocator,
+	) -> model.Status {
+		_ = h; _ = r; _ = cancel
+		out^ = {}
+		ct := model.Continue_Token{log_prob = -0.05, len = u8(len("を"))}
+		copy(ct.piece[:len("を")], transmute([]u8)string("を"))
+		out.tokens[0] = ct
+		out.token_count = 1
+		out.text, _ = strings.clone("を", alloc)
+		return .Done
+	}
+
+	adp := model.Adapter{
+		name             = "pm-mock",
+		rank_deadline_ms = 500,
+		open             = pm_open,
+		close            = pm_close,
+		info             = pm_info,
+		score            = pm_score,
+		score_lm         = pm_score_lm,
+		continue_lm      = pm_continue_lm,
+	}
+
+	Pred_Cap :: struct {
+		mu:         sync.Mutex,
+		cond:       sync.Cond,
+		count:      int,
+		statuses:   [4]Result_Status,
+		dels:       [4]request.Delivery,
+		lm_counts:  [4]int,
+		ending_buf: [32]u8,
+		ending_len: int,
+		ending_idx: int,
+	}
+	cap := Pred_Cap{ending_idx = -1}
+	on_res :: proc(res: ^Result, ctx: rawptr) {
+		defer free_result(res)
+		c := (^Pred_Cap)(ctx)
+		sync.mutex_lock(&c.mu)
+		i := c.count
+		if i < len(c.statuses) {
+			c.statuses[i] = res.status
+			c.dels[i] = res.delivery
+			c.lm_counts[i] = len(result_lm_scores(res))
+			end_s, end_i := result_predict_ending(res)
+			if len(end_s) > 0 {
+				c.ending_len = copy(c.ending_buf[:], transmute([]u8)end_s)
+				c.ending_idx = end_i
+			}
+		}
+		c.count += 1
+		sync.cond_broadcast(&c.cond)
+		sync.mutex_unlock(&c.mu)
+	}
+	sync_ho :: proc(res: ^Result, cb: Result_Proc, ctx: rawptr) { cb(res, ctx) }
+
+	w, werr := start(Options{
+		initial   = Model_Config{adapter = adp, dir = "pm", rank_deadline_ms = 500},
+		on_result = on_res,
+		sink_ctx  = &cap,
+		handoff   = sync_ho,
+	})
+	if !testing.expect_value(t, werr, Error.None) do return
+	defer destroy(w)
+	_, ready := wait_for_have(w, 1, 2 * time.Second)
+	testing.expect(t, ready)
+
+	// 1. Score 24 prediction candidates and attach high-certainty hiragana ending "を" to winner idx 3.
+	cands: [model.MAX_PREDICT_CANDIDATES]string
+	for i in 0 ..< len(cands) { cands[i] = "会社" }
+	cfg := Predict_Job_Config{
+		allow_ending        = true,
+		ending_min_prob     = 0.85,
+		ending_max_tokens   = 3,
+		lm_left_weight      = 1.0,
+		lm_right_weight     = 1.0,
+		other_prior_score   = -12.0,
+		certainty_threshold = 0.60,
+	}
+	lreq := model.LM_Request{
+		left       = "今日は",
+		candidates = cands[:],
+		deadline   = time.tick_add(time.tick_now(), 2 * time.Second),
+	}
+	_, pok := publish_predict(w, Job_Meta{session_id = 1, gen = 1, round = 8}, lreq, cfg)
+	testing.expect(t, pok)
+
+	dl := time.tick_add(time.tick_now(), 2 * time.Second)
+	sync.mutex_lock(&cap.mu)
+	for cap.count < 1 && time.tick_diff(time.tick_now(), dl) > 0 {
+		_ = sync.cond_wait_with_timeout(&cap.cond, &cap.mu, 10 * time.Millisecond)
+	}
+	sync.mutex_unlock(&cap.mu)
+
+	testing.expect_value(t, cap.count, 1)
+	testing.expect_value(t, cap.dels[0], request.Delivery.Scores)
+	testing.expect_value(t, cap.statuses[0], Result_Status.Scores)
+	testing.expect_value(t, cap.lm_counts[0], model.MAX_PREDICT_CANDIDATES)
+	testing.expect_value(t, cap.ending_idx, 3)
+	testing.expect_value(t, string(cap.ending_buf[:cap.ending_len]), "を")
+
+	// 2. Invalidation cancels an in-flight prediction job cleanly and drops its result.
+	sync.mutex_lock(&pm_state.mu)
+	pm_state.gate = true
+	pm_state.entered = false
+	pm_state.saw_cancel = false
+	sync.mutex_unlock(&pm_state.mu)
+	t2, pok2 := publish_predict(w, Job_Meta{session_id = 1, gen = 2, round = 8}, lreq, cfg)
+	testing.expect(t, pok2 && t2 != 0)
+	{
+		dl2 := time.tick_add(time.tick_now(), 2 * time.Second)
+		sync.mutex_lock(&pm_state.mu)
+		for !pm_state.entered && time.tick_diff(time.tick_now(), dl2) > 0 {
+			_ = sync.cond_wait_with_timeout(&pm_state.cond, &pm_state.mu, 5 * time.Millisecond)
+		}
+		testing.expect(t, pm_state.entered)
+		sync.mutex_unlock(&pm_state.mu)
+	}
+	testing.expect(t, invalidate(w, t2))
+	dl3 := time.tick_add(time.tick_now(), 2 * time.Second)
+	sync.mutex_lock(&cap.mu)
+	for cap.count < 2 && time.tick_diff(time.tick_now(), dl3) > 0 {
+		_ = sync.cond_wait_with_timeout(&cap.cond, &cap.mu, 10 * time.Millisecond)
+	}
+	sync.mutex_unlock(&cap.mu)
+	testing.expect(t, pm_state.saw_cancel)
+	testing.expect_value(t, cap.dels[1], request.Delivery.Drop)
+	testing.expect_value(t, cap.lm_counts[1], 0)
+}

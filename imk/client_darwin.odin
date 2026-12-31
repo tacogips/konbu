@@ -44,6 +44,17 @@ foreign {
 		rep_loc: u64,
 		rep_len: u64,
 	) -> bool ---
+	konbu_client_set_marked_text_ghost :: proc(
+		client: rawptr,
+		utf8: [^]u8,
+		utf8_len: c.size_t,
+		sel_loc: u64,
+		sel_len: u64,
+		rep_loc: u64,
+		rep_len: u64,
+		ghost_loc: u64,
+		ghost_len: u64,
+	) -> bool ---
 	konbu_client_select_input_mode :: proc(
 		client: rawptr,
 		utf8: [^]u8,
@@ -89,9 +100,10 @@ objc_client :: proc(client_obj: rawptr) -> Client {
 		marked_range      = objc_marked_range,
 		length            = objc_length,
 		string_from_range = objc_string_from_range,
-		insert_text       = objc_insert_text,
-		set_marked_text   = objc_set_marked_text,
-		select_input_mode = objc_select_input_mode,
+		insert_text           = objc_insert_text,
+		set_marked_text       = objc_set_marked_text,
+		set_marked_text_ghost = objc_set_marked_text_ghost,
+		select_input_mode     = objc_select_input_mode,
 		window_level      = objc_window_level,
 		first_rect        = objc_first_rect,
 		first_rect_inline = objc_first_rect_inline,
@@ -231,6 +243,31 @@ objc_set_marked_text :: proc(
 		selection.length,
 		replacement.location,
 		replacement.length,
+	)
+}
+
+@(private = "file")
+objc_set_marked_text_ghost :: proc(
+	data: rawptr,
+	s: string,
+	selection: UTF16_Range,
+	replacement: UTF16_Range,
+	ghost_start_u16: u64,
+	ghost_len_u16: u64,
+) -> (ok: bool) {
+	if data == nil {
+		return false
+	}
+	return konbu_client_set_marked_text_ghost(
+		data,
+		raw_data(s),
+		c.size_t(len(s)),
+		selection.location,
+		selection.length,
+		replacement.location,
+		replacement.length,
+		ghost_start_u16,
+		ghost_len_u16,
 	)
 }
 

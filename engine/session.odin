@@ -24,6 +24,7 @@ Key_Kind :: enum u8 {
 	Commit,
 	Undo,
 	Pass_Mod,
+	Take_Prediction,
 }
 
 Key_Mod :: enum u8 {
@@ -185,6 +186,10 @@ Session :: struct {
 	step_auto_space:        bool,
 	step_trim_cut:              u16,
 	invariant_commit_fallbacks: u64,
+
+	// Word prediction state (active only in Edit mode; never alters Return commit).
+	predict:                   Session_Predict,
+	pending_chosen_words:      Session_Chosen_Batch,
 
 	// Saved staged commit awaiting client confirmation (synchronized with comp.pending_insert).
 	pending_commit_reading:       strings.Builder,
@@ -646,6 +651,7 @@ session_destroy :: proc(s: ^Session) {
 	clear_scored_cands(s)
 	delete(s.scored_cands)
 	clear_seg_cands(s)
+	session_predict_clear(s)
 	strings.builder_destroy(&s.pending_commit_reading)
 	strings.builder_destroy(&s.pending_commit_surface)
 	strings.builder_destroy(&s.last_commit_reading)
@@ -695,6 +701,8 @@ session_reset :: proc(s: ^Session) {
 	clear_pending_model(s)
 	clear_scored_cands(s)
 	clear_seg_cands(s)
+	session_predict_clear(s)
+	s.pending_chosen_words = {}
 	s.settled_end = 0
 	s.scores_invalid_gen = 0
 	s.focused_seg = 0
@@ -753,6 +761,7 @@ session_scrub_buffers :: proc(s: ^Session) {
 		strings.builder_reset(&s.pending_commit_surface)
 		s.pending_commit_keys = {}
 		s.pending_commit_auto_space = false
+		s.pending_chosen_words = {}
 	}
 }
 
@@ -1504,6 +1513,7 @@ clear_active_composition_buffers :: proc(s: ^Session) {
 	clear_pending_model(s)
 	clear_scored_cands(s)
 	clear_seg_cands(s)
+	session_predict_clear(s)
 	s.settled_end = 0
 	s.scores_invalid_gen = 0
 	s.focused_seg = 0

@@ -694,7 +694,7 @@ run_real_dict_100k_fuzz :: proc(eng: ^engine.Engine) -> Fuzz_Stats {
 					fs.restored_kana += i64(prev_undo)
 					strings.builder_reset(&oracle_last_commit)
 				}
-			case .Up, .Down, .Page_Up, .Page_Down, .Pass_Mod:
+			case .Up, .Down, .Page_Up, .Page_Down, .Pass_Mod, .Take_Prediction:
 			}
 		}
 

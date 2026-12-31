@@ -572,11 +572,15 @@ imp_handle_event :: proc "c" (
 	choose_digits := list_open && !fix_is_open(current)
 	fix_keys := current.fix_state.sm.phase == .Showing ||
 		(current.fix_state.sm.phase == .Idle && current.fix_state.notice_open)
-	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin, &current.active_keys, composing, list_open)
+	prediction_visible := current.has_sess && current.sess.predict.visible &&
+		current.predict_display != .None && current.sess.comp.mode == .Edit &&
+		!current.sess.comp.secure && !fix_is_open(current)
+	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin, &current.active_keys, composing, list_open, prediction_visible)
 	if !key_ok {
 		// Unhandled keyDown events (Tab, ForwardDelete, Home, End, JIS mode keys, function or
 		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3),
-		// flush any calm-deferred display to the real current conversion, and drop fallback own-text context.
+		// flush any calm-deferred display to the real current conversion, strip any ghost text,
+		// and drop fallback own-text context.
 		if is_nsevent_key_down(event) {
 			session_flush_calm_for_passthrough(&g_session_table, id, client)
 			session_note_passthrough_key(&g_session_table, id)
@@ -589,7 +593,7 @@ imp_handle_event :: proc "c" (
 	fb_key: engine.Key
 	fb_ptr: ^engine.Key = nil
 	if use_kana && fix_keys {
-		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false, us_latin, &current.active_keys, composing, list_open); fk_ok {
+		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false, us_latin, &current.active_keys, composing, list_open, prediction_visible); fk_ok {
 			fb_key = fk
 			fb_ptr = &fb_key
 		}

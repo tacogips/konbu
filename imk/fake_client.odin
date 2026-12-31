@@ -34,8 +34,9 @@ Fake_Client_Config :: struct {
 	throw_on_insert_count:    int,  // if > 0, insertText fails before mutating and decrements this count
 	throw_after_insert:       bool, // insertText mutates document first, then returns false (post-mutation exception)
 	throw_after_insert_count: int,  // if > 0, insertText mutates first, decrements count, then returns false
-	throw_on_set_marked:        bool,
-	throw_on_select_input_mode: bool,
+	throw_on_set_marked:              bool,
+	force_selection_to_end_on_marked: bool, // simulate a client that clamps selection to marked end (unsafe for inline ghost)
+	throw_on_select_input_mode:       bool,
 	on_select_input_mode:       proc(fc: ^Fake_Client, mode_id: string),
 	throw_on_bundle_id:         bool,
 	throw_on_marked_range:    bool,
@@ -76,6 +77,10 @@ Fake_Client :: struct {
 	string_from_calls:    int,
 	insert_text_calls:         int,
 	set_marked_calls:          int,
+	set_marked_ghost_calls:    int,
+	last_marked_has_ghost:     bool,
+	last_ghost_start_u16:      u64,
+	last_ghost_len_u16:        u64,
 	select_input_mode_calls:   int,
 	last_selected_mode_buf:    [128]u8,
 	last_selected_mode_len:    int,
@@ -138,9 +143,10 @@ fake_client_table :: proc(fc: ^Fake_Client) -> Client {
 		marked_range      = fake_marked_range,
 		length            = fake_length,
 		string_from_range = fake_string_from_range,
-		insert_text       = fake_insert_text,
-		set_marked_text   = fake_set_marked_text,
-		select_input_mode = fake_select_input_mode,
+		insert_text           = fake_insert_text,
+		set_marked_text       = fake_set_marked_text,
+		set_marked_text_ghost = fake_set_marked_text_ghost,
+		select_input_mode     = fake_select_input_mode,
 		window_level      = fake_window_level,
 		first_rect        = fake_first_rect,
 	}
@@ -500,6 +506,9 @@ fake_insert_text :: proc(data: rawptr, s: string, replacement: UTF16_Range) -> (
 	fc.marked_start_u16 = 0
 	fc.marked_len_u16 = 0
 	fc.imk_marked_offset = 0
+	fc.last_marked_has_ghost = false
+	fc.last_ghost_start_u16 = 0
+	fc.last_ghost_len_u16 = 0
 	fc.sel_start_u16 = target_start + new_u16
 	fc.sel_len_u16 = 0
 	if fc.config.throw_after_insert {
@@ -529,6 +538,9 @@ fake_set_marked_text :: proc(
 	if fc.config.throw_on_set_marked {
 		return false
 	}
+	fc.last_marked_has_ghost = false
+	fc.last_ghost_start_u16 = 0
+	fc.last_ghost_len_u16 = 0
 	new_u16, len_ok := utf16_len_of_utf8(s)
 	if !len_ok {
 		return false
@@ -579,11 +591,41 @@ fake_set_marked_text :: proc(
 			}
 		} else {
 			fc.imk_marked_offset = 0
-			sel_loc := min(selection.location, u64(new_u16))
-			sel_len := min(selection.length, u64(new_u16) - sel_loc)
-			fc.sel_start_u16 = target_start + u32(sel_loc)
-			fc.sel_len_u16 = u32(sel_len)
+			if fc.config.force_selection_to_end_on_marked {
+				fc.sel_start_u16 = target_start + new_u16
+				fc.sel_len_u16 = 0
+			} else {
+				sel_loc := min(selection.location, u64(new_u16))
+				sel_len := min(selection.length, u64(new_u16) - sel_loc)
+				fc.sel_start_u16 = target_start + u32(sel_loc)
+				fc.sel_len_u16 = u32(sel_len)
+			}
 		}
+	}
+	return true
+}
+
+@(private = "file")
+fake_set_marked_text_ghost :: proc(
+	data: rawptr,
+	s: string,
+	selection: UTF16_Range,
+	replacement: UTF16_Range,
+	ghost_start_u16: u64,
+	ghost_len_u16: u64,
+) -> (ok: bool) {
+	fc := (^Fake_Client)(data)
+	if fc == nil {
+		return false
+	}
+	fc.set_marked_ghost_calls += 1
+	if !fake_set_marked_text(data, s, selection, replacement) {
+		return false
+	}
+	if ghost_len_u16 > 0 {
+		fc.last_marked_has_ghost = true
+		fc.last_ghost_start_u16 = ghost_start_u16
+		fc.last_ghost_len_u16 = ghost_len_u16
 	}
 	return true
 }

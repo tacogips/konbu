@@ -54,6 +54,9 @@ TEXT_SETTINGS_PUNCT_TITLE    :: "句読点"
 TEXT_SETTINGS_SPACE_EN_TITLE :: "英語のあとに空白を入れる"
 TEXT_SETTINGS_SPACE_EN_SUB   :: "英単語を確定した直後に半角空白を1つ入れます（既定: オン）。記号のみ・日本語・URL・パス・メールアドレスのあとには入れません。"
 
+TEXT_SETTINGS_PREDICT_TITLE  :: "入力予測"
+TEXT_SETTINGS_PREDICT_SUB    :: "2文字以上の入力で手を止めたとき、確度の高い単語予測をカーソル後に薄く表示します（Tab で確定、既定: オン）。選んだ単語の回数のみ記録し、入力文は保存しません。"
+
 TEXT_SETTINGS_LATIN_TITLE    :: "かな入力の英数キー"
 TEXT_SETTINGS_LATIN_SUB      :: "かな入力で記録する英数字・記号の文字（既定: イベントの文字／US 配列はキーコードと Shift から取得）"
 TEXT_SETTINGS_LATIN_EVENT    :: "イベントの文字"
@@ -546,7 +549,7 @@ key_action_label_ja :: proc "contextless" (act: settings.Key_Action) -> string {
 @(private)
 key_action_desc_ja :: proc "contextless" (act: settings.Key_Action) -> string {
 	switch act {
-	case .Take_Prediction: return "予測候補が追加されるまで動作しません"
+	case .Take_Prediction: return "表示中の予測候補を採用して確定"
 	case .Range_Check:     return "未変換中でも有効"
 	case .Undo:            return "確定直後に未変換中でも有効"
 	case .Next_Candidate, .Prev_Candidate, .Open_Candidates,

@@ -418,6 +418,10 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 				return ierr
 			}
 			enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading, open_at_focus)
+			if perr := append_space_predictions(s); perr != .None {
+				clear_current_list(s)
+				return perr
+			}
 			if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
 			   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
 				if perr := preview_focused_candidate(s); perr != .None {
@@ -484,6 +488,10 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 			return ierr
 		}
 		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading, open_at_focus2)
+		if perr := append_space_predictions(s); perr != .None {
+			clear_current_list(s)
+			return perr
+		}
 		if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
 		   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
 			if perr := preview_focused_candidate(s); perr != .None {
@@ -837,7 +845,7 @@ flush_pending_into_compose :: proc(s: ^Session, agg_eff: ^compose.Effect, run_ca
 	return .None
 }
 
-@(private = "file")
+@(private = "package")
 build_step_output :: proc(
 	s: ^Session,
 	eff: compose.Effect,
@@ -1874,7 +1882,8 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		return build_step_output(s, compose.Effect{pass = true}, true)
 	}
 
-	if key.kind == .Pass_Mod || ((.Command in key.mods || .Control in key.mods) && key.kind != .Undo && !(key.kind == .Backspace && .Control in key.mods)) {
+	if key.kind == .Pass_Mod || ((.Command in key.mods || .Control in key.mods) && key.kind != .Undo && key.kind != .Take_Prediction && !(key.kind == .Backspace && .Control in key.mods)) {
+		session_predict_clear(s)
 		agg := compose.Effect{}
 		line_break := key.r == '\n' || key.r == '\r'
 		if ferr := finalize_whole_commit(s, .Pass_Mod, &agg, line_break); ferr != .None do return Step_Output{}, ferr
@@ -1890,10 +1899,23 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		eff_kind = .Undo
 	}
 
+	// Dismiss prediction state immediately on every key except Take_Prediction and Space
+	// (Space consumes cached predictions into the candidate list and clears `s.predict` right after).
+	if eff_kind != .Take_Prediction && eff_kind != .Space {
+		session_predict_clear(s)
+	}
+
 	if eff_kind != .Char && eff_kind != .Backspace && eff_kind != .Enter && eff_kind != .Commit &&
-	   eff_kind != .Space && eff_kind != .Escape &&
+	   eff_kind != .Space && eff_kind != .Escape && eff_kind != .Take_Prediction &&
 	   !(s.comp.mode == .Choose && (eff_kind == .Up || eff_kind == .Down || eff_kind == .Page_Up || eff_kind == .Page_Down)) {
+		was_en_vis := s.english.visible
 		s.english = {}
+		if was_en_vis && s.decided_mixed_count > 0 && s.comp.live && s.comp.mode == .Edit &&
+		   !s.comp.escaped && s.comp.reading > 0 && !s.raw_last_seg {
+			if run_conversion(s, false) == .None {
+				_ = sync_prev_segs_from_display(s)
+			}
+		}
 	}
 	switch eff_kind {
 	case .Char, .Backspace:
@@ -1903,6 +1925,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		pre_pending := s.kana_state.pending_len
 		pre_gen := s.comp.gen
 		pre_pending_insert := s.comp.pending_insert
+		pre_english_visible := s.english.visible
 		out: Step_Output
 		err: Error
 		if eff_kind == .Char {
@@ -1919,7 +1942,13 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			} else {
 				typed_keys_on_backspace(s)
 			}
-			if decided_mixed_prune_invalid(s) && s.comp.live && s.comp.mode == .Edit && !s.comp.escaped && s.comp.reading > 0 {
+			pruned_mixed := decided_mixed_prune_invalid(s)
+			english_after_edit(s, key, fresh, &out)
+			// When a whole-composition mixed decision (`english.visible`) drops back to normal Edit
+			// without changing `comp.reading` (e.g. typing a pending consonant), resync `display_segs`
+			// so `decided_mixed` and `display_segs` remain consistent.
+			need_mixed_resync := (pruned_mixed || (pre_english_visible && !s.english.visible && s.decided_mixed_count > 0 && s.comp.reading == pre_reading && !s.raw_last_seg))
+			if need_mixed_resync && s.comp.live && s.comp.mode == .Edit && !s.comp.escaped && s.comp.reading > 0 {
 				if run_conversion(s, false) == .None {
 					_ = sync_prev_segs_from_display(s)
 				}
@@ -1927,7 +1956,6 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 					out = rebuilt
 				}
 			}
-			english_after_edit(s, key, fresh, &out)
 		}
 		return out, err
 	case .Enter:
@@ -1944,7 +1972,9 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		}
 		return build_step_output(s, agg, false)
 	case .Space:
-		return handle_space_key(s, .Option in key.mods)
+		out, err := handle_space_key(s, .Option in key.mods)
+		session_predict_clear(s)
+		return out, err
 	case .Escape:
 		return handle_escape_key(s)
 	case .Left, .Right:
@@ -1976,7 +2006,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 					s.cand_scroll = clamp(s.cand_scroll - CAND_PAGE_SIZE, 0, max_cand_scroll(n))
 					sync_cand_scroll_to_focus(s)
 				}
-			case .Char, .Backspace, .Enter, .Space, .Escape, .Left, .Right, .Commit, .Undo, .Pass_Mod:
+			case .Char, .Backspace, .Enter, .Space, .Escape, .Left, .Right, .Commit, .Undo, .Pass_Mod, .Take_Prediction:
 			}
 			s.choose_touched = true
 			s.words.preview = true
@@ -1998,6 +2028,8 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		return session_undo_done(s, true)
 	case .Pass_Mod:
 		return build_step_output(s, compose.Effect{pass = true}, true)
+	case .Take_Prediction:
+		return handle_take_prediction_key(s)
 	}
 
 	return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
@@ -2597,6 +2629,7 @@ session_scores :: proc(
 
 session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
+	session_predict_clear(s)
 	s.english = {}
 	decided_mixed_clear(s)
 	session_clear_kana_list_decision(s)

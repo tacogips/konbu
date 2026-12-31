@@ -905,3 +905,53 @@ test_auto_download_model_setting :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_bad.status, Load_Status.Broken)
 	testing.expect_value(t, r_bad.settings.auto_download_model, true)
 }
+
+@(test)
+test_predict_setting_default_roundtrip_and_invalid :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-predict-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// Default predict is true when file or key is missing.
+	testing.expect_value(t, defaults().predict, true)
+	r_missing := load(sf, context.allocator)
+	testing.expect_value(t, r_missing.status, Load_Status.Not_Found)
+	testing.expect_value(t, r_missing.settings.predict, true)
+
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)string(`{"live": true}`)) == nil)
+	r_default := load(sf, context.allocator)
+	testing.expect_value(t, r_default.status, Load_Status.Ok)
+	testing.expect_value(t, r_default.settings.predict, true)
+
+	// Saving only .Predict = false preserves unrelated fields.
+	want := r_default.settings
+	want.predict = false
+	want.live = false
+	merged, serr := save_fields(sf, want, {.Predict}, context.allocator)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, merged.predict, false)
+	testing.expect_value(t, merged.live, true)
+
+	reloaded := load(sf, context.allocator)
+	testing.expect_value(t, reloaded.status, Load_Status.Ok)
+	testing.expect_value(t, reloaded.settings.predict, false)
+	testing.expect_value(t, reloaded.settings.live, true)
+
+	// Paths include learning_file alongside settings.json.
+	p, perr := paths_for_dir(tmp_dir, context.allocator)
+	testing.expect_value(t, perr, Error.None)
+	defer destroy_paths(&p, context.allocator)
+	testing.expect(t, strings.has_suffix(p.learning_file, "/predict_learning.bin"))
+
+	// Non-boolean predict marks file .Broken and leaves it untouched.
+	bad_json := `{"predict": 1}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)bad_json) == nil)
+	r_bad := load(sf, context.allocator)
+	testing.expect_value(t, r_bad.status, Load_Status.Broken)
+	testing.expect_value(t, r_bad.settings.predict, true)
+}

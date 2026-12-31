@@ -176,6 +176,7 @@ main :: proc() {
 			enabled       = !dict_error,
 			settings_path = paths.settings_file,
 			models_dir    = paths.models_dir,
+			learning_path = paths.learning_file,
 			resolver      = resolve_model_config,
 			use_context   = true,
 		})

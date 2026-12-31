@@ -666,22 +666,30 @@ calm_differs_from_real :: proc(entry: ^Session_Entry) -> bool {
 }
 
 // Arm or disarm `entry`'s pause timer based on whether anything is still waiting
-// (either calm text differs from real conversion, or a model request is in flight for gen).
+// (either calm text differs from real conversion, a model request is in flight for gen,
+// or word prediction is eligible for this generation).
 @(private = "package")
 calm_sync_entry_pause :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if st == nil || entry == nil {
 		return
 	}
-	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.reading == 0 {
+	in_live := entry_in_calm_live_edit(entry)
+	want_pred := entry_needs_pause_predict(st, entry)
+	if (!in_live && !want_pred) || entry.mark_state == .None || (entry.sess.comp.reading == 0 && !want_pred) {
 		calm_cancel_timers(entry)
 		sync_calm_timer(st)
 		return
 	}
 	gen := entry.sess.comp.gen
-	empty_pair_buf: [16]u8
-	_, want_empty_pair := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:])
-	need_pause := (entry.calm.pause_applied_gen != gen) &&
-		(entry.active_ticket != 0 || calm_differs_from_real(entry) || entry_needs_pause_english(st, entry) || (want_empty_pair && !entry.sess.english.visible))
+	need_pause := false
+	if in_live {
+		empty_pair_buf: [16]u8
+		_, want_empty_pair := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:])
+		need_pause = (entry.calm.pause_applied_gen != gen) &&
+			(entry.active_ticket != 0 || calm_differs_from_real(entry) || entry_needs_pause_english(st, entry) || (want_empty_pair && !entry.sess.english.visible) || want_pred)
+	} else {
+		need_pause = (entry.calm.pause_applied_gen != gen) && want_pred
+	}
 	if need_pause {
 		base_ns := entry.calm.last_key_ns
 		if base_ns == 0 {
@@ -907,7 +915,9 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 	if st == nil || entry == nil || entry.closed || gc == nil || client_aborted(gc) {
 		return
 	}
-	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.gen != gen {
+	in_live := entry_in_calm_live_edit(entry)
+	in_classic_predict := !in_live && entry_needs_pause_predict(st, entry)
+	if (!in_live && !in_classic_predict) || entry.mark_state == .None || entry.sess.comp.gen != gen {
 		calm_cancel_timers(entry)
 		return
 	}
@@ -922,45 +932,53 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 	entry.calm.pause_applied_gen = gen
 	entry.calm.nonfinal_updated_gen = gen
 
-	// General empty-pair rule: when a matched empty pair (`ょを` -> `()`, `゛゜` -> `[]`, etc.)
-	// leaves no valid Japanese reading of the whole, switch to the pair on calm pause.
-	if !entry.sess.english.visible {
-		empty_pair_buf: [16]u8
-		if pair_surf, pok := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:]); pok {
-			_ = engine.session_set_pair_preview(&entry.sess, pair_surf)
+	if in_live {
+		// General empty-pair rule: when a matched empty pair (`ょを` -> `()`, `゛゜` -> `[]`, etc.)
+		// leaves no valid Japanese reading of the whole, switch to the pair on calm pause.
+		if !entry.sess.english.visible {
+			empty_pair_buf: [16]u8
+			if pair_surf, pok := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:]); pok {
+				_ = engine.session_set_pair_preview(&entry.sess, pair_surf)
+			}
 		}
-	}
 
-	real_buf: [2048]u8
-	real_txt, rok := capture_real_marked(entry, real_buf[:])
-	if !rok || len(real_txt) == 0 {
-		return
-	}
-	prev_buf: [2048]u8
-	prev_txt, has_prev := calm_render_current(entry, prev_buf[:])
-	if has_prev && real_txt == prev_txt {
-		_ = calm_sync_from_real(st, entry)
-	} else {
-		entry.calm.in_pause_update = true
-		mstat, accepted, called := set_client_marked_combined_ex(st, entry, gc, real_txt)
-		if entry.closed {
+		real_buf: [2048]u8
+		real_txt, rok := capture_real_marked(entry, real_buf[:])
+		if !rok || len(real_txt) == 0 {
 			return
 		}
-		entry.calm.in_pause_update = false
-		if accepted && mstat != .Refused {
+		prev_buf: [2048]u8
+		prev_txt, has_prev := calm_render_current(entry, prev_buf[:])
+		if has_prev && real_txt == prev_txt {
 			_ = calm_sync_from_real(st, entry)
-			if called {
-				entry.calm.pause_updates_drawn += 1
+		} else {
+			entry.calm.in_pause_update = true
+			mstat, accepted, called := set_client_marked_combined_ex(st, entry, gc, real_txt)
+			if entry.closed {
+				return
 			}
-			engine.session_scrub_buffers(&entry.sess)
+			entry.calm.in_pause_update = false
+			if accepted && mstat != .Refused {
+				_ = calm_sync_from_real(st, entry)
+				if called {
+					entry.calm.pause_updates_drawn += 1
+				}
+				engine.session_scrub_buffers(&entry.sess)
+			}
+		}
+
+		// Point 6: launch the additional English/symbol/pair judgement at most once per pause
+		// (when Round 1 has already finished; if Round 1 is still in flight, its result handler
+		// will launch it once because `pause_applied_gen == gen`).
+		if !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
+			_ = publish_pause_english_decision(st, entry, gen, for_choose = false)
 		}
 	}
 
-	// Point 6: launch the additional English/symbol/pair judgement at most once per pause
-	// (when Round 1 has already finished; if Round 1 is still in flight, its result handler
-	// will launch it once because `pause_applied_gen == gen`).
+	// TASK point 6: launch at most ONE word prediction request per calm pause once no
+	// conversion / English / mixed request is in flight for `gen`.
 	if !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
-		_ = publish_pause_english_decision(st, entry, gen, for_choose = false)
+		_ = publish_pause_prediction(st, entry, gc, gen)
 	}
 }
 
@@ -975,7 +993,10 @@ session_fire_pause_now :: proc(st: ^Session_Table, id: Session_ID) {
 		return
 	}
 	gen := entry.sess.comp.gen
-	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.reading == 0 {
+	if (!entry_in_calm_live_edit(entry) && !entry_needs_pause_predict(st, entry)) || entry.mark_state == .None {
+		return
+	}
+	if entry.sess.comp.reading == 0 && !entry_needs_pause_predict(st, entry) {
 		return
 	}
 	if entry.calm.pause_applied_gen == gen {
@@ -1070,6 +1091,13 @@ session_flush_calm_for_passthrough :: proc(st: ^Session_Table, id: Session_ID, c
 		return
 	}
 	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.reading == 0 {
+		if entry.predict_display != .None || entry.sess.predict.visible {
+			begin_entry_callback(entry)
+			gc_buf: Client
+			gc := guarded_client(entry, client, &gc_buf)
+			strip_ghost_text_from_client(st, entry, gc)
+			finish_entry_callback(st, entry, gc)
+		}
 		calm_cancel_timers(entry)
 		sync_calm_timer(st)
 		return
@@ -1079,6 +1107,10 @@ session_flush_calm_for_passthrough :: proc(st: ^Session_Table, id: Session_ID, c
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
 	if enter_secure_if_needed_entry(st, entry, gc) || entry.closed {
+		return
+	}
+	strip_ghost_text_from_client(st, entry, gc)
+	if entry.closed {
 		return
 	}
 	calm_cancel_timers(entry)
@@ -1102,6 +1134,8 @@ Session_Host_Invariant_Kind :: enum u8 {
 	Calm_Tiling_Mismatch,
 	Calm_Seg_Empty,
 	Calm_English_Missing,
+	Predict_Ghost_Invalid,
+	Predict_Panel_Invalid,
 }
 
 Session_Host_Invariant_Error :: struct {
@@ -1109,7 +1143,8 @@ Session_Host_Invariant_Error :: struct {
 	engine_err: engine.Session_Invariant_Error,
 }
 
-// Check both the engine-level session invariant and the host calm-display tiling invariant.
+// Check both the engine-level session invariant, the host calm-display tiling invariant,
+// and the word-prediction ghost/panel display invariant.
 session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: Session_Host_Invariant_Error) {
 	if entry == nil || !entry.has_sess {
 		return true, {}
@@ -1119,6 +1154,33 @@ session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: 
 		return false, Session_Host_Invariant_Error{
 			kind       = .Engine_Invariant,
 			engine_err = eng_err,
+		}
+	}
+	if entry.closed || !entry.active || entry.sess.comp.mode != .Edit || entry.sess.comp.secure {
+		if entry.predict_display != .None || entry.predict_ghost_len_u16 != 0 || entry.sess.predict.visible {
+			return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
+		}
+	} else {
+		switch entry.predict_display {
+		case .None:
+			if entry.predict_ghost_len_u16 != 0 || entry.sess.predict.visible {
+				return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
+			}
+		case .Inline_Ghost:
+			if !entry.sess.predict.visible || entry.sess.predict.gen != entry.sess.comp.gen ||
+			   entry.mark_state != .Active || entry.predict_ghost_len_u16 == 0 || !entry.has_last_marked {
+				return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
+			}
+			last_u16, u_ok := utf16_len_of_utf8(strings.to_string(entry.last_marked_text))
+			if !u_ok || entry.last_marked_sel.length != 0 ||
+			   entry.last_marked_sel.location + entry.predict_ghost_len_u16 != u64(last_u16) {
+				return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
+			}
+		case .Panel_Fallback:
+			if !entry.sess.predict.visible || entry.sess.predict.gen != entry.sess.comp.gen ||
+			   entry.predict_ghost_len_u16 != 0 {
+				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
+			}
 		}
 	}
 	if entry_in_calm_live_edit(entry) && entry.sess.comp.reading > 0 {

@@ -1428,7 +1428,7 @@ test_random_100k_keys_reading_preservation :: proc(t: ^testing.T) {
 					restored_kana += i64(prev_undo)
 					strings.builder_reset(&oracle_last_commit)
 				}
-			case .Up, .Down, .Page_Up, .Page_Down, .Pass_Mod:
+			case .Up, .Down, .Page_Up, .Page_Down, .Pass_Mod, .Take_Prediction:
 			}
 		}
 

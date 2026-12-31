@@ -126,6 +126,13 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 		}
 		sg_i := s.display_segs[i]
 		enforce_halfwidth_before_fullwidth(s.seg_cands, sg_i.surface if sg_i.fixed else "", sg_i.reading, session_open_brackets_at_seg(s, i))
+		if i == len(s.display_segs) - 1 {
+			if perr := append_space_predictions(s); perr != .None {
+				clear_seg_cands(s)
+				s.focused_seg = focus
+				return perr
+			}
+		}
 		if i != focus {
 			s.words.other[i] = s.seg_cands
 			s.seg_cands = nil
@@ -223,7 +230,7 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 	{
 		si := 0
 		for i := 0; i < len(list) && i < int(MAX_CANDIDATES) && si < m; i += 1 {
-			if list[i].span_end > list[i].span_start {
+			if list[i].span_end > list[i].span_start || list[i].kind == .Prediction {
 				pinned_span[i] = true
 				n = i + 1
 				continue
@@ -249,7 +256,7 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 		item_scores = {}
 		for i in 0 ..< m {
 			if list[i].surface != surfaces[i] do return false
-			if list[i].span_end > list[i].span_start {
+			if list[i].span_end > list[i].span_start || list[i].kind == .Prediction {
 				pinned_span[i] = true
 			}
 			item_scores[i] = scores[i]

@@ -42,6 +42,8 @@ score_trie_pass :: proc(
 	trace: ^model.Trace = nil,
 	pass_kind := model.Trace_Pass_Kind.Unknown,
 	t_start := time.Tick{},
+	out_cand_lp: []f32 = nil,
+	out_right_lp: []f32 = nil,
 ) -> model.Status {
 	tr_b_prompt: u32 = 0
 	tr_n_nodes := u32(len(eng.trie_nodes))
@@ -190,6 +192,12 @@ score_trie_pass :: proc(
 					record_divergence(&out[ci], &eng.w.tok, node.argmax_id, eos_id, i32(len(cand_strs[ci])))
 				}
 			}
+		}
+		if out_cand_lp != nil && ci < len(out_cand_lp) {
+			out_cand_lp[ci] = cand_sum
+		}
+		if out_right_lp != nil && ci < len(out_right_lp) {
+			out_right_lp[ci] = right_sum
 		}
 		if cand_lens != nil {
 			tot := cand_weight * cand_sum + right_weight * right_sum

@@ -155,6 +155,14 @@ Session_Entry :: struct {
 	// Calm live-conversion presentation state and timers (design 7.2).
 	calm:                      Calm_State,
 
+	// Word prediction presentation & async request tracking (TASK points 4–6).
+	predict_display:           Predict_Display_Mode,
+	predict_ghost_len_u16:     u64,
+	predict_attempt_gen:       u32,
+	predict_pending:           ^Predict_Pending,
+	ghost_inline_unsafe:       bool,
+	ghost_unsafe_client_data:  rawptr,
+
 	// Active InputMethodKit markedRange offset (raw_mr.location - real_mr.location) after undo (U4).
 	// Valid only for the active composition on `mark_client_*`; cleared on composition end, focus change, or new client.
 	marked_loc_offset:         i64,
@@ -271,6 +279,7 @@ Session_Table :: struct {
 	punctuation_default:            engine.Punctuation,
 	latin_keys:                     settings.Latin_Keys,
 	space_after_english:            bool,
+	predict_enabled:                bool,
 	keys:                           settings.Key_Map,
 	settings_broken:                bool,
 	settings_invalid_context_range: bool,
@@ -322,6 +331,18 @@ Session_Table :: struct {
 	// Darwin weak-reference hooks for controller lifetime safety (LL3).
 	on_init_controller_ref:    proc(slot: ^rawptr, ctrl: rawptr),
 	on_destroy_controller_ref: proc(slot: ^rawptr),
+
+	// Word prediction prefix index, count-only own learning, and counters (counts only; no text logged).
+	predict_index:              engine.Predict_Index,
+	predict_index_ready:        bool,
+	predict_learning:           engine.Predict_Learning,
+	predict_learning_ready:     bool,
+	predict_learning_path:      string,
+	predict_requests_published: u64,
+	predict_results_applied:    u64,
+	predict_results_ignored:    u64,
+	predict_accepted_count:     u64,
+	predict_fallback_shown:     u64,
 
 	// Process-wide candidate & findings panel (one Metal pipeline / overlay per process, lazy init).
 	cand_panel:              panel.Panel,
@@ -380,6 +401,7 @@ session_table_init :: proc(
 		use_context         = true,
 		context_range       = model.default_context_range(),
 		space_after_english = true,
+		predict_enabled     = true,
 		keys                = settings.default_keys(),
 		rank_params         = engine.default_rank_params(),
 	}
@@ -406,6 +428,7 @@ session_table_destroy :: proc(st: ^Session_Table) {
 	}
 	st.worker_started = false
 	st.worker_start_attempted = false
+	destroy_table_prediction_state(st)
 	clear_english_base_cache(st)
 	free_model_host_config(st)
 	if st.ui_launcher != nil {
@@ -793,7 +816,7 @@ set_entry_marked_offset :: proc(entry: ^Session_Entry, offset: i64) {
 	entry.has_marked_offset = true
 }
 
-@(private = "file")
+@(private = "package")
 clear_entry_last_marked :: proc(entry: ^Session_Entry) {
 	if entry == nil {
 		return
@@ -803,7 +826,7 @@ clear_entry_last_marked :: proc(entry: ^Session_Entry) {
 	entry.has_last_marked = false
 }
 
-@(private = "file")
+@(private = "package")
 set_entry_last_marked :: proc(entry: ^Session_Entry, text_utf8: string, sel: UTF16_Range) {
 	if entry == nil {
 		return
@@ -820,7 +843,7 @@ set_entry_last_marked :: proc(entry: ^Session_Entry, text_utf8: string, sel: UTF
 	entry.has_last_marked = true
 }
 
-@(private = "file")
+@(private = "package")
 set_entry_mark :: proc(entry: ^Session_Entry, client: ^Client, state: Mark_State) {
 	if entry == nil {
 		return
@@ -1158,6 +1181,7 @@ destroy_session_entry :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 		return
 	}
 	fix_end_session(st, entry)
+	clear_entry_predict_pending(st, entry)
 	calm_destroy(st, entry)
 	strings.builder_destroy(&entry.last_marked_text)
 	unregister_controller_weak(st, entry)
@@ -1421,6 +1445,7 @@ enter_secure_if_needed_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, 
 		clear_english_base_cache(st)
 		if entry != nil && !entry.closed {
 			fix_end_session(st, entry)
+			dismiss_entry_prediction(st, entry, hide_panel = true)
 			invalidate_entry_request(st, entry)
 			calm_clear(st, entry)
 		}
@@ -1566,6 +1591,7 @@ session_deactivate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) 
 		return
 	}
 	fix_end_session(st, entry)
+	dismiss_entry_prediction(st, entry, hide_panel = true)
 	invalidate_entry_request(st, entry)
 	calm_clear(st, entry)
 	entry.active = false
@@ -1574,6 +1600,7 @@ session_deactivate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) 
 	if entry.has_sess {
 		engine.session_clear_field_context(&entry.sess)
 	}
+	predict_learning_flush_if_dirty(st)
 	sync_calm_timer(st)
 	sync_privacy_timer_after_clear(st)
 }
@@ -1701,6 +1728,7 @@ flush_pending_commit :: proc(
 	switch status {
 	case .Confirmed:
 		_ = engine.session_commit_done(&entry.sess, .Confirmed)
+		predict_record_confirmed_chosen_words(st, entry)
 		clear_pending_client(entry)
 		// Confirmed insertText: always clears the client's marked range before any new mark is set (LP2).
 		clear_entry_mark(entry)
@@ -1952,6 +1980,7 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 		return
 	}
 	fix_end_session(st, entry)
+	dismiss_entry_prediction(st, entry, hide_panel = true)
 	if enter_secure_if_needed_entry(st, entry, client) || entry.closed {
 		return
 	}
@@ -1982,6 +2011,7 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 			}
 			if mr_ok && (!range_valid(mr) || mr.length == 0) {
 				// Client never acquired the initial mark: discard unbacked composition without touching selection.
+				dismiss_entry_prediction(st, entry, hide_panel = true)
 				_ = engine.session_abort_mark(&entry.sess)
 				invalidate_entry_request(st, entry)
 				calm_clear(st, entry)
@@ -2192,6 +2222,8 @@ session_toggle_live_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, cli
 	if entry == nil || entry.closed || !entry.has_sess || st.dict_error {
 		return
 	}
+	was_inline_ghost := entry.predict_display == .Inline_Ghost
+	dismiss_entry_prediction(st, entry, hide_panel = true)
 	next_live := !entry.sess.comp.live
 	if enter_secure_if_needed_entry(st, entry, client) {
 		if !entry.closed {
@@ -2211,6 +2243,9 @@ session_toggle_live_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, cli
 	}
 	out, err := engine.session_set_live(&entry.sess, next_live)
 	if err != .None {
+		if was_inline_ghost {
+			strip_ghost_text_from_client(st, entry, client, force_redraw = true)
+		}
 		return
 	}
 	entry.path_ok_failures += u64(out.path_ok_failures)
@@ -2223,6 +2258,11 @@ session_toggle_live_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, cli
 	}
 	if client != nil && len(out.marked) > 0 {
 		_ = set_client_marked_combined(st, entry, client, out.marked)
+		if entry.closed {
+			return
+		}
+	} else if was_inline_ghost {
+		strip_ghost_text_from_client(st, entry, client, force_redraw = true)
 		if entry.closed {
 			return
 		}
@@ -2323,6 +2363,26 @@ panel_on_click :: proc(user: rawptr, row_idx: int) {
 	}
 	if st.panel_mode == .Fix {
 		fix_panel_on_click(st, entry, gc, row_idx)
+		return
+	}
+	if st.panel_mode == .Predict {
+		if row_idx == 0 && entry.sess.predict.visible && entry.predict_display == .Panel_Fallback {
+			entry.predict_display = .None
+			entry.predict_ghost_len_u16 = 0
+			session_hide_panel(st, id)
+			out, err := engine.session_key(&entry.sess, engine.Key{kind = .Take_Prediction})
+			if err == .None && !out.pass {
+				st.predict_accepted_count += 1
+				entry.path_ok_failures += u64(out.path_ok_failures)
+				st.total_path_ok_failures += u64(out.path_ok_failures)
+				apply_step_to_client(st, entry, gc, out, true, .Take_Prediction)
+				if !entry.closed {
+					engine.session_scrub_buffers(&entry.sess)
+				}
+			}
+		} else {
+			dismiss_entry_prediction(st, entry, hide_panel = true)
+		}
 		return
 	}
 	if entry.sess.comp.mode != .Choose || st.panel_cands_gen != entry.sess.seg_cands_gen {
@@ -2594,7 +2654,7 @@ sync_panel_for_session :: proc(
 		_ = panel.move(&st.cand_panel, .Page_Down)
 	case .Page_Up:
 		_ = panel.move(&st.cand_panel, .Page_Up)
-	case .Char, .Backspace, .Enter, .Escape, .Left, .Right, .Commit, .Undo, .Pass_Mod:
+	case .Char, .Backspace, .Enter, .Escape, .Left, .Right, .Commit, .Undo, .Pass_Mod, .Take_Prediction:
 	}
 	if panel.focused(&st.cand_panel) != focused_cand {
 		_ = panel.select_index(&st.cand_panel, focused_cand)
@@ -2779,7 +2839,7 @@ apply_step_to_client :: proc(
 					} else if out.erased_kana > 0 {
 						_ = calm_on_backspace_kana(st, entry, pre_calm.shown_english)
 					}
-				case .Enter, .Space, .Escape, .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Commit, .Undo, .Pass_Mod:
+				case .Enter, .Space, .Escape, .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Commit, .Undo, .Pass_Mod, .Take_Prediction:
 				}
 
 				// Without a usable Ready model, update segments before the last one from the
@@ -2896,7 +2956,12 @@ apply_step_to_client :: proc(
 		}
 		calm_sync_entry_pause(st, entry)
 	} else {
-		sync_calm_timer(st)
+		if !out.pass && entry.sess.comp.mode == .Edit && !entry.sess.comp.live && entry_needs_pause_predict(st, entry) {
+			entry.calm.last_key_ns = current_time_ns(st)
+			calm_sync_entry_pause(st, entry)
+		} else {
+			sync_calm_timer(st)
+		}
 	}
 }
 
@@ -2917,7 +2982,7 @@ key_would_clear_composition :: proc(entry: ^Session_Entry, key: engine.Key) -> b
 			return entry.sess.kana_state.pending_len > 0
 		}
 		return entry.sess.comp.mode == .Edit && (!entry.sess.comp.live || entry.sess.comp.escaped)
-	case .Char, .Enter, .Space, .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Commit, .Undo, .Pass_Mod:
+	case .Char, .Enter, .Space, .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Commit, .Undo, .Pass_Mod, .Take_Prediction:
 		return false
 	}
 	return false
@@ -3137,6 +3202,7 @@ session_handle_key :: proc(
 			if range_valid(mr) && mr.length > 0 {
 				set_entry_mark(entry, gc, .Active)
 			} else {
+				dismiss_entry_prediction(st, entry, hide_panel = true)
 				_ = engine.session_abort_mark(&entry.sess)
 				invalidate_entry_request(st, entry)
 				calm_clear(st, entry)
@@ -3225,9 +3291,14 @@ session_handle_key :: proc(
 			return false
 		}
 		// Control + Backspace while composing is not post-commit undo: treat as unused Control key.
+		had_inline_ghost_undo := entry.predict_display == .Inline_Ghost
+		dismiss_entry_prediction(st, entry, hide_panel = true)
 		pass_key := engine.Key{kind = .Pass_Mod, mods = key.mods}
 		out, err := engine.session_key(&entry.sess, pass_key)
 		if err != .None {
+			if had_inline_ghost_undo {
+				strip_ghost_text_from_client(st, entry, gc, force_redraw = true)
+			}
 			return false
 		}
 		entry.path_ok_failures += u64(out.path_ok_failures)
@@ -3259,9 +3330,13 @@ session_handle_key :: proc(
 			case .Refused:
 				// Mark is still visibly active on the client: keep engine composition in sync.
 				set_entry_mark(entry, gc, .Active)
+				if entry.predict_display != .None || entry.sess.predict.visible {
+					strip_ghost_text_from_client(st, entry, gc)
+				}
 				return true
 			case .Unknown:
 				set_entry_mark(entry, gc, .Unknown)
+				dismiss_entry_prediction(st, entry, hide_panel = true)
 				return true
 			}
 		}
@@ -3338,6 +3413,20 @@ session_handle_key :: proc(
 		return !pass
 	}
 
+	had_inline_ghost := entry.predict_display == .Inline_Ghost
+	if key.kind == .Take_Prediction {
+		entry.predict_display = .None
+		entry.predict_ghost_len_u16 = 0
+		clear_entry_predict_pending(st, entry)
+		if st.panel_mode == .Predict && st.panel_owner == entry.id {
+			session_hide_panel(st, entry.id)
+		}
+	} else if key.kind == .Space && entry.sess.comp.mode != .Choose {
+		prepare_space_predictions_before_choose(st, entry)
+	} else {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+	}
+
 	pre_calm := Calm_Pre_Key{
 		enabled                 = (key.kind == .Char || key.kind == .Backspace) && entry.sess.comp.mode != .Choose && !(.Command in key.mods) && !(.Control in key.mods),
 		key_kind                = key.kind,
@@ -3353,8 +3442,14 @@ session_handle_key :: proc(
 
 	out, err := engine.session_key(&entry.sess, key)
 	if err != .None {
+		if had_inline_ghost {
+			strip_ghost_text_from_client(st, entry, gc, force_redraw = true)
+		}
 		sync_calm_timer(st)
 		return false
+	}
+	if key.kind == .Take_Prediction && !out.pass {
+		st.predict_accepted_count += 1
 	}
 	replace_auto_space_range := NOT_FOUND_RANGE
 	if range_valid(saved_auto_space_range) {
@@ -3384,6 +3479,12 @@ session_handle_key :: proc(
 	apply_step_to_client(st, entry, gc, out, !is_empty, key.kind, pre_calm, replace_auto_space_range)
 	if entry.closed {
 		return false
+	}
+	if had_inline_ghost && out.pass && entry.mark_state == .Active && entry.sess.comp.mode != .Empty {
+		base_buf: [2048]u8
+		if base_txt, bok := capture_real_marked(entry, base_buf[:]); bok && len(base_txt) > 0 {
+			_, _, _ = set_client_marked_combined_ex(st, entry, gc, base_txt)
+		}
 	}
 
 	pass := out.pass

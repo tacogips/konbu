@@ -523,7 +523,7 @@ record_divergence :: proc(sc: ^model.Score, tok: ^bpe.Table, argmax_id: u32, exp
 	sc.wanted_len = u8(n)
 }
 
-@(private = "file")
+@(private)
 score_trie_pass :: proc(
 	eng: ^Metal_Engine,
 	cache: ^Metal_Prompt_Cache,
@@ -541,6 +541,8 @@ score_trie_pass :: proc(
 	trace: ^model.Trace = nil,
 	pass_kind := model.Trace_Pass_Kind.Unknown,
 	t_start := time.Tick{},
+	out_cand_lp: []f32 = nil,
+	out_right_lp: []f32 = nil,
 ) -> model.Status {
 	tr_gpu_wait: i64 = 0
 	tr_gpu_exec: i64 = 0
@@ -662,7 +664,10 @@ score_trie_pass :: proc(
 		}
 	}
 
-	cand_q_base: [model.MAX_CANDIDATES]int
+	if n_cands > model.MAX_PREDICT_CANDIDATES {
+		return .Failed
+	}
+	cand_q_base: [model.MAX_PREDICT_CANDIDATES]int
 	chunk_q_starts: [MAX_HEAD_CHUNKS]int
 	chunk_q_counts: [MAX_HEAD_CHUNKS]int
 	if total_queries > 0 {
@@ -879,6 +884,12 @@ score_trie_pass :: proc(
 					record_divergence(&out[ci], &eng.w.tok, sm.argmax_id, eos_id, i32(len(cand_strs[ci])))
 				}
 			}
+		}
+		if out_cand_lp != nil && ci < len(out_cand_lp) {
+			out_cand_lp[ci] = cand_sum
+		}
+		if out_right_lp != nil && ci < len(out_right_lp) {
+			out_right_lp[ci] = right_sum
 		}
 		if cand_lens != nil {
 			tot := cand_weight * cand_sum + right_weight * right_sum

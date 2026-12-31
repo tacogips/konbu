@@ -10,6 +10,7 @@ import "core:time"
 import NS "core:sys/darwin/Foundation"
 import "konbu:engine"
 import "konbu:model"
+import "konbu:settings"
 import "konbu:worker"
 
 @(private = "file")
@@ -147,6 +148,41 @@ race_mock_generate :: proc(h: model.Handle, r: model.Generate_Request, cancel: ^
 }
 
 @(private = "file")
+race_mock_score_lm :: proc(h: model.Handle, r: model.LM_Request, cancel: ^u32, out: []model.LM_Score) -> model.Status {
+	_ = h; _ = cancel
+	for cand, i in r.candidates {
+		lp := f32(-6.5)
+		if cand == "予測語テスト" || i == 0 {
+			lp = -0.2 if cand == "予測語テスト" else -0.4
+		}
+		out[i] = model.LM_Score{
+			cand_log_prob  = lp,
+			right_log_prob = 0,
+			token_count    = 2,
+		}
+	}
+	return .Done
+}
+
+@(private = "file")
+race_mock_continue_lm :: proc(
+	h: model.Handle,
+	r: model.Continue_Request,
+	cancel: ^u32,
+	out: ^model.Continue_Result,
+	allocator: runtime.Allocator,
+) -> model.Status {
+	_ = h; _ = r; _ = cancel
+	out^ = {}
+	ct := model.Continue_Token{log_prob = -0.05, len = u8(len("を"))}
+	copy(ct.piece[:len("を")], transmute([]u8)string("を"))
+	out.tokens[0] = ct
+	out.token_count = 1
+	out.text, _ = strings.clone("を", allocator)
+	return .Done
+}
+
+@(private = "file")
 race_mock_adapter :: proc() -> model.Adapter {
 	return model.Adapter{
 		open             = race_mock_open,
@@ -154,6 +190,8 @@ race_mock_adapter :: proc() -> model.Adapter {
 		info             = race_mock_info,
 		score            = race_mock_score,
 		generate         = race_mock_generate,
+		score_lm         = race_mock_score_lm,
+		continue_lm      = race_mock_continue_lm,
 		rank_deadline_ms = 5000,
 	}
 }
@@ -175,6 +213,10 @@ build_race_test_dict :: proc() -> Test_Mock_Dict {
 		{"する", "する", 3, 3, 1500},
 		{"てがみ", "手紙", 3, 3, 1800},
 		{"かく", "書く", 3, 3, 1800},
+		{"かいせきご", "予測語テスト", 3, 3, 1600},
+		{"てがみよ", "予測語テスト", 3, 3, 1600},
+		{"おんどけい", "予測語テスト", 3, 3, 1600},
+		{"そせなよ", "予測語テスト", 3, 3, 1600},
 	}
 	extra_romaji := [?]Test_Romaji_Rule{
 		{"ko", "こ", ""}, {"re", "れ", ""}, {"ha", "は", ""}, {"ho", "ほ", ""},
@@ -563,8 +605,7 @@ test_race_seeded_async_schedules_kana_romaji_and_loading :: proc(t: ^testing.T) 
 				testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = ch, latin = u8(ch)}))
 			}
 			inv_ok, inv_err := session_entry_check_invariant(entry)
-			testing.expect(t, inv_ok)
-			testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
+			testing.expectf(t, inv_ok, "trial=%d ki=%d after char: kind=%v eng=%v", trial, ki, inv_err.kind, inv_err.engine_err)
 
 			op := int(rand.int_max(10, rng))
 			switch op {
@@ -629,4 +670,294 @@ test_race_seeded_async_schedules_kana_romaji_and_loading :: proc(t: ^testing.T) 
 		fake_client_destroy(&fc)
 		race_hq_clear()
 	}
+}
+
+// Extended seeded schedule search covering predictions (TASK Round 2):
+// Interleaves early, late, stale, out-of-order, and dropped PREDICT_ROUND + Round 1 +
+// MIXED_ROUND + ENGLISH_ROUND results with keys, Backspace, Escape, Return, Space, Tab,
+// mode switches, focus loss, secure input, and closing sessions on both safe and fallback
+// clients. Asserts `session_entry_check_invariant` at every step and proves no unaccepted
+// prediction ("予測語テスト") is ever committed by Return, focus loss, mode switch, secure
+// input, or closing a session.
+@(test)
+test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
+	md := build_race_test_dict()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	g_race_open_delay_ms = 0
+	g_race_prefer_mixed = true
+	defer race_hq_destroy()
+
+	@(static) pred_race_secure: bool
+	pred_race_secure = false
+	sec_hook :: proc() -> bool { return pred_race_secure }
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	g_race_clock_ns = 10_000_000_000
+	st.now_mono_ns = race_clock_hook
+	st.is_secure_input = sec_hook
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = race_mock_adapter(), dir = "race-pred", rank_deadline_ms = 5000},
+		initial_model_name = "race-pred",
+		handoff            = race_test_handoff,
+		use_context        = true,
+	}))
+
+	// Trigger worker ready once.
+	warm_ctl := create_controller_for_test()
+	if !testing.expect(t, warm_ctl != nil) do return
+	controller_activate(warm_ctl)
+	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, wok)
+	controller_will_close(warm_ctl)
+	release_controller(warm_ctl)
+
+	romaji_words := [?]string{
+		"kaiseki",
+		"tegami",
+		"korehakaiseki",
+		"ondowohakaru",
+	}
+	kana_keys := [?]struct{ ch: string, kc: u16, flags: NS.UInteger }{
+		{"c", 0x08, 0}, {"p", 0x23, 0}, {"u", 0x20, 0},
+		{"k", 0x28, 0}, {"6", 0x16, 0}, {"y", 0x10, 0},
+		{"s", 0x01, 0}, {"[", 0x21, 0},
+	}
+
+	rng_st := rand.create(0x20270101_0000beef)
+	rng := rand.default_random_generator(&rng_st)
+
+	saw_visible_pred := false
+	saw_accepted_pred := false
+	saw_fallback_pred := false
+
+	for trial in 0 ..< 80 {
+		pred_race_secure = false
+		is_kana := (trial % 3) == 0
+		unsafe_client := (trial % 5) == 0
+		no_rect_client := (trial % 13) == 0
+		classic_start := (trial % 7) == 0
+		g_race_prefer_mixed = (trial % 2) == 0
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                        = "com.apple.Terminal" if no_rect_client else "com.apple.TextEdit",
+			force_selection_to_end_on_marked = unsafe_client,
+			no_document_access               = no_rect_client,
+			throw_on_first_rect              = no_rect_client,
+		}))
+		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_KANA if is_kana else INPUT_MODE_JAPANESE)
+		entry, eok := session_table_lookup(st, id)
+		if !testing.expect(t, eok) do return
+		if classic_start && entry.sess.comp.live {
+			session_toggle_live(st, id, &c)
+		}
+		g_race_clock_ns = 10_000_000_000
+
+		took_prediction := false
+		rsent := romaji_words[trial % len(romaji_words)]
+		n_keys := len(kana_keys) if is_kana else len(rsent)
+
+		for ki in 0 ..< n_keys {
+			if is_kana {
+				k := kana_keys[ki]
+				_ = controller_send_key_event(ctl, make_raw_char_event(k.ch, k.kc, k.flags))
+			} else {
+				ch := rune(rsent[ki])
+				_ = send_key(ctl, engine.Key{kind = .Char, r = ch, latin = u8(ch)})
+			}
+			inv_ok, inv_err := session_entry_check_invariant(entry)
+			testing.expectf(t, inv_ok, "trial=%d ki=%d after char: kind=%v eng=%v", trial, ki, inv_err.kind, inv_err.engine_err)
+
+			op := int(rand.int_max(14, rng))
+			switch op {
+			case 0, 1, 2:
+				// Calm pause + deliver queued worker results (Round 1 -> PREDICT_ROUND).
+				race_wait_worker_idle(st, 5)
+				for race_hq_len() > 0 {
+					it, _ := race_hq_pop(int(rand.int_max(race_hq_len(), rng)))
+					it.cb(it.res, it.sink_ctx)
+				}
+				g_race_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+				session_calm_timer_poll(st)
+				race_wait_worker_idle(st, 10)
+				for race_hq_len() > 0 {
+					it, _ := race_hq_pop(int(rand.int_max(race_hq_len(), rng)))
+					it.cb(it.res, it.sink_ctx)
+				}
+				if no_rect_client {
+					testing.expect(t, !entry.sess.predict.visible)
+					testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+				}
+				if entry.sess.predict.visible {
+					saw_visible_pred = true
+					if entry.predict_display == .Panel_Fallback {
+						saw_fallback_pred = true
+					}
+				}
+			case 3:
+				// Late/stale delivery after extra key or drop.
+				if race_hq_len() > 0 {
+					it, _ := race_hq_pop(0)
+					worker.free_result(it.res)
+				}
+			case 4:
+				// Backspace while prediction may be visible.
+				_ = send_key(ctl, engine.Key{kind = .Backspace})
+				testing.expect(t, !entry.sess.predict.visible)
+			case 5:
+				// Escape while prediction may be visible.
+				_ = send_key(ctl, engine.Key{kind = .Escape})
+				testing.expect(t, !entry.sess.predict.visible)
+			case 6:
+				// Space -> Escape (verifying predictions never leak after Choose).
+				_ = send_key(ctl, engine.Key{kind = .Space})
+				testing.expect(t, !entry.sess.predict.visible)
+				_ = send_key(ctl, engine.Key{kind = .Escape})
+			case 8:
+				// Toggle live/classic conversion while prediction may be visible.
+				session_toggle_live(st, id, &c)
+				testing.expect(t, !entry.sess.predict.visible)
+				testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+			case 9:
+				// Control+Backspace while composing must dismiss prediction cleanly and preserve invariants.
+				_ = send_key(ctl, engine.Key{kind = .Backspace, mods = {.Control}})
+				testing.expect(t, !entry.sess.predict.visible)
+				testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+			case 7, 10:
+				if (trial % 3) == 0 && op == 7 {
+					// Tab while no prediction is visible MUST pass through unchanged (`handled == false`).
+					testing.expect(t, !entry.sess.predict.visible)
+					testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+					break
+				}
+				// Drain any in-flight Round 1 before calm pause, then advance past calm pause
+				// and pump worker rounds (Round 1 -> MIXED/ENGLISH -> PREDICT) deterministically.
+				race_wait_worker_idle(st, 50)
+				for race_hq_len() > 0 {
+					it, _ := race_hq_pop(0)
+					it.cb(it.res, it.sink_ctx)
+				}
+				g_race_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+				session_calm_timer_poll(st)
+				for _ in 0 ..< 4 {
+					dl_q := time.tick_add(time.tick_now(), 100 * time.Millisecond)
+					for entry.active_ticket != 0 && race_hq_len() == 0 && time.tick_diff(time.tick_now(), dl_q) > 0 {
+						time.sleep(200 * time.Microsecond)
+					}
+					race_wait_worker_idle(st, 100)
+					if race_hq_len() == 0 do break
+					for race_hq_len() > 0 {
+						it, _ := race_hq_pop(0)
+						it.cb(it.res, it.sink_ctx)
+					}
+				}
+				if entry.sess.predict.visible {
+					saw_visible_pred = true
+					if entry.predict_display == .Panel_Fallback {
+						saw_fallback_pred = true
+					}
+					if (trial % 4) == 0 {
+						// Shift+Tab must NEVER accept predictions and must dismiss any visible ghost text.
+						testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, NSEVENT_MOD_SHIFT)))
+						testing.expect(t, !entry.sess.predict.visible)
+					} else {
+						handled := controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0))
+						testing.expect(t, handled)
+						if handled {
+							took_prediction = true
+							saw_accepted_pred = true
+						}
+					}
+				}
+			}
+
+			inv_ok, inv_err = session_entry_check_invariant(entry)
+			testing.expect(t, inv_ok)
+			testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
+		}
+
+		// Trigger pause right before termination event so ghost text is frequently active at termination!
+		race_wait_worker_idle(st, 50)
+		for race_hq_len() > 0 {
+			it, _ := race_hq_pop(0)
+			it.cb(it.res, it.sink_ctx)
+		}
+		g_race_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		for _ in 0 ..< 4 {
+			race_wait_worker_idle(st, 100)
+			if race_hq_len() == 0 do break
+			for race_hq_len() > 0 {
+				it, _ := race_hq_pop(0)
+				it.cb(it.res, it.sink_ctx)
+			}
+		}
+		if entry.sess.predict.visible {
+			saw_visible_pred = true
+			if entry.predict_display == .Panel_Fallback {
+				saw_fallback_pred = true
+			}
+		}
+
+		// Terminate composition via one of 5 non-acceptance events (Return, focus loss, mode switch,
+		// secure input, or abrupt session close): NEVER may unaccepted "予測語テスト" be committed!
+		end_mode := trial % 5
+		switch end_mode {
+		case 0: // Return
+			_ = send_key(ctl, engine.Key{kind = .Enter})
+		case 1: // Focus loss
+			controller_deactivate(ctl)
+		case 2: // Mode switch
+			controller_set_mode(ctl, INPUT_MODE_ROMAN if !is_kana else INPUT_MODE_JAPANESE)
+		case 3: // Secure input
+			pred_race_secure = true
+			_ = controller_send_key_event(ctl, make_raw_char_event("a", settings.VK_A, 0))
+		case 4: // Abrupt session close (inputControllerWillClose)
+			controller_will_close(ctl)
+		}
+
+		if !took_prediction {
+			testing.expect(t, !strings.contains(fake_client_text(&fc), "予測語テスト"))
+		}
+		testing.expect(t, !fc.has_marked)
+
+		// Deliver any leftover post-termination stale results; committed text must stay untouched.
+		saved_text := strings.clone(fake_client_text(&fc))
+		for race_hq_len() > 0 {
+			it, _ := race_hq_pop(0)
+			it.cb(it.res, it.sink_ctx)
+		}
+		testing.expect_value(t, fake_client_text(&fc), saved_text)
+		delete(saved_text)
+
+		if end_mode != 4 {
+			inv_ok, inv_err := session_entry_check_invariant(entry)
+			testing.expectf(t, inv_ok, "trial=%d post-end: kind=%v eng=%v", trial, inv_err.kind, inv_err.engine_err)
+			_ = session_set_client_override(st, id, nil)
+			controller_will_close(ctl)
+		}
+		release_controller(ctl)
+		fake_client_destroy(&fc)
+		race_hq_clear()
+	}
+
+	testing.expect(t, saw_visible_pred)
+	testing.expect(t, saw_accepted_pred)
+	testing.expect(t, saw_fallback_pred)
 }
