@@ -1,5 +1,5 @@
 // Render transparent monochrome input menu glyphs using the system fonts, and the
-// colored app icon from its SVG drawing.
+// colored app icon from its 1024 px drawing.
 // No app, window or display connection is required.
 #import <AppKit/AppKit.h>
 

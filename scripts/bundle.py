@@ -193,7 +193,7 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
     renderer = stage_root / "mode-icons"
     run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
          "scripts/mode_icons.m", "-o", str(renderer)])
-    run([str(renderer), str(res_dir), str(stage_root), "app/icon/konbu.svg"])
+    run([str(renderer), str(res_dir), str(stage_root), "app/icon/konbu.png"])
     generate_icns(res_dir / "konbu.icns", stage_root)
 
     for lang in EXPECTED_LOCALIZATIONS:

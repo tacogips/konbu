@@ -1,4 +1,4 @@
-<p align="center"><img src="app/icon/konbu.svg" width="160" alt="Konbu のアイコン（笑う昆布のマスコット）"></p>
+<p align="center"><img src="app/icon/konbu.png" width="160" alt="Konbu のアイコン（にっこり笑う、ぽっちゃりした昆布）"></p>
 
 # Konbu
 
