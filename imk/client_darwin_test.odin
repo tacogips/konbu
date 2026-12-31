@@ -410,7 +410,7 @@ test_client_call_roundtrip_nsstring_surrogates_and_exclusions :: proc(t: ^testin
 
 	rect, act, rect_ok := c.first_rect(c.data, UTF16_Range{4, 1})
 	testing.expect(t, rect_ok)
-	testing.expect_value(t, rect, Rect{x = 12.5, y = 34.0, w = 1.0, h = 18.0})
+	testing.expect_value(t, rect, Rect{x = 12.5, y = 16.0, w = 1.0, h = 18.0})
 	testing.expect_value(t, act, UTF16_Range{4, 1})
 
 	testing.expect(t, c.insert_text(c.data, "漢", UTF16_Range{0, 1}))
@@ -515,7 +515,8 @@ test_client_call_length_and_first_rect_shifted_marked_range :: proc(t: ^testing.
 	testing.expect_value(t, g_mock.first_rect_calls, 1)
 	testing.expect_value(t, u64(g_mock.last_first_req.location), u64(5))
 	testing.expect_value(t, u64(g_mock.last_first_req.length), u64(3))
-	testing.expect_value(t, rf, Rect{x = 999.0, y = 999.0, w = 2.0, h = 16.0})
+	// The bottom edge is one height below the origin that InputMethodKit delivers.
+	testing.expect_value(t, rf, Rect{x = 999.0, y = 983.0, w = 2.0, h = 16.0})
 	testing.expect_value(t, actf, UTF16_Range{location = 5, length = 3})
 
 	// 4. Document selection anchor (len == 0) bypasses attributesForCharacterIndex: and uses absolute range.

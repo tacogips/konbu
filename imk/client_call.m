@@ -418,7 +418,10 @@ bool konbu_client_first_rect(
 			*out_actual_loc = (uint64_t)actual.location;
 			*out_actual_len = (uint64_t)actual.length;
 			*out_x = (double)r.origin.x;
-			*out_y = (double)r.origin.y;
+			// InputMethodKit hands over the client's rectangle raised by its own height: measured on
+			// macOS 27 with NSTextView at line heights of 23, 35 and 61 points (y + height arrives as
+			// y, the height is right). attributesForCharacterIndex: above is not affected.
+			*out_y = (double)(r.origin.y - r.size.height);
 			*out_w = (double)r.size.width;
 			*out_h = (double)r.size.height;
 			return true;
