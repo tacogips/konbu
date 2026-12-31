@@ -65,7 +65,7 @@ brew install --cask tacogips/tap/konbu
 
 - **かな入力で1文字だけ英数字を打つ**: 1キーだけ打って `Space` を押すと、そのキーの英字や数字が先頭に出ます（例: `か` のキーなら `t`）。
 - **US キーボード＋Karabiner-Elements でかな入力する**: US 配列を JIS 配列として使っているときは、**設定…** の **かな入力の英数キー** を **US 配列** にしてください。記号の候補がキーの刻印と合います。
-- **設定のカスタマイズ**: ライブ変換の切り替え、キー割り当て（**設定… → キー**）、句読点、英語のあとの空白、文脈として読む文字数などは **設定…** から変えられます（保存先: `~/Library/Application Support/konbu/settings.json`）。細かな動作は [docs/typing.md](docs/typing.md)、全設定項目は [docs/settings.md](docs/settings.md) を参照してください。
+- **設定のカスタマイズ**: ライブ変換の切り替え、キー割り当て（**設定… → キー**）、句読点、英語のあとの空白、文脈として読む文字数などは **設定…** から変えられます。細かな動作は [docs/typing.md](docs/typing.md)、全設定項目は [docs/settings.md](docs/settings.md) を参照してください。
 
 ## 言語モデル
 
@@ -77,6 +77,25 @@ brew install --cask tacogips/tap/konbu
 | [genmai-310M](https://huggingface.co/subdiox/genmai-310M)（任意） | メモリを多く使うが、精度を優先するモデル | 約 336 MB / 約 336 MB | CC BY-SA 4.0 |
 
 変換後に不要になった元ファイルは、**設定… → モデル → 未使用ファイルを整理…** から対象を確認したうえで削除できます。モデルの出典や変換内容の詳細は [licenses/MODELS.md](licenses/MODELS.md)、別のモデルに対応させる方法は [docs/adapters.md](docs/adapters.md) にあります。
+
+## ファイルの場所
+
+Konbu が配置・保存するファイルは次のとおりです。
+
+| 内容 | 場所 | サイズ | `brew upgrade` | `brew uninstall` | `brew uninstall --zap` |
+|---|---|---|---|---|---|
+| アプリ本体 | `~/Library/Input Methods/Konbu.app` | 約 28 MB | 置き換わる | 削除 | 削除 |
+| 内蔵辞書（アプリ同梱・ダウンロード不要・Mozc データから生成・編集不可） | `Konbu.app/Contents/Resources/konbu.dict` | 約 22 MB（本体に含む） | 置き換わる | 削除 | 削除 |
+| ライセンス表記 | `Konbu.app/Contents/Resources/licenses/` | 約 31 KB（本体に含む） | 置き換わる | 削除 | 削除 |
+| 設定ファイル | `~/Library/Application Support/konbu/settings.json` | 1 KB 未満 | 残る | 残る | 削除 |
+| 言語モデル | `~/Library/Application Support/konbu/models/<モデル名>/` | `genmai-90M`: 約 76 MB（元ファイル 約 362 MB）／`genmai-310M`: 約 336 MB（元ファイル 約 336 MB） | 残る | 残る | 削除 |
+
+`~/Library/Application Support/konbu/models/<モデル名>/` の中では、変換に実際に使うファイルは `konbu.weights` のみで、`source/` にあるダウンロード元ファイル（`model.safetensors` / `model-8bit.safetensors`、`tokenizer.json`、`config.json`、`tokenizer_config.json`）は変換後に **設定… → モデル → 未使用ファイルを整理…** から削除できます。
+
+- **Finder で開く**: ターミナルで `open "$HOME/Library/Application Support/konbu"` を実行すると、設定とモデルのフォルダを Finder で開けます（設定を保存するかモデルをダウンロードすると作成されます）。
+- **別の Mac へ移す**: Konbu をインストールした別の Apple シリコン Mac に、`~/Library/Application Support/konbu/`（`settings.json` と各モデルの `konbu.weights`、またはフォルダごと）を同じ場所へコピーすればそのまま引き継げます。
+- **入力テキストの保存**: Konbu は入力した文字・変換履歴・学習データをディスクに一切保存せず、周囲の文脈や直前の確定もメモリ上だけで一時保持します（フォーカス移動や 60 秒経過で消去）。
+- **ログやキャッシュなど**: Konbu 自身が `~/Library/Logs`、`~/Library/Caches`、`~/Library/Preferences` などに別のファイルを作ることはありません（モデル取得中だけ `models/<モデル名>/` 内に一時ディレクトリ `.staging-*` を作り、完了時に削除します）。
 
 ## 更新とアンインストール
 
