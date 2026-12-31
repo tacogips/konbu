@@ -282,10 +282,23 @@ effective_session_constraints :: proc(s: ^Session, dst: []Constraint, include_de
 	if !include_decided || s.decided_mixed_count == 0 {
 		return dst[:n]
 	}
-	for i in 0 ..< s.decided_mixed_count {
+	typed_synced := !s.typed.overflowed && s.typed.count > 0 &&
+		u16(s.typed.entries[s.typed.count - 1].reading) == s.comp.reading
+	bm: Key_Boundary_Map
+	bm_ptr: ^Key_Boundary_Map = nil
+	if typed_synced {
+		if extracted, ok := extract_key_boundaries(s, s.settled_end); ok {
+			bm = extracted
+			bm_ptr = &bm
+		}
+	}
+	for i in 0 ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
 		if n >= len(dst) do break
 		sp := &s.decided_mixed[i]
-		if sp.start >= sp.end || sp.end > s.comp.reading || sp.surf_len == 0 {
+		if sp.start >= sp.end || sp.end > s.comp.reading || sp.surf_len == 0 || int(sp.surf_len) > len(sp.surf_buf) {
+			continue
+		}
+		if typed_synced && !session_mixed_span_matches_typed(s, bm_ptr, sp) {
 			continue
 		}
 		overlaps := false
@@ -504,7 +517,7 @@ latin_word_nll :: proc(w: string) -> (avg_nll: f32, letter_count: int) {
 
 // ---- Exact key-boundary extraction ----------------------------------------------------
 
-@(private = "file")
+@(private = "package")
 Key_Boundary_Map :: struct {
 	n_runes:      u16,
 	tail_start:   u16,
@@ -1251,7 +1264,7 @@ convert_with_typed_edges :: proc(
 
 // True iff `sp` holds a printable-ASCII typed surface (distinguishing typed spans from
 // synthetic Japanese particle spans like `"を"`/`"に"`/`"の"` in Romaji particle recovery).
-@(private = "file")
+@(private = "package")
 is_ascii_mixed_span :: proc "contextless" (sp: ^Mixed_Span) -> bool {
 	if sp == nil || sp.surf_len == 0 || int(sp.surf_len) > len(sp.surf_buf) {
 		return false
@@ -1377,12 +1390,14 @@ session_model_reading :: proc(s: ^Session, buf: []u8) -> string {
 	if len(rd) == 0 || s.decided_mixed_count == 0 {
 		return rd
 	}
-	// Collect valid non-overlapping spans sorted by start.
+	// Collect valid non-overlapping spans verified against `s.typed`, sorted by start.
+	bm, bm_ok := extract_key_boundaries(s, s.settled_end)
+	bm_ptr: ^Key_Boundary_Map = &bm if bm_ok else nil
 	spans: [MAX_DECIDED_MIXED]Mixed_Span
 	sn := 0
 	for i in 0 ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
 		sp := s.decided_mixed[i]
-		if sp.start < sp.end && sp.end <= s.comp.reading && sp.surf_len > 0 && int(sp.surf_len) <= len(sp.surf_buf) {
+		if session_mixed_span_matches_typed(s, bm_ptr, &sp) {
 			spans[sn] = sp
 			sn += 1
 		}
@@ -3913,6 +3928,7 @@ session_apply_mixed_decision :: proc(
 				clear_session_segs(&s.display_segs, s.allocator)
 				delete(s.display_segs)
 				s.display_segs = next_disp
+				clear_pending_model(s)
 				_ = sync_prev_segs_from_display(s)
 				return true, .None
 			}
@@ -3926,6 +3942,23 @@ session_apply_mixed_decision :: proc(
 	win := &set.cands[dec.winner_idx]
 	if len(win.segs) == 0 || !display_segs_valid(s, win.segs[:]) {
 		return false, .None
+	}
+	// Verify every winning mixed span matches the current composition's exact typed keys
+	// before installing it into `s.decided_mixed` or `s.display_segs`.
+	bm, bm_ok := extract_key_boundaries(s, s.settled_end)
+	bm_ptr: ^Key_Boundary_Map = &bm if bm_ok else nil
+	span_n := min(win.span_count, MAX_DECIDED_MIXED)
+	for i in 0 ..< span_n {
+		sp := win.spans[i]
+		if !session_mixed_span_matches_typed(s, bm_ptr, &sp) {
+			return false, .None
+		}
+		for j in i + 1 ..< span_n {
+			sp2 := win.spans[j]
+			if sp.start < sp2.end && sp2.start < sp.end {
+				return false, .None
+			}
+		}
 	}
 
 	// Check if surface actually differs from current display_segs.
@@ -3980,6 +4013,7 @@ session_apply_mixed_decision :: proc(
 	resolve_focused_seg(s, fpos, has_fpos)
 	s.english.pair_visible = false
 	s.english.visible = false
+	clear_pending_model(s)
 
 	_ = sync_prev_segs_from_display(s)
 	return cur_surf != win.surface, .None

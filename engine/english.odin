@@ -584,21 +584,39 @@ typed_keys_on_backspace :: proc(s: ^Session) {
 	}
 	want_r := u8(s.comp.reading)
 	want_p := s.kana_state.pending_len
+	first_popped := Typed_Key{}
+	has_first_popped := false
 	for s.typed.count > 0 {
+		popped := s.typed.entries[s.typed.count - 1]
+		if !has_first_popped {
+			first_popped = popped
+			has_first_popped = true
+		}
 		s.typed.count -= 1
 		s.typed.entries[s.typed.count] = {}
 		if s.typed.count == 0 {
 			break
 		}
-		top := s.typed.entries[s.typed.count - 1]
+		top := &s.typed.entries[s.typed.count - 1]
 		if top.reading == want_r && top.pending == want_p {
+			return
+		}
+		// Erasing a single pending byte whose key had independently flushed prior pending
+		// key(s) into `[first_popped.prev_reading, want_r)`: keep the prior key as the exact
+		// owner of `want_r` (with `pending == 0`) instead of discarding it as unknown.
+		if want_p == 0 && first_popped.reading == want_r &&
+		   first_popped.prev_reading < want_r && first_popped.pending == 1 &&
+		   top.reading == first_popped.prev_reading && top.pending > 0 {
+			top.reading = want_r
+			top.pending = 0
 			return
 		}
 		if top.reading < want_r && want_p == 0 && top.pending == 0 {
 			break
 		}
 	}
-	// Backspace cut inside a multi-rune or flushed sequence: mark [prev_reading, want_r) unknown.
+	// Backspace cut inside a multi-rune or flushed sequence: mark [prev_reading, want_r) unknown
+	// and invalidate any decided_mixed span overlapping the unknown region.
 	if want_r > 0 || want_p > 0 {
 		if s.typed.count < MAX_TYPED_KEYS {
 			prev_r := s.typed.entries[s.typed.count - 1].reading if s.typed.count > 0 else u8(0)
@@ -610,8 +628,12 @@ typed_keys_on_backspace :: proc(s: ^Session) {
 				reading      = want_r,
 			}
 			s.typed.count += 1
+			if want_r > prev_r {
+				decided_mixed_remove_overlapping(s, u16(prev_r), u16(want_r))
+			}
 		} else {
 			s.typed.overflowed = true
+			decided_mixed_clear(s)
 		}
 	}
 }
@@ -644,8 +666,12 @@ typed_keys_drop_pending :: proc(s: ^Session) {
 				reading      = want_r,
 			}
 			s.typed.count += 1
+			if want_r > prev_r {
+				decided_mixed_remove_overlapping(s, u16(prev_r), u16(want_r))
+			}
 		} else {
 			s.typed.overflowed = true
+			decided_mixed_clear(s)
 		}
 	}
 }
@@ -656,6 +682,24 @@ typed_keys_on_flush :: proc(s: ^Session) {
 		return
 	}
 	last := &s.typed.entries[s.typed.count - 1]
+	old_p := int(last.pending)
+	// If `last` had BOTH emitted earlier pending bytes up to `last.reading` AND started a new
+	// pending sequence (`old_p > 0 && last.reading > last.prev_reading`), preserve the exact
+	// intermediate boundary `mid_r := last.reading` on the preceding entry before advancing `last`.
+	if old_p > 0 && last.reading > last.prev_reading && s.comp.reading > u16(last.reading) {
+		k_mid := s.typed.count - old_p
+		if k_mid > 0 && k_mid < s.typed.count {
+			mid_r := last.reading
+			s.typed.entries[k_mid - 1].reading = mid_r
+			s.typed.entries[k_mid - 1].pending = 0
+			for j in k_mid ..< s.typed.count - 1 {
+				s.typed.entries[j].prev_reading = mid_r
+				s.typed.entries[j].reading = mid_r
+				s.typed.entries[j].pending = u8(j - k_mid + 1)
+			}
+			last.prev_reading = mid_r
+		}
+	}
 	last.reading = u8(s.comp.reading)
 	last.pending = s.kana_state.pending_len
 }

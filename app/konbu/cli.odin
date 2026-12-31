@@ -7,7 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 
-KONBU_VERSION :: "0.1.3"
+KONBU_VERSION :: "0.1.4"
 
 CLI_Mode :: enum u8 {
 	Run_IMK_Server,

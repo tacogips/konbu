@@ -219,6 +219,14 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		if n_runes > int(compose.MAX_READING) || out_len > len(s.reading_buf) {
 			return .Reading_Too_Long
 		}
+		next_comp := s.comp
+		teff := compose.type_kana(&next_comp, u16(n_runes))
+		if teff.pass || next_comp.gen == s.comp.gen {
+			return .None
+		}
+		if teff.insert > 0 {
+			session_guard_before_commit(s)
+		}
 		// Pre-reserve total combined output and pre-allocate the flushed tail segment before mutating anything (LT2).
 		surf_bytes, read_bytes := measure_prefix_text(s, s.comp.reading, flushed_str, flushed_str)
 		if rerr := reserve_commit_buffers(s, surf_bytes, read_bytes, true, trigger == .Enter); rerr != .None {
@@ -233,11 +241,6 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 			free_session_seg(&tail_seg, s.allocator)
 		}
 
-		next_comp := s.comp
-		teff := compose.type_kana(&next_comp, u16(n_runes))
-		if teff.pass || next_comp.gen == s.comp.gen {
-			return .None
-		}
 		if teff.insert > 0 {
 			_, _, serr := stage_prefix_text(s, teff.insert, false, true, false)
 			if serr != .None do return .Out_Of_Memory
@@ -330,6 +333,10 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 	}
 
 	if ceff.insert > 0 {
+		// Commit-time invariant guard: if the reading-coverage, overlay, or mixed-span invariant
+		// fails before commit, replace the staged view with the plain conversion of the full reading
+		// (or raw full reading on allocation failure) so typed text is never lost or corrupted.
+		session_guard_before_commit(s)
 		stage_pending := trigger != .Secure
 		reserve_undo := trigger == .Enter
 		// Stage exactly the visible word (or previewed whole-composition / mixed-span choice),
@@ -479,6 +486,7 @@ commit_prefix_boundary :: proc(s: ^Session, boundary: u16, reset_bos: bool) -> (
 		s.comp = next_comp
 		return eff, .None
 	}
+	session_guard_before_commit(s)
 
 	cut_n := eff.insert
 	rem_kana := next_comp.reading

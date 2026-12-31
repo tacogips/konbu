@@ -1600,7 +1600,8 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		st.model_results_ignored += 1
 		return
 	}
-	if entry.active_ticket != 0 && res.ticket != entry.active_ticket {
+	if entry.active_ticket == 0 || res.ticket == 0 || res.ticket != entry.active_ticket ||
+	   (entry.active_round != 0 && res.meta.round != entry.active_round) {
 		st.model_results_ignored += 1
 		return
 	}
@@ -1633,6 +1634,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		req_ctx_range := res.job.context_range if res.job != nil else (entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range))
 
 		if res.delivery == .Scores && res.status == .Scores &&
+		   res.job != nil && entry.sess.comp.reading > 0 &&
 		   entry_in_calm_live_edit(entry) && entry.sess.comp.gen == res.meta.gen {
 			sc := worker.result_scores(res)
 			if len(sc) == set.count + 1 {
@@ -1966,10 +1968,12 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		)
 		return
 	}
-	if res.ticket == entry.active_ticket {
-		entry.active_ticket = 0
-		entry.active_round = 0
+	if (res.meta.round != 1 && res.meta.round != 2) || res.meta.round != entry.active_round {
+		st.model_results_ignored += 1
+		return
 	}
+	entry.active_ticket = 0
+	entry.active_round = 0
 
 	params := effective_rank_params(st)
 	req_left := res.job.left if res.job != nil else (entry.ctx_left if (st.use_context && entry.has_context) else "")
@@ -2045,15 +2049,13 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 
 	cands := engine.session_candidates(&entry.sess)
 	rd := engine.session_reading(&entry.sess)
-	if len(rd) == 0 && res.job != nil {
-		rd = res.job.reading
-	}
 
 	// Deliver any reading-verified, scored generated candidates through `core/compose.add_generated`
 	// BEFORE `session_scores` finalizes (or holds) the generation, matching `engine/model_rank.odin`.
 	gen_cands := worker.result_generated(res)
 	gen_scores := worker.result_generated_scores(res)
-	if len(gen_cands) > 0 && len(gen_scores) == len(gen_cands) && len(rd) > 0 {
+	gen_reading_ok := len(rd) > 0 && (res.job == nil || res.job.reading == rd)
+	if gen_reading_ok && len(gen_cands) > 0 && len(gen_scores) == len(gen_cands) {
 		lp_g: [model.MAX_BEAMS]i32
 		qn_g, qok_g := engine.quantize_scores(gen_scores, lp_g[:])
 		if qok_g && qn_g > 0 {

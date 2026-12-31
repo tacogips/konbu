@@ -2538,6 +2538,7 @@ test_part_b_selection_placement_multiline_focus_and_composing_unchanged :: proc(
 		fc.first_rect = Rect{x = 300, y = 500, w = 2, h = 18}
 		c := fake_client_table(&fc)
 		_ = session_set_client_override(st, id, &c)
+		defer _ = session_set_client_override(st, id, nil)
 
 		st.panel_show_override = proc(p: ^panel.Panel, cocoa_anchor: panel.Rect, level: i32) -> panel.Error {
 			g_log.cands_calls += 1

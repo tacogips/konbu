@@ -183,7 +183,8 @@ Session :: struct {
 	step_started_new_comp:  bool,
 	step_prefix_committed:  bool,
 	step_auto_space:        bool,
-	step_trim_cut:          u16,
+	step_trim_cut:              u16,
+	invariant_commit_fallbacks: u64,
 
 	// Saved staged commit awaiting client confirmation (synchronized with comp.pending_insert).
 	pending_commit_reading:       strings.Builder,
@@ -1160,19 +1161,29 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 				break
 			}
 		}
+		is_decided_mixed := false
+		for mi in 0 ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
+			sp := s.decided_mixed[mi]
+			if sp.start == tsg.start && sp.end == tsg.end && mixed_span_surface(&sp) == surf {
+				is_decided_mixed = true
+				break
+			}
+		}
 
 		if apply_keep && pm_clamped > 0 {
 			kr := segs.keep_surface(new_core[:m_clamped], u32(m_clamped), prev_core[:pm_clamped], u32(pm_clamped), u32(i))
 			if kr.keep && int(kr.prev_idx) < pm_clamped {
 				prev_sg := s.prev_segs[kr.prev_idx]
-				surf = prev_sg.surface
-				first_lid = prev_sg.first_lid
-				last_rid = prev_sg.last_rid
-				has_proper_noun = prev_sg.has_proper_noun
-				model_cov = prev_sg.model_covered
-				is_typed_ascii = prev_sg.is_typed_ascii
-				fixed = fixed || prev_sg.fixed
-				unchanged = prev_sg.unchanged_count + 1 if prev_sg.unchanged_count < 255 else 255
+				if !is_decided_mixed || prev_sg.surface == surf {
+					surf = prev_sg.surface
+					first_lid = prev_sg.first_lid
+					last_rid = prev_sg.last_rid
+					has_proper_noun = prev_sg.has_proper_noun
+					model_cov = prev_sg.model_covered
+					is_typed_ascii = prev_sg.is_typed_ascii
+					fixed = fixed || prev_sg.fixed
+					unchanged = prev_sg.unchanged_count + 1 if prev_sg.unchanged_count < 255 else 255
+				}
 			}
 		}
 

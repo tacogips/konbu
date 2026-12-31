@@ -579,6 +579,7 @@ feed_kana_to_compose :: proc(
 			free_session_seg(&raw_seg, s.allocator)
 		}
 
+		session_guard_before_commit(s)
 		if s.comp.mode == .Choose && s.mixed_span_preview && s.mixed_preview_len > 0 {
 			mixed := string(s.mixed_preview_buf[:s.mixed_preview_len])
 			append_sp := commit_should_append_space(s, 0, mixed, true, !next_is_closing_punct)
@@ -820,6 +821,11 @@ flush_pending_into_compose :: proc(s: ^Session, agg_eff: ^compose.Effect, run_ca
 		}
 		if !s.step_started_new_comp {
 			typed_keys_on_flush(s)
+		}
+		if decided_mixed_prune_invalid(s) && s.comp.live && s.comp.mode == .Edit && !s.comp.escaped && s.comp.reading > 0 {
+			if run_conversion(s, false) == .None {
+				_ = sync_prev_segs_from_display(s)
+			}
 		}
 		if run_cap_trim {
 			if terr := try_cap_trim(s, agg_eff); terr != .None do return terr
@@ -1196,6 +1202,7 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 						if rerr := reserve(&s.out_marked.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 						if rerr := reserve(&s.out_pending.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 					}
+					session_guard_before_commit(s)
 					next_closing := is_closing_punct_rune(key.r)
 					if s.comp.mode == .Choose && s.mixed_span_preview && s.mixed_preview_len > 0 {
 						mixed := string(s.mixed_preview_buf[:s.mixed_preview_len])
@@ -1912,6 +1919,14 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			} else {
 				typed_keys_on_backspace(s)
 			}
+			if decided_mixed_prune_invalid(s) && s.comp.live && s.comp.mode == .Edit && !s.comp.escaped && s.comp.reading > 0 {
+				if run_conversion(s, false) == .None {
+					_ = sync_prev_segs_from_display(s)
+				}
+				if rebuilt, rerr := build_step_output(s, out.effect, out.pass, out.erased_kana, out.erased_pending, out.restored_kana); rerr == .None {
+					out = rebuilt
+				}
+			}
 			english_after_edit(s, key, fresh, &out)
 		}
 		return out, err
@@ -2411,24 +2426,36 @@ session_add_generated :: proc(
 	if s.scores_invalid_gen != 0 && s.scores_invalid_gen == s.comp.gen && gen == s.comp.gen {
 		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 	}
+	if s.decided_mixed_count > 0 || len(s.constraints) > 0 {
+		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
+	}
 	next_comp := s.comp
 	eff := compose.add_generated(&next_comp, gen, u8(n))
 	if eff.pass || !eff.accepted {
 		return build_step_output(s, eff, eff.pass)
 	}
 
+	rd := active_reading(s)
 	aligned: [compose.MAX_GEN_CANDS]Candidate_Output
+	aligned_lp: [compose.MAX_GEN_CANDS]i32
 	aligned_n := 0
 	defer for ai in 0 ..< aligned_n {
 		free_candidate_output(&aligned[ai], s.allocator)
 	}
 	for i in 0 ..< n {
+		if len(rd) > 0 && s.eng != nil && !verify_reading(s.eng.dict, rd, gen_cands[i].surface) {
+			continue
+		}
 		ac, aerr := align_beam_candidate_segments(s, gen_cands[i], s.allocator)
 		if aerr != .None {
 			return Step_Output{}, .Out_Of_Memory
 		}
 		aligned[aligned_n] = ac
+		aligned_lp[aligned_n] = lp500s[i]
 		aligned_n += 1
+	}
+	if aligned_n == 0 {
+		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 	}
 
 	eff_params := effective_rank_params(params, left, right, context_range)
@@ -2437,15 +2464,15 @@ session_add_generated :: proc(
 	eff_cs := effective_session_constraints(s, cs_buf[:])
 	ch := rerank_extra_candidates(
 		aligned[:aligned_n],
-		lp500s[:aligned_n],
-		active_reading(s),
+		aligned_lp[:aligned_n],
+		rd,
 		base,
 		eff_cs,
 		eff_params.lm_weight,
 		eff_params.dict_weight,
 		eff_params.name_margin,
 	)
-	if rerr := record_scored_candidates(s, aligned[:aligned_n], lp500s[:aligned_n], base, true, eff_params, true); rerr != .None {
+	if rerr := record_scored_candidates(s, aligned[:aligned_n], aligned_lp[:aligned_n], base, true, eff_params, true); rerr != .None {
 		return Step_Output{}, rerr
 	}
 	if ch.found && int(ch.idx) < aligned_n {
@@ -2571,6 +2598,7 @@ session_scores :: proc(
 session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
 	s.english = {}
+	decided_mixed_clear(s)
 	session_clear_kana_list_decision(s)
 	eff := compose.set_live(&s.comp, on)
 	if eff.pass {

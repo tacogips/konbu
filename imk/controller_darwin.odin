@@ -1019,6 +1019,16 @@ imp_will_close :: proc "c" (self: rawptr, _cmd: NS.SEL) {
 
 	id := controller_session_id(self)
 	if id != 0 {
+		if entry, ok := session_table_lookup(&g_session_table, id); ok && !entry.closed && entry.in_flight == 0 && entry.has_sess &&
+		   !entry.sess.comp.secure &&
+		   (entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0 || entry.sess.comp.pending_insert > 0) {
+			client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
+			objc_c: Client
+			client := resolve_callback_client(entry, client_obj, &objc_c)
+			if client != nil {
+				session_commit(&g_session_table, id, client)
+			}
+		}
 		set_controller_session_id(self, 0)
 		_ = session_table_remove(&g_session_table, id)
 	}

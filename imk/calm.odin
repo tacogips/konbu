@@ -1095,3 +1095,47 @@ session_flush_calm_for_passthrough :: proc(st: ^Session_Table, id: Session_ID, c
 		sync_calm_timer(st)
 	}
 }
+
+Session_Host_Invariant_Kind :: enum u8 {
+	None = 0,
+	Engine_Invariant,
+	Calm_Tiling_Mismatch,
+	Calm_Seg_Empty,
+	Calm_English_Missing,
+}
+
+Session_Host_Invariant_Error :: struct {
+	kind:       Session_Host_Invariant_Kind,
+	engine_err: engine.Session_Invariant_Error,
+}
+
+// Check both the engine-level session invariant and the host calm-display tiling invariant.
+session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: Session_Host_Invariant_Error) {
+	if entry == nil || !entry.has_sess {
+		return true, {}
+	}
+	eng_ok, eng_err := engine.session_check_invariant(&entry.sess)
+	if !eng_ok {
+		return false, Session_Host_Invariant_Error{
+			kind       = .Engine_Invariant,
+			engine_err = eng_err,
+		}
+	}
+	if entry_in_calm_live_edit(entry) && entry.sess.comp.reading > 0 {
+		if entry.calm.shown_english {
+			if entry.sess.english.count == 0 {
+				return false, Session_Host_Invariant_Error{kind = .Calm_English_Missing}
+			}
+		} else if len(entry.calm.segs) > 0 {
+			if !calm_segs_tile_reading(&entry.sess, entry.calm.segs[:]) {
+				return false, Session_Host_Invariant_Error{kind = .Calm_Tiling_Mismatch}
+			}
+			for sg in entry.calm.segs {
+				if len(sg.surface) == 0 {
+					return false, Session_Host_Invariant_Error{kind = .Calm_Seg_Empty}
+				}
+			}
+		}
+	}
+	return true, {}
+}

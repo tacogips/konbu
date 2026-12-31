@@ -337,6 +337,7 @@ test_pause_once_english_round_latin_keys_reload_and_kagi_context :: proc(t: ^tes
 	defer fake_client_destroy(&fc)
 	c := fake_client_table(&fc)
 	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
 
 	en_before := ctrl.english_score_calls
 	for ch in "kyouhaiitenkidesu" {
@@ -359,6 +360,7 @@ test_pause_once_english_round_latin_keys_reload_and_kagi_context :: proc(t: ^tes
 	defer fake_client_destroy(&fc_open)
 	c_open := fake_client_table(&fc_open)
 	testing.expect(t, session_set_client_override(st, id, &c_open))
+	defer _ = session_set_client_override(st, id, nil)
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = '"', latin = '"'}))
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 	cands_q, _ := engine.session_seg_candidates(&entry.sess)
@@ -514,6 +516,7 @@ test_romaji_choose_english_round_and_empty_pair_calm_pause :: proc(t: ^testing.T
 		defer fake_client_destroy(&fc)
 		c := fake_client_table(&fc)
 		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
 
 		controller_set_mode(ctl, INPUT_MODE_KANA)
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("(", 0x19, NSEVENT_MOD_SHIFT)))
