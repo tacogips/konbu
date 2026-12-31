@@ -21,35 +21,56 @@ Fake_Op :: enum u8 {
 	Set_Marked_Text,
 }
 
+// Which Client method is currently executing on a Fake_Client (used by `on_client_call`
+// to simulate macOS InputMethodKit pumping the run loop and delivering re-entrant events).
+Fake_Call_Kind :: enum u8 {
+	Supports_Property,
+	Bundle_Identifier,
+	Selected_Range,
+	Marked_Range,
+	Length,
+	String_From_Range,
+	Insert_Text,
+	Set_Marked_Text,
+	Select_Input_Mode,
+	Window_Level,
+	First_Rect,
+}
+
 Fake_Client_Config :: struct {
-	bundle_id:                string,
-	no_document_access:       bool, // supportsProperty returns false and selectedRange returns NOT_FOUND
-	selected_range_not_found: bool, // supportsProperty returns true but selectedRange returns NOT_FOUND
-	ignore_replacement_range: bool, // insertText and setMarkedText ignore replacementRange and use cursor/marked
-	shorter_range_limit:      u32,  // if > 0, cap stringFromRange to at most this many UTF-16 units
-	shorter_keep_tail:        bool, // when capping left-side reads, keep the suffix closest to the cursor
+	bundle_id:                  string,
+	no_document_access:         bool, // supportsProperty returns false and selectedRange returns NOT_FOUND
+	selected_range_not_found:   bool, // supportsProperty returns true but selectedRange returns NOT_FOUND
+	ignore_replacement_range:   bool, // insertText and setMarkedText ignore replacementRange and use cursor/marked
+	shorter_range_limit:        u32,  // if > 0, cap stringFromRange to at most this many UTF-16 units
+	shorter_keep_tail:          bool, // when capping left-side reads, keep the suffix closest to the cursor
 	throw_past_end:             bool, // stringFromRange returns false (exception) when req extends past doc end
 	throw_on_string_from_range: bool, // stringFromRange always returns false (unreadable text)
-	throw_on_insert:          bool, // insertText fails before mutating on every call
-	throw_on_insert_count:    int,  // if > 0, insertText fails before mutating and decrements this count
-	throw_after_insert:       bool, // insertText mutates document first, then returns false (post-mutation exception)
-	throw_after_insert_count: int,  // if > 0, insertText mutates first, decrements count, then returns false
+	throw_on_insert:            bool, // insertText fails before mutating on every call
+	throw_on_insert_count:      int,  // if > 0, insertText fails before mutating and decrements this count
+	throw_after_insert:         bool, // insertText mutates document first, then returns false (post-mutation exception)
+	throw_after_insert_count:   int,  // if > 0, insertText mutates first, decrements count, then returns false
 	throw_on_set_marked:        bool,
 	throw_on_select_input_mode: bool,
 	on_select_input_mode:       proc(fc: ^Fake_Client, mode_id: string),
 	throw_on_bundle_id:         bool,
-	throw_on_marked_range:    bool,
-	throw_on_length:          bool,
-	throw_on_first_rect:      bool,
-	on_first_rect:            proc(fc: ^Fake_Client, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
-	imk_range_mode:           bool, // simulate macOS InputMethodKit markedRange/selectedRange reporting after replacing setMarkedText
-	unwritten_actual_range:   bool, // leave actualRange as NOT_FOUND_RANGE
-	unwritten_left_only:      bool, // leave actualRange unwritten only when req ends at or before selection start
-	unwritten_right_only:     bool, // leave actualRange unwritten only when req starts at or after selection end
-	surrogate_mode:           Surrogate_Mode,
-	mutate_before_call:       proc(fc: ^Fake_Client),
-	mutate_on_op:             Fake_Op,
-	mutate_at_call:           int,  // 1-indexed call number for `mutate_on_op`
+	throw_on_marked_range:      bool,
+	marked_range_always_empty:  bool, // markedRange always returns NOT_FOUND_RANGE even while marked text exists
+	marked_range_always_zero:   bool, // markedRange always returns {0, 0} even while marked text exists
+	marked_range_wrong_len:     bool, // markedRange returns a wrong non-zero length (1 when actual != 1, else 2)
+	throw_on_length:            bool,
+	throw_on_first_rect:        bool,
+	on_first_rect:              proc(fc: ^Fake_Client, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
+	imk_range_mode:             bool, // simulate macOS InputMethodKit markedRange/selectedRange reporting after replacing setMarkedText
+	unwritten_actual_range:     bool, // leave actualRange as NOT_FOUND_RANGE
+	unwritten_left_only:        bool, // leave actualRange unwritten only when req ends at or before selection start
+	unwritten_right_only:       bool, // leave actualRange unwritten only when req starts at or after selection end
+	surrogate_mode:             Surrogate_Mode,
+	mutate_before_call:         proc(fc: ^Fake_Client),
+	mutate_on_op:               Fake_Op,
+	mutate_at_call:             int,  // 1-indexed call number for `mutate_on_op`
+	on_client_call:             proc(fc: ^Fake_Client, kind: Fake_Call_Kind, user: rawptr),
+	on_client_call_user:        rawptr,
 }
 
 // In-memory UTF-8 text buffer implementing Client for deterministic scenario tests (design 12).
@@ -68,17 +89,20 @@ Fake_Client :: struct {
 	last_first_rect_req:  UTF16_Range,
 	config:               Fake_Client_Config,
 
-	supports_prop_calls:  int,
-	bundle_id_calls:      int,
-	selected_range_calls: int,
-	marked_range_calls:   int,
-	length_calls:         int,
-	string_from_calls:    int,
-	insert_text_calls:         int,
-	set_marked_calls:          int,
-	select_input_mode_calls:   int,
-	last_selected_mode_buf:    [128]u8,
-	last_selected_mode_len:    int,
+	supports_prop_calls:     int,
+	bundle_id_calls:         int,
+	selected_range_calls:    int,
+	marked_range_calls:      int,
+	length_calls:            int,
+	string_from_calls:       int,
+	insert_text_calls:       int,
+	set_marked_calls:        int,
+	select_input_mode_calls: int,
+	window_level_calls:      int,
+	first_rect_calls:        int,
+	in_client_call_hook:     bool,
+	last_selected_mode_buf:  [128]u8,
+	last_selected_mode_len:  int,
 }
 
 // Initialize a Fake_Client with `initial_text` and cursor at the end of the text.
@@ -304,6 +328,52 @@ fake_client_replace_external_bytes :: proc(
 	return true
 }
 
+// Total number of IMKTextInput calls received by `fc`.
+fake_client_total_calls :: proc(fc: ^Fake_Client) -> int {
+	if fc == nil {
+		return 0
+	}
+	return fc.supports_prop_calls +
+		fc.bundle_id_calls +
+		fc.selected_range_calls +
+		fc.marked_range_calls +
+		fc.length_calls +
+		fc.string_from_calls +
+		fc.insert_text_calls +
+		fc.set_marked_calls +
+		fc.select_input_mode_calls +
+		fc.window_level_calls +
+		fc.first_rect_calls
+}
+
+// Reset all per-method call counters on `fc`.
+fake_client_reset_call_counts :: proc(fc: ^Fake_Client) {
+	if fc == nil {
+		return
+	}
+	fc.supports_prop_calls = 0
+	fc.bundle_id_calls = 0
+	fc.selected_range_calls = 0
+	fc.marked_range_calls = 0
+	fc.length_calls = 0
+	fc.string_from_calls = 0
+	fc.insert_text_calls = 0
+	fc.set_marked_calls = 0
+	fc.select_input_mode_calls = 0
+	fc.window_level_calls = 0
+	fc.first_rect_calls = 0
+}
+
+@(private = "file")
+fake_fire_client_call_hook :: proc(fc: ^Fake_Client, kind: Fake_Call_Kind) {
+	if fc == nil || fc.config.on_client_call == nil || fc.in_client_call_hook {
+		return
+	}
+	fc.in_client_call_hook = true
+	defer fc.in_client_call_hook = false
+	fc.config.on_client_call(fc, kind, fc.config.on_client_call_user)
+}
+
 @(private = "file")
 fake_maybe_mutate :: proc(fc: ^Fake_Client, op: Fake_Op, call_num: int) {
 	if fc.config.mutate_before_call != nil &&
@@ -320,6 +390,7 @@ fake_supports_property :: proc(data: rawptr, prop: u32) -> (supported: bool, ok:
 		return false, false
 	}
 	fc.supports_prop_calls += 1
+	fake_fire_client_call_hook(fc, .Supports_Property)
 	if prop == TSM_DOCUMENT_SUPPORT_DOCUMENT_ACCESS {
 		return !fc.config.no_document_access, true
 	}
@@ -333,6 +404,7 @@ fake_bundle_identifier :: proc(data: rawptr, allocator: runtime.Allocator) -> (i
 		return "", false
 	}
 	fc.bundle_id_calls += 1
+	fake_fire_client_call_hook(fc, .Bundle_Identifier)
 	if fc.config.throw_on_bundle_id {
 		return "", false
 	}
@@ -353,6 +425,7 @@ fake_selected_range :: proc(data: rawptr) -> (r: UTF16_Range, ok: bool) {
 		return NOT_FOUND_RANGE, false
 	}
 	fc.selected_range_calls += 1
+	fake_fire_client_call_hook(fc, .Selected_Range)
 	if fc.config.no_document_access || fc.config.selected_range_not_found {
 		return NOT_FOUND_RANGE, true
 	}
@@ -366,8 +439,15 @@ fake_marked_range :: proc(data: rawptr) -> (r: UTF16_Range, ok: bool) {
 		return NOT_FOUND_RANGE, false
 	}
 	fc.marked_range_calls += 1
+	fake_fire_client_call_hook(fc, .Marked_Range)
 	if fc.config.throw_on_marked_range {
 		return NOT_FOUND_RANGE, false
+	}
+	if fc.config.marked_range_always_empty {
+		return NOT_FOUND_RANGE, true
+	}
+	if fc.config.marked_range_always_zero {
+		return UTF16_Range{location = 0, length = 0}, true
 	}
 	if !fc.has_marked {
 		return NOT_FOUND_RANGE, true
@@ -379,7 +459,11 @@ fake_marked_range :: proc(data: rawptr) -> (r: UTF16_Range, ok: bool) {
 	if loc < 0 {
 		return NOT_FOUND_RANGE, true
 	}
-	return UTF16_Range{location = u64(loc), length = u64(fc.marked_len_u16)}, true
+	mlen := u64(fc.marked_len_u16)
+	if fc.config.marked_range_wrong_len {
+		mlen = 1 if mlen != 1 else 2
+	}
+	return UTF16_Range{location = u64(loc), length = mlen}, true
 }
 
 @(private = "file")
@@ -389,6 +473,7 @@ fake_length :: proc(data: rawptr) -> (len_u16: u64, ok: bool) {
 		return NOT_FOUND, false
 	}
 	fc.length_calls += 1
+	fake_fire_client_call_hook(fc, .Length)
 	if fc.config.throw_on_length {
 		return NOT_FOUND, false
 	}
@@ -410,6 +495,7 @@ fake_string_from_range :: proc(
 	}
 	fc.string_from_calls += 1
 	fake_maybe_mutate(fc, .String_From_Range, fc.string_from_calls)
+	fake_fire_client_call_hook(fc, .String_From_Range)
 
 	if fc.config.throw_on_string_from_range || !range_valid(req) {
 		return String_Result{actual = NOT_FOUND_RANGE}, false
@@ -567,6 +653,7 @@ fake_insert_text :: proc(data: rawptr, s: string, replacement: UTF16_Range) -> (
 	fc.imk_marked_offset = 0
 	fc.sel_start_u16 = target_start + new_u16
 	fc.sel_len_u16 = 0
+	fake_fire_client_call_hook(fc, .Insert_Text)
 	if fc.config.throw_after_insert {
 		return false
 	}
@@ -652,6 +739,7 @@ fake_set_marked_text :: proc(
 			fc.sel_len_u16 = u32(sel_len)
 		}
 	}
+	fake_fire_client_call_hook(fc, .Set_Marked_Text)
 	return true
 }
 
@@ -670,6 +758,7 @@ fake_select_input_mode :: proc(data: rawptr, mode_id: string) -> (ok: bool) {
 		return false
 	}
 	fc.select_input_mode_calls += 1
+	fake_fire_client_call_hook(fc, .Select_Input_Mode)
 	if fc.config.throw_on_select_input_mode {
 		return false
 	}
@@ -688,6 +777,8 @@ fake_window_level :: proc(data: rawptr) -> (level: i32, ok: bool) {
 	if fc == nil {
 		return 0, false
 	}
+	fc.window_level_calls += 1
+	fake_fire_client_call_hook(fc, .Window_Level)
 	return fc.window_level, true
 }
 
@@ -697,6 +788,8 @@ fake_first_rect :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: 
 	if fc == nil || !range_valid(req) || fc.config.throw_on_first_rect {
 		return {}, NOT_FOUND_RANGE, false
 	}
+	fc.first_rect_calls += 1
+	fake_fire_client_call_hook(fc, .First_Rect)
 	fc.last_first_rect_req = req
 	if fc.config.on_first_rect != nil {
 		return fc.config.on_first_rect(fc, req)

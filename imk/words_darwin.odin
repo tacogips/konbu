@@ -104,7 +104,7 @@ deliver_word_scores :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 			buf: [4096]u8
 			if text, valid := capture_real_marked(entry, buf[:]); valid {
 				mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
-				if entry.closed || entry.deferred_commit || entry.deferred_deactivate do return
+				if entry.closed || entry_has_deferred_stop(entry) do return
 				if accepted && mstat != .Refused {
 					_ = calm_sync_from_real(st, entry)
 				}

@@ -193,8 +193,7 @@ Fix_Guard_Ctx :: struct {
 @(private = "file")
 fix_callback_aborted :: proc(st: ^Session_Table, entry: ^Session_Entry) -> bool {
 	if entry == nil || entry.closed || !entry.active ||
-		entry.deferred_deactivate || entry.deferred_commit ||
-		entry.deferred_secure_check || entry.deferred_mode_pending {
+		deferred_queue_has_fix_abort(&entry.deferred) {
 		return true
 	}
 	if st != nil && st.is_secure_input != nil && st.is_secure_input() {
@@ -876,14 +875,25 @@ session_start_check :: proc(st: ^Session_Table, id: Session_ID, client: ^Client)
 		return false
 	}
 	entry, ok := session_table_lookup(st, id)
-	if !ok || !entry.active || !entry.has_sess || entry.closed {
+	if !ok || !entry.has_sess || entry.closed || entry.closing {
 		return false
 	}
-	if entry.in_flight > 0 {
+	if !entry.active && !entry.activating && !entry.pending_active {
+		return false
+	}
+	if entry.in_flight > 0 || entry.activating {
+		return deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Start_Check})
+	}
+	if entry.deferred.len > 0 {
+		pushed := deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Start_Check})
+		resume_deferred_drain(st, entry, client)
+		return pushed
+	}
+	if !entry.active {
 		return false
 	}
 
-	begin_entry_callback(entry)
+	begin_entry_callback(entry, can_compose = true)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)

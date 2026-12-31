@@ -98,17 +98,16 @@ Session_Entry :: struct {
 	sess:               engine.Session,
 	has_sess:           bool,
 
-	// Reentrancy & deferred destruction state (LP6, LL2).
+	// Reentrancy, lifecycle serialization & bounded FIFO deferred event queue (LP6, LL2).
 	in_flight:             int,
+	in_flight_can_compose: bool,
+	activating:            bool,
+	closing:               bool,
+	pending_active:        bool,
 	closed:                bool,
-	deferred_secure_check: bool,
-	deferred_commit:       bool,
-	deferred_deactivate:   bool,
-	deferred_activate:     bool,
-	deferred_mode_pending: bool,
-	deferred_mode:         Input_Mode,
-	deferred_mode_select:  bool,
-	deferred_live_toggles: int,
+	deferred:              Deferred_Queue,
+	cb_cache:              Client_Callback_Cache,
+	cb_cache_client_data:  rawptr,
 
 	// Surrounding text read once at the start of a composition, cleared on focus change or after 60 s.
 	ctx_left:           string,
@@ -145,17 +144,21 @@ Session_Entry :: struct {
 
 	// Tracked composition mark state on the target client (LP2) and last confirmed
 	// marked text + selection so identical updates never call the client (design 7.2).
+	// `mark_range_verified` is true iff this client reported the exact expected markedRange
+	// during this very composition (prevents dropping text on clients whose markedRange is broken).
 	mark_state:                Mark_State,
+	mark_range_verified:       bool,
 	mark_client_data:          rawptr,
 	mark_client_set_marked_fn: proc(data: rawptr, text: string, selection: UTF16_Range, replacement: UTF16_Range) -> (ok: bool),
 	last_marked_text:          strings.Builder,
 	last_marked_sel:           UTF16_Range,
+	last_marked_len_u16:       u64,
 	has_last_marked:           bool,
 
 	// Calm live-conversion presentation state and timers (design 7.2).
 	calm:                      Calm_State,
 
-	// Word prediction presentation, client-range watch, and async request tracking.
+	// Word prediction presentation, on-demand range verification, and async request tracking.
 	predict_display:             Predict_Display_Mode,
 	predict_attempt_gen:         u32,
 	predict_pending:             ^Predict_Pending,
@@ -164,8 +167,7 @@ Session_Entry :: struct {
 	predict_has_expected_sel:    bool,
 	predict_expected_sel:        UTF16_Range,
 	predict_shown_ns:            i64,
-	predict_last_answer_ns:      i64,
-	predict_watch_deadline_ns:   i64,
+	predict_dismiss_deadline_ns: i64,
 
 	// Active InputMethodKit markedRange offset (raw_mr.location - real_mr.location) after undo (U4).
 	// Valid only for the active composition on `mark_client_*`; cleared on composition end, focus change, or new client.
@@ -180,8 +182,16 @@ Session_Entry :: struct {
 	client_override:    ^Client,
 
 	// Observability counters (counts only; no text is ever logged).
-	context_read_calls: int,
-	path_ok_failures:   u64,
+	context_read_calls:         int,
+	path_ok_failures:           u64,
+	queued_keys_enqueued:       u64,
+	queued_keys_drained:        u64,
+	key_queue_overflows:        u64,
+	queued_unconsumed_text:     u64,
+	queued_unconsumed_non_text: u64,
+	queued_keys_dropped_secure: u64,
+	queued_keys_dropped_close:  u64,
+	key_queue_drain_limit_hits: u64,
 
 	// Background model request & round-2 tracking (design 5.3, 9.2).
 	active_ticket:            u32,
@@ -257,8 +267,17 @@ Session_Table :: struct {
 	is_secure_input:         proc() -> bool,
 	current_input_source:    proc(buf: []u8) -> (id: string, ok: bool),
 	now_mono_ns:             proc() -> i64,
-	default_client_override: ^Client,
-	total_path_ok_failures:  u64,
+	default_client_override:    ^Client,
+	total_path_ok_failures:     u64,
+	queued_keys_enqueued:       u64,
+	queued_keys_drained:        u64,
+	key_queue_overflows:        u64,
+	queued_unconsumed_text:     u64,
+	queued_unconsumed_non_text: u64,
+	queued_keys_dropped_secure: u64,
+	queued_keys_dropped_close:  u64,
+	key_queue_drain_limit_hits: u64,
+	unknown_controller_events:  u64,
 
 	// Privacy expiry timer configuration and hooks (design 13, LL5).
 	privacy_expire_ns:       i64,
@@ -336,13 +355,12 @@ Session_Table :: struct {
 	on_init_controller_ref:    proc(slot: ^rawptr, ctrl: rawptr),
 	on_destroy_controller_ref: proc(slot: ^rawptr),
 
-	// Word prediction prefix index, count-only own learning, watch timers, and counters (counts only; no text logged).
+	// Word prediction prefix index, count-only own learning, unanswered timeout, and counters (counts only; no text logged).
 	predict_index:              engine.Predict_Index,
 	predict_index_ready:        bool,
 	predict_learning:           engine.Predict_Learning,
 	predict_learning_ready:     bool,
 	predict_learning_path:      string,
-	predict_watch_ns:           i64,
 	predict_timeout_ns:         i64,
 	predict_requests_published: u64,
 	predict_results_applied:    u64,
@@ -404,7 +422,6 @@ session_table_init :: proc(
 		privacy_expire_ns = PRIVACY_EXPIRE_NS,
 		calm_pause_ns       = CALM_PAUSE_MS * 1_000_000,
 		calm_fallback_ns    = CALM_MODEL_FALLBACK_MS * 1_000_000,
-		predict_watch_ns    = PREDICT_WATCH_INTERVAL_MS * 1_000_000,
 		predict_timeout_ns  = PREDICT_UNANSWERED_TIMEOUT_MS * 1_000_000,
 		use_context         = true,
 		context_range       = model.default_context_range(),
@@ -712,12 +729,9 @@ read_or_fallback_context :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 	return ctx
 }
 
-// Drop fallback own-text left context when an unhandled keyDown passes through to the client
-// (e.g. Tab, ForwardDelete, Home, End, function or multi-scalar keys).
-@(private = "package")
-session_note_passthrough_key :: proc(st: ^Session_Table, id: Session_ID) {
-	entry, ok := session_table_lookup(st, id)
-	if !ok || entry.in_flight > 0 {
+@(private = "file")
+clear_entry_passthrough_state :: proc(st: ^Session_Table, entry: ^Session_Entry) {
+	if entry == nil {
 		return
 	}
 	cleared := false
@@ -732,6 +746,17 @@ session_note_passthrough_key :: proc(st: ^Session_Table, id: Session_ID) {
 	if cleared {
 		sync_privacy_timer_after_clear(st)
 	}
+}
+
+// Drop fallback own-text left context when an unhandled keyDown passes through to the client
+// (e.g. Tab, ForwardDelete, Home, End, function or multi-scalar keys).
+@(private = "package")
+session_note_passthrough_key :: proc(st: ^Session_Table, id: Session_ID) {
+	entry, ok := session_table_lookup(st, id)
+	if !ok || entry.in_flight > 0 {
+		return
+	}
+	clear_entry_passthrough_state(st, entry)
 }
 
 @(private = "file")
@@ -831,6 +856,7 @@ clear_entry_last_marked :: proc(entry: ^Session_Entry) {
 	}
 	strings.builder_reset(&entry.last_marked_text)
 	entry.last_marked_sel = NOT_FOUND_RANGE
+	entry.last_marked_len_u16 = 0
 	entry.predict_expected_marked = NOT_FOUND_RANGE
 	entry.predict_expected_sel = NOT_FOUND_RANGE
 	entry.has_last_marked = false
@@ -849,6 +875,8 @@ set_entry_last_marked :: proc(entry: ^Session_Entry, text_utf8: string, sel: UTF
 			return
 		}
 	}
+	u16_len, u_ok := utf16_len_of_utf8(text_utf8)
+	entry.last_marked_len_u16 = u64(u16_len) if u_ok else 0
 	entry.last_marked_sel = sel
 	entry.has_last_marked = true
 }
@@ -860,6 +888,7 @@ set_entry_mark :: proc(entry: ^Session_Entry, client: ^Client, state: Mark_State
 	}
 	if state == .None || client == nil {
 		entry.mark_state = .None
+		entry.mark_range_verified = false
 		entry.mark_client_data = nil
 		entry.mark_client_set_marked_fn = nil
 		clear_entry_marked_offset(entry)
@@ -867,6 +896,7 @@ set_entry_mark :: proc(entry: ^Session_Entry, client: ^Client, state: Mark_State
 		return
 	}
 	if !same_mark_client(entry, client) {
+		entry.mark_range_verified = false
 		clear_entry_marked_offset(entry)
 		clear_entry_last_marked(entry)
 	} else if state != .Active {
@@ -924,6 +954,51 @@ entry_marked_offset :: proc(ctx: rawptr) -> i64 {
 	return entry.marked_loc_offset
 }
 
+@(private = "file")
+entry_observe_marked_range :: proc(ctx: rawptr, c: ^Client, mr: UTF16_Range, mr_ok: bool) {
+	entry := (^Session_Entry)(ctx)
+	if entry == nil || entry.closed || !mr_ok || !range_valid(mr) || mr.length == 0 {
+		return
+	}
+	if entry.mark_state == .Active && same_mark_client(entry, c) &&
+	   entry.has_last_marked && entry.last_marked_len_u16 > 0 &&
+	   mr.length == entry.last_marked_len_u16 {
+		entry.mark_range_verified = true
+	}
+}
+
+@(private = "package")
+entry_has_deferred_stop :: proc(entry: ^Session_Entry) -> bool {
+	if entry == nil {
+		return false
+	}
+	return deferred_queue_has_stop(&entry.deferred)
+}
+
+@(private = "package")
+entry_has_open_composition :: proc(entry: ^Session_Entry) -> bool {
+	if entry == nil || !entry.has_sess {
+		return false
+	}
+	return entry.sess.comp.mode != .Empty ||
+		entry.sess.kana_state.pending_len > 0 ||
+		entry.sess.comp.pending_insert > 0
+}
+
+@(private = "file")
+drop_queued_keys_for_secure :: proc(st: ^Session_Table, entry: ^Session_Entry) {
+	if entry == nil {
+		return
+	}
+	dropped := deferred_queue_drop_keys(&entry.deferred)
+	if dropped > 0 {
+		entry.queued_keys_dropped_secure += u64(dropped)
+		if st != nil {
+			st.queued_keys_dropped_secure += u64(dropped)
+		}
+	}
+}
+
 @(private = "package")
 guarded_client :: proc(entry: ^Session_Entry, client: ^Client, storage: ^Client) -> ^Client {
 	if client == nil {
@@ -938,13 +1013,34 @@ guarded_client :: proc(entry: ^Session_Entry, client: ^Client, storage: ^Client)
 	if entry != nil {
 		storage.marked_offset_ctx = rawptr(entry)
 		storage.get_marked_offset = entry_marked_offset
+		if entry.cb_cache_client_data != client.data {
+			entry.cb_cache = Client_Callback_Cache{
+				mark_observe_ctx  = rawptr(entry),
+				on_observe_marked = entry_observe_marked_range,
+			}
+			entry.cb_cache_client_data = client.data
+		} else {
+			entry.cb_cache.mark_observe_ctx = rawptr(entry)
+			entry.cb_cache.on_observe_marked = entry_observe_marked_range
+		}
+		storage.cache = &entry.cb_cache
 	}
 	return storage
 }
 
 @(private = "package")
-begin_entry_callback :: proc(entry: ^Session_Entry) {
+begin_entry_callback :: proc(entry: ^Session_Entry, can_compose := false) {
 	if entry != nil {
+		if entry.in_flight == 0 {
+			entry.cb_cache = Client_Callback_Cache{
+				mark_observe_ctx  = rawptr(entry),
+				on_observe_marked = entry_observe_marked_range,
+			}
+			entry.cb_cache_client_data = nil
+			entry.in_flight_can_compose = can_compose
+		} else if can_compose {
+			entry.in_flight_can_compose = true
+		}
 		entry.in_flight += 1
 	}
 }
@@ -959,6 +1055,11 @@ finish_entry_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, client:
 	}
 	entry.in_flight -= 1
 	dropped_to_zero := (entry.in_flight == 0)
+	if dropped_to_zero {
+		entry.in_flight_can_compose = false
+		entry.cb_cache = {}
+		entry.cb_cache_client_data = nil
+	}
 	if dropped_to_zero && entry.closed {
 		destroy_session_entry(st, entry)
 	}
@@ -968,63 +1069,149 @@ finish_entry_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, client:
 	}
 }
 
+@(private = "package")
+resume_deferred_drain :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) {
+	if st == nil || entry == nil || entry.closed || entry.in_flight > 0 || entry.activating || entry.deferred.len == 0 {
+		return
+	}
+	c_val: Client
+	use_client := client
+	if use_client == nil {
+		use_client = resolve_session_client(st, entry, &c_val)
+	}
+	begin_entry_callback(entry)
+	gc_buf: Client
+	gc := guarded_client(entry, use_client, &gc_buf)
+	finish_entry_callback(st, entry, gc)
+}
+
+@(private = "file")
+deliver_unconsumed_key :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client, raw: ^Raw_Key_Event) {
+	if entry == nil || entry.closed || (entry.has_sess && entry.sess.comp.secure) {
+		return
+	}
+	if entry_has_open_composition(entry) || entry.undo_indeterminate {
+		session_commit_inner(st, entry, client)
+		if entry.closed {
+			return
+		}
+	}
+	if client != nil && !client_aborted(client) {
+		txt_buf: [64]u8
+		if txt, is_txt := queued_unconsumed_text(raw, txt_buf[:]); is_txt && len(txt) > 0 && client.insert_text != nil {
+			client_cache_invalidate_ranges(client)
+			_ = client.insert_text(client.data, txt, NOT_FOUND_RANGE)
+			entry.queued_unconsumed_text += 1
+			st.queued_unconsumed_text += 1
+			clear_entry_passthrough_state(st, entry)
+			return
+		}
+	}
+	entry.queued_unconsumed_non_text += 1
+	st.queued_unconsumed_non_text += 1
+}
+
+@(private = "file")
+session_deactivate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) {
+	if entry == nil || entry.closed {
+		return
+	}
+	session_commit_inner(st, entry, client)
+	if entry.closed {
+		return
+	}
+	fix_end_session(st, entry)
+	dismiss_entry_prediction(st, entry, hide_panel = true)
+	invalidate_entry_request(st, entry)
+	calm_clear(st, entry)
+	entry.active = false
+	entry.pending_active = deferred_queue_final_active(&entry.deferred, false)
+	clear_entry_marked_offset(entry)
+	clear_entry_privacy(st, entry)
+	if entry.has_sess {
+		engine.session_clear_field_context(&entry.sess)
+	}
+	predict_learning_flush_if_dirty(st)
+	sync_calm_timer(st)
+	sync_privacy_timer_after_clear(st)
+}
+
 @(private = "file")
 drain_deferred_callbacks :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) {
 	if st == nil || entry == nil || entry.closed {
 		return
 	}
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< MAX_DEFERRED_DRAIN_OPS {
 		if entry.closed {
 			return
 		}
-		if entry.deferred_secure_check {
-			entry.deferred_secure_check = false
-			_ = enter_secure_if_needed_entry(st, entry, client)
-			continue
+		ev, ok := deferred_queue_pop(&entry.deferred)
+		if !ok {
+			return
 		}
-		if entry.deferred_commit || entry.deferred_deactivate {
-			want_deactivate := entry.deferred_deactivate
-			entry.deferred_commit = false
-			entry.deferred_deactivate = false
+		client_cache_invalidate_ranges(client)
+		switch ev.kind {
+		case .Secure_Check:
+			if enter_secure_if_needed_entry(st, entry, client) {
+				drop_queued_keys_for_secure(st, entry)
+			}
+		case .Commit:
+			entry.in_flight_can_compose = false
 			session_commit_inner(st, entry, client)
+		case .Deactivate:
+			entry.in_flight_can_compose = false
+			session_deactivate_inner(st, entry, client)
+		case .Activate:
+			entry.in_flight_can_compose = false
+			session_activate_inner(st, entry, client)
+		case .Set_Mode:
+			entry.in_flight_can_compose = false
+			apply_input_mode(st, entry, ev.mode, client, notify_client = ev.mode_notify_client)
+		case .Toggle_Live:
+			entry.in_flight_can_compose = false
+			session_toggle_live_inner(st, entry, client)
+		case .Start_Check:
+			entry.in_flight_can_compose = true
+			if !enter_secure_if_needed_entry(st, entry, client) && !entry.closed && entry.active {
+				_ = start_check_inside_callback(st, entry, client)
+			}
+		case .Key:
+			entry.in_flight_can_compose = true
+			if enter_secure_if_needed_entry(st, entry, client) {
+				entry.queued_keys_dropped_secure += 1
+				st.queued_keys_dropped_secure += 1
+				drop_queued_keys_for_secure(st, entry)
+				continue
+			}
 			if entry.closed {
 				return
 			}
-			if want_deactivate {
-				entry.active = false
-				clear_entry_marked_offset(entry)
-				calm_clear(st, entry)
-				clear_entry_privacy(st, entry)
-				if entry.has_sess {
-					engine.session_clear_field_context(&entry.sess)
+			if !entry.active || !entry.has_sess {
+				entry.queued_keys_drained += 1
+				st.queued_keys_drained += 1
+				deliver_unconsumed_key(st, entry, client, &ev.raw_key)
+				if entry.closed {
+					return
 				}
-				sync_calm_timer(st)
-				sync_privacy_timer_after_clear(st)
+				continue
 			}
-			continue
-		}
-		if entry.deferred_mode_pending {
-			mode := entry.deferred_mode
-			notify := entry.deferred_mode_select
-			entry.deferred_mode_pending = false
-			entry.deferred_mode_select = false
-			apply_input_mode(st, entry, mode, client, notify_client = notify)
-			continue
-		}
-		if entry.deferred_activate {
-			entry.deferred_activate = false
-			session_activate_inner(st, entry, client)
-			continue
-		}
-		if entry.deferred_live_toggles > 0 {
-			toggles := entry.deferred_live_toggles
-			entry.deferred_live_toggles = 0
-			if (toggles % 2) == 1 {
-				session_toggle_live_inner(st, entry, client)
+			consumed := session_process_raw_key_inner(st, entry, client, &ev.raw_key)
+			entry.queued_keys_drained += 1
+			st.queued_keys_drained += 1
+			if entry.closed {
+				return
 			}
-			continue
+			if !consumed && !entry.sess.comp.secure {
+				deliver_unconsumed_key(st, entry, client, &ev.raw_key)
+				if entry.closed {
+					return
+				}
+			}
 		}
-		break
+	}
+	if entry.deferred.len > 0 && !entry.closed {
+		entry.key_queue_drain_limit_hits += 1
+		st.key_queue_drain_limit_hits += 1
 	}
 }
 
@@ -1300,13 +1487,14 @@ session_table_remove :: proc(st: ^Session_Table, id: Session_ID) -> bool {
 	delete_key(&st.entries, id)
 	entry.closed = true
 	entry.active = false
-	entry.deferred_secure_check = false
-	entry.deferred_commit = false
-	entry.deferred_deactivate = false
-	entry.deferred_activate = false
-	entry.deferred_mode_pending = false
-	entry.deferred_mode_select = false
-	entry.deferred_live_toggles = 0
+	entry.activating = false
+	entry.closing = true
+	entry.pending_active = false
+	dropped_close := deferred_queue_clear(&entry.deferred)
+	if dropped_close > 0 {
+		entry.queued_keys_dropped_close += u64(dropped_close)
+		st.queued_keys_dropped_close += u64(dropped_close)
+	}
 	if entry.in_flight > 0 {
 		// Defer freeing fx heap buffers to destroy_session_entry once in_flight drops to 0 (H1).
 		fix_stop_active(st, entry)
@@ -1456,6 +1644,7 @@ enter_secure_if_needed_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, 
 	if secure_now {
 		clear_english_base_cache(st)
 		if entry != nil && !entry.closed {
+			drop_queued_keys_for_secure(st, entry)
 			fix_end_session(st, entry)
 			dismiss_entry_prediction(st, entry, hide_panel = true)
 			invalidate_entry_request(st, entry)
@@ -1477,6 +1666,7 @@ enter_secure_if_needed_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, 
 					st.total_path_ok_failures += u64(out.path_ok_failures)
 					if client != nil && !had_pending && !client_aborted(client) {
 						if len(out.inserted) > 0 && client.insert_text != nil {
+							client_cache_invalidate_ranges(client)
 							_ = client.insert_text(client.data, out.inserted, NOT_FOUND_RANGE)
 						} else if was_comp && had_mark && client.set_marked_text != nil {
 							_ = clear_marked_text_checked(client, mark_known)
@@ -1522,12 +1712,22 @@ enter_secure_if_needed :: proc(st: ^Session_Table, id: Session_ID, client: ^Clie
 		}
 		return secure_now
 	}
-	if entry.in_flight > 0 {
+	if entry.in_flight > 0 || entry.activating {
 		// Never reentrantly call client or mutate entry.sess while an outer callback is in flight (LP6).
 		secure_now := st != nil && st.is_secure_input != nil && st.is_secure_input()
 		if secure_now {
-			entry.deferred_secure_check = true
+			drop_queued_keys_for_secure(st, entry)
+			_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
 		}
+		return secure_now
+	}
+	if entry.deferred.len > 0 {
+		secure_now := st != nil && st.is_secure_input != nil && st.is_secure_input()
+		if secure_now {
+			drop_queued_keys_for_secure(st, entry)
+			_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
+		}
+		resume_deferred_drain(st, entry, client)
 		return secure_now
 	}
 	begin_entry_callback(entry)
@@ -1537,7 +1737,7 @@ enter_secure_if_needed :: proc(st: ^Session_Table, id: Session_ID, client: ^Clie
 	return enter_secure_if_needed_entry(st, entry, gc)
 }
 
-@(private = "file")
+@(private = "package")
 session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) {
 	if entry == nil || entry.closed {
 		return
@@ -1560,6 +1760,7 @@ session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client
 		sync_privacy_timer_after_clear(st)
 		entry.active = true
 	}
+	entry.pending_active = deferred_queue_final_active(&entry.deferred, true)
 	st.pending_model_activate = true
 }
 
@@ -1567,18 +1768,28 @@ session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client
 // undo/context and cross-field linguistic state on focus entry (design 12, 13; LP7, LL4).
 session_activate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client = nil) {
 	entry, ok := session_table_lookup(st, id)
-	if !ok {
+	if !ok || entry.closing {
 		return
 	}
-	if entry.in_flight > 0 {
-		entry.deferred_activate = true
+	if entry.in_flight > 0 || entry.activating {
+		entry.pending_active = true
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
 		return
 	}
+	if entry.deferred.len > 0 {
+		entry.pending_active = true
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
+		resume_deferred_drain(st, entry, client)
+		return
+	}
+	entry.activating = true
+	entry.pending_active = true
 	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
-	defer finish_entry_callback(st, entry, gc)
 	session_activate_inner(st, entry, gc)
+	entry.activating = false
+	finish_entry_callback(st, entry, gc)
 }
 
 // Commit any active composition on focus loss (never drop text), clear privacy state and
@@ -1588,33 +1799,23 @@ session_deactivate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) 
 	if !ok {
 		return
 	}
-	if entry.in_flight > 0 {
-		entry.deferred_deactivate = true
-		entry.deferred_commit = true
-		entry.active = false
+	if entry.in_flight > 0 || entry.activating {
+		entry.pending_active = false
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Deactivate})
 		return
 	}
+	if entry.deferred.len > 0 {
+		entry.pending_active = false
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Deactivate})
+		resume_deferred_drain(st, entry, client)
+		return
+	}
+	entry.pending_active = false
 	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
-	session_commit_inner(st, entry, gc)
-	if entry.closed {
-		return
-	}
-	fix_end_session(st, entry)
-	dismiss_entry_prediction(st, entry, hide_panel = true)
-	invalidate_entry_request(st, entry)
-	calm_clear(st, entry)
-	entry.active = false
-	clear_entry_marked_offset(entry)
-	clear_entry_privacy(st, entry)
-	if entry.has_sess {
-		engine.session_clear_field_context(&entry.sess)
-	}
-	predict_learning_flush_if_dirty(st)
-	sync_calm_timer(st)
-	sync_privacy_timer_after_clear(st)
+	session_deactivate_inner(st, entry, gc)
 }
 
 @(private = "file")
@@ -1910,7 +2111,7 @@ reconcile_entry_undo :: proc(
 	defer delete(read_copy, st.allocator)
 
 	rec_offset: i64 = 0
-	rstat := reconcile_indeterminate_undo(
+	rstat, mr_verified := reconcile_indeterminate_undo(
 		client,
 		surf_copy,
 		read_copy,
@@ -1938,6 +2139,7 @@ reconcile_entry_undo :: proc(
 			return .Confirmed_Closed
 		}
 		set_entry_mark(entry, client, .Active)
+		entry.mark_range_verified = mr_verified
 		clear_entry_last_marked(entry)
 		set_entry_marked_offset(entry, rec_offset)
 		correct_own_left_after_undo(st, entry, surf_copy)
@@ -2014,7 +2216,9 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 			return
 		}
 	}
-	if (entry.mark_state == .Active || entry.mark_state == .Unknown) && entry.sess.comp.pending_insert == 0 &&
+	check_unmarked := entry.mark_state == .Unknown ||
+		(entry.mark_state == .Active && entry.mark_range_verified && same_mark_client(entry, client))
+	if check_unmarked && entry.sess.comp.pending_insert == 0 &&
 		(entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0) {
 		if client != nil && client.marked_range != nil && !client_aborted(client) {
 			mr, mr_ok := client_marked_range(client)
@@ -2022,9 +2226,11 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 				return
 			}
 			if mr_ok && (!range_valid(mr) || mr.length == 0) {
-				// Client has no active marked range (either it never acquired the initial mark,
-				// or it already unmarked and kept its marked text as document text on click outside):
-				// discard internal composition cleanly without inserting a duplicate copy at the new cursor.
+				// Client either never acquired an initial mark (.Unknown), or reported the exact
+				// markedRange during this composition and has now unmarked (e.g. click outside):
+				// discard internal composition cleanly without inserting a duplicate at the new cursor.
+				// Clients that never report markedRange properly keep `mark_range_verified == false`
+				// and fall through to commit normally so typed text is never lost.
 				dismiss_entry_prediction(st, entry, hide_panel = true)
 				_ = engine.session_abort_mark(&entry.sess)
 				invalidate_entry_request(st, entry)
@@ -2084,8 +2290,13 @@ session_commit :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) {
 		session_hide_panel(st, id)
 		return
 	}
-	if entry.in_flight > 0 {
-		entry.deferred_commit = true
+	if entry.in_flight > 0 || entry.activating {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Commit})
+		return
+	}
+	if entry.deferred.len > 0 {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Commit})
+		resume_deferred_drain(st, entry, client)
 		return
 	}
 	begin_entry_callback(entry)
@@ -2167,10 +2378,21 @@ session_set_mode :: proc(st: ^Session_Table, id: Session_ID, mode_id: string, cl
 	if !valid {
 		return
 	}
-	if entry.in_flight > 0 {
-		entry.deferred_mode_pending = true
-		entry.deferred_mode = mode
-		entry.deferred_mode_select = false
+	if entry.in_flight > 0 || entry.activating {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
+			kind               = .Set_Mode,
+			mode               = mode,
+			mode_notify_client = false,
+		})
+		return
+	}
+	if entry.deferred.len > 0 {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
+			kind               = .Set_Mode,
+			mode               = mode,
+			mode_notify_client = false,
+		})
+		resume_deferred_drain(st, entry, client)
 		return
 	}
 	begin_entry_callback(entry)
@@ -2193,10 +2415,21 @@ session_select_mode :: proc(st: ^Session_Table, id: Session_ID, mode_id: string,
 	if !valid {
 		return
 	}
-	if entry.in_flight > 0 {
-		entry.deferred_mode_pending = true
-		entry.deferred_mode = mode
-		entry.deferred_mode_select = true
+	if entry.in_flight > 0 || entry.activating {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
+			kind               = .Set_Mode,
+			mode               = mode,
+			mode_notify_client = true,
+		})
+		return
+	}
+	if entry.deferred.len > 0 {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
+			kind               = .Set_Mode,
+			mode               = mode,
+			mode_notify_client = true,
+		})
+		resume_deferred_drain(st, entry, client)
 		return
 	}
 	begin_entry_callback(entry)
@@ -2227,6 +2460,7 @@ apply_input_mode :: proc(
 		entry.sess.kana_mode = (mode == .Kana)
 	}
 	if notify_client && !is_secure && client != nil && client.select_input_mode != nil && !client_aborted(client) {
+		client_cache_invalidate_ranges(client)
 		_ = client.select_input_mode(client.data, input_mode_id_for_table(st, mode))
 	}
 }
@@ -2272,7 +2506,7 @@ session_toggle_live_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, cli
 			return
 		}
 	}
-	if !entry.deferred_commit && !entry.deferred_deactivate {
+	if !entry_has_deferred_stop(entry) {
 		sync_panel_for_session(st, entry, client, .Char)
 		model_host_after_step(st, entry, out)
 		if !entry.closed {
@@ -2294,8 +2528,13 @@ session_toggle_live :: proc(st: ^Session_Table, id: Session_ID, client: ^Client)
 	if !ok || !entry.has_sess || st.dict_error {
 		return
 	}
-	if entry.in_flight > 0 {
-		entry.deferred_live_toggles += 1
+	if entry.in_flight > 0 || entry.activating {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Toggle_Live})
+		return
+	}
+	if entry.deferred.len > 0 {
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Toggle_Live})
+		resume_deferred_drain(st, entry, client)
 		return
 	}
 	begin_entry_callback(entry)
@@ -2372,7 +2611,7 @@ panel_on_click :: proc(user: rawptr, row_idx: int) {
 	}
 	if st.panel_mode == .Predict {
 		if row_idx == 0 && entry.sess.predict.visible && entry.predict_display == .Panel &&
-		   predict_poll_or_verify_client(st, entry, gc) {
+		   predict_verify_client(st, entry, gc) {
 			entry.predict_display = .None
 			clear_entry_predict_watch(entry)
 			session_hide_panel(st, id)
@@ -2725,6 +2964,7 @@ apply_step_to_client :: proc(
 		}
 	} else if pending_kana == 0 && len(out.inserted) > 0 && client != nil && client.insert_text != nil && !client_aborted(client) {
 		// One-shot transition commit (e.g. entering secure input from active composition): never staged/retried.
+		client_cache_invalidate_ranges(client)
 		insert_ok = client.insert_text(client.data, out.inserted, NOT_FOUND_RANGE)
 		if entry.closed {
 			return
@@ -2738,7 +2978,7 @@ apply_step_to_client :: proc(
 
 	// If a nested commit/deactivation arrived during insert_text, defer remaining mark/panel updates
 	// so drain_deferred_callbacks commits any trailing active composition cleanly without a stale mark (LP6).
-	if entry.deferred_commit || entry.deferred_deactivate {
+	if entry_has_deferred_stop(entry) {
 		return
 	}
 
@@ -2773,7 +3013,7 @@ apply_step_to_client :: proc(
 			}
 		}
 
-		if entry.deferred_commit || entry.deferred_deactivate {
+		if entry_has_deferred_stop(entry) {
 			return
 		}
 
@@ -2892,6 +3132,7 @@ apply_step_to_client :: proc(
 					replaced_auto_space = true
 					mstat = .Applied
 					set_entry_mark(entry, client, .Active)
+					entry.mark_range_verified = true
 					set_entry_marked_offset(entry, ur.marked_loc_offset)
 					if u16_n, u_ok := utf16_len_of_utf8(marked_to_draw); u_ok {
 						set_entry_last_marked(entry, marked_to_draw, word_selection(&entry.sess, u64(u16_n)))
@@ -2945,13 +3186,13 @@ apply_step_to_client :: proc(
 		clear_entry_marked_offset(entry)
 		calm_clear(st, entry)
 	}
-	if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
+	if entry.closed || entry_has_deferred_stop(entry) {
 		return
 	}
 	sync_panel_for_session(st, entry, client, move_key)
 	// Step 4: publish or cancel background model ranking request (design 9, 12).
 	model_host_after_step(st, entry, out)
-	if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
+	if entry.closed || entry_has_deferred_stop(entry) {
 		return
 	}
 	if use_calm_step {
@@ -3079,6 +3320,7 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 		return true
 	}
 	set_entry_mark(entry, client, .Active)
+	entry.mark_range_verified = true
 	clear_entry_last_marked(entry)
 	set_entry_marked_offset(entry, ur.marked_loc_offset)
 	correct_own_left_after_undo(st, entry, surf_copy)
@@ -3125,6 +3367,237 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 	return true
 }
 
+// Enqueue a raw key arriving while a callback/activation is in flight or the queue is non-empty.
+// Returns `consumed = true` when queued (or rejected on overflow without reordering), or `false`
+// when the key may be passed directly to the client (inactive, closing, secure input, or idle
+// non-composing pass-through when the outer call cannot start a composition).
+@(private = "file")
+enqueue_or_passthrough_raw_key :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	raw: ^Raw_Key_Event,
+) -> bool {
+	if entry == nil || entry.closed {
+		return false
+	}
+	if entry.closing {
+		if entry.in_flight > 0 && (entry_has_open_composition(entry) || entry.undo_indeterminate) &&
+		   !(st != nil && st.is_secure_input != nil && st.is_secure_input()) {
+			entry.queued_keys_dropped_close += 1
+			if st != nil {
+				st.queued_keys_dropped_close += 1
+			}
+			return true
+		}
+		return false
+	}
+	if st != nil && st.is_secure_input != nil && st.is_secure_input() {
+		drop_queued_keys_for_secure(st, entry)
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
+		return false
+	}
+	// Never bypass Konbu while an open composition, unresolved undo mark, open fix flow,
+	// queued event, composing outer call, or activation is still pending: only allow inactive
+	// direct pass-through once nothing can be overwritten or reordered.
+	if !entry.pending_active &&
+	   !entry_has_open_composition(entry) &&
+	   !entry.undo_indeterminate &&
+	   !fix_is_open(entry) &&
+	   entry.deferred.len == 0 &&
+	   !entry.in_flight_can_compose &&
+	   !entry.activating {
+		return false
+	}
+	// Fast pass-through rule (design 12): when nothing is composed, the queue is empty, and the
+	// outer call cannot start a composition (nor is activation in progress), a key that Konbu
+	// would not consume in idle state may pass directly to the client.
+	if entry.active && !entry.activating && !entry.in_flight_can_compose &&
+	   entry.deferred.len == 0 && !entry_has_open_composition(entry) &&
+	   !fix_is_open(entry) && !entry.undo_indeterminate {
+		if raw_key_is_idle_passthrough(raw, entry.input_mode, st.latin_keys == .US, &entry.active_keys) {
+			return false
+		}
+	}
+	if !deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Key, raw_key = raw^}) {
+		entry.key_queue_overflows += 1
+		if st != nil {
+			st.key_queue_overflows += 1
+		}
+		// Never return false on overflow: passing an overflowing key ahead of queued keys
+		// would reorder text and overwrite active marked text.
+		return true
+	}
+	entry.queued_keys_enqueued += 1
+	if st != nil {
+		st.queued_keys_enqueued += 1
+	}
+	return true
+}
+
+// Entry point for captured NSEvent keyDown events (`imp_handle_event`).
+// Queues keys arriving during an open client call / activation / non-empty queue and drains them
+// strictly in FIFO order using the session state valid when dequeued.
+session_handle_raw_key :: proc(
+	st: ^Session_Table,
+	id: Session_ID,
+	client: ^Client,
+	raw: ^Raw_Key_Event,
+) -> bool {
+	if st == nil || raw == nil {
+		return false
+	}
+	entry, ok := session_table_lookup(st, id)
+	if !ok || !entry.has_sess {
+		return false
+	}
+	if entry.closing {
+		if entry.in_flight > 0 && (entry_has_open_composition(entry) || entry.undo_indeterminate) &&
+		   !(st.is_secure_input != nil && st.is_secure_input()) {
+			entry.queued_keys_dropped_close += 1
+			st.queued_keys_dropped_close += 1
+			return true
+		}
+		return false
+	}
+	if entry.in_flight > 0 || entry.activating {
+		return enqueue_or_passthrough_raw_key(st, entry, raw)
+	}
+	if entry.deferred.len > 0 {
+		ret := enqueue_or_passthrough_raw_key(st, entry, raw)
+		resume_deferred_drain(st, entry, client)
+		return ret
+	}
+	if !entry.active {
+		return false
+	}
+
+	begin_entry_callback(entry, can_compose = true)
+	gc_buf: Client
+	gc := guarded_client(entry, client, &gc_buf)
+
+	consumed := session_process_raw_key_inner(st, entry, gc, raw)
+	if !consumed && entry.deferred.len > 0 && !entry.closed && !entry.closing &&
+	   entry.has_sess && !entry.sess.comp.secure {
+		if enter_secure_if_needed_entry(st, entry, gc) {
+			drop_queued_keys_for_secure(st, entry)
+		} else if !entry.closed && !entry.closing {
+			deliver_unconsumed_key(st, entry, gc, raw)
+			consumed = true
+		}
+	}
+	finish_entry_callback(st, entry, gc)
+	return consumed
+}
+
+// Translate and process one `Raw_Key_Event` inside an already-guarded callback (`in_flight >= 1`),
+// using the exact session state valid RIGHT NOW.
+@(private = "file")
+session_process_raw_key_inner :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	gc: ^Client,
+	raw: ^Raw_Key_Event,
+) -> bool {
+	if entry == nil || entry.closed || !entry.active || !entry.has_sess || raw == nil {
+		return false
+	}
+	if enter_secure_if_needed_entry(st, entry, gc) || entry.closed {
+		return false
+	}
+	if raw.is_direct {
+		return session_handle_key_inner(st, entry, gc, raw.direct_key, nil, from_event = false, predict_verified = false)
+	}
+
+	use_kana := entry.input_mode == .Kana
+	us_latin := st.latin_keys == .US
+	composing := entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0
+	if !composing && entry.sess.comp.pending_insert == 0 {
+		entry.active_keys = st.keys
+		engine.session_set_space_after_english(&entry.sess, st.space_after_english)
+	}
+	list_open := entry.sess.comp.mode == .Choose
+	choose_digits := list_open && !fix_is_open(entry)
+	fix_keys := entry.fix_state.sm.phase == .Showing ||
+		(entry.fix_state.sm.phase == .Idle && entry.fix_state.notice_open)
+	prediction_visible := entry.sess.predict.visible &&
+		entry.predict_display == .Panel && entry.sess.comp.mode == .Edit &&
+		!entry.sess.comp.secure && !fix_is_open(entry)
+
+	key, key_ok := translate_raw_key_event(
+		raw,
+		kana_mode = use_kana,
+		choose_digits = choose_digits,
+		fix_showing = fix_keys,
+		us_latin_keys = us_latin,
+		keys = &entry.active_keys,
+		composing = composing,
+		list_open = list_open,
+		prediction_visible = prediction_visible,
+	)
+
+	// Verify client selection/markedRange on demand ONLY when the key would take a visible prediction.
+	predict_verified := false
+	if key_ok && key.kind == .Take_Prediction && entry.predict_display == .Panel {
+		valid := predict_verify_client(st, entry, gc)
+		if entry.closed {
+			return false
+		}
+		if !valid {
+			// Prediction was dismissed (selection/markedRange changed or timeout elapsed):
+			// re-translate without prediction_visible so Tab commits open text and passes on.
+			key, key_ok = translate_raw_key_event(
+				raw,
+				kana_mode = use_kana,
+				choose_digits = choose_digits,
+				fix_showing = fix_keys,
+				us_latin_keys = us_latin,
+				keys = &entry.active_keys,
+				composing = composing,
+				list_open = list_open,
+				prediction_visible = false,
+			)
+		} else {
+			predict_verified = true
+		}
+	}
+
+	if !key_ok {
+		// Unhandled keyDown events (Tab without visible prediction, Shift+Tab, ForwardDelete,
+		// Home, End, JIS mode keys, function or multi-scalar keys) commit any open composition
+		// first (exactly as a Command chord does) before passing on so the client never replaces
+		// marked text.
+		has_open_comp := composing || entry.sess.comp.pending_insert > 0 || entry.undo_indeterminate
+		if has_open_comp {
+			return session_handle_key_inner(st, entry, gc, engine.Key{kind = .Pass_Mod}, nil, from_event = true, predict_verified = true)
+		}
+		clear_entry_passthrough_state(st, entry)
+		if fix_is_open(entry) {
+			fix_end_session(st, entry)
+		}
+		return false
+	}
+
+	fb_key: engine.Key
+	fb_ptr: ^engine.Key = nil
+	if use_kana && fix_keys {
+		if fk, fk_ok := translate_raw_key_event(
+			raw,
+			kana_mode = use_kana,
+			choose_digits = choose_digits,
+			fix_showing = false,
+			us_latin_keys = us_latin,
+			keys = &entry.active_keys,
+			composing = composing,
+			list_open = list_open,
+			prediction_visible = prediction_visible,
+		); fk_ok {
+			fb_key = fk
+			fb_ptr = &fb_key
+		}
+	}
+	return session_handle_key_inner(st, entry, gc, key, fb_ptr, from_event = true, predict_verified = predict_verified)
+}
+
 // Translate one key event through the session state machine and apply its effect to `client`.
 // Returns true iff konbu handled the event (false passes it through to the client application).
 // When `fix_fallthrough_key != nil` and an open range-correction flow ends without consuming
@@ -3139,19 +3612,64 @@ session_handle_key :: proc(
 	from_event := false,
 ) -> bool {
 	entry, ok := session_table_lookup(st, id)
-	if !ok || !entry.active || !entry.has_sess {
+	if !ok || !entry.has_sess {
 		return false
 	}
-	// Never interleave a nested key event while an outer callback on this controller is in flight (LP6).
-	if entry.in_flight > 0 {
+	if entry.closing {
+		if entry.in_flight > 0 && (entry_has_open_composition(entry) || entry.undo_indeterminate) &&
+		   !(st != nil && st.is_secure_input != nil && st.is_secure_input()) {
+			entry.queued_keys_dropped_close += 1
+			if st != nil {
+				st.queued_keys_dropped_close += 1
+			}
+			return true
+		}
+		return false
+	}
+	if entry.in_flight > 0 || entry.activating {
+		raw := Raw_Key_Event{is_direct = true, direct_key = key}
+		return enqueue_or_passthrough_raw_key(st, entry, &raw)
+	}
+	if entry.deferred.len > 0 {
+		raw := Raw_Key_Event{is_direct = true, direct_key = key}
+		ret := enqueue_or_passthrough_raw_key(st, entry, &raw)
+		resume_deferred_drain(st, entry, client)
+		return ret
+	}
+	if !entry.active {
 		return false
 	}
 
-	begin_entry_callback(entry)
+	begin_entry_callback(entry, can_compose = true)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
-	defer finish_entry_callback(st, entry, gc)
 
+	consumed := session_handle_key_inner(st, entry, gc, key, fix_fallthrough_key, from_event, predict_verified = false)
+	if !consumed && entry.deferred.len > 0 && !entry.closed && !entry.closing &&
+	   entry.has_sess && !entry.sess.comp.secure {
+		if enter_secure_if_needed_entry(st, entry, gc) {
+			drop_queued_keys_for_secure(st, entry)
+		} else if !entry.closed && !entry.closing {
+			raw := Raw_Key_Event{is_direct = true, direct_key = key}
+			deliver_unconsumed_key(st, entry, gc, &raw)
+			consumed = true
+		}
+	}
+	finish_entry_callback(st, entry, gc)
+	return consumed
+}
+
+@(private = "file")
+session_handle_key_inner :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	gc: ^Client,
+	key: engine.Key,
+	fix_fallthrough_key: ^engine.Key = nil,
+	from_event := false,
+	predict_verified := false,
+) -> bool {
+	id := entry.id
 	expire_privacy_if_needed(st, entry)
 	if len(entry.own_left) > 0 && !same_own_left_client(entry, gc) {
 		clear_entry_own_left(st, entry)
@@ -3366,15 +3884,6 @@ session_handle_key :: proc(
 				destroy_context_result(&ctx, st.allocator)
 				return false
 			}
-			if entry.deferred_deactivate {
-				// Focus left during context read: let deferred deactivation finish cleanly and pass key through.
-				destroy_context_result(&ctx, st.allocator)
-				return false
-			}
-			if entry.deferred_commit {
-				// A nested commitComposition: arrived before this key started a composition; consume it now.
-				entry.deferred_commit = false
-			}
 			set_entry_context(st, entry, ctx, current_time_ns(st))
 			entry.context_read_calls += 1
 		} else {
@@ -3417,7 +3926,7 @@ session_handle_key :: proc(
 	}
 
 	if key.kind == .Take_Prediction {
-		if entry.predict_display == .Panel && !predict_poll_or_verify_client(st, entry, gc) {
+		if entry.predict_display == .Panel && !predict_verified && !predict_verify_client(st, entry, gc) {
 			if entry.closed {
 				return false
 			}

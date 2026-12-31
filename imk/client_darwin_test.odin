@@ -38,8 +38,9 @@ Mock_State :: struct {
 	attr_calls:       int,
 	last_first_req:   NS.Range,
 	first_rect_calls: int,
-	selected_calls:   int,
-	length_calls:     int,
+	selected_calls:    int,
+	marked_calls:      int,
+	length_calls:      int,
 	insert_calls:      int,
 	set_marked_calls:  int,
 	select_mode_calls: int,
@@ -127,6 +128,7 @@ imp_selected_range :: proc "c" (self: rawptr, _cmd: NS.SEL) -> NS.Range {
 @(private = "file")
 imp_marked_range :: proc "c" (self: rawptr, _cmd: NS.SEL) -> NS.Range {
 	context = runtime.default_context()
+	g_mock.marked_calls += 1
 	if g_mock.throw_all {
 		raise_nsexception()
 	}
@@ -528,6 +530,25 @@ test_client_call_length_and_first_rect_shifted_marked_range :: proc(t: ^testing.
 	testing.expect_value(t, g_mock.attr_calls, 0)
 	testing.expect_value(t, g_mock.first_rect_calls, 1)
 	testing.expect_value(t, u64(g_mock.last_first_req.location), u64(5))
+
+	// 5. With a per-callback Client_Callback_Cache holding marked_range, client_first_rect
+	//    forwards the cached range to konbu_client_first_rect and makes ZERO extra ObjC markedRange calls!
+	cache := Client_Callback_Cache{}
+	c.cache = &cache
+	g_mock.marked_calls = 0
+	g_mock.attr_calls = 0
+	mr_cached, mr_cached_ok := client_marked_range(&c)
+	testing.expect(t, mr_cached_ok)
+	testing.expect_value(t, mr_cached, UTF16_Range{location = 5, length = 3})
+	testing.expect_value(t, g_mock.marked_calls, 1)
+	rc, actc, okc := client_first_rect(&c, UTF16_Range{location = 7, length = 1})
+	testing.expect(t, okc)
+	testing.expect_value(t, g_mock.marked_calls, 1) // ZERO extra markedRange calls in client_call.m!
+	testing.expect_value(t, g_mock.attr_calls, 1)
+	testing.expect_value(t, u64(g_mock.last_attr_index), u64(2))
+	testing.expect_value(t, rc, Rect{x = 120.0, y = 340.0, w = 1.0, h = 18.0})
+	testing.expect_value(t, actc, UTF16_Range{location = 7, length = 0})
+	c.cache = nil
 }
 
 @(test)

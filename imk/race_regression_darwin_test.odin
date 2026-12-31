@@ -866,8 +866,9 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 					if fc.has_marked && entry.sess.predict.visible {
 						saw_visible_pred = true
 						fake_client_click_inside(&fc, fc.marked_start_u16)
-						g_race_clock_ns += (PREDICT_WATCH_INTERVAL_MS + 10) * 1_000_000
-						session_calm_timer_poll(st)
+						// On-demand verification on Tab detects selection change, dismisses prediction,
+						// commits typed text, and passes Tab through without accepting "予測語テスト".
+						testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
 						testing.expect(t, !entry.sess.predict.visible)
 						testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 						testing.expect_value(t, st.panel_mode, Panel_Mode.None)
@@ -1010,12 +1011,17 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 			controller_will_close(ctl)
 		case 5: // Click outside: keeps marked text as plain document text, moves cursor to 1, calls commitComposition:
 			pre_doc := strings.clone(fake_client_text(&fc))
+			was_verified := entry.mark_range_verified
 			race_click_commit :: proc(ctx: rawptr) { controller_commit(ctx) }
 			fake_client_click_outside(&fc, 1, race_click_commit, ctl)
-			// Document must remain exact (no unaccepted prediction, no duplicate text at cursor 1)!
-			testing.expect_value(t, fake_client_text(&fc), pre_doc)
+			// When this client reported the right markedRange during this composition,
+			// commitComposition: drops cleanly without duplicating at cursor 1; otherwise it
+			// commits as in 0.1.4 (preventing text loss on clients with broken markedRange).
+			if was_verified {
+				testing.expect_value(t, fake_client_text(&fc), pre_doc)
+				saw_click_outside = true
+			}
 			delete(pre_doc)
-			saw_click_outside = true
 		}
 
 		if !took_prediction {

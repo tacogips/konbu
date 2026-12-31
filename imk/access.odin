@@ -103,24 +103,52 @@ is_excluded_bundle_id :: proc(bundle_id: string) -> bool {
 
 // The ONLY procedure in this package that calls Client.selected_range (design 10.4).
 // Enforces the Word/Excel/PowerPoint exclusion before selectedRange is ever invoked.
+// Reuses per-callback cached `doc_access` and `sel_range` when `c.cache` is attached.
 document_selection :: proc(c: ^Client, allocator := context.temp_allocator) -> (sel: UTF16_Range, supported: bool) {
 	if client_aborted(c) || c.bundle_identifier == nil || c.supports_property == nil || c.selected_range == nil {
 		return NOT_FOUND_RANGE, false
 	}
-	bid, bid_ok := c.bundle_identifier(c.data, allocator)
-	defer if len(bid) > 0 {
-		delete(bid, allocator)
+	if c.cache != nil && c.cache.has_sel {
+		return c.cache.sel_range, c.cache.sel_ok
 	}
-	if client_aborted(c) || !bid_ok || is_excluded_bundle_id(bid) {
-		return NOT_FOUND_RANGE, false
-	}
-	prop_supported, prop_ok := c.supports_property(c.data, TSM_DOCUMENT_SUPPORT_DOCUMENT_ACCESS)
-	if client_aborted(c) || !prop_ok || !prop_supported {
+	if c.cache == nil || !c.cache.doc_access_checked {
+		bid, bid_ok := c.bundle_identifier(c.data, allocator)
+		defer if len(bid) > 0 {
+			delete(bid, allocator)
+		}
+		if client_aborted(c) || !bid_ok || is_excluded_bundle_id(bid) {
+			if c.cache != nil && !client_aborted(c) && bid_ok {
+				c.cache.doc_access_checked = true
+				c.cache.doc_access_ok = false
+			}
+			return NOT_FOUND_RANGE, false
+		}
+		prop_supported, prop_ok := c.supports_property(c.data, TSM_DOCUMENT_SUPPORT_DOCUMENT_ACCESS)
+		if client_aborted(c) || !prop_ok || !prop_supported {
+			if c.cache != nil && !client_aborted(c) && prop_ok {
+				c.cache.doc_access_checked = true
+				c.cache.doc_access_ok = false
+			}
+			return NOT_FOUND_RANGE, false
+		}
+		if c.cache != nil {
+			c.cache.doc_access_checked = true
+			c.cache.doc_access_ok = true
+		}
+	} else if !c.cache.doc_access_ok {
 		return NOT_FOUND_RANGE, false
 	}
 	r, sel_ok := c.selected_range(c.data)
 	if client_aborted(c) || !sel_ok || !range_valid(r) {
+		if c.cache != nil {
+			c.cache.has_sel = false
+		}
 		return NOT_FOUND_RANGE, false
+	}
+	if c.cache != nil {
+		c.cache.has_sel = true
+		c.cache.sel_range = r
+		c.cache.sel_ok = true
 	}
 	return r, true
 }
@@ -271,6 +299,7 @@ read_range_exact :: proc(c: ^Client, target: UTF16_Range, allocator := context.a
 	if !range_valid(target) {
 		return "", .Invalid_Range
 	}
+	client_cache_invalidate_ranges(c)
 	res, ok := c.string_from_range(c.data, target, allocator)
 	defer destroy_string_result(&res, allocator)
 	if client_aborted(c) || !ok {
@@ -370,6 +399,7 @@ capture_right_guard :: proc(
 		return Right_Guard{at_eof = true}, true
 	}
 	want := min(max_units, (NOT_FOUND - 1) - start)
+	client_cache_invalidate_ranges(c)
 	res, rok := c.string_from_range(c.data, UTF16_Range{location = start, length = want}, allocator)
 	if client_aborted(c) {
 		destroy_string_result(&res, allocator)
@@ -412,6 +442,7 @@ capture_right_guard :: proc(
 			return Right_Guard{}, false
 		}
 		mid := lo + (hi - lo) / 2
+		client_cache_invalidate_ranges(c)
 		r2, ok2 := c.string_from_range(c.data, UTF16_Range{location = start, length = mid}, allocator)
 		if client_aborted(c) {
 			destroy_string_result(&r2, allocator)
@@ -473,6 +504,7 @@ verify_right_guard :: proc(
 			return .Ok
 		}
 		req_l := min(g.req_len, (NOT_FOUND - 1) - new_start)
+		client_cache_invalidate_ranges(c)
 		res, ok := c.string_from_range(c.data, UTF16_Range{location = new_start, length = req_l}, allocator)
 		defer destroy_string_result(&res, allocator)
 		if client_aborted(c) {
@@ -494,6 +526,7 @@ verify_right_guard :: proc(
 		if new_start > (NOT_FOUND - 1) - g.expected_len {
 			return .Post_Read_Failed
 		}
+		client_cache_invalidate_ranges(c)
 		res, ok := c.string_from_range(c.data, UTF16_Range{location = new_start, length = g.expected_len}, allocator)
 		defer destroy_string_result(&res, allocator)
 		if client_aborted(c) || !ok || !range_valid(res.actual) || u64(len(res.units)) != res.actual.length {
@@ -506,6 +539,7 @@ verify_right_guard :: proc(
 			if client_aborted(c) {
 				return .Post_Read_Failed
 			}
+			client_cache_invalidate_ranges(c)
 			r2, ok2 := c.string_from_range(c.data, UTF16_Range{location = new_start, length = g.throw_eof_at}, allocator)
 			defer destroy_string_result(&r2, allocator)
 			if client_aborted(c) {
@@ -522,6 +556,7 @@ verify_right_guard :: proc(
 		return .Post_Text_Mismatch
 	}
 	req_l := min(g.req_len, (NOT_FOUND - 1) - new_start)
+	client_cache_invalidate_ranges(c)
 	res, ok := c.string_from_range(c.data, UTF16_Range{location = new_start, length = req_l}, allocator)
 	defer destroy_string_result(&res, allocator)
 	if client_aborted(c) || !ok || !range_valid(res.actual) || u64(len(res.units)) != res.actual.length {
@@ -593,6 +628,7 @@ replace_exact :: proc(
 		}
 		want_left := min(t0, REPLACE_GUARD_UNITS)
 		left_req = UTF16_Range{location = t0 - want_left, length = want_left}
+		client_cache_invalidate_ranges(c)
 		lres, lok := c.string_from_range(c.data, left_req, allocator)
 		if client_aborted(c) || !lok || !range_valid(lres.actual) || u64(len(lres.units)) != lres.actual.length ||
 			lres.actual.length == 0 || lres.actual.location + lres.actual.length != t0 {
@@ -653,6 +689,7 @@ replace_exact :: proc(
 	if client_aborted(c) {
 		return Replace_Result{status = .Insert_Failed, new_range = NOT_FOUND_RANGE}
 	}
+	client_cache_invalidate_ranges(c)
 	if !c.insert_text(c.data, new_text, target) {
 		return Replace_Result{status = .Insert_Failed, new_range = NOT_FOUND_RANGE}
 	}
@@ -676,6 +713,7 @@ replace_exact :: proc(
 		if client_aborted(c) {
 			return Replace_Result{status = .Post_Read_Failed, new_range = NOT_FOUND_RANGE}
 		}
+		client_cache_invalidate_ranges(c)
 		lpost, lok := c.string_from_range(c.data, left_req, allocator)
 		defer destroy_string_result(&lpost, allocator)
 		if client_aborted(c) || !lok || !range_valid(lpost.actual) || u64(len(lpost.units)) != lpost.actual.length {
@@ -841,6 +879,7 @@ undo_commit :: proc(
 		return Undo_Result{status = .Set_Marked_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
 	}
 	sel_in_marked := UTF16_Range{location = u64(marked_u16), length = 0}
+	client_cache_invalidate_ranges(c)
 	if !c.set_marked_text(c.data, restored_marked_text, sel_in_marked, target) {
 		if client_aborted(c) {
 			return Undo_Result{status = .Set_Marked_Failed, marked_range = NOT_FOUND_RANGE, target_range = target, expected_marked = expected_marked, len_before = len_before, has_len_before = has_len_before}
@@ -966,6 +1005,7 @@ undo_commit :: proc(
 				(!has_len_pair || !len_matches_replaced)
 
 			if ignored_at_cursor || stray_disjoint {
+				client_cache_invalidate_ranges(c)
 				cleared := !client_aborted(c) && c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE)
 				if !cleared && out_ctx != nil && has_captured_ctx {
 					out_ctx^ = captured_ctx
@@ -1003,11 +1043,13 @@ undo_commit :: proc(
 		// nor overwrite on mr.length == 0 since prefix overlap makes untouched vs overwritten ambiguous.
 		recovered := false
 		if mr.length > 0 && c.insert_text != nil {
+			client_cache_invalidate_ranges(c)
 			recovered = !client_aborted(c) && c.insert_text(c.data, committed_text, NOT_FOUND_RANGE)
 		} else if !prefix_related &&
 			c.insert_text != nil &&
 			verify_exact(c, target, committed_text, allocator) != .Ok &&
 			verify_exact(c, expected_marked, restored_marked_text, allocator) == .Ok {
+			client_cache_invalidate_ranges(c)
 			recovered = !client_aborted(c) && c.insert_text(c.data, committed_text, expected_marked)
 		}
 		if !recovered && out_ctx != nil && has_captured_ctx {
@@ -1033,11 +1075,13 @@ undo_commit :: proc(
 	if !prefix_related &&
 		verify_exact(c, target, committed_text, allocator) == .Ok &&
 		verify_exact(c, expected_marked, restored_marked_text, allocator) != .Ok {
+		client_cache_invalidate_ranges(c)
 		recovered = !client_aborted(c) && c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE)
 	} else if !prefix_related &&
 		c.insert_text != nil &&
 		verify_exact(c, target, committed_text, allocator) != .Ok &&
 		verify_exact(c, expected_marked, restored_marked_text, allocator) == .Ok {
+		client_cache_invalidate_ranges(c)
 		recovered = !client_aborted(c) && c.insert_text(c.data, committed_text, expected_marked)
 	}
 	if !recovered && out_ctx != nil && has_captured_ctx {
@@ -1068,47 +1112,50 @@ reconcile_indeterminate_undo :: proc(
 	allocator := context.allocator,
 	len_before: u64 = NOT_FOUND,
 	out_offset: ^i64 = nil,
-) -> Undo_Reconcile_Status {
+) -> (status: Undo_Reconcile_Status, mr_verified: bool) {
 	if out_offset != nil {
 		out_offset^ = 0
 	}
 	if client_aborted(c) {
-		return .Still_Unknown
+		return .Still_Unknown, false
 	}
 	if c.marked_range != nil {
 		mr, mr_ok := c.marked_range(c.data)
 		if client_aborted(c) {
-			return .Still_Unknown
+			return .Still_Unknown, false
 		}
 		if mr_ok {
 			if !range_valid(mr) || mr.length == 0 {
-				return .Confirmed_Closed
+				return .Confirmed_Closed, false
 			}
 			if mr == expected_marked {
 				v := verify_exact(c, expected_marked, restored_marked_text, allocator)
 				if client_aborted(c) {
-					return .Still_Unknown
+					return .Still_Unknown, false
 				}
 				if v == .Ok {
-					return .Confirmed_Restored
+					return .Confirmed_Restored, true
 				}
 				if v == .Text_Mismatch {
-					if c.insert_text != nil && !client_aborted(c) && c.insert_text(c.data, committed_text, NOT_FOUND_RANGE) {
-						return .Confirmed_Closed
+					if c.insert_text != nil && !client_aborted(c) {
+						client_cache_invalidate_ranges(c)
+						if c.insert_text(c.data, committed_text, NOT_FOUND_RANGE) {
+							return .Confirmed_Closed, false
+						}
 					}
-					return .Still_Unknown
+					return .Still_Unknown, false
 				}
 				// markedRange exactly matches expected_marked even though stringFromRange could not read it.
-				return .Confirmed_Restored
+				return .Confirmed_Restored, true
 			}
 			if mr.location != target_range.location {
 				sel_after, has_sel_after := document_selection(c, allocator)
 				if client_aborted(c) {
-					return .Still_Unknown
+					return .Still_Unknown, false
 				}
 				len_after, has_len_after := client_doc_length(c)
 				if client_aborted(c) {
-					return .Still_Unknown
+					return .Still_Unknown, false
 				}
 				has_len_pair := len_before < NOT_FOUND && has_len_after && range_valid(target_range) && range_valid(expected_marked)
 				len_matches_replaced := false
@@ -1123,10 +1170,10 @@ reconcile_indeterminate_undo :: proc(
 					if out_offset != nil {
 						out_offset^ = i64(mr.location) - i64(expected_marked.location)
 					}
-					return .Confirmed_Restored
+					return .Confirmed_Restored, true
 				}
 				if client_aborted(c) {
-					return .Still_Unknown
+					return .Still_Unknown, false
 				}
 				mr_disjoint := range_valid(target_range) &&
 					((mr.location + mr.length <= target_range.location) ||
@@ -1138,17 +1185,22 @@ reconcile_indeterminate_undo :: proc(
 					!sel_replaced &&
 					(!has_len_pair || !len_matches_replaced) &&
 					verify_exact(c, mr, restored_marked_text, allocator) == .Ok {
-					if c.set_marked_text != nil && !client_aborted(c) &&
-						c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE) {
-						return .Confirmed_Closed
+					if c.set_marked_text != nil && !client_aborted(c) {
+						client_cache_invalidate_ranges(c)
+						if c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE) {
+							return .Confirmed_Closed, false
+						}
 					}
 				}
-				return .Still_Unknown
+				return .Still_Unknown, false
 			}
-			if c.insert_text != nil && !client_aborted(c) && c.insert_text(c.data, committed_text, NOT_FOUND_RANGE) {
-				return .Confirmed_Closed
+			if c.insert_text != nil && !client_aborted(c) {
+				client_cache_invalidate_ranges(c)
+				if c.insert_text(c.data, committed_text, NOT_FOUND_RANGE) {
+					return .Confirmed_Closed, false
+				}
 			}
-			return .Still_Unknown
+			return .Still_Unknown, false
 		}
 	}
 
@@ -1159,16 +1211,16 @@ reconcile_indeterminate_undo :: proc(
 		if verify_exact(c, target_range, committed_text, allocator) == .Ok &&
 			!client_aborted(c) &&
 			verify_exact(c, expected_marked, restored_marked_text, allocator) != .Ok {
-			return .Confirmed_Closed
+			return .Confirmed_Closed, false
 		}
 		if !client_aborted(c) &&
 			verify_exact(c, expected_marked, restored_marked_text, allocator) == .Ok &&
 			!client_aborted(c) &&
 			verify_exact(c, target_range, committed_text, allocator) != .Ok {
-			return .Confirmed_Restored
+			return .Confirmed_Restored, false
 		}
 	}
-	return .Still_Unknown
+	return .Still_Unknown, false
 }
 
 // Set non-empty marked text and classify whether the client accepted, refused, or left it unknown (LP2).
@@ -1183,6 +1235,7 @@ set_marked_text_checked_ex :: proc(
 	if client_aborted(c) || c.set_marked_text == nil {
 		return .Unknown, false
 	}
+	client_cache_invalidate_ranges(c)
 	if c.set_marked_text(c.data, text_utf8, selection, replacement) {
 		return .Applied, true
 	}
@@ -1227,6 +1280,7 @@ clear_marked_text_checked :: proc(c: ^Client, mark_known_active: bool) -> Mark_O
 			return .Applied
 		}
 	}
+	client_cache_invalidate_ranges(c)
 	if c.set_marked_text(c.data, "", UTF16_Range{location = 0, length = 0}, NOT_FOUND_RANGE) {
 		return .Applied
 	}
@@ -1293,6 +1347,7 @@ insert_text_checked :: proc(
 		expected_start = sel_before.location
 	}
 
+	client_cache_invalidate_ranges(c)
 	if c.insert_text(c.data, text_utf8, NOT_FOUND_RANGE) {
 		if out_range != nil && !client_aborted(c) && doc_before && have_start &&
 			expected_start <= (NOT_FOUND - 1) - u64(text_u16) {
@@ -1359,6 +1414,7 @@ has_straddling_surrogate_pair :: proc(c: ^Client, boundary: u64, allocator: runt
 		return false
 	}
 	probe := UTF16_Range{location = boundary - 1, length = 2}
+	client_cache_invalidate_ranges(c)
 	res, ok := c.string_from_range(c.data, probe, allocator)
 	defer destroy_string_result(&res, allocator)
 	if client_aborted(c) || !ok || !range_valid(res.actual) || res.actual != probe || len(res.units) != 2 {
@@ -1545,6 +1601,7 @@ read_context_side_once :: proc(
 	if client_aborted(c) {
 		return "", 0, 0, false
 	}
+	client_cache_invalidate_ranges(c)
 	res, rok := c.string_from_range(c.data, req, allocator)
 	defer destroy_string_result(&res, allocator)
 	if client_aborted(c) || !rok {

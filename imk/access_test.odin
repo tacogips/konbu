@@ -2081,14 +2081,16 @@ test_u4_undo_imk_range_mode_document_proof_and_offset :: proc(t: ^testing.T) {
 
 		// While length is still unavailable, reconciliation stays Still_Unknown and never wipes text.
 		rec_off: i64 = 0
-		r1 := reconcile_indeterminate_undo(&c, "機会", "きかい", ur.target_range, ur.expected_marked, context.allocator, NOT_FOUND, &rec_off)
+		r1, mv1 := reconcile_indeterminate_undo(&c, "機会", "きかい", ur.target_range, ur.expected_marked, context.allocator, NOT_FOUND, &rec_off)
 		testing.expect_value(t, r1, Undo_Reconcile_Status.Still_Unknown)
+		testing.expect(t, !mv1)
 		testing.expect_value(t, fake_client_text(&fc), "abcdeきかい")
 
 		// Once length recovers (with len_before = 7), reconciliation proves restoration and returns offset +2.
 		fc.config.throw_on_length = false
-		r2 := reconcile_indeterminate_undo(&c, "機会", "きかい", ur.target_range, ur.expected_marked, context.allocator, 7, &rec_off)
+		r2, mv2 := reconcile_indeterminate_undo(&c, "機会", "きかい", ur.target_range, ur.expected_marked, context.allocator, 7, &rec_off)
 		testing.expect_value(t, r2, Undo_Reconcile_Status.Confirmed_Restored)
+		testing.expect(t, mv2)
 		testing.expect_value(t, rec_off, i64(2))
 	}
 

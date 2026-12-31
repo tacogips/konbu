@@ -348,6 +348,9 @@ bool konbu_client_first_rect(
 	uint64_t loc,
 	uint64_t len,
 	int64_t marked_offset,
+	bool has_known_marked,
+	uint64_t known_marked_loc,
+	uint64_t known_marked_len,
 	uint64_t *out_actual_loc,
 	uint64_t *out_actual_len,
 	double *out_x,
@@ -370,42 +373,55 @@ bool konbu_client_first_rect(
 			id<IMKTextInput> input = (__bridge id<IMKTextInput>)client;
 			// IMK's candidate anchor uses a UTF-16 index relative to the
 			// inline session. Document selections still use absolute ranges.
-			// Adjust raw IMK markedRange by marked_offset (raw - real) so
-			// post-undo anchors resolve the true segment index.
+			// When the caller already queried the adjusted markedRange in this
+			// callback (`has_known_marked`), reuse it without asking the client again.
 			if (len > 0) {
 				@try {
-					NSRange marked = [input markedRange];
-					if (marked.location != NSNotFound) {
-						bool valid_real = true;
-						uint64_t real_marked_loc = (uint64_t)marked.location;
-						if (marked_offset > 0) {
-							uint64_t off = (uint64_t)marked_offset;
-							if (real_marked_loc < off) {
-								valid_real = false;
-							} else {
-								real_marked_loc -= off;
-							}
-						} else if (marked_offset < 0) {
-							uint64_t off = (uint64_t)(-(marked_offset + 1)) + 1ULL;
-							if (real_marked_loc > (uint64_t)NSNotFound - 1ULL - off) {
-								valid_real = false;
-							} else {
-								real_marked_loc += off;
+					bool valid_real = false;
+					uint64_t real_marked_loc = (uint64_t)NSNotFound;
+					uint64_t real_marked_len = 0;
+					if (has_known_marked) {
+						if (known_marked_loc < (uint64_t)NSNotFound && known_marked_len > 0 &&
+						    known_marked_len <= (uint64_t)NSNotFound - 1ULL - known_marked_loc) {
+							valid_real = true;
+							real_marked_loc = known_marked_loc;
+							real_marked_len = known_marked_len;
+						}
+					} else {
+						NSRange marked = [input markedRange];
+						if (marked.location != NSNotFound && marked.length > 0) {
+							valid_real = true;
+							real_marked_loc = (uint64_t)marked.location;
+							real_marked_len = (uint64_t)marked.length;
+							if (marked_offset > 0) {
+								uint64_t off = (uint64_t)marked_offset;
+								if (real_marked_loc < off) {
+									valid_real = false;
+								} else {
+									real_marked_loc -= off;
+								}
+							} else if (marked_offset < 0) {
+								uint64_t off = (uint64_t)(-(marked_offset + 1)) + 1ULL;
+								if (real_marked_loc > (uint64_t)NSNotFound - 1ULL - off) {
+									valid_real = false;
+								} else {
+									real_marked_loc += off;
+								}
 							}
 						}
-						if (valid_real && loc >= real_marked_loc &&
-						    loc - real_marked_loc < (uint64_t)marked.length) {
-							NSRect line = NSZeroRect;
-							[input attributesForCharacterIndex:(NSUInteger)(loc - real_marked_loc) lineHeightRectangle:&line];
-							if (line.size.height > 0 && line.size.width >= 0) {
-								*out_actual_loc = loc;
-								*out_actual_len = 0;
-								*out_x = line.origin.x;
-								*out_y = line.origin.y;
-								*out_w = line.size.width;
-								*out_h = line.size.height;
-								return true;
-							}
+					}
+					if (valid_real && loc >= real_marked_loc &&
+					    loc - real_marked_loc < real_marked_len) {
+						NSRect line = NSZeroRect;
+						[input attributesForCharacterIndex:(NSUInteger)(loc - real_marked_loc) lineHeightRectangle:&line];
+						if (line.size.height > 0 && line.size.width >= 0) {
+							*out_actual_loc = loc;
+							*out_actual_len = 0;
+							*out_x = line.origin.x;
+							*out_y = line.origin.y;
+							*out_w = line.size.width;
+							*out_h = line.size.height;
+							return true;
 						}
 					}
 				} @catch (id exception) {

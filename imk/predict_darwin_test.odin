@@ -765,7 +765,10 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
 	testing.expect(t, wok)
 
-	// 1. Click inside marked text changes selection -> watch poll dismisses prediction window immediately.
+	// 1. Click inside marked text changes selection: NO periodic poll timer is armed while
+	//    the prediction window is open (zero client calls while idle); pressing Tab or clicking
+	//    the panel checks the client once, sees the changed selection, dismisses the window,
+	//    commits typed text, and passes Tab through -> "前。日本\t"!
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
@@ -780,12 +783,18 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect(t, st.calm_timer_armed)
+		// Client answered both markedRange and selectedRange: NO periodic poll timer armed!
+		testing.expect(t, !st.calm_timer_armed)
+
+		calls_before_idle := fake_client_total_calls(&fc)
+		g_pred_clock_ns += 1_000_000_000
+		session_calm_timer_poll(st)
+		testing.expect_value(t, fake_client_total_calls(&fc), calls_before_idle)
 
 		// Click inside marked text (h14/h15 case 5): selection moves from {4, 0} to {3, 0}.
 		fake_client_click_inside(&fc, 3)
-		g_pred_clock_ns += (PREDICT_WATCH_INTERVAL_MS + 10) * 1_000_000
-		session_calm_timer_poll(st)
+		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
+		testing.expect(t, !handled)
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
@@ -793,13 +802,10 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		inv_ok, inv_err := session_entry_check_invariant(entry)
 		testing.expect(t, inv_ok)
 		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-		// Commit via Return -> only typed text "前。日本".
-		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc), "前。日本")
+		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
 	}
 
-	// 2. Click inside marked text BEFORE watch poll fires -> immediate Tab does NOT accept prediction;
+	// 2. Click inside marked text BEFORE any timer fires -> immediate Tab does NOT accept prediction;
 	//    instead dismisses it, commits "日本", and passes Tab through -> "前。日本\t"!
 	{
 		fc: Fake_Client
@@ -815,7 +821,7 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		testing.expect(t, entry.sess.predict.visible)
 
 		fake_client_click_inside(&fc, 3)
-		// Press Tab immediately (no clock advance, no poll yet!).
+		// Press Tab immediately (no clock advance, no poll!).
 		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
 		testing.expect(t, !handled)
 		testing.expect(t, !entry.sess.predict.visible)
@@ -823,7 +829,8 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
 	}
 
-	// 3. Client changes marked range externally (without commitComposition) -> watch poll dismisses prediction.
+	// 3. Client changes marked range externally (without commitComposition) -> Tab verifies client
+	//    once, detects the changed marked range, dismisses prediction, commits "日本", passes Tab!
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
@@ -837,19 +844,18 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
 
-		// Client alters marked range (e.g. shrinks or unmarks without calling commitComposition:).
+		// Client alters marked range (e.g. shrinks without calling commitComposition:).
 		fc.marked_len_u16 = 1
-		g_pred_clock_ns += (PREDICT_WATCH_INTERVAL_MS + 10) * 1_000_000
-		session_calm_timer_poll(st)
+		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
+		testing.expect(t, !handled)
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
 		testing.expect(t, !st.calm_timer_armed)
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-		_ = send_key(ctl, engine.Key{kind = .Escape})
 	}
 
 	// 4. Client does NOT answer selection (no_document_access / Terminal) -> stays visible
-	//    briefly, then vanishes automatically after PREDICT_UNANSWERED_TIMEOUT_MS!
+	//    briefly, then vanishes automatically after PREDICT_UNANSWERED_TIMEOUT_MS with ZERO
+	//    extra client calls!
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
@@ -867,25 +873,29 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
 
-		// Still visible after 500 ms (< 3000 ms).
+		calls_at_show := fake_client_total_calls(&fc)
+		// Still visible after 500 ms (< 3000 ms) with zero client calls.
 		g_pred_clock_ns += 500 * 1_000_000
 		session_calm_timer_poll(st)
 		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+		testing.expect_value(t, fake_client_total_calls(&fc), calls_at_show)
 
-		// Vanishes once bounded timeout elapses (total > 3000 ms) and disarms timer.
+		// Vanishes once bounded timeout elapses (total > 3000 ms) with zero client calls!
 		g_pred_clock_ns += PREDICT_UNANSWERED_TIMEOUT_MS * 1_000_000
 		session_calm_timer_poll(st)
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
 		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, fake_client_total_calls(&fc), calls_at_show)
 		_ = send_key(ctl, engine.Key{kind = .Escape})
 		_ = send_key(ctl, engine.Key{kind = .Escape})
 	}
 
-	// 5. Client answers initially, then stops answering (throw_on_marked_range = true) ->
-	//    vanishes after PREDICT_UNANSWERED_TIMEOUT_MS without an answer.
+	// 5. Client answers initially, then stops answering (throw_on_marked_range = true):
+	//    after PREDICT_UNANSWERED_TIMEOUT_MS, Tab sees the elapsed timeout and dismisses
+	//    without accepting the stale prediction.
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
@@ -899,20 +909,15 @@ test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^t
 		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
 
-		// Client stops answering markedRange.
+		// Client stops answering markedRange and timeout elapses -> Tab dismisses & commits "日本".
 		fc.config.throw_on_marked_range = true
-		g_pred_clock_ns += (PREDICT_WATCH_INTERVAL_MS + 10) * 1_000_000
-		session_calm_timer_poll(st)
-		testing.expect(t, entry.sess.predict.visible) // still within timeout
-
-		g_pred_clock_ns += PREDICT_UNANSWERED_TIMEOUT_MS * 1_000_000
-		session_calm_timer_poll(st)
+		g_pred_clock_ns += (PREDICT_UNANSWERED_TIMEOUT_MS + 100) * 1_000_000
+		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
+		testing.expect(t, !handled)
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, fake_client_text(&fc), "日本\t")
 		fc.config.throw_on_marked_range = false
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-		_ = send_key(ctl, engine.Key{kind = .Escape})
 	}
 
 	// 6. Excluded app (Microsoft Word: document_selection returns false without querying selectedRange)

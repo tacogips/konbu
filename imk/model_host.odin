@@ -1430,7 +1430,7 @@ apply_async_model_output :: proc(
 	if !out.effect.apply {
 		return false
 	}
-	if entry.deferred_commit || entry.deferred_deactivate {
+	if entry_has_deferred_stop(entry) {
 		return false
 	}
 	if entry.sess.comp.mode == .Empty || entry.sess.comp.mode == .Choose {
@@ -1510,7 +1510,7 @@ finish_english_decision :: proc(
 		}
 	}
 	if entry.closed || gc == nil || client_aborted(gc) ||
-	   entry.deferred_commit || entry.deferred_deactivate ||
+	   entry_has_deferred_stop(entry) ||
 	   entry.mark_state == .None || !entry_in_calm_live_edit(entry) || entry.sess.comp.gen != res.meta.gen {
 		return
 	}
@@ -1782,7 +1782,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 								buf: [4096]u8
 								if text, valid := capture_real_marked(entry, buf[:]); valid {
 									mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
-									if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
+									if entry.closed || entry_has_deferred_stop(entry) {
 										return
 									}
 									if accepted && mstat != .Refused {
@@ -1940,7 +1940,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 						buf: [4096]u8
 						if text, valid := capture_real_marked(entry, buf[:]); valid {
 							mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
-							if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
+							if entry.closed || entry_has_deferred_stop(entry) {
 								return
 							}
 							if accepted && mstat != .Refused {

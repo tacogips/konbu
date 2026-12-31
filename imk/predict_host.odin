@@ -14,32 +14,22 @@ import "konbu:worker"
 //   the text with `Tab` as its hint. Marked text NEVER contains anything that was not typed.
 // - Dismisses immediately on every interrupting event (typing, Backspace, Escape, Return, Space,
 //   focus loss, mode switch, commitComposition, session close, secure input, passthrough key,
-//   live/classic toggle), whenever the client changes its selection or marked range, and after a
-//   bounded time without the client answering.
+//   live/classic toggle), whenever Tab or a panel click detects that the client changed its
+//   selection or marked range, and after a single bounded timeout when the client did not answer
+//   marked-range or selection queries (no periodic polling).
 // - Persists count-only chosen-word learning atomically on deactivate/shutdown when configured.
 
 @(private = "package")
 PREDICT_ROUND :: u8(7)
 
-// Poll interval while the prediction window is open to detect client-side selection or
-// marked-range changes (e.g. clicking inside or outside marked text).
-PREDICT_WATCH_INTERVAL_MS :: i64(150)
-
 // Bounded lifetime for the prediction window when the client does not answer marked-range
 // or selection queries (e.g. no document access, excluded apps, or unresponsive client).
+// Fires once as a one-shot dismiss with zero client calls.
 PREDICT_UNANSWERED_TIMEOUT_MS :: i64(3000)
 
 Predict_Display_Mode :: enum u8 {
 	None,
 	Panel,
-}
-
-@(private = "package")
-effective_predict_watch_ns :: proc(st: ^Session_Table) -> i64 {
-	if st != nil && st.predict_watch_ns > 0 {
-		return st.predict_watch_ns
-	}
-	return PREDICT_WATCH_INTERVAL_MS * 1_000_000
 }
 
 @(private = "package")
@@ -52,18 +42,14 @@ effective_predict_unanswered_timeout_ns :: proc(st: ^Session_Table) -> i64 {
 
 @(private = "package")
 Predict_Pending :: struct {
-	drafts:              [engine.MAX_PREDICT_CANDIDATES]engine.Predict_Draft,
-	count:               int,
-	gen:                 u32,
-	replace_start:       u16,
-	complete_kana:       u16,
-	typed_letters_len:   u16,
-	keys_scanned:        u32,
-	params:              engine.Predict_Params,
-	has_expected_marked: bool,
-	expected_marked:     UTF16_Range,
-	has_expected_sel:    bool,
-	expected_sel:        UTF16_Range,
+	drafts:            [engine.MAX_PREDICT_CANDIDATES]engine.Predict_Draft,
+	count:             int,
+	gen:               u32,
+	replace_start:     u16,
+	complete_kana:     u16,
+	typed_letters_len: u16,
+	keys_scanned:      u32,
+	params:            engine.Predict_Params,
 }
 
 // Lazily initialize `st.predict_index` (immutable over `st.eng.dict`) and `st.predict_learning`.
@@ -170,7 +156,7 @@ clear_entry_predict_pending :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	entry.predict_pending = nil
 }
 
-// Clear only the prediction panel watch/snapshot tracking fields on `entry`.
+// Clear only the prediction panel snapshot/timeout tracking fields on `entry`.
 @(private = "package")
 clear_entry_predict_watch :: proc(entry: ^Session_Entry) {
 	if entry == nil {
@@ -181,8 +167,7 @@ clear_entry_predict_watch :: proc(entry: ^Session_Entry) {
 	entry.predict_has_expected_sel = false
 	entry.predict_expected_sel = NOT_FOUND_RANGE
 	entry.predict_shown_ns = 0
-	entry.predict_last_answer_ns = 0
-	entry.predict_watch_deadline_ns = 0
+	entry.predict_dismiss_deadline_ns = 0
 }
 
 // Dismiss any active prediction display/state on `entry` and cancel any in-flight PREDICT_ROUND.
@@ -191,7 +176,7 @@ dismiss_entry_prediction :: proc(st: ^Session_Table, entry: ^Session_Entry, hide
 	if entry == nil {
 		return
 	}
-	had_watch := entry.predict_watch_deadline_ns > 0
+	had_deadline := entry.predict_dismiss_deadline_ns > 0
 	entry.predict_display = .None
 	clear_entry_predict_watch(entry)
 	clear_entry_predict_pending(st, entry)
@@ -206,16 +191,17 @@ dismiss_entry_prediction :: proc(st: ^Session_Table, entry: ^Session_Entry, hide
 	if hide_panel && st != nil && st.panel_mode == .Predict && st.panel_owner == entry.id {
 		session_hide_panel(st, entry.id)
 	}
-	if had_watch && st != nil && st.initialized {
+	if had_deadline && st != nil && st.initialized {
 		sync_calm_timer(st)
 	}
 }
 
-// Check whether the client's marked range and selection still match the snapshot taken when
-// the prediction window opened, and enforce the bounded timeout when the client does not
-// answer. Returns `true` iff the prediction remains valid and visible.
+// Verify on demand (only when Tab is pressed or the prediction panel row is clicked) that
+// the client's marked range and selection still match the snapshot taken when the prediction
+// window opened, and enforce the bounded timeout when the client does not answer.
+// Returns `true` iff the prediction remains valid and visible.
 @(private = "package")
-predict_poll_or_verify_client :: proc(
+predict_verify_client :: proc(
 	st: ^Session_Table,
 	entry: ^Session_Entry,
 	gc: ^Client,
@@ -230,7 +216,12 @@ predict_poll_or_verify_client :: proc(
 	}
 	now := current_time_ns(st)
 	timeout_ns := effective_predict_unanswered_timeout_ns(st)
-	watch_ns := effective_predict_watch_ns(st)
+
+	// If a one-shot unanswered dismiss deadline has already elapsed, dismiss without calling client.
+	if entry.predict_dismiss_deadline_ns > 0 && now >= entry.predict_dismiss_deadline_ns {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
 
 	mr_answered := false
 	if gc != nil && !client_aborted(gc) && gc.marked_range != nil {
@@ -275,45 +266,26 @@ predict_poll_or_verify_client :: proc(
 	}
 
 	if mr_answered && sr_answered {
-		entry.predict_last_answer_ns = now
-		entry.predict_watch_deadline_ns = now + watch_ns
+		if entry.predict_dismiss_deadline_ns != 0 {
+			entry.predict_dismiss_deadline_ns = 0
+			sync_calm_timer(st)
+		}
 		return true
 	}
 
-	if entry.predict_last_answer_ns == 0 {
-		entry.predict_last_answer_ns = now
+	// Client did not answer one or both queries: enforce bounded timeout since window opened.
+	if entry.predict_shown_ns == 0 {
+		entry.predict_shown_ns = now
 	}
-	elapsed := now - entry.predict_last_answer_ns
-	if elapsed >= timeout_ns {
+	if now - entry.predict_shown_ns >= timeout_ns {
 		dismiss_entry_prediction(st, entry, hide_panel = true)
 		return false
 	}
-	rem := timeout_ns - elapsed
-	entry.predict_watch_deadline_ns = now + min(watch_ns, rem)
+	if entry.predict_dismiss_deadline_ns == 0 {
+		entry.predict_dismiss_deadline_ns = entry.predict_shown_ns + timeout_ns
+		sync_calm_timer(st)
+	}
 	return true
-}
-
-// Guarded entry point used before translating a key event so any selection/marked-range
-// change or unanswered timeout dismisses the prediction window before Tab is interpreted.
-@(private = "package")
-session_verify_predict_client :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) -> bool {
-	entry, ok := session_table_lookup(st, id)
-	if !ok || !entry.active || !entry.has_sess || entry.in_flight > 0 {
-		return false
-	}
-	if entry.predict_display != .Panel || !entry.sess.predict.visible {
-		return false
-	}
-	begin_entry_callback(entry)
-	gc_buf: Client
-	gc := guarded_client(entry, client, &gc_buf)
-	valid := false
-	if !enter_secure_if_needed_entry(st, entry, gc) && !entry.closed {
-		valid = predict_poll_or_verify_client(st, entry, gc)
-	}
-	finish_entry_callback(st, entry, gc)
-	sync_calm_timer(st)
-	return valid
 }
 
 // Record confirmed chosen words into count-only own learning (called ONLY after confirmed insert).
@@ -392,13 +364,15 @@ show_predict_panel :: proc(
 		return false
 	}
 
-	// Snapshot the client's marked range and selection before opening the window.
-	// If the client affirmatively reports no marked text, refuse to show.
+	// Snapshot the client's marked range and selection ONCE before opening the window.
+	// `gc`'s per-callback cache reuses `mr` inside `query_caret_cocoa_rect` and `konbu_client_first_rect`.
+	// If the client affirmatively reports no marked text, or selection was moved inside the
+	// marked span before/during the worker run, refuse to show.
 	mr := NOT_FOUND_RANGE
 	mr_ok := false
 	if client.marked_range != nil {
 		mr, mr_ok = client_marked_range(client)
-		if entry.closed || client_aborted(client) {
+		if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
 			return false
 		}
 		if mr_ok && (!range_valid(mr) || mr.length == 0) {
@@ -406,8 +380,19 @@ show_predict_panel :: proc(
 		}
 	}
 	sr, sr_ok := document_selection(client, st.allocator)
-	if entry.closed || client_aborted(client) {
+	if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
 		return false
+	}
+	mr_answered := mr_ok && range_valid(mr) && mr.length > 0
+	sr_answered := sr_ok && range_valid(sr)
+	if mr_answered && sr_answered && entry.has_last_marked && entry.last_marked_len_u16 == mr.length {
+		exp_sel := UTF16_Range{
+			location = mr.location + entry.last_marked_sel.location,
+			length   = entry.last_marked_sel.length,
+		}
+		if sr != exp_sel && sr != mr {
+			return false
+		}
 	}
 
 	if !ensure_session_panel(st) {
@@ -427,7 +412,7 @@ show_predict_panel :: proc(
 	st.panel_cands_gen = u64(entry.sess.comp.gen)
 
 	cocoa_rect, level, has_rect := query_caret_cocoa_rect(entry, client)
-	if entry.closed || client_aborted(client) {
+	if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
 		session_hide_panel(st, entry.id)
 		return false
 	}
@@ -451,14 +436,19 @@ show_predict_panel :: proc(
 	}
 	st.last_panel_err = .None
 	entry.predict_display = .Panel
-	entry.predict_has_expected_marked = mr_ok && range_valid(mr) && mr.length > 0
-	entry.predict_expected_marked = mr if entry.predict_has_expected_marked else NOT_FOUND_RANGE
-	entry.predict_has_expected_sel = sr_ok && range_valid(sr)
-	entry.predict_expected_sel = sr if entry.predict_has_expected_sel else NOT_FOUND_RANGE
+	entry.predict_has_expected_marked = mr_answered
+	entry.predict_expected_marked = mr if mr_answered else NOT_FOUND_RANGE
+	entry.predict_has_expected_sel = sr_answered
+	entry.predict_expected_sel = sr if sr_answered else NOT_FOUND_RANGE
 	now := current_time_ns(st)
 	entry.predict_shown_ns = now
-	entry.predict_last_answer_ns = now
-	entry.predict_watch_deadline_ns = now + effective_predict_watch_ns(st)
+	// No periodic polling: only arm a single one-shot dismiss timeout (0 client calls) when
+	// the client did not answer marked-range or selection queries.
+	if mr_answered && sr_answered {
+		entry.predict_dismiss_deadline_ns = 0
+	} else {
+		entry.predict_dismiss_deadline_ns = now + effective_predict_unanswered_timeout_ns(st)
+	}
 	engine.session_predict_set_visible(&entry.sess, true)
 	st.predict_panel_shown += 1
 	st.predict_results_applied += 1
@@ -485,7 +475,7 @@ apply_prediction_result :: proc(
 	}
 	if !st.predict_enabled || entry.sess.comp.mode != .Edit || entry.sess.comp.secure ||
 	   entry.sess.comp.escaped || entry.sess.comp.pending_insert > 0 || entry.sess.comp.gen != gen ||
-	   entry.deferred_commit || entry.deferred_deactivate || entry.mark_state != .Active ||
+	   entry.deferred.len > 0 || entry.mark_state != .Active ||
 	   fix_is_open(entry) {
 		st.predict_results_ignored += 1
 		return
@@ -528,7 +518,7 @@ publish_pause_prediction :: proc(
 	if !entry_needs_pause_predict(st, entry) || gen == 0 || entry.sess.comp.gen != gen {
 		return false
 	}
-	if entry.active_ticket != 0 || entry.deferred_commit || entry.deferred_deactivate {
+	if entry.active_ticket != 0 || entry.deferred.len > 0 {
 		return false
 	}
 	if gc == nil || client_aborted(gc) {
@@ -609,24 +599,6 @@ publish_pause_prediction :: proc(
 	}
 
 	if use_worker_model {
-		// Snapshot client marked/selection ranges before handing off to the worker so any
-		// click inside or outside while the worker runs suppresses the stale prediction.
-		snap_mr := NOT_FOUND_RANGE
-		snap_mr_ok := false
-		if gc.marked_range != nil {
-			snap_mr, snap_mr_ok = client_marked_range(gc)
-			if entry.closed || client_aborted(gc) {
-				return false
-			}
-			if snap_mr_ok && (!range_valid(snap_mr) || snap_mr.length == 0) {
-				return false
-			}
-		}
-		snap_sr, snap_sr_ok := document_selection(gc, st.allocator)
-		if entry.closed || client_aborted(gc) {
-			return false
-		}
-
 		pend, perr := new(Predict_Pending, st.allocator)
 		if perr != .None {
 			return false
@@ -638,10 +610,6 @@ publish_pause_prediction :: proc(
 		pend.typed_letters_len = u16(len(typed_let))
 		pend.keys_scanned = scanned
 		pend.params = params
-		pend.has_expected_marked = snap_mr_ok && range_valid(snap_mr) && snap_mr.length > 0
-		pend.expected_marked = snap_mr if pend.has_expected_marked else NOT_FOUND_RANGE
-		pend.has_expected_sel = snap_sr_ok && range_valid(snap_sr)
-		pend.expected_sel = snap_sr if pend.has_expected_sel else NOT_FOUND_RANGE
 		for i in 0 ..< n_drafts {
 			pend.drafts[i] = drafts[i]
 		}
@@ -735,29 +703,6 @@ deliver_predict_result :: proc(
 	if res.delivery != .Scores || res.status != .Scores || !res.is_predict {
 		st.predict_results_ignored += 1
 		return
-	}
-	// If the client changed marked range or selection while the worker ran, ignore this result.
-	if gc != nil && !client_aborted(gc) {
-		if pend.has_expected_marked && gc.marked_range != nil {
-			cur_mr, mr_ok := client_marked_range(gc)
-			if entry.closed {
-				return
-			}
-			if mr_ok && (!range_valid(cur_mr) || cur_mr.length == 0 || cur_mr != pend.expected_marked) {
-				st.predict_results_ignored += 1
-				return
-			}
-		}
-		if pend.has_expected_sel {
-			cur_sr, sr_ok := document_selection(gc, st.allocator)
-			if entry.closed {
-				return
-			}
-			if sr_ok && (!range_valid(cur_sr) || cur_sr != pend.expected_sel) {
-				st.predict_results_ignored += 1
-				return
-			}
-		}
 	}
 	lm_sc := worker.result_lm_scores(res)
 	if len(lm_sc) != pend.count {

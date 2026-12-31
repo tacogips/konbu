@@ -755,8 +755,8 @@ sync_calm_timer :: proc(st: ^Session_Table) {
 				has_pending = true
 			}
 		}
-		if entry.predict_watch_deadline_ns > 0 {
-			rem := entry.predict_watch_deadline_ns - now
+		if entry.predict_dismiss_deadline_ns > 0 {
+			rem := entry.predict_dismiss_deadline_ns - now
 			if rem < 0 do rem = 0
 			if !has_pending || rem < min_rem {
 				min_rem = rem
@@ -793,7 +793,7 @@ calm_apply_post_pause_to_client :: proc(
 	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.gen != gen {
 		return false, false
 	}
-	if entry.deferred_commit || entry.deferred_deactivate {
+	if entry_has_deferred_stop(entry) {
 		return false, false
 	}
 
@@ -847,7 +847,7 @@ calm_apply_nonfinal_to_client :: proc(
 	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.gen != gen {
 		return false, false
 	}
-	if entry.deferred_commit || entry.deferred_deactivate {
+	if entry_has_deferred_stop(entry) {
 		return false, false
 	}
 
@@ -929,7 +929,7 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 		calm_cancel_timers(entry)
 		return
 	}
-	if entry.deferred_commit || entry.deferred_deactivate {
+	if entry_has_deferred_stop(entry) {
 		calm_cancel_timers(entry)
 		return
 	}
@@ -978,14 +978,14 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 		// Point 6: launch the additional English/symbol/pair judgement at most once per pause
 		// (when Round 1 has already finished; if Round 1 is still in flight, its result handler
 		// will launch it once because `pause_applied_gen == gen`).
-		if !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
+		if !entry.closed && entry.deferred.len == 0 && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
 			_ = publish_pause_english_decision(st, entry, gen, for_choose = false)
 		}
 	}
 
 	// TASK point 6: launch at most ONE word prediction request per calm pause once no
 	// conversion / English / mixed request is in flight for `gen`.
-	if !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
+	if !entry.closed && entry.deferred.len == 0 && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
 		_ = publish_pause_prediction(st, entry, gc, gen)
 	}
 }
@@ -1036,7 +1036,7 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 	Due_Kind :: enum u8 {
 		Fallback,
 		Pause,
-		Predict_Watch,
+		Predict_Dismiss,
 	}
 	Due_Item :: struct {
 		id:   Session_ID,
@@ -1061,9 +1061,9 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 				due_n += 1
 			}
 		}
-		if entry.predict_watch_deadline_ns > 0 && now >= entry.predict_watch_deadline_ns {
+		if entry.predict_dismiss_deadline_ns > 0 && now >= entry.predict_dismiss_deadline_ns {
 			if due_n < len(due) {
-				due[due_n] = Due_Item{id = id, gen = entry.sess.comp.gen, kind = .Predict_Watch}
+				due[due_n] = Due_Item{id = id, gen = entry.sess.comp.gen, kind = .Predict_Dismiss}
 				due_n += 1
 			}
 		}
@@ -1075,9 +1075,18 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 		if !found || !entry.active || !entry.has_sess || entry.closed || entry.in_flight > 0 {
 			continue
 		}
+		if item.kind == .Predict_Dismiss {
+			// One-shot bounded dismiss for clients that did not answer range queries: zero client calls.
+			if entry.predict_display == .Panel && entry.sess.predict.visible {
+				dismiss_entry_prediction(st, entry, hide_panel = true)
+			} else {
+				clear_entry_predict_watch(entry)
+			}
+			continue
+		}
 		c_val: Client
 		client := resolve_session_client(st, entry, &c_val)
-		if client == nil && item.kind != .Predict_Watch {
+		if client == nil {
 			calm_cancel_timers(entry)
 			continue
 		}
@@ -1094,12 +1103,7 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 				if entry.calm.fallback_deadline_ns > 0 && entry.calm.fallback_gen == item.gen && entry.sess.comp.gen == item.gen {
 					_, _ = calm_apply_nonfinal_to_client(st, entry, gc, item.gen, is_fallback = true)
 				}
-			case .Predict_Watch:
-				if entry.predict_display == .Panel && entry.sess.predict.visible {
-					_ = predict_poll_or_verify_client(st, entry, gc)
-				} else {
-					clear_entry_predict_watch(entry)
-				}
+			case .Predict_Dismiss:
 			}
 		}
 		finish_entry_callback(st, entry, gc)
@@ -1135,18 +1139,18 @@ session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: 
 		}
 	}
 	if entry.closed || !entry.active || entry.sess.comp.mode != .Edit || entry.sess.comp.secure {
-		if entry.predict_display != .None || entry.sess.predict.visible || entry.predict_watch_deadline_ns != 0 {
+		if entry.predict_display != .None || entry.sess.predict.visible || entry.predict_dismiss_deadline_ns != 0 {
 			return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 		}
 	} else {
 		switch entry.predict_display {
 		case .None:
-			if entry.sess.predict.visible || entry.predict_watch_deadline_ns != 0 {
+			if entry.sess.predict.visible || entry.predict_dismiss_deadline_ns != 0 {
 				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 			}
 		case .Panel:
 			if !entry.sess.predict.visible || entry.sess.predict.gen != entry.sess.comp.gen ||
-			   entry.mark_state != .Active || entry.predict_watch_deadline_ns <= 0 {
+			   entry.mark_state != .Active {
 				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 			}
 		}

@@ -34,6 +34,27 @@ String_Result :: struct {
 	actual: UTF16_Range,
 }
 
+// Transient per-callback cache attached to a stack-local guarded Client (`gc`).
+// Eliminates redundant client IPC queries within a single callback:
+// - `doc_access_checked` / `doc_access_ok`: caches bundleIdentifier exclusion + supportsProperty(dapy).
+// - `has_marked` / `marked_range` / `marked_ok`: caches the last `client_marked_range` result until
+//   invalidated by any mutating call, `string_from_range`, or next drained deferred event.
+// - `has_sel` / `sel_range` / `sel_ok`: caches the last `document_selection` result until invalidated.
+// - `on_observe_marked`: optional hook notifying `Session_Entry` whenever `client_marked_range`
+//   observes a live client response during this composition.
+Client_Callback_Cache :: struct {
+	doc_access_checked: bool,
+	doc_access_ok:      bool,
+	has_marked:         bool,
+	marked_range:       UTF16_Range,
+	marked_ok:          bool,
+	has_sel:            bool,
+	sel_range:          UTF16_Range,
+	sel_ok:             bool,
+	mark_observe_ctx:   rawptr,
+	on_observe_marked:  proc(ctx: rawptr, c: ^Client, mr: UTF16_Range, mr_ok: bool),
+}
+
 // Procedure table abstracting IMKTextInput calls so real clients and Fake_Client share all rules.
 // Every procedure returns `ok = false` if the underlying call raised an exception or failed.
 Client :: struct {
@@ -49,12 +70,27 @@ Client :: struct {
 	select_input_mode: proc(data: rawptr, mode_id: string) -> (ok: bool),
 	window_level:      proc(data: rawptr) -> (level: i32, ok: bool),
 	first_rect:        proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
-	first_rect_inline: proc(data: rawptr, req: UTF16_Range, marked_offset: i64) -> (rect: Rect, actual: UTF16_Range, ok: bool),
+	first_rect_inline: proc(data: rawptr, req: UTF16_Range, marked_offset: i64, has_known_marked: bool, known_marked: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
 	marked_loc_offset: i64,
 	marked_offset_ctx: rawptr,
 	get_marked_offset: proc(ctx: rawptr) -> i64,
 	abort_ctx:         rawptr,
 	should_abort:      proc(ctx: rawptr) -> bool,
+	cache:             ^Client_Callback_Cache,
+}
+
+// Invalidate volatile per-callback range snapshots (`marked_range` and `selected_range`)
+// while keeping static client document-access capability (`bundleIdentifier` + `supportsProperty`).
+client_cache_invalidate_ranges :: proc(c: ^Client) {
+	if c == nil || c.cache == nil {
+		return
+	}
+	c.cache.has_marked = false
+	c.cache.marked_range = NOT_FOUND_RANGE
+	c.cache.marked_ok = false
+	c.cache.has_sel = false
+	c.cache.sel_range = NOT_FOUND_RANGE
+	c.cache.sel_ok = false
 }
 
 // Active InputMethodKit markedRange location offset (raw_mr.location - real_mr.location).
@@ -90,24 +126,43 @@ adjust_marked_range :: proc(raw: UTF16_Range, offset: i64) -> (r: UTF16_Range, o
 }
 
 // Query Client.marked_range and apply any active InputMethodKit markedRange offset.
+// Reuses a valid per-callback cached value when available so the same callback never asks twice.
 client_marked_range :: proc(c: ^Client) -> (r: UTF16_Range, ok: bool) {
 	if client_aborted(c) || c.marked_range == nil {
 		return NOT_FOUND_RANGE, false
 	}
+	if c.cache != nil && c.cache.has_marked {
+		return c.cache.marked_range, c.cache.marked_ok
+	}
 	raw, rok := c.marked_range(c.data)
 	if client_aborted(c) || !rok {
+		if c.cache != nil {
+			c.cache.has_marked = false
+		}
 		return NOT_FOUND_RANGE, false
 	}
-	return adjust_marked_range(raw, client_marked_offset(c))
+	adj, aok := adjust_marked_range(raw, client_marked_offset(c))
+	if c.cache != nil {
+		c.cache.has_marked = true
+		c.cache.marked_range = adj
+		c.cache.marked_ok = aok
+		if c.cache.on_observe_marked != nil {
+			c.cache.on_observe_marked(c.cache.mark_observe_ctx, c, adj, aok)
+		}
+	}
+	return adj, aok
 }
 
-// Query Client.first_rect, forwarding any active markedRange offset for inline anchor lookup.
+// Query Client.first_rect, forwarding any active markedRange offset and per-callback cached
+// marked range so ObjC `konbu_client_first_rect` does not query `markedRange` a second time.
 client_first_rect :: proc(c: ^Client, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
 	if client_aborted(c) {
 		return {}, NOT_FOUND_RANGE, false
 	}
 	if c.first_rect_inline != nil {
-		return c.first_rect_inline(c.data, req, client_marked_offset(c))
+		has_known := c.cache != nil && c.cache.has_marked && c.cache.marked_ok
+		known_mr := c.cache.marked_range if has_known else NOT_FOUND_RANGE
+		return c.first_rect_inline(c.data, req, client_marked_offset(c), has_known, known_mr)
 	}
 	if c.first_rect == nil {
 		return {}, NOT_FOUND_RANGE, false

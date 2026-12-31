@@ -386,8 +386,13 @@ runtime_panel :: proc() -> ^panel.Panel {
 	return &g_session_table.cand_panel
 }
 
-// Read the single session-id ivar stored on a KonbuInputController instance.
-controller_session_id :: proc "contextless" (ctrl: rawptr) -> Session_ID {
+// Sentinel stored in the controller ivar once inputControllerWillClose / dealloc runs,
+// distinguishing a closed controller from one that has not yet been registered (0).
+@(private = "file")
+SESSION_ID_CLOSED :: u64(0xFFFF_FFFF_FFFF_FFFF)
+
+@(private = "file")
+raw_controller_session_id :: proc "contextless" (ctrl: rawptr) -> u64 {
 	if ctrl == nil || g_controller_class == nil || g_session_ivar_offset < 0 {
 		return 0
 	}
@@ -395,19 +400,33 @@ controller_session_id :: proc "contextless" (ctrl: rawptr) -> Session_ID {
 		return 0
 	}
 	slot := (^u64)(rawptr(uintptr(ctrl) + uintptr(g_session_ivar_offset)))
-	return Session_ID(slot^)
+	return slot^
+}
+
+// Read the single session-id ivar stored on a KonbuInputController instance.
+controller_session_id :: proc "contextless" (ctrl: rawptr) -> Session_ID {
+	raw := raw_controller_session_id(ctrl)
+	if raw == 0 || raw == SESSION_ID_CLOSED {
+		return 0
+	}
+	return Session_ID(raw)
+}
+
+@(private = "file")
+set_controller_session_id_raw :: proc "contextless" (ctrl: rawptr, raw: u64) {
+	if ctrl == nil || g_controller_class == nil || g_session_ivar_offset < 0 {
+		return
+	}
+	if object_getClass(ctrl) != g_controller_class {
+		return
+	}
+	slot := (^u64)(rawptr(uintptr(ctrl) + uintptr(g_session_ivar_offset)))
+	slot^ = raw
 }
 
 @(private = "file")
 set_controller_session_id :: proc "contextless" (ctrl: rawptr, id: Session_ID) {
-	if ctrl == nil || g_controller_class == nil || g_session_ivar_offset < 0 {
-		return
-	}
-	if object_getClass(ctrl) != g_controller_class {
-		return
-	}
-	slot := (^u64)(rawptr(uintptr(ctrl) + uintptr(g_session_ivar_offset)))
-	slot^ = u64(id)
+	set_controller_session_id_raw(ctrl, u64(id))
 }
 
 // Resolve a transient Client table for an active callback. Never retains or stores `client_obj`.
@@ -541,77 +560,22 @@ imp_handle_event :: proc "c" (
 
 	id := controller_session_id(self)
 	if id == 0 {
+		if g_session_table.initialized {
+			g_session_table.unknown_controller_events += 1
+		}
+		return false
+	}
+	raw, is_kd := capture_nsevent(event)
+	if !is_kd {
 		return false
 	}
 	entry, found := session_table_lookup(&g_session_table, id)
-	if !found || !entry.active || entry.in_flight > 0 {
+	if !found {
 		return false
 	}
 	objc_c: Client
 	client := resolve_callback_client(entry, client_obj, &objc_c)
-	// Check secure input BEFORE translating the event so Tab, function keys, and multi-char events
-	// also notice secure input immediately (LL4).
-	if enter_secure_if_needed(&g_session_table, id, client) {
-		return false
-	}
-	current, current_found := session_table_lookup(&g_session_table, id)
-	if !current_found {
-		return false
-	}
-	// If a prediction window is open, verify the client has not changed selection or marked range
-	// (nor timed out unanswered) before translating Tab as Take_Prediction.
-	if current.predict_display == .Panel {
-		_ = session_verify_predict_client(&g_session_table, id, client)
-		current, current_found = session_table_lookup(&g_session_table, id)
-		if !current_found || !current.active {
-			return false
-		}
-	}
-	// Preserve candidate number shortcuts in Choose and A/Z commands while Showing findings or a notice.
-	use_kana := current.input_mode == .Kana
-	us_latin := g_session_table.latin_keys == .US
-	composing := current.has_sess && (current.sess.comp.mode != .Empty || current.sess.kana_state.pending_len > 0)
-	if !composing {
-		current.active_keys = g_session_table.keys
-		if current.has_sess {
-			engine.session_set_space_after_english(&current.sess, g_session_table.space_after_english)
-		}
-	}
-	list_open := current.has_sess && current.sess.comp.mode == .Choose
-	choose_digits := list_open && !fix_is_open(current)
-	fix_keys := current.fix_state.sm.phase == .Showing ||
-		(current.fix_state.sm.phase == .Idle && current.fix_state.notice_open)
-	prediction_visible := current.has_sess && current.sess.predict.visible &&
-		current.predict_display == .Panel && current.sess.comp.mode == .Edit &&
-		!current.sess.comp.secure && !fix_is_open(current)
-	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin, &current.active_keys, composing, list_open, prediction_visible)
-	if !key_ok {
-		// Unhandled keyDown events (Tab without visible prediction, Shift+Tab, ForwardDelete,
-		// Home, End, JIS mode keys, function or multi-scalar keys) commit any open composition
-		// first (exactly as a Command chord does) before passing on so the client never replaces
-		// marked text. Without a composition, nothing changes except closing open range checks
-		// and dropping fallback own-text context.
-		if is_nsevent_key_down(event) {
-			has_open_comp := composing || (current.has_sess && current.sess.comp.pending_insert > 0)
-			if has_open_comp {
-				return session_handle_key(&g_session_table, id, client, engine.Key{kind = .Pass_Mod}, nil, from_event = true)
-			}
-			session_note_passthrough_key(&g_session_table, id)
-			if e2, ok2 := session_table_lookup(&g_session_table, id); ok2 && e2.in_flight == 0 && fix_is_open(e2) {
-				fix_end_session(&g_session_table, e2)
-			}
-		}
-		return false
-	}
-	fb_key: engine.Key
-	fb_ptr: ^engine.Key = nil
-	if use_kana && fix_keys {
-		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false, us_latin, &current.active_keys, composing, list_open, prediction_visible); fk_ok {
-			fb_key = fk
-			fb_ptr = &fb_key
-		}
-	}
-	return session_handle_key(&g_session_table, id, client, key, fb_ptr, from_event = true)
+	return session_handle_raw_key(&g_session_table, id, client, &raw)
 }
 
 @(private = "file")
@@ -639,22 +603,80 @@ imp_activate_server :: proc "c" (
 	pool := NS.AutoreleasePool.alloc()->init()
 	defer pool->drain()
 
+	raw_id := raw_controller_session_id(self)
+	if raw_id == 0 && g_session_table.initialized {
+		// Controller was allocated without an entry (e.g. before runtime_init): register lazily.
+		if new_id, ok := session_table_create(&g_session_table, self); ok {
+			set_controller_session_id(self, new_id)
+			raw_id = u64(new_id)
+		}
+	}
+	id := Session_ID(raw_id) if (raw_id != 0 && raw_id != SESSION_ID_CLOSED) else 0
+
 	sup := ObjC.objc_super{
 		receiver    = cast(ObjC.id)self,
 		super_class = g_imk_super_class,
 	}
 	send := cast(proc "c" (_: ^ObjC.objc_super, _: ObjC.SEL, _: rawptr))ObjC.objc_msgSendSuper
-	send(&sup, _cmd, sender)
 
-	id := controller_session_id(self)
-	if id != 0 {
-		client: ^Client = nil
+	if id == 0 {
+		send(&sup, _cmd, sender)
+		return
+	}
+
+	entry, found := session_table_lookup(&g_session_table, id)
+	if !found || entry.closing {
+		send(&sup, _cmd, sender)
+		return
+	}
+	if entry.in_flight > 0 || entry.activating {
+		// Enqueue activation BEFORE calling super so any key arriving during super or the outer
+		// call is queued strictly after this activation and never runs before activation finishes.
+		entry.pending_active = true
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
+		send(&sup, _cmd, sender)
+		return
+	}
+	if entry.deferred.len > 0 {
+		// Earlier drain stopped at MAX_DEFERRED_DRAIN_OPS: enqueue Activate at tail to preserve
+		// FIFO order, guard `[super activateServer:]`, and resume draining when super returns.
+		entry.activating = true
+		entry.pending_active = true
+		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
+		begin_entry_callback(entry)
+		send(&sup, _cmd, sender)
+
 		objc_c: Client
-		if entry, found := session_table_lookup(&g_session_table, id); found {
+		client: ^Client = nil
+		if !entry.closed {
 			client = resolve_callback_client(entry, sender, &objc_c)
 		}
-		session_activate(&g_session_table, id, client)
+		gc_buf: Client
+		gc := guarded_client(entry, client, &gc_buf)
+		entry.activating = false
+		finish_entry_callback(&g_session_table, entry, gc)
+		return
 	}
+
+	// Guard `[super activateServer:]` as well as `session_activate_inner` so a key arriving
+	// re-entrantly inside `super` is queued and processed strictly after activation completes.
+	entry.activating = true
+	entry.pending_active = true
+	begin_entry_callback(entry)
+	send(&sup, _cmd, sender)
+
+	objc_c: Client
+	client: ^Client = nil
+	if !entry.closed {
+		client = resolve_callback_client(entry, sender, &objc_c)
+	}
+	gc_buf: Client
+	gc := guarded_client(entry, client, &gc_buf)
+	if !entry.closed {
+		session_activate_inner(&g_session_table, entry, gc)
+	}
+	entry.activating = false
+	finish_entry_callback(&g_session_table, entry, gc)
 }
 
 @(private = "file")
@@ -731,24 +753,29 @@ imp_set_value_for_tag :: proc "c" (
 	id := controller_session_id(self)
 	if id != 0 {
 		if entry, found := session_table_lookup(&g_session_table, id); found {
-			client: ^Client = nil
-			objc_c: Client
-			if entry.in_flight == 0 {
-				client = resolve_callback_client(entry, sender, &objc_c)
-				_ = enter_secure_if_needed(&g_session_table, id, client)
-			} else {
-				_ = enter_secure_if_needed(&g_session_table, id, nil)
-			}
-			if _, still_found := session_table_lookup(&g_session_table, id); still_found {
-				if tag == TEXT_SERVICE_INPUT_MODE_TAG && value != nil {
-					str_cls := ObjC.objc_lookUpClass("NSString")
-					if str_cls != nil && intrinsics.objc_send(bool, Id(value), "isKindOfClass:", str_cls) {
-						mode_buf: [128]u8
-						if mode_str, ok := copy_nsstring_utf8(value, mode_buf[:]); ok {
-							session_set_mode(&g_session_table, id, mode_str, client)
+			mode_handled := false
+			if tag == TEXT_SERVICE_INPUT_MODE_TAG && value != nil {
+				str_cls := ObjC.objc_lookUpClass("NSString")
+				if str_cls != nil && intrinsics.objc_send(bool, Id(value), "isKindOfClass:", str_cls) {
+					mode_buf: [128]u8
+					if mode_str, ok := copy_nsstring_utf8(value, mode_buf[:]); ok {
+						objc_c: Client
+						client: ^Client = nil
+						if entry.in_flight == 0 && !entry.activating {
+							client = resolve_callback_client(entry, sender, &objc_c)
 						}
+						session_set_mode(&g_session_table, id, mode_str, client)
+						mode_handled = true
 					}
 				}
+			}
+			if !mode_handled {
+				objc_c: Client
+				client: ^Client = nil
+				if entry.in_flight == 0 && !entry.activating {
+					client = resolve_callback_client(entry, sender, &objc_c)
+				}
+				_ = enter_secure_if_needed(&g_session_table, id, client)
 			}
 		}
 	}
@@ -773,7 +800,7 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	is_composing := false
 	id := controller_session_id(self)
 	if entry, found := session_table_lookup(&g_session_table, id); found {
-		if entry.in_flight == 0 {
+		if entry.in_flight == 0 && !entry.activating {
 			client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
 			objc_c: Client
 			client := resolve_callback_client(entry, client_obj, &objc_c)
@@ -945,7 +972,7 @@ imp_menu_action :: proc "c" (self: rawptr, _cmd: NS.SEL, sender: rawptr) {
 	client: ^Client = nil
 	objc_c: Client
 	is_secure: bool
-	if entry.in_flight == 0 {
+	if entry.in_flight == 0 && !entry.activating {
 		client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
 		if client_obj == nil {
 			client_obj = dict_client_obj
@@ -1036,17 +1063,28 @@ imp_will_close :: proc "c" (self: rawptr, _cmd: NS.SEL) {
 
 	id := controller_session_id(self)
 	if id != 0 {
-		if entry, ok := session_table_lookup(&g_session_table, id); ok && !entry.closed && entry.in_flight == 0 && entry.has_sess &&
-		   !entry.sess.comp.secure &&
-		   (entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0 || entry.sess.comp.pending_insert > 0) {
-			client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
-			objc_c: Client
-			client := resolve_callback_client(entry, client_obj, &objc_c)
-			if client != nil {
-				session_commit(&g_session_table, id, client)
+		if entry, ok := session_table_lookup(&g_session_table, id); ok && !entry.closed {
+			// Mark closing before committing so any key arriving during willClose's commit
+			// cannot replace active marked text or enqueue new work into a closing controller.
+			entry.closing = true
+			entry.pending_active = false
+			if entry.in_flight == 0 && entry.has_sess && !entry.sess.comp.secure &&
+			   (entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0 ||
+			    entry.sess.comp.pending_insert > 0 || entry.undo_indeterminate) {
+				dropped_close := deferred_queue_clear(&entry.deferred)
+				if dropped_close > 0 {
+					entry.queued_keys_dropped_close += u64(dropped_close)
+					g_session_table.queued_keys_dropped_close += u64(dropped_close)
+				}
+				client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
+				objc_c: Client
+				client := resolve_callback_client(entry, client_obj, &objc_c)
+				if client != nil {
+					session_commit(&g_session_table, id, client)
+				}
 			}
 		}
-		set_controller_session_id(self, 0)
+		set_controller_session_id_raw(self, SESSION_ID_CLOSED)
 		_ = session_table_remove(&g_session_table, id)
 	}
 
@@ -1063,7 +1101,7 @@ imp_dealloc :: proc "c" (self: rawptr, _cmd: NS.SEL) {
 	context = runtime.default_context()
 	id := controller_session_id(self)
 	if id != 0 {
-		set_controller_session_id(self, 0)
+		set_controller_session_id_raw(self, SESSION_ID_CLOSED)
 		if on_main() {
 			_ = session_table_remove(&g_session_table, id)
 		} else {
