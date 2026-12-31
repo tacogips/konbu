@@ -1,0 +1,122 @@
+# How Konbu types
+
+Konbu provides three localized input sources in System Settings and the macOS input menu:
+
+- **Konbu romaji** (`dev.tacogips.inputmethod.konbu.Japanese`) — romaji-to-kana typing with live conversion by default (classic Space conversion available)
+- **Konbu kana** (`dev.tacogips.inputmethod.konbu.Kana`) — direct JIS kana typing with dakuten/handakuten voicing (`゛`/`゜`) and ANSI-keyboard fallback keys
+- **Konbu alphanumeric** (`dev.tacogips.inputmethod.konbu.Roman`) — direct Latin typing
+
+### Calm live conversion & English preview
+
+In live conversion mode (Romaji or Kana), typing stays calm without mid-word flicker:
+- Every key keeps the text already shown and appends the new kana (and pending romaji) immediately without waiting.
+- Segments before the unfinished last segment update at most once per key — directly from the language model when it arrives, or from the dictionary when no usable model is ready or after a short limit — without touching unchanged spans.
+- The unfinished last segment converts when a following segment starts or after a short typing pause (`120 ms`), and once shown converted it never falls back to kana when more is typed.
+- Pressing Return, Space, arrows, digits, Escape, function keys, changing focus, or triggering automatic long-text commits immediately takes the real current conversion, so committed text, candidates, and undo always match. Classic Space conversion is unchanged.
+
+For English words, digits, symbols, and enclosing marks in both Japanese modes (Kana and Romaji):
+- **All 94 printable ASCII keys (`0x21`–`0x7E`) belong to the typed-key log**,
+  including all 32 symbols, digits `0`–`9`, voicing keys (`゛`/`゜` logged as
+  `[`/`]` on US or `@`/`[` on JIS), small kana (`ょ`=`(`, `ゃ`=`&`, `ゅ`=`*`,
+  `ぁ`=`#`, `ぅ`=`$`, `ぇ`=`%`, `ぉ`=`^`), `を` (`)`), `、` (`<`), and `。` (`>`).
+  Examples such as `mp3`, `foo-bar`, `node.js`, `README.md`, `c++`, `a/b`,
+  `user@host`, `v1.2`, `~/tmp`, `--help`, `(ok)`, and `100` are judged and
+  offered just like letter words.
+- **Half-width first**: full-width ASCII (`U+FF01`–`U+FF5E`, `￥`) is never
+  shown or committed by itself and never precedes its half-width form in either
+  mode (for example `Option+Shift+/` shows `?`, not `？`, and dictionary/model
+  outputs use half-width ASCII such as `本当?`). Full-width forms remain in the
+  candidate list after their half-width counterparts, and an explicit user
+  choice of a full-width form is respected only where chosen. Real Japanese
+  marks (`、 。 「 」 『 』 ・ ー 〜` and small kana) stay as they are and first.
+- **Single symbols, digits, voicing keys, bidirectional counterparts, and closing bracket that fits first**:
+  typing one symbol, digit, or standalone/unapplicable voicing key keeps the
+  kana or mark first (or the symbol itself when shown, such as `"` or `?`) and
+  offers the typed half-width character second (first when already shown),
+  followed by its full-width form and related Japanese/typographic forms from
+  one shared table (`SYMBOL_EQUIV_TABLE` / `BRACKET_TABLE`). Every bracket key
+  (`(`, `[`, `{`, `<`, `"`, `'`, closing keys, direct Japanese brackets, and
+  pairs `()` `[]` `{}` `<>` `""` `''` empty or around text) offers all 12
+  Japanese bracket kinds (`（ 「 『 【 〔 ［ ｛ 〈 《 ＜ “ ‘`, closing and pairs
+  in the same order, no duplicates) in both modes. A fixed-size open-bracket
+  stack (no text stored) tracks all 19 openable bracket kinds on the current
+  line across left context, own committed text, and earlier segments (ignoring
+  apostrophes between letters and mismatched closing marks, resetting at line
+  breaks): when a closing mark is typed while a bracket is open, the closing
+  form of the innermost open bracket comes first (before half-width-first) and
+  is shown immediately without conversion in Romaji mode and for unambiguous
+  Kana mark keys (`」`, `"`); nested opening marks inside `「` offer `『` before
+  `「`; in Kana mode a lone closing-mark key (`を`, `゜`, `」`, `。`, `け`)
+  with an open bracket puts the fitting closing mark first after Space; and the
+  readings `かっこ`, `かぎかっこ`, and `とじかっこ` draw all kinds from the same
+  table (putting the fitting closing mark first while a bracket is open, and
+  keeping dictionary words first when nothing is open). No automatic switch
+  happens for a single key.
+- **Enclosing marks around Japanese**: matched pairs from one 7-pair table
+  (`( )`, `[ ]`, `{ }`, `< >`, `" "`, `' '`, `` ` ` ``) — including nested/multiple
+  pairs and prefix/suffix text such as `これは(仮)です` — convert the Japanese
+  between them and offer both marks together (with alternative pair forms
+  changed on both sides together, half-width first). Choosing a paired
+  candidate turns each mark into its own fixed segment so inner Japanese words
+  remain selectable. Unmatched opening-only (`(今`) and closing-only (`今)`)
+  forms are offered after Japanese.
+- **Active-model judgement at calm pause (both modes)**: with a model active,
+  every 2+ ASCII composition is judged via Self-LM at most once per calm pause
+  (keys never wait, and unfinished romaji like `k`, `ky`, `sh` never flashes):
+  - In **Kana mode** and for **Romaji incomplete-kana** (`git`, `tmux`, `mp3`,
+    `foo-bar`), raw Self-LM margin `d > 0.5` applies (also without context).
+  - In **Romaji complete-kana** (`make`, `konbu`, `you`, `name`), context
+    margins stay: `d > 0.0` with lexical right context, `d - b > 0.5` with
+    left context only, and Japanese without context. `-`, `,`, and `.` stay
+    `ー`, `、`, and `。` while Japanese and become `-`, `,`, `.` when shown as
+    typed. Without a model, the existing spelling lookup rule stays.
+- **Candidate list (Space, unified across Kana and Romaji)**: typed ASCII is
+  offered at index 0 unless Japanese is at least 95% certain (`d <= -0.5 * ln(19)`),
+  in which case Japanese stays first and typed ASCII is second (replacing the
+  older Romaji last-of-page-1 slot).
+- **Setting `space_after_english`**: `true` (default) or `false` in `settings.json` and Settings (`英語のあとに空白を入れる`). When enabled, committing text whose last character is an ASCII letter or a digit of a typed English word containing at least one ASCII letter (`konbu`, `mp3`, `foo-bar`, Romaji or Kana) appends one half-width space in the same insertion (never after any ASCII symbol such as `c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`, and skipped for digits/symbols only, URLs/paths/mail with `/` or `@`, Japanese, full-width letters, secure fields, same-key line breaks, or when space/closing punctuation already follows). Typing closing punctuation (`, . ; : ! ? ) ] }` or `、 。 」`) right after removes that space safely where the client supports document replacement; Undo removes word and space together.
+- **Setting `latin_keys`**: `"event"` (default) or `"us"` in `settings.json`
+  and Settings (`かな入力の英数キー`). With `"us"`, Karabiner US-as-JIS chords
+  stay kana while logging the physical US character (`0x5E` ろ → `` ` ``,
+  `0x5D` ー → `_`, `Shift+0x2A` 」 → `+`, `Option+Shift+0x21` 「 → `|`,
+  `Shift+0x21` → `{`, `Shift+0x27` ヶ → `~`, `Option+Shift+0x2C` → `?`,
+  `Option+Shift+0x27` → `"`). For arbitrary English text, use Roman mode.
+
+When an application does not expose document text to the input method (such as
+many Electron apps and terminals), konbu keeps text it just confirmed-committed
+in the same session as temporary left context (bounded by `context_range`,
+respecting `context: false`, secure input, focus/client changes, pass-through
+keys, undo, and the 60-second privacy timer). Real document context always
+takes precedence. Short compositions (up to 24 kana) remain unsettled until
+longer input arrives so later words can still revise earlier phrases while
+explicit user choices stay fixed.
+
+### Editing individual words
+
+Open the candidate panel with Space (twice in classic mode). Left and Right
+move between phrases. Press Option+Left or Option+Right to split the current
+composition into words and navigate them with plain Left and Right. Only
+dictionary paths that reproduce the displayed text exactly are split.
+The active range is selected and marked with a thick underline where the
+client supports attributed text. Up to seven columns follow the focus.
+
+Use Up, Down or Space to preview a candidate. Moving to another column pins
+the preview. In word mode a digit or click in the active column pins that
+candidate without closing the multiword panel. While composing, Control with H, N, P and G works
+like Backspace, Down, Up and Escape; Down and Control+N also open the candidates like Space.
+Control+J and Control+K go to the word on the left and right, Control+B and Control+F shrink and
+extend the chosen word. Escape cancels the current
+preview. Return commits the composition. All 12 editing, candidate, range-check, and undo bindings can be customized in **設定… → キー** (`konbu-ui`) or `settings.json` (`keys`), with Return, Space, Escape, Backspace, and arrows always keeping their basic functions (see [docs/settings.md](settings.md)).
+
+When a model is available, pinning starts background scoring of each column
+against the surrounding text. The top 16 candidates participate. Pinned and
+already settled surfaces keep their first place, and their alternatives can
+change order. Editing a candidate prevents a late score from replacing the
+preview. The remaining candidates stay available in their original order.
+
+Language models are never bundled in `Konbu.app` and are downloaded explicitly by the user from Settings (`konbu-ui`) or `mise run model:fetch`:
+
+- **`genmai-90M`** (default) — `subdiox/genmai-90M` (`gpt2` Metal engine with Accelerate/plain CPU fallback; locally converted to 6-bit `Q6_G64` linear layers + 8-bit `Q8_G64` token embeddings, ~76 MB on disk; CC BY-SA 4.0)
+- **`genmai-310M`** (opt-in for higher accuracy, higher memory) — `subdiox/genmai-310M` (`gpt2` Metal engine; published 8-bit `Q8_G64` weights, ~336 MB on disk; CC BY-SA 4.0)
+- **`none`** — dictionary-only conversion (Mozc v3 packed dictionary, ~22.15 MB)
+

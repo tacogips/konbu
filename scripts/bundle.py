@@ -47,7 +47,7 @@ EXPECTED_LOCALIZATIONS = ("en", "ja")
 
 
 def generate_icns(dest: Path, glyph_dir: Path) -> None:
-    """Write a valid Apple ICNS file containing PNG icon sizes (16..256 px)."""
+    """Write a valid Apple ICNS file containing PNG icon sizes (16..1024 px)."""
     chunks = bytearray()
     for ostype, size in (
         (b"icp4", 16),
@@ -55,8 +55,10 @@ def generate_icns(dest: Path, glyph_dir: Path) -> None:
         (b"icp6", 64),
         (b"ic07", 128),
         (b"ic08", 256),
+        (b"ic09", 512),
+        (b"ic10", 1024),
     ):
-        png = (glyph_dir / f"Japanese-{size}.png").read_bytes()
+        png = (glyph_dir / f"App-{size}.png").read_bytes()
         chunks.extend(ostype)
         chunks.extend(struct.pack(">I", len(png) + 8))
         chunks.extend(png)
@@ -123,7 +125,8 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
     model_bin_out = raven_output() / "konbu-model"
 
     print("[bundle] building app/konbu (release)", flush=True)
-    flags = odin_flags.base_flags(release=True)
+    # File names only: the shipped programs must not carry the paths of this machine.
+    flags = [*odin_flags.base_flags(release=True), "-source-code-locations:filename"]
     if "-o:speed" not in flags or "-no-bounds-check" in flags:
         print(f"error: release flags must include -o:speed with bounds checks enabled: {flags}", file=sys.stderr)
         return 1
@@ -190,8 +193,7 @@ def build_bundle(dict_path: Path, out_app: Path) -> int:
     renderer = stage_root / "mode-icons"
     run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
          "scripts/mode_icons.m", "-o", str(renderer)])
-    run([str(renderer), str(res_dir), str(stage_root)])
-    # A selector that falls back to the app icon still needs a legible mask.
+    run([str(renderer), str(res_dir), str(stage_root), "app/icon/konbu.svg"])
     generate_icns(res_dir / "konbu.icns", stage_root)
 
     for lang in EXPECTED_LOCALIZATIONS:
@@ -382,8 +384,9 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
     run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_path)])
     sig_info = run(["codesign", "-dvv", str(app_path)], capture=True)
     sig_text = (sig_info.stdout or "") + (sig_info.stderr or "")
-    if "Signature=adhoc" not in sig_text:
-        print(f"error: expected ad-hoc signature, got:\n{sig_text}", file=sys.stderr)
+    # A local build is signed ad hoc; scripts/release_cask.sh signs with a Developer ID.
+    if "Signature=adhoc" not in sig_text and "Authority=Developer ID Application" not in sig_text:
+        print("error: expected an ad-hoc or Developer ID signature", file=sys.stderr)
         return 1
 
     # 5. Linked libraries: system libraries only for all bundled executables.

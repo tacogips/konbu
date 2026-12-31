@@ -44,6 +44,12 @@ resolve_dict_path :: proc(explicit: string) -> (path: string, owned: bool) {
 
 main :: proc() {
 	args := os.args[1:]
+	if len(args) == 1 && args[0] == "--register" {
+		if !register_input_source() {
+			os.exit(1)
+		}
+		return
+	}
 	self_test := false
 	bench_mode := false
 	soak_mode := false

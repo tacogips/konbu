@@ -1,4 +1,5 @@
-// Render transparent monochrome input menu glyphs using the system fonts.
+// Render transparent monochrome input menu glyphs using the system fonts, and the
+// colored app icon from its SVG drawing.
 // No app, window or display connection is required.
 #import <AppKit/AppKit.h>
 
@@ -31,9 +32,25 @@ static BOOL render(NSString *glyph, int side, NSString *path) {
     return [png writeToFile:path atomically:YES];
 }
 
+static BOOL render_app_icon(NSImage *drawing, int side, NSString *path) {
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:side pixelsHigh:side
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+    if (!ctx) return NO;
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:ctx];
+    [drawing drawInRect:NSMakeRect(0, 0, side, side) fromRect:NSZeroRect
+              operation:NSCompositingOperationCopy fraction:1];
+    [NSGraphicsContext restoreGraphicsState];
+    NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return [png writeToFile:path atomically:YES];
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 3) return 1;
+        if (argc != 4) return 1;
         NSString *dir = [NSString stringWithUTF8String:argv[1]];
         NSDictionary *glyphs = @{@"Japanese": @"あ", @"Kana": @"か", @"Roman": @"A"};
         for (NSString *mode in glyphs) {
@@ -44,9 +61,11 @@ int main(int argc, const char **argv) {
             }
         }
         NSString *stage = [NSString stringWithUTF8String:argv[2]];
-        for (int side = 16; side <= 256; side *= 2) {
-            NSString *file = [NSString stringWithFormat:@"Japanese-%d.png", side];
-            if (!render(glyphs[@"Japanese"], side, [stage stringByAppendingPathComponent:file])) return 1;
+        NSImage *drawing = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:argv[3]]];
+        if (!drawing) return 1;
+        for (int side = 16; side <= 1024; side *= 2) {
+            NSString *file = [NSString stringWithFormat:@"App-%d.png", side];
+            if (!render_app_icon(drawing, side, [stage stringByAppendingPathComponent:file])) return 1;
         }
     }
     return 0;
