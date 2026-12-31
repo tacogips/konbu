@@ -617,7 +617,7 @@ session_table_worker :: proc(st: ^Session_Table) -> ^worker.Worker {
 	return st.model_worker
 }
 
-@(private = "file")
+@(private = "package")
 apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_reload: bool) -> (reloaded_model: bool) {
 	prev := st.settings_cur
 	st.settings_cur = lr.settings
@@ -753,6 +753,7 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 		} else {
 			_ = session_table_set_model_status(st, .Error, init_name)
 		}
+		auto_download_on_activate(st)
 		return
 	}
 
@@ -775,6 +776,8 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 			_ = session_table_reload_model(st, st.active_model_cfg, st.configured_model_name)
 		}
 	}
+
+	auto_download_on_activate(st)
 }
 
 // Worker round tags beyond standard Rank rounds 1 and 2 (`WORD_ROUND = 3` in words_darwin.odin).

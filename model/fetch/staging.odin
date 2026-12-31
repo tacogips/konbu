@@ -431,6 +431,7 @@ download_via_curl :: proc(
 	dest_path: string,
 	allow_file_proto: bool,
 	opts: Fetch_Options,
+	dl_lock: ^Download_Lock_Handle,
 	file_idx: int,
 	file_count: int,
 	file_name: string,
@@ -547,7 +548,7 @@ download_via_curl :: proc(
 	last_progress := time.tick_now()
 
 	for !stdout_eof || !stderr_eof {
-		if is_cancelled(opts.cancel) {
+		if is_cancelled(opts.cancel, dl_lock) {
 			stop_and_reap_curl_proc(ctrl_w, &ctrl_closed, proc_handle)
 			return false, true, strings.clone("cancelled", allocator)
 		}
@@ -620,7 +621,7 @@ download_via_curl :: proc(
 					bytes_done  = done_now,
 					bytes_total = total_bytes,
 					fraction    = frac,
-				})
+				}, dl_lock)
 			}
 		}
 

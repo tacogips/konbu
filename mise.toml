@@ -273,7 +273,7 @@ print('All sanitizer suites passed (worker ASan/TSan, engine ASan, panel ASan, i
 '''
 
 [tasks.bundle]
-description = "Build and ad-hoc sign bin/Konbu.app with binary, dictionary, Info.plist, icon and notices (never installs or registers)"
+description = "Build and ad-hoc sign bin/Konbu.app with the .dev development identity (never installs or registers)"
 depends = ["builds:prepare"]
 run = '''
 set -eu
@@ -286,9 +286,27 @@ python -B scripts/bundle.py build --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --out bi
 '''
 
 [tasks."bundle:check"]
-description = "Verify bin/Konbu.app plist, notices, ad-hoc signature, system-only linkage, selectors, and --self-test"
+description = "Verify development bin/Konbu.app plist, notices, ad-hoc signature, system-only linkage, selectors, and --self-test"
 depends = ["builds:prepare"]
 run = "python -B scripts/bundle.py check --app bin/Konbu.app --typing eval/typing.tsv"
+
+[tasks."bundle:release"]
+description = "Build and ad-hoc sign bin/Konbu.app with the released identity (for explicit install or release packaging only)"
+depends = ["builds:prepare"]
+run = '''
+set -eu
+RAVEN_OUTPUT_DIR=$(python -B scripts/raven_output.py)
+export RAVEN_OUTPUT_DIR
+if [ ! -f "$RAVEN_OUTPUT_DIR"/konbu.dict ] || ! python -B -c "import os, struct, sys; b = open(os.environ['RAVEN_OUTPUT_DIR'] + '/konbu.dict', 'rb').read(12); sys.exit(0 if len(b) == 12 and b[:8] == b'KNBDICT1' and struct.unpack('<I', b[8:12])[0] == 3 else 1)"; then
+  mise run dict:build
+fi
+python -B scripts/bundle.py build --release --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --out bin/Konbu.app
+'''
+
+[tasks."bundle:check-release"]
+description = "Verify released-identity bin/Konbu.app plist, notices, signature, system-only linkage, selectors, and --self-test"
+depends = ["builds:prepare"]
+run = "python -B scripts/bundle.py check --release --app bin/Konbu.app --typing eval/typing.tsv"
 [tasks.test]
 description = "Run offline verification: test:product, then test:coverage-tool"
 run = [{ task = "test:product" }, { task = "test:coverage-tool" }]

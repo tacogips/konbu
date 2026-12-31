@@ -19,6 +19,7 @@ import CG "core:sys/darwin/CoreGraphics"
 import CT "core:sys/darwin/CoreText"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 import paint "gekko:scene_paint"
@@ -2277,4 +2278,141 @@ test_keys_page_record_conflicts_and_invalid_banner :: proc(t: ^testing.T) {
 	testing.expect_value(t, rrerr, nil)
 	testing.expect(t, !strings.contains(string(reset_bytes), `"keys"`))
 	delete(reset_bytes)
+}
+
+@(test)
+test_auto_download_toggle_external_cancel_and_model_delete :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	sf_path, _ := filepath.join({fx.konbu_home, "settings.json"}, context.allocator)
+	defer delete(sf_path)
+
+	app: App
+	testing.expect(t, app_init(&app, App_Config{
+		initial_page  = .Settings,
+		manifest_path = fx.manifest_ok,
+		base_url      = fx.base_url,
+		unattended    = true,
+	}))
+	defer app_destroy(&app)
+
+	scroll_to_control :: proc(a: ^App, id: ui.ID) -> bool {
+		if _, ok := app_control_rect(a, id); ok {
+			return true
+		}
+		max_s := app_max_scroll(a)
+		for step in 0 ..= 20 {
+			app_set_scroll(a, max_s * f64(step) / 20.0)
+			if _, ok := app_control_rect(a, id); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Toggle auto_download_model off and back on in Settings tab.
+	testing.expect_value(t, app.cfg.auto_download_model, true)
+	testing.expect(t, scroll_to_control(&app, ID_TOGGLE_AUTO_DOWNLOAD))
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_AUTO_DOWNLOAD))
+	testing.expect_value(t, app.cfg.auto_download_model, false)
+	lr1 := settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr1.status, settings.Load_Status.Ok)
+	testing.expect_value(t, lr1.settings.auto_download_model, false)
+
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_AUTO_DOWNLOAD))
+	testing.expect_value(t, app.cfg.auto_download_model, true)
+
+	// 2. Simulate an external process (like konbu IMK -> konbu-model) running a download:
+	// Settings window shows the running download and clicking Cancel stops it + sets auto_download_model=false.
+	Ext_Ctx :: struct {
+		opts:      model_fetch.Fetch_Options,
+		entered:   u32, // atomic
+		release:   u32, // atomic
+		ok:        bool,
+		cancelled: bool,
+	}
+	ectx := Ext_Ctx{
+		opts = model_fetch.Fetch_Options{
+			model_name    = app.models[0].entry.name,
+			out_dir       = app.paths.models_dir,
+			manifest_path = fx.manifest_ok,
+			base_url      = fx.base_url,
+		},
+	}
+	ectx.opts.on_progress = proc(p: model_fetch.Progress, user: rawptr) {
+		c := (^Ext_Ctx)(user)
+		if p.stage == .Checking && sync.atomic_load_explicit(&c.entered, .Acquire) == 0 {
+			sync.atomic_store_explicit(&c.entered, 1, .Release)
+			t0 := time.tick_now()
+			for sync.atomic_load_explicit(&c.release, .Acquire) == 0 {
+				if time.tick_since(t0) > 5 * time.Second { break }
+				time.sleep(2 * time.Millisecond)
+			}
+		}
+	}
+	ectx.opts.progress_user = &ectx
+
+	// lifetime: ectx stays on this stack frame until thread.destroy(th) joins.
+	th := thread.create_and_start_with_poly_data(&ectx, proc(c: ^Ext_Ctx) {
+		r := model_fetch.fetch_model(c.opts)
+		c.ok = r.ok
+		c.cancelled = r.cancelled
+		delete(r.err_msg)
+	})
+	testing.expect(t, th != nil, "start external fetch thread")
+	if th == nil { return }
+
+	t0 := time.tick_now()
+	for sync.atomic_load_explicit(&ectx.entered, .Acquire) == 0 && time.tick_since(t0) < 5 * time.Second {
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load_explicit(&ectx.entered, .Acquire) != 0, "external fetch entered")
+
+	// Switch to Models tab -> sees active external download and exposes Cancel button!
+	testing.expect(t, app_click_control(&app, ID_TAB_MODELS))
+	testing.expect(t, app.dl_snap.active && app.dl_snap.external, "UI sees external running download")
+	testing.expect_value(t, app.dl_snap.model_index, 0)
+	// Simulate stale in-memory app.cfg (false in memory while settings.json on disk is true);
+	// Cancel must still persist auto_download_model = false unconditionally before cancelling.
+	app.cfg.auto_download_model = false
+	testing.expect(t, scroll_to_control(&app, ID_MODEL_CANCEL_BASE))
+	testing.expect(t, app_click_control(&app, ID_MODEL_CANCEL_BASE))
+
+	// Cancelling MUST set auto_download_model = false in settings.json!
+	testing.expect_value(t, app.cfg.auto_download_model, false)
+	lr2 := settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr2.settings.auto_download_model, false)
+
+	// Release external fetch hook -> it observes .download.cancel and exits cancelled!
+	sync.atomic_store_explicit(&ectx.release, 1, .Release)
+	thread.destroy(th)
+	testing.expect(t, !ectx.ok && ectx.cancelled, "external download cancelled by settings window")
+
+	_ = app_poll_download(&app)
+	testing.expect(t, !app.dl_snap.active, "UI cleared external active state after cancel")
+
+	// 3. Install tiny-gpt2 cleanly, then delete it from Models tab -> weights removed and .user_deleted written!
+	res := model_fetch.fetch_model(model_fetch.Fetch_Options{
+		model_name    = app.models[0].entry.name,
+		out_dir       = app.paths.models_dir,
+		manifest_path = fx.manifest_ok,
+		base_url      = fx.base_url,
+	})
+	defer delete(res.err_msg)
+	testing.expectf(t, res.ok, "install fixture model failed: %s", res.err_msg)
+
+	testing.expect(t, app_click_control(&app, ID_TAB_MODELS))
+	testing.expect(t, app.models[0].installed, "model shows installed")
+	testing.expect(t, scroll_to_control(&app, ID_MODEL_DELETE_BASE))
+	testing.expect(t, app_click_control(&app, ID_MODEL_DELETE_BASE))
+	testing.expect_value(t, app.delete_confirm_idx, 0)
+	testing.expect(t, scroll_to_control(&app, ID_MODEL_DELETE_CONFIRM))
+	testing.expect(t, app_click_control(&app, ID_MODEL_DELETE_CONFIRM))
+
+	testing.expect(t, !app.models[0].installed, "model uninstalled after delete confirm")
+	testing.expect(t, model_fetch.is_model_user_deleted(app.paths.models_dir, app.models[0].entry.name), "user_deleted marker persisted")
 }

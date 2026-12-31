@@ -105,10 +105,84 @@ cmd_list :: proc(args: []string) -> int {
 	return 0
 }
 
+FETCH_EXIT_BUSY      :: 3
+FETCH_EXIT_CANCELLED :: 4
+
+@(private = "file")
+fetch_stage_token :: proc "contextless" (s: model_fetch.Stage) -> string {
+	switch s {
+	case .Idle:        return "idle"
+	case .Checking:    return "checking"
+	case .Downloading: return "downloading"
+	case .Verifying:   return "verifying"
+	case .Converting:  return "converting"
+	case .Installing:  return "installing"
+	case .Done:        return "done"
+	case .Cancelled:   return "cancelled"
+	case .Failed:      return "failed"
+	}
+	return "idle"
+}
+
+@(private)
+classify_fetch_error :: proc(msg: string) -> string {
+	if strings.contains(msg, "stalled") || strings.contains(msg, "timed out") || strings.contains(msg, "exit 28") {
+		return "timeout"
+	}
+	if strings.contains(msg, "SHA-256") || strings.contains(msg, "exceeded expected size") || strings.contains(msg, "mismatch") ||
+	   strings.contains(msg, "Maximum file size exceeded") || strings.contains(msg, "exit 63") {
+		return "verify"
+	}
+	if strings.contains(msg, "disk write") || strings.contains(msg, "No space") || strings.contains(msg, "cannot create") ||
+	   strings.contains(msg, "renaming") || strings.contains(msg, "failed moving verified source") ||
+	   strings.contains(msg, "exit 23") || strings.contains(msg, "Write error") {
+		return "disk"
+	}
+	if strings.contains(msg, "download failed") || strings.contains(msg, "curl") {
+		return "network"
+	}
+	if strings.contains(msg, "not found in") || strings.contains(msg, "unsupported adapter") {
+		return "not_found"
+	}
+	if strings.contains(msg, "convert") || strings.contains(msg, "invalid gpt2 config.json") ||
+	   strings.contains(msg, "compile tokenizer") || strings.contains(msg, "manifest missing required") ||
+	   strings.contains(msg, "cannot read config.json") || strings.contains(msg, "cannot read tokenizer.json") ||
+	   strings.contains(msg, "weights failed") || strings.contains(msg, "safetensors") {
+		return "convert"
+	}
+	return "unknown"
+}
+
+@(private = "file")
+Progress_Printer :: struct {
+	last_stage: model_fetch.Stage,
+	last_pct:   int,
+	has_sent:   bool,
+}
+
+@(private = "file")
+on_cli_progress :: proc(p: model_fetch.Progress, user: rawptr) {
+	pp := (^Progress_Printer)(user)
+	if pp == nil {
+		return
+	}
+	if p.stage == .Done || p.stage == .Cancelled || p.stage == .Failed {
+		return
+	}
+	pct := int(clamp(p.fraction, 0.0, 1.0) * 100.0 + 0.5)
+	if pp.has_sent && p.stage == pp.last_stage && pct == pp.last_pct {
+		return
+	}
+	pp.last_stage = p.stage
+	pp.last_pct = pct
+	pp.has_sent = true
+	fmt.printf("PROGRESS %s %d %d %d %d %d\n", fetch_stage_token(p.stage), pct, p.bytes_done, p.bytes_total, p.file_index, p.file_count)
+}
+
 @(private = "file")
 cmd_fetch :: proc(args: []string) -> int {
 	if len(args) < 1 {
-		fmt.eprintln("usage: konbu-model fetch NAME|all [--dir DIR] [--manifest PATH] [--base-url URL]")
+		fmt.eprintln("usage: konbu-model fetch NAME|all [--dir DIR] [--manifest PATH] [--base-url URL] [--progress]")
 		return 2
 	}
 	target := args[0]
@@ -116,6 +190,7 @@ cmd_fetch :: proc(args: []string) -> int {
 		out_dir       = ".raven/models",
 		manifest_path = "models/models.json",
 	}
+	emit_progress_lines := false
 	for i := 1; i < len(args); i += 1 {
 		switch args[i] {
 		case "--dir":
@@ -130,6 +205,8 @@ cmd_fetch :: proc(args: []string) -> int {
 			if i + 1 >= len(args) { fmt.eprintln("missing value for --base-url"); return 2 }
 			i += 1
 			opts.base_url = args[i]
+		case "--progress":
+			emit_progress_lines = true
 		case "--all-sections":
 			// All sections (including f16 matrices for the default Metal backend) are always written.
 		case:
@@ -140,6 +217,11 @@ cmd_fetch :: proc(args: []string) -> int {
 
 	sync.atomic_store_explicit(&g_fetch_cancel, 0, .Release)
 	opts.cancel = &g_fetch_cancel
+	pp := Progress_Printer{last_pct = -1}
+	if emit_progress_lines {
+		opts.on_progress = on_cli_progress
+		opts.progress_user = &pp
+	}
 
 	sa := posix.sigaction_t{sa_handler = on_fetch_signal}
 	_ = posix.sigemptyset(&sa.sa_mask)
@@ -151,12 +233,15 @@ cmd_fetch :: proc(args: []string) -> int {
 		if has_term { _ = posix.sigaction(.SIGTERM, &old_term, nil) }
 	}
 
-	return run_fetch_with_bindings(default_adapters(), target, opts)
+	return run_fetch_with_bindings(default_adapters(), target, opts, emit_progress_lines)
 }
 
-run_fetch_with_bindings :: proc(bindings: []Adapter_Binding, target: string, base_opts: Fetch_Options) -> int {
+run_fetch_with_bindings :: proc(bindings: []Adapter_Binding, target: string, base_opts: Fetch_Options, emit_progress_lines := false) -> int {
 	names, ok := resolve_target_models(target, base_opts.manifest_path)
 	if !ok {
+		if emit_progress_lines {
+			fmt.printf("ERROR not_found cannot resolve models from %s\n", base_opts.manifest_path)
+		}
 		fmt.eprintf("konbu-model fetch failed: cannot resolve models from %s\n", base_opts.manifest_path)
 		return 1
 	}
@@ -167,8 +252,11 @@ run_fetch_with_bindings :: proc(bindings: []Adapter_Binding, target: string, bas
 
 	for nm in names {
 		if base_opts.cancel != nil && sync.atomic_load_explicit(base_opts.cancel, .Acquire) != 0 {
+			if emit_progress_lines {
+				fmt.println("CANCELLED")
+			}
 			fmt.eprintln("konbu-model fetch cancelled")
-			return 1
+			return FETCH_EXIT_CANCELLED
 		}
 		opts := base_opts
 		opts.model_name = nm
@@ -177,22 +265,39 @@ run_fetch_with_bindings :: proc(bindings: []Adapter_Binding, target: string, bas
 		res := fetch_model(opts)
 		defer delete(res.err_msg)
 		if !res.ok {
-			if res.cancelled {
-				fmt.eprintln("konbu-model fetch cancelled")
-			} else {
-				fmt.eprintf("konbu-model fetch failed: %s\n", res.err_msg)
+			if res.busy {
+				if emit_progress_lines {
+					fmt.println("BUSY")
+				}
+				fmt.eprintln("konbu-model fetch busy: another download is already in progress")
+				return FETCH_EXIT_BUSY
 			}
+			if res.cancelled {
+				if emit_progress_lines {
+					fmt.println("CANCELLED")
+				}
+				fmt.eprintln("konbu-model fetch cancelled")
+				return FETCH_EXIT_CANCELLED
+			}
+			if emit_progress_lines {
+				fmt.printf("ERROR %s %s\n", classify_fetch_error(res.err_msg), res.err_msg)
+			}
+			fmt.eprintf("konbu-model fetch failed: %s\n", res.err_msg)
 			return 1
 		}
 		stats := res.stats
-		fmt.printf(
-			"Fetched and converted %s -> %s/%s/konbu.weights (%d bytes, %d tensors)\n",
-			nm, opts.out_dir, nm, stats.file_bytes, stats.total_tensors,
-		)
-		fmt.printf(
-			"Rounded/quantized values: %d total (matrices=%d)\n",
-			stats.rounded_values, stats.rounded_matrices,
-		)
+		if emit_progress_lines {
+			fmt.printf("DONE %d %d\n", stats.file_bytes, stats.total_tensors)
+		} else {
+			fmt.printf(
+				"Fetched and converted %s -> %s/%s/konbu.weights (%d bytes, %d tensors)\n",
+				nm, opts.out_dir, nm, stats.file_bytes, stats.total_tensors,
+			)
+			fmt.printf(
+				"Rounded/quantized values: %d total (matrices=%d)\n",
+				stats.rounded_values, stats.rounded_matrices,
+			)
+		}
 	}
 	return 0
 }

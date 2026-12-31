@@ -16,7 +16,7 @@ foreign carbon_register {
 register_input_source :: proc() -> bool {
 	pool := NS.AutoreleasePool.alloc()->init()
 	defer pool->drain()
-	bundle := NS.Bundle.mainBundle()
+	bundle := resolved_ns_bundle()
 	if bundle == nil || bundle->bundleIdentifier() == nil {
 		fmt.eprintln("konbu --register: not inside an app bundle")
 		return false

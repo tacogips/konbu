@@ -564,6 +564,17 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	draw_content_button(app, ID_TOGGLE_SPACE_AFTER_ENGLISH, sp_btn, TEXT_ON if app.cfg.space_after_english else TEXT_OFF, app.cfg.space_after_english, scroll, h)
 	y += r4b_h + 12
 
+	// Row 4c: Automatic model download
+	r4c_text_w := max(f64(card_w) - 116, 48)
+	r4c_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_AUTODL_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, r4c_text_w, 17.0, scroll_f, h_f)
+	r4c_h := max(34 + r4c_sub_h + 10, f32(62))
+	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r4c_h + 2}, COLOR_BORDER, scroll, h)
+	add_content_decoration(app, ui.Rect{pad, y, card_w, r4c_h}, COLOR_CARD, scroll, h)
+	push_content_label(app, TEXT_SETTINGS_AUTODL_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, r4c_text_w, 22, scroll_f, h_f)
+	autodl_btn := ui.Rect{pad + card_w - 92, y + 16, 76, 30}
+	draw_content_button(app, ID_TOGGLE_AUTO_DOWNLOAD, autodl_btn, TEXT_ON if app.cfg.auto_download_model else TEXT_OFF, app.cfg.auto_download_model, scroll, h)
+	y += r4c_h + 12
+
 	// Row 5: Latin keys in Kana mode ("event" or "us")
 	r5_sub_h := push_wrapped_content_text(
 		app,
@@ -756,14 +767,47 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 		btn_rect := ui.Rect{pad + 16, cy, btn_w, 30}
 		dl_id := ui.ID(u64(ID_MODEL_ACTION_BASE) + u64(i))
 		cancel_id := ui.ID(u64(ID_MODEL_CANCEL_BASE) + u64(i))
+		del_id := ui.ID(u64(ID_MODEL_DELETE_BASE) + u64(i))
+		can_delete := !snap.active && (mv.install_state == .Installed || mv.install_state == .Invalid)
 		if is_this_dl {
 			draw_content_button(app, cancel_id, btn_rect, TEXT_CANCEL_BTN, false, scroll, h, danger = true)
+			cy += 38
 		} else if snap.active {
 			draw_content_button(app, dl_id, btn_rect, TEXT_BTN_BUSY, false, scroll, h, disabled = true)
+			cy += 38
 		} else {
 			draw_content_button(app, dl_id, btn_rect, TEXT_BTN_REDOWNLOAD if mv.installed else TEXT_BTN_DOWNLOAD, true, scroll, h)
+			if can_delete {
+				del_w := min(f32(84), card_w - 32)
+				if pad + 16 + btn_w + 8 + del_w <= pad + card_w - 16 {
+					draw_content_button(app, del_id, ui.Rect{pad + 16 + btn_w + 8, cy, del_w, 30}, TEXT_BTN_DELETE, false, scroll, h)
+					cy += 38
+				} else {
+					cy += 36
+					draw_content_button(app, del_id, ui.Rect{pad + 16, cy, del_w, 30}, TEXT_BTN_DELETE, false, scroll, h)
+					cy += 38
+				}
+			} else {
+				cy += 38
+			}
 		}
-		cy += 38
+
+		if can_delete && app.delete_confirm_idx == i {
+			prompt := fmt.aprintf(TEXT_MODEL_DELETE_PROMPT_FMT, mv.entry.name, allocator = app.allocator)
+			cy += push_wrapped_content_text(app, prompt, 11.5, COLOR_WARN_TEXT, f64(pad) + 16, f64(cy), text_w, 19.0, scroll_f, h_f) + 6
+			delete(prompt, app.allocator)
+			c_w := min(f32(116), card_w - 32)
+			x_w := min(f32(104), card_w - 32)
+			draw_content_button(app, ID_MODEL_DELETE_CONFIRM, ui.Rect{pad + 16, cy, c_w, 28}, TEXT_BTN_DELETE_CONFIRM, false, scroll, h, danger = true)
+			if pad + 16 + c_w + 8 + x_w <= pad + card_w - 16 {
+				draw_content_button(app, ID_MODEL_DELETE_CANCEL, ui.Rect{pad + 16 + c_w + 8, cy, x_w, 28}, TEXT_CANCEL_BTN, false, scroll, h)
+				cy += 36
+			} else {
+				cy += 34
+				draw_content_button(app, ID_MODEL_DELETE_CANCEL, ui.Rect{pad + 16, cy, x_w, 28}, TEXT_CANCEL_BTN, false, scroll, h)
+				cy += 36
+			}
+		}
 
 		if has_status {
 			track := ui.Rect{pad + 16, cy, card_w - 32, 10}

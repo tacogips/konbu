@@ -283,7 +283,7 @@ is_protected_filename :: proc(name: string, allocator: runtime.Allocator) -> boo
 	return false
 }
 
-@(private = "file")
+@(private)
 Path_Kind :: enum u8 {
 	Missing,
 	Regular,
@@ -292,7 +292,7 @@ Path_Kind :: enum u8 {
 	Other,
 }
 
-@(private = "file")
+@(private)
 lstat_path :: proc(path: string, allocator: runtime.Allocator) -> (kind: Path_Kind, size: u64) {
 	if len(path) == 0 || strings.index_byte(path, 0) >= 0 {
 		return .Other, 0
@@ -1267,5 +1267,140 @@ execute_clean :: proc(plan: ^Clean_Plan, allocator := context.allocator) -> Clea
 	}
 
 	res.ok = (len(res.failures) == 0)
+	return res
+}
+
+// delete_installed_model safely removes a manifest model's `konbu.weights`, allowlisted
+// `source/` files, and stale `.staging-*` leftovers (refusing symlinks and active downloads,
+// never touching user files or licences), and writes `<models_dir>/<model_name>/.user_deleted`
+// so automatic background download will not fetch that model again by itself.
+delete_installed_model :: proc(
+	models_dir: string,
+	manifest_path: string,
+	model_name: string,
+	allocator := context.allocator,
+) -> Clean_Delete_Result {
+	res := Clean_Delete_Result{allocator = allocator}
+	if allocator.procedure == nil || len(models_dir) == 0 || strings.index_byte(models_dir, 0) >= 0 {
+		append_failure(&res, "", "invalid models directory")
+		return res
+	}
+	if !is_safe_component(model_name) {
+		append_failure(&res, model_name, "invalid model name")
+		return res
+	}
+	md := strings.trim_right(models_dir, "/")
+	if len(md) == 0 {
+		md = "/"
+	}
+	md_kind, _ := lstat_path(md, allocator)
+	if md_kind == .Symlink {
+		append_failure(&res, model_name, "models directory missing or symlink")
+		return res
+	}
+	if md_kind != .Directory {
+		// Nothing to delete, still record user preference if possible.
+		_ = mark_model_user_deleted(md, model_name, allocator)
+		res.ok = true
+		return res
+	}
+
+	lock_fd, lock_ok, lock_busy := try_acquire_download_mutex(md, allocator)
+	if !lock_ok {
+		if lock_busy {
+			append_failure(&res, model_name, "download in progress")
+		} else {
+			append_failure(&res, model_name, "cannot acquire download lock")
+		}
+		return res
+	}
+	defer release_download_mutex(&lock_fd)
+
+	model_dir, mjerr := filepath.join({md, model_name}, allocator)
+	if mjerr != nil {
+		append_failure(&res, model_name, "out of memory")
+		return res
+	}
+	defer delete(model_dir, allocator)
+
+	mkind, _ := lstat_path(model_dir, allocator)
+	if mkind == .Symlink {
+		append_failure(&res, model_name, "model directory missing or symlink")
+		return res
+	}
+	if mkind == .Missing {
+		_ = mark_model_user_deleted(md, model_name, allocator)
+		res.ok = true
+		return res
+	}
+	if mkind != .Directory {
+		append_failure(&res, model_name, "expected directory")
+		return res
+	}
+	if has_active_download_lock(model_dir, allocator) {
+		append_failure(&res, model_name, "download in progress")
+		return res
+	}
+
+	plan := Clean_Plan{
+		allocator  = allocator,
+		models_dir = strings.clone(md, allocator),
+		ok         = true,
+	}
+	defer destroy_clean_plan(&plan)
+
+	mpath := manifest_path if len(manifest_path) > 0 else "models/models.json"
+	if entry, found := load_model_entry(mpath, model_name, allocator); found {
+		defer destroy_model_entry(&entry, allocator)
+		collect_manifest_sources(&plan, entry, model_dir, .Named_Unused_Model_File)
+	}
+	collect_stale_staging(&plan, model_name, model_dir)
+
+	// Delete allowlisted source files and stale staging first via execute_clean.
+	if len(plan.items) > 0 {
+		sub := execute_clean(&plan, allocator)
+		res.deleted_count += sub.deleted_count
+		res.deleted_bytes += sub.deleted_bytes
+		for f in sub.failures {
+			append_failure(&res, f.rel_path, f.err_msg)
+		}
+		destroy_clean_delete_result(&sub)
+	}
+
+	// Unlink konbu.weights safely (no symlinks; allowed even if IMK currently has it mmap'd
+	// because POSIX unlink preserves the open inode until IMK detects removal at next activate).
+	if wpath, wjerr := filepath.join({model_dir, "konbu.weights"}, allocator); wjerr == nil {
+		defer delete(wpath, allocator)
+		wkind, wsz := lstat_path(wpath, allocator)
+		if wkind == .Symlink {
+			rel_w := fmt.aprintf("%s/konbu.weights", model_name, allocator = allocator)
+			append_failure(&res, rel_w, "refusing to follow symlink")
+			delete(rel_w, allocator)
+		} else if wkind == .Regular {
+			if cw, cwerr := strings.clone_to_cstring(wpath, allocator); cwerr == nil {
+				defer delete(cw, allocator)
+				if posix.unlink(cw) == .OK {
+					res.deleted_count += 1
+					res.deleted_bytes += wsz
+				} else if posix.errno() != .ENOENT {
+					rel_w := fmt.aprintf("%s/konbu.weights", model_name, allocator = allocator)
+					msg := fmt.aprintf("unlink failed: %v", posix.errno(), allocator = allocator)
+					append_failure(&res, rel_w, msg)
+					delete(msg, allocator)
+					delete(rel_w, allocator)
+				}
+			}
+		}
+	}
+
+	if src_dir, sjerr := filepath.join({model_dir, "source"}, allocator); sjerr == nil {
+		try_rmdir_if_empty_real_dir(md, src_dir, allocator)
+		delete(src_dir, allocator)
+	}
+
+	res.ok = (len(res.failures) == 0)
+	if res.ok {
+		_ = mark_model_user_deleted(md, model_name, allocator)
+	}
 	return res
 }

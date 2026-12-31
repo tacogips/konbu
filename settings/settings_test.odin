@@ -860,3 +860,48 @@ test_parse_macos_symbolic_hotkeys_60_61 :: proc(t: ^testing.T) {
 	_, cnt_bad := parse_symbolic_hotkeys_json(transmute([]u8)string("{broken"), context.allocator)
 	testing.expect_value(t, cnt_bad, 0)
 }
+
+@(test)
+test_auto_download_model_setting :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-autodl-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// Default is true when missing.
+	testing.expect_value(t, defaults().auto_download_model, true)
+	r_missing := load(sf, context.allocator)
+	testing.expect_value(t, r_missing.status, Load_Status.Not_Found)
+	testing.expect_value(t, r_missing.settings.auto_download_model, true)
+
+	// Missing key in an existing settings file defaults to true.
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)string(`{"model": "genmai-90M"}`)) == nil)
+	r_default := load(sf, context.allocator)
+	testing.expect_value(t, r_default.status, Load_Status.Ok)
+	testing.expect_value(t, r_default.settings.auto_download_model, true)
+
+	// Saving only .Auto_Download_Model = false preserves other fields.
+	want := r_default.settings
+	want.auto_download_model = false
+	want.live = false // NOT in fields bitset, must not overwrite
+	merged, serr := save_fields(sf, want, {.Auto_Download_Model}, context.allocator)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, merged.auto_download_model, false)
+	testing.expect_value(t, merged.live, true)
+
+	reloaded := load(sf, context.allocator)
+	testing.expect_value(t, reloaded.status, Load_Status.Ok)
+	testing.expect_value(t, reloaded.settings.auto_download_model, false)
+	testing.expect_value(t, reloaded.settings.live, true)
+
+	// Non-boolean auto_download_model marks file .Broken and leaves it untouched.
+	bad_json := `{"auto_download_model": "yes"}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)bad_json) == nil)
+	r_bad := load(sf, context.allocator)
+	testing.expect_value(t, r_bad.status, Load_Status.Broken)
+	testing.expect_value(t, r_bad.settings.auto_download_model, true)
+}

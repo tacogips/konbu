@@ -73,6 +73,7 @@ Context_Range :: struct {
 Settings :: struct {
 	live:                bool,
 	model:               Model_Choice,
+	auto_download_model: bool, // serialized as JSON key "auto_download_model" (default true)
 	use_context:         bool, // serialized as JSON key "context"
 	context_range:       Context_Range, // serialized as JSON key "context_range" (1..200 or "line")
 	punctuation:         Punctuation,
@@ -84,6 +85,7 @@ Settings :: struct {
 Field :: enum u8 {
 	Live,
 	Model,
+	Auto_Download_Model,
 	Context,
 	Context_Range,
 	Punctuation,
@@ -94,7 +96,7 @@ Field :: enum u8 {
 
 Fields :: bit_set[Field; u16]
 
-ALL_FIELDS :: Fields{.Live, .Model, .Context, .Context_Range, .Punctuation, .Latin_Keys, .Space_After_English, .Keys}
+ALL_FIELDS :: Fields{.Live, .Model, .Auto_Download_Model, .Context, .Context_Range, .Punctuation, .Latin_Keys, .Space_After_English, .Keys}
 
 Paths :: struct {
 	data_dir:      string,
@@ -155,6 +157,7 @@ defaults :: proc "contextless" () -> Settings {
 	return Settings{
 		live                = true,
 		model               = .Genmai_90M,
+		auto_download_model = true,
 		use_context         = true,
 		context_range       = default_context_range(),
 		punctuation         = .Kuten_Touten,
@@ -508,6 +511,13 @@ parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: r
 				if strict { return defaults(), .None, false, false, false }
 				continue
 			}
+		case "auto_download_model":
+			b, ok := parse_bool_raw(m.raw_value)
+			if !ok {
+				if strict { return defaults(), .None, false, false, false }
+				continue
+			}
+			cfg.auto_download_model = b
 		case "context":
 			b, ok := parse_bool_raw(m.raw_value)
 			if !ok {
@@ -841,6 +851,7 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	merged = base
 	if .Live in fields                { merged.live = s.live }
 	if .Model in fields               { merged.model = s.model }
+	if .Auto_Download_Model in fields { merged.auto_download_model = s.auto_download_model }
 	if .Context in fields             { merged.use_context = s.use_context }
 	if .Context_Range in fields       { merged.context_range = s.context_range }
 	if .Punctuation in fields         { merged.punctuation = s.punctuation }
@@ -852,14 +863,14 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 		key:       string,
 		raw_value: string,
 	}
-	out_entries := make([dynamic]Out_Entry, 0, len(members) + 8, allocator)
+	out_entries := make([dynamic]Out_Entry, 0, len(members) + 9, allocator)
 	defer delete(out_entries)
 
 	existing_keys_raw := ""
 	has_existing_keys_raw := false
 	if has_members {
 		for m in members {
-			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "context_range" ||
+			if m.key == "live" || m.key == "model" || m.key == "auto_download_model" || m.key == "context" || m.key == "context_range" ||
 			   m.key == "punctuation" || m.key == "latin_keys" || m.key == "space_after_english" {
 				continue
 			}
@@ -909,9 +920,10 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 		}
 	}
 
-	known := [7]Out_Entry{
+	known := [8]Out_Entry{
 		{key = "live",                raw_value = "true" if merged.live else "false"},
 		{key = "model",               raw_value = model_json},
+		{key = "auto_download_model", raw_value = "true" if merged.auto_download_model else "false"},
 		{key = "context",             raw_value = "true" if merged.use_context else "false"},
 		{key = "context_range",       raw_value = ctx_range_json},
 		{key = "punctuation",         raw_value = punct_json},

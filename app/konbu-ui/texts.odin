@@ -38,6 +38,9 @@ TEXT_SETTINGS_MODEL_TITLE    :: "モデル"
 TEXT_SETTINGS_MODEL_SUB      :: "genmai-90M（既定）／genmai-310M（高精度・メモリ増）／なし"
 TEXT_MODEL_NONE_BTN          :: "なし"
 
+TEXT_SETTINGS_AUTODL_TITLE   :: "モデルの自動ダウンロード"
+TEXT_SETTINGS_AUTODL_SUB     :: "未導入の選択モデルを自動取得（既定: オン）"
+
 TEXT_SETTINGS_CTX_TITLE      :: "文脈の利用"
 TEXT_SETTINGS_CTX_SUB        :: "カーソル前後の文章を変換に利用します"
 
@@ -121,7 +124,14 @@ TEXT_MODEL_REPO_FMT          :: "リポジトリ: %s @ %s"
 
 TEXT_BTN_DOWNLOAD            :: "ダウンロード"
 TEXT_BTN_REDOWNLOAD          :: "再ダウンロード"
+TEXT_BTN_DELETE              :: "削除"
+TEXT_BTN_DELETE_CONFIRM      :: "削除を実行"
 TEXT_BTN_BUSY                :: "処理中"
+
+TEXT_MODEL_DELETE_PROMPT_FMT :: "%s を削除しますか？（このモデルは自動で再ダウンロードされなくなります）"
+TEXT_MODEL_DELETED_FMT       :: "%s を削除しました（%s）。"
+TEXT_MODEL_DELETE_FAIL_FMT   :: "%s の削除に失敗しました（%s）。"
+TEXT_MODEL_EXT_RUNNING       :: "バックグラウンドでダウンロード中"
 
 TEXT_DL_DONE_FMT             :: "導入完了（%d B、%d テンソル）"
 TEXT_DL_ERROR_FMT            :: "エラー: %s"
@@ -393,6 +403,9 @@ localize_download_error :: proc(err: string, allocator: runtime.Allocator) -> st
 	}
 	if err == "out of memory" || err == "out of memory allocating verified paths" {
 		return strings.clone("メモリ不足です", allocator)
+	}
+	if err == "another download is already in progress" {
+		return strings.clone("別のプロセスでダウンロードが進行中です", allocator)
 	}
 	if strings.has_prefix(err, "download failed for ") {
 		rest := err[len("download failed for "):]

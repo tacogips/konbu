@@ -60,26 +60,29 @@ Download_Job :: struct {
 }
 
 Download_Snapshot :: struct {
-	active:           bool,
-	just_finished:    bool,
-	download_id:      u64,
-	model_index:      int,
-	model_name_buf:   [64]u8,
-	model_name_len:   int,
-	stage:            model_fetch.Stage,
-	file_index:       int,
-	file_count:       int,
-	file_name_buf:    [128]u8,
-	file_name_len:    int,
-	bytes_done:       u64,
-	bytes_total:      u64,
-	fraction:         f64,
-	result_ok:        bool,
-	result_cancelled: bool,
-	error_buf:        [256]u8,
-	error_len:        int,
-	stats:            model_fetch.Convert_Stats,
-	version:          u64,
+	active:             bool,
+	just_finished:      bool,
+	external:           bool,
+	external_token_buf: [64]u8,
+	external_token_len: int,
+	download_id:        u64,
+	model_index:        int,
+	model_name_buf:     [64]u8,
+	model_name_len:     int,
+	stage:              model_fetch.Stage,
+	file_index:         int,
+	file_count:         int,
+	file_name_buf:      [128]u8,
+	file_name_len:      int,
+	bytes_done:         u64,
+	bytes_total:        u64,
+	fraction:           f64,
+	result_ok:          bool,
+	result_cancelled:   bool,
+	error_buf:          [256]u8,
+	error_len:          int,
+	stats:              model_fetch.Convert_Stats,
+	version:            u64,
 }
 
 Download_Manager :: struct {
@@ -103,6 +106,11 @@ snapshot_file_name :: proc "contextless" (s: ^Download_Snapshot) -> string {
 snapshot_error :: proc "contextless" (s: ^Download_Snapshot) -> string {
 	n := min(max(s.error_len, 0), len(s.error_buf))
 	return string(s.error_buf[:n])
+}
+
+snapshot_external_token :: proc "contextless" (s: ^Download_Snapshot) -> string {
+	n := min(max(s.external_token_len, 0), len(s.external_token_buf))
+	return string(s.external_token_buf[:n])
 }
 
 download_init :: proc(mgr: ^Download_Manager, allocator := context.allocator) -> bool {

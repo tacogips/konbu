@@ -13,10 +13,18 @@ import "konbu:worker"
 // Process-wide session identifier stored in the single KonbuInputController ivar (design 12).
 Session_ID :: distinct u64
 
-// Exact input mode identifiers matching app/bundle/Info.plist (LP3).
-INPUT_MODE_JAPANESE :: "dev.tacogips.inputmethod.konbu.Japanese"
-INPUT_MODE_KANA     :: "dev.tacogips.inputmethod.konbu.Kana"
-INPUT_MODE_ROMAN    :: "dev.tacogips.inputmethod.konbu.Roman"
+// Exact input mode identifiers matching app/bundle/Info.plist (LP3) for released
+// and development (`.dev`) bundles.
+RELEASE_BUNDLE_ID       :: "dev.tacogips.inputmethod.konbu"
+DEV_BUNDLE_ID           :: "dev.tacogips.inputmethod.konbu.dev"
+
+INPUT_MODE_JAPANESE     :: "dev.tacogips.inputmethod.konbu.Japanese"
+INPUT_MODE_KANA         :: "dev.tacogips.inputmethod.konbu.Kana"
+INPUT_MODE_ROMAN        :: "dev.tacogips.inputmethod.konbu.Roman"
+
+INPUT_MODE_DEV_JAPANESE :: "dev.tacogips.inputmethod.konbu.dev.Japanese"
+INPUT_MODE_DEV_KANA     :: "dev.tacogips.inputmethod.konbu.dev.Kana"
+INPUT_MODE_DEV_ROMAN    :: "dev.tacogips.inputmethod.konbu.dev.Roman"
 
 // The default Japanese source transcribes romaji. Roman passes Latin text through.
 Input_Mode :: enum u8 {
@@ -230,6 +238,7 @@ Session_Table :: struct {
 	eng:                     ^engine.Engine,
 	live_default:            bool,
 	dict_error:              bool,
+	is_dev_bundle:           bool,
 	initialized:             bool,
 	next_id:                 u64,
 	entries:                 map[Session_ID]^Session_Entry,
@@ -275,6 +284,7 @@ Session_Table :: struct {
 	on_open_check:           proc(user: rawptr, id: Session_ID),
 	on_open_check_user:      rawptr,
 	ui_launcher:             ^UI_Launcher,
+	auto_dl:                 ^Auto_Download_Host,
 
 	// Optional background worker and adapter resolver (design 9, 11.2, 12).
 	model_host:                  Model_Host_Config,
@@ -402,6 +412,7 @@ session_table_destroy :: proc(st: ^Session_Table) {
 		ui_launcher_destroy(st.ui_launcher)
 		st.ui_launcher = nil
 	}
+	auto_download_destroy(st)
 	if st.panel_initialized {
 		panel.destroy(&st.cand_panel)
 		st.panel_initialized = false
@@ -2040,18 +2051,33 @@ session_commit :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) {
 	session_commit_inner(st, entry, gc)
 }
 
+// Configure whether this IMK server is running from a `.dev` development bundle.
+session_table_set_bundle_id :: proc "contextless" (st: ^Session_Table, bundle_id: string) {
+	if st == nil {
+		return
+	}
+	st.is_dev_bundle = (bundle_id == DEV_BUNDLE_ID)
+}
+
 @(private = "file")
 input_mode_from_id :: proc "contextless" (mode_id: string) -> (mode: Input_Mode, ok: bool) {
 	switch mode_id {
-	case INPUT_MODE_JAPANESE: return .Romaji, true
-	case INPUT_MODE_KANA:     return .Kana, true
-	case INPUT_MODE_ROMAN:    return .Roman, true
+	case INPUT_MODE_JAPANESE, INPUT_MODE_DEV_JAPANESE: return .Romaji, true
+	case INPUT_MODE_KANA, INPUT_MODE_DEV_KANA:         return .Kana, true
+	case INPUT_MODE_ROMAN, INPUT_MODE_DEV_ROMAN:       return .Roman, true
 	}
 	return .Romaji, false
 }
 
-@(private = "file")
-input_mode_id :: proc "contextless" (mode: Input_Mode) -> string {
+input_mode_id_for_table :: proc "contextless" (st: ^Session_Table, mode: Input_Mode) -> string {
+	if st != nil && st.is_dev_bundle {
+		switch mode {
+		case .Romaji: return INPUT_MODE_DEV_JAPANESE
+		case .Kana:   return INPUT_MODE_DEV_KANA
+		case .Roman:  return INPUT_MODE_DEV_ROMAN
+		}
+		return INPUT_MODE_DEV_JAPANESE
+	}
 	switch mode {
 	case .Romaji: return INPUT_MODE_JAPANESE
 	case .Kana:   return INPUT_MODE_KANA
@@ -2157,7 +2183,7 @@ apply_input_mode :: proc(
 		entry.sess.kana_mode = (mode == .Kana)
 	}
 	if notify_client && !is_secure && client != nil && client.select_input_mode != nil && !client_aborted(client) {
-		_ = client.select_input_mode(client.data, input_mode_id(mode))
+		_ = client.select_input_mode(client.data, input_mode_id_for_table(st, mode))
 	}
 }
 

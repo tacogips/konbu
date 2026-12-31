@@ -6818,4 +6818,36 @@ test_part_a_mode_sync_menu_restart_and_two_documents :: proc(t: ^testing.T) {
 		check_menu_marks(t, ctrl1, .Romaji)
 		testing.expect_value(t, fake_client_last_selected_mode(&fc2), INPUT_MODE_ROMAN)
 	}
+
+	// Sub-case 5: Development (`.dev`) bundle identity accepts `.dev` mode IDs and emits `.dev` IDs on menu selection.
+	{
+		session_table_set_bundle_id(st, DEV_BUNDLE_ID)
+		defer session_table_set_bundle_id(st, RELEASE_BUNDLE_ID)
+
+		fc_dev: Fake_Client
+		testing.expect(t, fake_client_init(&fc_dev, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_dev)
+		c_dev := fake_client_table(&fc_dev)
+
+		ctrl_dev := create_controller_for_test()
+		if !testing.expect(t, ctrl_dev != nil) do return
+		defer {
+			controller_will_close(ctrl_dev)
+			release_controller(ctrl_dev)
+		}
+		id_dev := controller_session_id(ctrl_dev)
+		testing.expect(t, session_set_client_override(st, id_dev, &c_dev))
+
+		controller_activate(ctrl_dev)
+		controller_set_mode(ctrl_dev, INPUT_MODE_DEV_KANA)
+		check_menu_marks(t, ctrl_dev, .Kana)
+
+		click_mode_menu(t, ctrl_dev, .Mode_Roman)
+		check_menu_marks(t, ctrl_dev, .Roman)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc_dev), INPUT_MODE_DEV_ROMAN)
+
+		click_mode_menu(t, ctrl_dev, .Mode_Japanese)
+		check_menu_marks(t, ctrl_dev, .Romaji)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc_dev), INPUT_MODE_DEV_JAPANESE)
+	}
 }

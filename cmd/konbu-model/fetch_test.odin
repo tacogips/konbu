@@ -217,3 +217,33 @@ test_fetch_atomic_and_error_cases :: proc(t: ^testing.T) {
 	testing.expect(t, werr == .None, "existing valid model stays usable after failed re-fetch")
 	gpt2.close_weights(&w)
 }
+
+@(test)
+test_classify_fetch_error_table :: proc(t: ^testing.T) {
+	Case :: struct {
+		msg:  string,
+		want: string,
+	}
+	cases := [?]Case{
+		{"download failed for config.json: curl exit 63: curl: (63) Maximum file size exceeded", "verify"},
+		{"download failed for tokenizer.json: download exceeded expected size (100 bytes) for tokenizer.json", "verify"},
+		{"size or SHA-256 mismatch for config.json", "verify"},
+		{"download failed for config.json: curl exit 7: Failed to connect", "network"},
+		{"download failed for tokenizer.json: curl exit 22: HTTP 404", "network"},
+		{"download failed for config.json: download stalled (no data for 60000 ms) for config.json", "timeout"},
+		{"download failed for tokenizer.json: curl exit 28: Operation timed out", "timeout"},
+		{"download failed for model.safetensors: disk write failed for model.safetensors", "disk"},
+		{"cannot create model directory /readonly/models/genmai-90M", "disk"},
+		{"failed atomically renaming konbu.weights into /models/genmai-90M/konbu.weights", "disk"},
+		{"invalid gpt2 config.json", "convert"},
+		{"failed to compile tokenizer from tokenizer.json", "convert"},
+		{"converted gpt2 weights failed metadata inspection: Bad_Format", "convert"},
+		{"model \"missing\" not found in models/models.json", "not_found"},
+		{"unsupported adapter \"bogus\" for foo", "not_found"},
+		{"something unexpected", "unknown"},
+	}
+	for c in cases {
+		got := classify_fetch_error(c.msg)
+		testing.expectf(t, got == c.want, "classify_fetch_error(%q) = %q, want %q", c.msg, got, c.want)
+	}
+}

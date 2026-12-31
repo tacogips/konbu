@@ -14,6 +14,8 @@ import window "gekko:window"
 @(private = "file")
 CHECK_DEADLINE_POLL_S :: 0.25
 @(private = "file")
+EXT_DL_WATCH_POLL_S :: 1.0
+@(private = "file")
 PARKED_TIMER_DELAY_S :: 86400.0
 
 @(private = "file")
@@ -34,27 +36,33 @@ on_poll_timer :: proc(timer: ^window.Service_Timer, user: rawptr) {
 	if app == nil {
 		return
 	}
-	if !app.waker_active {
+	if !app.waker_active || app.page == .Models || app.ext_dl_was_active {
 		_ = app_poll_download(app)
 	}
 	_ = app_poll_check(app)
 	app_sync_check_timer(app)
 }
 
-// Runs the deadline timer only while a range check is active in interactive mode;
-// parks it while idle so downloads and idle views rely solely on window.Waker.
+// Runs the service timer while a range check or external model download is active (or
+// gently on the Models page to notice background downloads); parks it while idle elsewhere.
 @(private)
 app_sync_check_timer :: proc(app: ^App) {
 	if app == nil || app.config.unattended || app.win == nil || !app.waker_active {
 		return
 	}
-	if app.check.fix.phase == .Checking {
+	delay := PARKED_TIMER_DELAY_S
+	if app.check.fix.phase == .Checking || (app.dl_snap.external && app.dl_snap.active) {
+		delay = CHECK_DEADLINE_POLL_S
+	} else if app.page == .Models {
+		delay = EXT_DL_WATCH_POLL_S
+	}
+	if delay < PARKED_TIMER_DELAY_S {
 		if !app.poll_timer_active {
-			if window.timer_start(&app.poll_timer, CHECK_DEADLINE_POLL_S, on_poll_timer, app, common_modes = true) == .None {
+			if window.timer_start(&app.poll_timer, delay, on_poll_timer, app, common_modes = true) == .None {
 				app.poll_timer_active = true
 			}
 		} else {
-			_ = window.timer_set_next(&app.poll_timer, CHECK_DEADLINE_POLL_S)
+			_ = window.timer_set_next(&app.poll_timer, delay)
 		}
 	} else if app.poll_timer_active {
 		_ = window.timer_set_next(&app.poll_timer, PARKED_TIMER_DELAY_S)
@@ -79,6 +87,7 @@ on_host_init :: proc(h: ^paint.Host, w: ^window.Window) -> bool {
 			app.waker_active = true
 			download_set_waker(&app.downloads, &app.waker)
 			check_set_waker(&app.check, &app.waker)
+			app_sync_check_timer(app)
 		} else if window.timer_start(&app.poll_timer, 0.05, on_poll_timer, app, common_modes = true) == .None {
 			app.poll_timer_active = true
 		}

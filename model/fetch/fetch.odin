@@ -117,6 +117,7 @@ Fetch_Result :: struct {
 	err_msg:   string, // owned by allocator when !ok
 	ok:        bool,
 	cancelled: bool,
+	busy:      bool,
 }
 
 find_staged_file :: proc(entry: Model_Entry, staged_paths: []string, name: string) -> (string, bool) {
@@ -508,12 +509,21 @@ model_installed :: proc(
 }
 
 @(private)
-is_cancelled :: proc(cancel: ^u32) -> bool {
-	return cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0
+is_cancelled :: proc(cancel: ^u32, dl_lock: ^Download_Lock_Handle = nil, force_lock_check := false) -> bool {
+	if cancel != nil && sync.atomic_load_explicit(cancel, .Acquire) != 0 {
+		return true
+	}
+	if dl_lock != nil && check_download_lock_cancel(dl_lock, force = force_lock_check) {
+		return true
+	}
+	return false
 }
 
 @(private)
-emit_progress :: proc(opts: Fetch_Options, p: Progress) {
+emit_progress :: proc(opts: Fetch_Options, p: Progress, dl_lock: ^Download_Lock_Handle = nil) {
+	if dl_lock != nil && p.stage != .Done && p.stage != .Cancelled && p.stage != .Failed {
+		update_download_lock_status(dl_lock, p)
+	}
 	if opts.on_progress != nil {
 		opts.on_progress(p, opts.progress_user)
 	}
@@ -558,6 +568,27 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 		return fail(opts, fmt.aprintf("cannot create model directory %s", model_dir, allocator = allocator), total_bytes, file_count)
 	}
 
+	dl_lock, dl_locked, dl_busy := acquire_download_lock(opts.out_dir, entry.name, allocator)
+	if !dl_locked {
+		if dl_busy {
+			emit_progress(opts, Progress{
+				stage       = .Failed,
+				file_count  = file_count,
+				bytes_total = total_bytes,
+			})
+			return Fetch_Result{
+				err_msg = strings.clone("another download is already in progress", allocator),
+				ok      = false,
+				busy    = true,
+			}
+		}
+		return fail(opts, fmt.aprintf("cannot acquire download lock in %s", opts.out_dir, allocator = allocator), total_bytes, file_count)
+	}
+	defer release_download_lock(&dl_lock)
+
+	// An explicit or started fetch clears any earlier user-deleted marker for this model.
+	_ = clear_model_user_deleted(opts.out_dir, entry.name, allocator)
+
 	cleanup_stale_staging(model_dir, allocator)
 
 	staging, st_ok := create_locked_staging(model_dir, allocator)
@@ -586,7 +617,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 
 	bytes_done := u64(0)
 	for f, idx in entry.files {
-		if is_cancelled(opts.cancel) {
+		if is_cancelled(opts.cancel, &dl_lock, force_lock_check = true) {
 			return fail(opts, strings.clone("cancelled", allocator), total_bytes, file_count, true)
 		}
 
@@ -598,7 +629,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 			bytes_done  = bytes_done,
 			bytes_total = total_bytes,
 			fraction    = 0.85 * (f64(bytes_done) / f64(total_bytes)) if total_bytes > 0 else 0.0,
-		})
+		}, &dl_lock)
 
 		cached_path, _ := filepath.join({source_dir, f.name}, allocator)
 		defer delete(cached_path, allocator)
@@ -617,7 +648,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 				bytes_done  = bytes_done,
 				bytes_total = total_bytes,
 				fraction    = 0.85 * (f64(bytes_done) / f64(total_bytes)) if total_bytes > 0 else 0.85,
-			})
+			}, &dl_lock)
 			continue
 		}
 
@@ -635,10 +666,10 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 			bytes_done  = bytes_done,
 			bytes_total = total_bytes,
 			fraction    = 0.85 * (f64(bytes_done) / f64(total_bytes)) if total_bytes > 0 else 0.0,
-		})
+		}, &dl_lock)
 
 		dl_ok, dl_cancelled, dl_err := download_via_curl(
-			url, dl_path, allow_file, opts,
+			url, dl_path, allow_file, opts, &dl_lock,
 			idx, file_count, f.name, f.size, bytes_done, total_bytes, allocator,
 		)
 		if dl_cancelled {
@@ -657,7 +688,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 			bytes_done  = bytes_done + f.size,
 			bytes_total = total_bytes,
 			fraction    = 0.85 * (f64(bytes_done + f.size) / f64(total_bytes)) if total_bytes > 0 else 0.85,
-		})
+		}, &dl_lock)
 
 		digest, valid := verify_file_hash(dl_path, f.size, f.sha256, allocator)
 		if !valid {
@@ -675,7 +706,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 		bytes_done += f.size
 	}
 
-	if is_cancelled(opts.cancel) {
+	if is_cancelled(opts.cancel, &dl_lock, force_lock_check = true) {
 		return fail(opts, strings.clone("cancelled", allocator), total_bytes, file_count, true)
 	}
 
@@ -687,7 +718,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 		bytes_done  = total_bytes,
 		bytes_total = total_bytes,
 		fraction    = 0.90,
-	})
+	}, &dl_lock)
 
 	staged_weights, _ := filepath.join({staging.dir, "konbu.weights"}, allocator)
 	defer delete(staged_weights, allocator)
@@ -705,7 +736,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 	}
 	delete(cmsg, allocator)
 
-	if is_cancelled(opts.cancel) {
+	if is_cancelled(opts.cancel, &dl_lock, force_lock_check = true) {
 		return fail(opts, strings.clone("cancelled", allocator), total_bytes, file_count, true)
 	}
 
@@ -717,7 +748,7 @@ fetch_model :: proc(opts: Fetch_Options, allocator := context.allocator) -> Fetc
 		bytes_done  = total_bytes,
 		bytes_total = total_bytes,
 		fraction    = 0.96,
-	})
+	}, &dl_lock)
 
 	final_weights, _ := filepath.join({model_dir, "konbu.weights"}, allocator)
 	defer delete(final_weights, allocator)

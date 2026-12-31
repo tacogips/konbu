@@ -343,6 +343,96 @@ def _test_clean_cli_and_running_download(bin_path: Path) -> None:
                 dl_proc.wait()
 
 
+def _test_second_process_busy_and_external_cancel(bin_path: Path) -> None:
+    """Verify two separate konbu-model processes share .download.lock (second exits 3/BUSY)
+    and writing the live token to .download.cancel stops Process 1 cleanly with exit 4/CANCELLED."""
+    with tempfile.TemporaryDirectory(prefix="konbu-2proc-") as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        models_dir = tmp / "models"
+        repo.mkdir()
+        models_dir.mkdir()
+
+        fifo = repo / "tokenizer.json"
+        os.mkfifo(fifo)
+        manifest = {
+            "models": [
+                {
+                    "name": "tiny-two",
+                    "adapter": "gpt2",
+                    "repository": "test/two",
+                    "revision": "rev1",
+                    "licence": "test",
+                    "files": [{"name": "tokenizer.json", "size": 64, "sha256": "0" * 64}],
+                }
+            ]
+        }
+        mpath = tmp / "manifest.json"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        base_url = "file://" + urllib.parse.quote(str(repo))
+
+        p1 = subprocess.Popen(
+            [
+                str(bin_path), "fetch", "tiny-two",
+                "--dir", str(models_dir),
+                "--manifest", str(mpath),
+                "--base-url", base_url,
+                "--progress",
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            model_dir = models_dir / "tiny-two"
+            assert _wait_for_staging(model_dir, timeout=5.0), "p1 never created staging"
+
+            # Wait for .download.status with a live token.
+            status_file = models_dir / ".download.status"
+            token = ""
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if status_file.is_file():
+                    for ln in status_file.read_text(encoding="utf-8").splitlines():
+                        if ln.startswith("token="):
+                            token = ln.split("=", 1)[1].strip()
+                            break
+                if token:
+                    break
+                time.sleep(0.02)
+            assert token, "p1 never published .download.status token"
+
+            # Process 2 must immediately refuse with exit code 3 and BUSY.
+            p2 = subprocess.run(
+                [
+                    str(bin_path), "fetch", "tiny-two",
+                    "--dir", str(models_dir),
+                    "--manifest", str(mpath),
+                    "--base-url", base_url,
+                    "--progress",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert p2.returncode == 3, f"expected BUSY exit 3 for second process, got {p2.returncode}: {p2.stderr}"
+            assert "BUSY" in p2.stdout, f"expected BUSY marker on stdout: {p2.stdout!r}"
+
+            # External cancel via token stops p1 cleanly with exit 4 and removes staging.
+            (models_dir / ".download.cancel").write_text(token, encoding="utf-8")
+            p1_out, p1_err = p1.communicate(timeout=5.0)
+            assert p1.returncode == 4, f"expected CANCELLED exit 4, got {p1.returncode}: {p1_err}"
+            assert "CANCELLED" in p1_out, f"expected CANCELLED marker on stdout: {p1_out!r}"
+            rem_staging = [p.name for p in model_dir.iterdir() if p.name.startswith(".staging-")]
+            assert not rem_staging, f"staging left behind after external cancel: {rem_staging}"
+        finally:
+            if p1.poll() is None:
+                p1.kill()
+                p1.wait()
+
+
 def main() -> int:
     bin_path = build_konbu_model()
     _test_no_f16_flag_rejected(bin_path)
@@ -350,7 +440,8 @@ def main() -> int:
     _test_signal_interrupt(bin_path, signal.SIGINT, "sigint", expect_staging_removed=True)
     _test_signal_interrupt(bin_path, signal.SIGKILL, "sigkill", expect_staging_removed=False)
     _test_clean_cli_and_running_download(bin_path)
-    print("PASS test_model_fetch_lifecycle.py: SIGTERM, SIGINT, SIGKILL, stale cleanup, --no-f16-matrices refusal, and clean CLI")
+    _test_second_process_busy_and_external_cancel(bin_path)
+    print("PASS test_model_fetch_lifecycle.py: SIGTERM, SIGINT, SIGKILL, stale cleanup, --no-f16-matrices refusal, clean CLI, and two-process lock/cancel")
     return 0
 
 

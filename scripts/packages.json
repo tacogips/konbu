@@ -80,6 +80,11 @@
       "entry": "app/konbu-ui",
       "inline": true,
       "mode": "serial"
+    },
+    "konbu-app": {
+      "entry": "app/konbu",
+      "runner": "tests/test_konbu_cli.py",
+      "mode": "serial"
     }
   },
   "packages": [
@@ -481,7 +486,8 @@
         "vendor/raven/cli",
         "quint-odin"
       ],
-      "forbid_tests_under": ["core", "dictfile", "engine", "correct", "model", "panel", "settings", "worker", "imk", "app/konbu"]
+      "forbid_tests_under": ["core", "dictfile", "engine", "correct", "model", "panel", "settings", "worker", "imk", "app/konbu"],
+      "test_group": "konbu-app"
     },
     {
       "path": "worker",

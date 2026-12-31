@@ -54,6 +54,7 @@ ID_TOGGLE_LIVE          :: ui.ID(10)
 ID_MODEL_GENMAI_90M     :: ui.ID(20)
 ID_MODEL_GENMAI_310M    :: ui.ID(21)
 ID_MODEL_NONE           :: ui.ID(22)
+ID_TOGGLE_AUTO_DOWNLOAD :: ui.ID(23)
 ID_TOGGLE_CONTEXT       :: ui.ID(30)
 ID_CTX_RANGE_20         :: ui.ID(31)
 ID_CTX_RANGE_40         :: ui.ID(32)
@@ -78,6 +79,9 @@ ID_LATIN_KEYS_US              :: ui.ID(51)
 ID_TOGGLE_SPACE_AFTER_ENGLISH :: ui.ID(52)
 ID_MODEL_ACTION_BASE          :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
+ID_MODEL_DELETE_BASE    :: ui.ID(220) // Request delete of installed model i (220 .. 220+MAX_MODELS-1)
+ID_MODEL_DELETE_CONFIRM :: ui.ID(250) // Confirm deletion of delete_confirm_idx
+ID_MODEL_DELETE_CANCEL  :: ui.ID(251) // Cancel single-model deletion prompt
 ID_MODEL_CLEAN_SCAN     :: ui.ID(260) // Scan & show unused model files (deletes nothing)
 ID_MODEL_CLEAN_CONFIRM  :: ui.ID(261) // Confirm deletion of the shown cleanup list
 ID_MODEL_CLEAN_CANCEL   :: ui.ID(262) // Dismiss cleanup preview without deleting
@@ -181,6 +185,12 @@ App :: struct {
 	downloads:          Download_Manager,
 	dl_snap:            Download_Snapshot,
 	last_dl_version:    u64,
+	ext_dl_was_active:  bool,
+	ext_dl_last_pct:    int,
+	ext_dl_last_stage:  model_fetch.Stage,
+	ext_dl_last_model:  int,
+	// Single-model deletion confirmation state
+	delete_confirm_idx: int,
 	// Models page cleanup state (S14-model-cleanup)
 	clean_stage:        Clean_UI_Stage,
 	clean_plan:         model_fetch.Clean_Plan,
@@ -471,6 +481,9 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 	app.width = DEFAULT_WIDTH
 	app.height = DEFAULT_HEIGHT
 	app.scale = 1.0
+	app.delete_confirm_idx = -1
+	app.ext_dl_last_pct = -1
+	app.ext_dl_last_model = -1
 
 	paths, perr := settings.resolve_paths(allocator)
 	if perr != .None {
@@ -579,6 +592,8 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 	} else {
 		app.manifest_error = true
 	}
+
+	_ = sync_external_download(app)
 
 	app.dirty = true
 	if !app_rebuild_scene(app) {
@@ -759,6 +774,127 @@ is_download_id :: proc "contextless" (id: ui.ID, model_count: int) -> (int, bool
 }
 
 @(private = "file")
+is_delete_model_id :: proc "contextless" (id: ui.ID, model_count: int) -> (int, bool) {
+	raw_id := u64(id)
+	base := u64(ID_MODEL_DELETE_BASE)
+	if raw_id >= base && raw_id < base + u64(model_count) {
+		return int(raw_id - base), true
+	}
+	return -1, false
+}
+
+@(private = "file")
+find_model_index_by_name :: proc(app: ^App, name: string) -> int {
+	if app == nil || len(name) == 0 {
+		return -1
+	}
+	for i in 0 ..< app.model_count {
+		if app.models[i].entry.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private = "file")
+sync_external_download :: proc(app: ^App) -> bool {
+	if app == nil {
+		return false
+	}
+	ext := model_fetch.read_active_download(app.paths.models_dir, app.allocator)
+	if !ext.active {
+		if app.ext_dl_was_active {
+			app.ext_dl_was_active = false
+			app.ext_dl_last_pct = -1
+			app.ext_dl_last_stage = .Idle
+			app.ext_dl_last_model = -1
+			if app.dl_snap.external {
+				app.dl_snap.active = false
+				app.dl_snap.external = false
+				app.dl_snap.stage = .Idle
+			}
+			refresh_installed_flags(app)
+			return true
+		}
+		return false
+	}
+
+	mname := model_fetch.active_download_model(&ext)
+	idx := find_model_index_by_name(app, mname)
+	if idx < 0 {
+		return false
+	}
+
+	changed := !app.ext_dl_was_active ||
+		ext.percent != app.ext_dl_last_pct ||
+		ext.stage != app.ext_dl_last_stage ||
+		idx != app.ext_dl_last_model
+
+	app.ext_dl_was_active = true
+	app.ext_dl_last_pct = ext.percent
+	app.ext_dl_last_stage = ext.stage
+	app.ext_dl_last_model = idx
+
+	snap := Download_Snapshot{
+		active             = true,
+		external           = true,
+		external_token_buf = ext.token_buf,
+		external_token_len = ext.token_len,
+		download_id        = 0,
+		model_index        = idx,
+		model_name_buf     = ext.model_buf,
+		model_name_len     = ext.model_len,
+		stage              = ext.stage,
+		file_index         = ext.file_index,
+		file_count         = ext.file_count,
+		file_name_buf      = ext.file_name_buf,
+		file_name_len      = ext.file_name_len,
+		bytes_done         = ext.bytes_done,
+		bytes_total        = ext.bytes_total,
+		fraction           = ext.fraction,
+		version            = app.last_dl_version,
+	}
+	app.dl_snap = snap
+	return changed
+}
+
+@(private = "file")
+confirm_model_delete :: proc(app: ^App) {
+	if app == nil || app.dl_snap.active {
+		return
+	}
+	idx := app.delete_confirm_idx
+	app.delete_confirm_idx = -1
+	if idx < 0 || idx >= app.model_count {
+		return
+	}
+	mv := &app.models[idx]
+	res := model_fetch.delete_installed_model(
+		app.paths.models_dir,
+		app.config.manifest_path,
+		mv.entry.name,
+		app.allocator,
+	)
+	defer model_fetch.destroy_clean_delete_result(&res)
+	refresh_installed_flags(app)
+	if res.ok {
+		del_h := model_fetch.format_clean_bytes(res.deleted_bytes, app.allocator)
+		defer delete(del_h, app.allocator)
+		msg := fmt.aprintf(TEXT_MODEL_DELETED_FMT, mv.entry.name, del_h, allocator = app.allocator)
+		set_clean_msg(app, msg, is_error = false)
+		delete(msg, app.allocator)
+	} else if len(res.failures) > 0 {
+		fail_ja := localize_clean_error(res.failures[0].err_msg, app.allocator)
+		defer delete(fail_ja, app.allocator)
+		msg := fmt.aprintf(TEXT_MODEL_DELETE_FAIL_FMT, mv.entry.name, fail_ja, allocator = app.allocator)
+		set_clean_msg(app, msg, is_error = true)
+		delete(msg, app.allocator)
+	} else {
+		set_clean_msg(app, TEXT_CLEAN_FAILED, is_error = true)
+	}
+}
+
+@(private = "file")
 is_check_apply_one_id :: proc "contextless" (id: ui.ID, count: int) -> (int, bool) {
 	raw_id := u64(id)
 	base := u64(ID_CHECK_APPLY_ONE_BASE)
@@ -794,29 +930,44 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 	switch id {
 	case ID_TAB_SETTINGS:
 		keys_cancel_recording(app, show_note = false)
+		app.delete_confirm_idx = -1
 		app.page = .Settings
 		sync_check_slot(app)
+		app_sync_check_timer(app)
 		app.dirty = true
 	case ID_TAB_KEYS:
+		app.delete_confirm_idx = -1
 		app.page = .Keys
 		sync_check_slot(app)
+		app_sync_check_timer(app)
 		app.dirty = true
 	case ID_TAB_MODELS:
 		keys_cancel_recording(app, show_note = false)
 		app.page = .Models
 		sync_check_slot(app)
 		refresh_installed_flags(app)
+		if !app.dl_snap.active || app.dl_snap.external {
+			_ = sync_external_download(app)
+		}
+		app_sync_check_timer(app)
 		app.dirty = true
 	case ID_TAB_CHECK:
 		keys_cancel_recording(app, show_note = false)
+		app.delete_confirm_idx = -1
 		app.page = .Check
 		sync_check_slot(app)
 		check_sync_model(app)
+		app_sync_check_timer(app)
 		app.dirty = true
 	case ID_TOGGLE_LIVE:
 		want := app.cfg
 		want.live = !want.live
 		save_settings(app, want, {.Live})
+		app.dirty = true
+	case ID_TOGGLE_AUTO_DOWNLOAD:
+		want := app.cfg
+		want.auto_download_model = !want.auto_download_model
+		save_settings(app, want, {.Auto_Download_Model})
 		app.dirty = true
 	case ID_MODEL_GENMAI_90M:
 		want := app.cfg
@@ -892,6 +1043,12 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		reset_clean_preview(app)
 		set_clean_msg(app, TEXT_CLEAN_CANCELLED, is_error = false)
 		app.dirty = true
+	case ID_MODEL_DELETE_CONFIRM:
+		confirm_model_delete(app)
+		app.dirty = true
+	case ID_MODEL_DELETE_CANCEL:
+		app.delete_confirm_idx = -1
+		app.dirty = true
 	case ID_CHECK_PASTE:
 		check_paste_from_clipboard(app)
 		app.dirty = true
@@ -921,11 +1078,33 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		if idx, is_cancel := is_cancel_id(id, app.model_count); is_cancel {
 			if app.dl_snap.active && app.dl_snap.model_index == idx &&
 			   (app.pressed_dl_id == 0 || app.dl_snap.download_id == app.pressed_dl_id) {
-				download_cancel(&app.downloads)
+				// Persist auto_download_model = false BEFORE signalling cancel so when
+				// konbu-model exits FETCH_EXIT_CANCELLED, konbu always reads false from disk
+				// (even if in-memory app.cfg was stale relative to settings.json).
+				want := app.cfg
+				want.auto_download_model = false
+				save_settings(app, want, {.Auto_Download_Model})
+
+				if app.dl_snap.external {
+					_ = model_fetch.request_cancel_active_download(
+						app.paths.models_dir,
+						snapshot_external_token(&app.dl_snap),
+						app.allocator,
+					)
+				} else {
+					download_cancel(&app.downloads)
+				}
+			}
+			app.dirty = true
+		} else if del_idx, is_del := is_delete_model_id(id, app.model_count); is_del {
+			if !app.dl_snap.active {
+				reset_clean_preview(app)
+				app.delete_confirm_idx = del_idx
 			}
 			app.dirty = true
 		} else if dl_idx, is_dl := is_download_id(id, app.model_count); is_dl {
 			if !app.dl_snap.active {
+				app.delete_confirm_idx = -1
 				reset_clean_preview(app)
 				mv := &app.models[dl_idx]
 				_ = download_start(&app.downloads, Download_Request{
@@ -1249,10 +1428,22 @@ app_poll_download :: proc(app: ^App) -> bool {
 		return false
 	}
 	snap := download_poll(&app.downloads)
-	changed := snap.version != app.last_dl_version || snap.just_finished
-	app.dl_snap = snap
+	local_changed := snap.version != app.last_dl_version || snap.just_finished
+	changed := local_changed
+	if snap.active || snap.just_finished {
+		app.dl_snap = snap
+		app.ext_dl_was_active = false
+	} else {
+		ext_changed := sync_external_download(app)
+		if !app.ext_dl_was_active && local_changed {
+			app.dl_snap = snap
+		}
+		if ext_changed {
+			changed = true
+		}
+	}
 	if _, is_cancel := is_cancel_id(app.pressed_id, app.model_count); is_cancel {
-		if !snap.active || (app.pressed_dl_id != 0 && snap.download_id != app.pressed_dl_id) {
+		if !app.dl_snap.active || (app.pressed_dl_id != 0 && app.dl_snap.download_id != app.pressed_dl_id) {
 			app.pressed_id = ui.NO_ID
 			app.pressed_dl_id = 0
 		}

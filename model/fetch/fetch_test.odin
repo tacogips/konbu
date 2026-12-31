@@ -680,7 +680,15 @@ test_ll1_live_staging_protected_and_ll7_cancel_during_convert :: proc(t: ^testin
 	defer delete(live_dir_name)
 	testing.expect(t, len(live_dir_name) > 0, "found fetch A live staging dir")
 
-	// Run Fetch B while Fetch A is still alive: must clean dead_dir and keep live_dir_name!
+	// While Fetch A is still alive:
+	// 1. cleanup_stale_staging must clean dead_dir and keep Fetch A's live staging dir!
+	cleanup_stale_staging(model_dir, context.allocator)
+	testing.expect(t, !os.exists(dead_dir), "LL1: dead staging dir removed")
+	live_dir_path, _ := filepath.join({model_dir, live_dir_name}, context.allocator)
+	defer delete(live_dir_path)
+	testing.expect(t, os.exists(live_dir_path), "LL1: live staging dir of running fetch A must NOT be touched")
+
+	// 2. A second concurrent fetch_model on the same models dir is refused with busy=true!
 	rb := fetch_model(Fetch_Options{
 		model_name    = "tiny-gpt2",
 		out_dir       = out_dir,
@@ -688,16 +696,21 @@ test_ll1_live_staging_protected_and_ll7_cancel_during_convert :: proc(t: ^testin
 		base_url      = base_url,
 	})
 	defer delete(rb.err_msg)
-	testing.expect(t, rb.ok, "fetch B succeeded")
-	testing.expect(t, !os.exists(dead_dir), "LL1: dead staging dir removed")
-	live_dir_path, _ := filepath.join({model_dir, live_dir_name}, context.allocator)
-	defer delete(live_dir_path)
-	testing.expect(t, os.exists(live_dir_path), "LL1: live staging dir of running fetch A must NOT be touched")
+	testing.expect(t, !rb.ok && rb.busy, "second concurrent fetch must be refused as busy")
+	testing.expect(t, os.exists(live_dir_path), "live staging dir untouched after busy refusal")
+
+	// 3. read_active_download observes Fetch A's live progress and token.
+	info := read_active_download(out_dir, context.allocator)
+	testing.expect(t, info.active, "read_active_download sees active fetch")
+	testing.expect_value(t, active_download_model(&info), "tiny-gpt2")
+	testing.expect(t, len(active_download_token(&info)) > 0, "active download has token")
 
 	sync.atomic_store_explicit(&wctx.release, 1, .Release)
 	thread.destroy(th)
 	testing.expect(t, wctx.res_ok, "fetch A completed cleanly after release")
 	testing.expect(t, !os.exists(live_dir_path), "fetch A cleaned up its own staging dir on exit")
+	after_info := read_active_download(out_dir, context.allocator)
+	testing.expect(t, !after_info.active, "read_active_download reports inactive after exit")
 
 	// Part 2 (LL7): Cancel during .Converting preserves ALL verified files in source/.
 	out_dir2, _ := filepath.join({tmp_dir, "models2"}, context.allocator)
@@ -811,4 +824,161 @@ test_gpt2_manifest_and_fetch_convert_inspect :: proc(t: ^testing.T) {
 		testing.expect_value(t, w.layers[0].c_attn_w.dtype, gpt2.Storage_Dtype.Q6_G64)
 		testing.expect_value(t, w.layers[0].mlp_fc_w.dtype, gpt2.Storage_Dtype.Q6_G64)
 	}
+}
+
+@(test)
+test_cross_process_cancel_and_user_delete_marker :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-mfetch-lockcancel-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	repo_dir, _ := filepath.join({tmp_dir, "repo"}, context.allocator)
+	out_dir, _ := filepath.join({tmp_dir, "models"}, context.allocator)
+	manifest_path, _ := filepath.join({tmp_dir, "manifest.json"}, context.allocator)
+	defer { delete(repo_dir); delete(out_dir); delete(manifest_path) }
+	testing.expect(t, os.make_directory(repo_dir) == nil, "mkdir repo")
+	testing.expect(t, os.make_directory(out_dir) == nil, "mkdir out")
+
+	repo := setup_tiny_gpt2_repo(t, repo_dir)
+	defer destroy_tiny_gpt2_repo(&repo)
+	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "tiny-gpt2", repo), "write manifest")
+
+	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer delete(enc_repo)
+	base_url := fmt.aprintf("file://%s", enc_repo)
+	defer delete(base_url)
+
+	// 1. Cross-process token-matched cancel stops a live download cleanly.
+	Cancel_Ctx :: struct {
+		opts:      Fetch_Options,
+		entered:   u32, // atomic
+		release:   u32, // atomic
+		cancelled: bool,
+		ok:        bool,
+	}
+	cctx := Cancel_Ctx{
+		opts = Fetch_Options{
+			model_name    = "tiny-gpt2",
+			out_dir       = out_dir,
+			manifest_path = manifest_path,
+			base_url      = base_url,
+		},
+	}
+	cctx.opts.on_progress = proc(p: Progress, user: rawptr) {
+		c := (^Cancel_Ctx)(user)
+		if p.stage == .Checking && sync.atomic_load_explicit(&c.entered, .Acquire) == 0 {
+			sync.atomic_store_explicit(&c.entered, 1, .Release)
+			t0 := time.tick_now()
+			for sync.atomic_load_explicit(&c.release, .Acquire) == 0 {
+				if time.tick_since(t0) > 5 * time.Second { break }
+				time.sleep(2 * time.Millisecond)
+			}
+		}
+	}
+	cctx.opts.progress_user = &cctx
+
+	// lifetime: cctx lives on this stack frame until thread.destroy(th) joins.
+	th := thread.create_and_start_with_poly_data(&cctx, proc(c: ^Cancel_Ctx) {
+		r := fetch_model(c.opts)
+		c.ok = r.ok
+		c.cancelled = r.cancelled
+		delete(r.err_msg)
+	})
+	testing.expect(t, th != nil, "start cancelable fetch")
+	if th == nil { return }
+
+	t0 := time.tick_now()
+	for sync.atomic_load_explicit(&cctx.entered, .Acquire) == 0 && time.tick_since(t0) < 5 * time.Second {
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load_explicit(&cctx.entered, .Acquire) != 0, "entered fetch")
+
+	info := read_active_download(out_dir, context.allocator)
+	testing.expect(t, info.active, "active download visible")
+	tok := active_download_token(&info)
+	testing.expect(t, len(tok) > 0, "token non-empty")
+
+	// Request external cancellation using the live token, then release the hook.
+	testing.expect(t, request_cancel_active_download(out_dir, tok, context.allocator), "write cancel token")
+	sync.atomic_store_explicit(&cctx.release, 1, .Release)
+	thread.destroy(th)
+
+	testing.expect(t, !cctx.ok && cctx.cancelled, "external token cancel stopped fetch")
+	testing.expect(t, !read_active_download(out_dir, context.allocator).active, "lock released after cancel")
+
+	// 2. Subsequent fetch succeeds (stale cancel token from run 1 does NOT cancel run 2).
+	res := fetch_model(Fetch_Options{
+		model_name    = "tiny-gpt2",
+		out_dir       = out_dir,
+		manifest_path = manifest_path,
+		base_url      = base_url,
+	})
+	defer delete(res.err_msg)
+	testing.expectf(t, res.ok, "subsequent fetch failed: %s", res.err_msg)
+	testing.expect(t, model_installed(out_dir, "tiny-gpt2", gpt2.ADAPTER_NAME), "installed after fetch")
+	testing.expect(t, !is_model_user_deleted(out_dir, "tiny-gpt2"), "not marked deleted after fetch")
+
+	// 3. Stale .download.status without a held flock is treated as inactive (crash safety).
+	status_path, _ := filepath.join({out_dir, DOWNLOAD_STATUS_FILE}, context.allocator)
+	defer delete(status_path)
+	testing.expect(t, os.write_entire_file(status_path, transmute([]u8)string("model=tiny-gpt2\npercent=42\n")) == nil)
+	testing.expect(t, !read_active_download(out_dir, context.allocator).active, "unlocked status file must be ignored")
+	_ = os.remove(status_path)
+
+	// 4. delete_installed_model refuses when .download.lock is held, then succeeds once released.
+	{
+		held_fd, held_ok, held_busy := try_acquire_download_mutex(out_dir, context.allocator)
+		testing.expect(t, held_ok && !held_busy, "acquire download mutex")
+		busy_del := delete_installed_model(out_dir, manifest_path, "tiny-gpt2", context.allocator)
+		defer destroy_clean_delete_result(&busy_del)
+		testing.expect(t, !busy_del.ok, "delete_installed_model refused while lock held")
+		testing.expect(t, model_installed(out_dir, "tiny-gpt2", gpt2.ADAPTER_NAME), "weights untouched while locked")
+		release_download_mutex(&held_fd)
+	}
+
+	user_note, _ := filepath.join({out_dir, "tiny-gpt2", "notes.txt"}, context.allocator)
+	defer delete(user_note)
+	testing.expect(t, os.write_entire_file(user_note, transmute([]u8)string("keep me")) == nil)
+
+	del_res := delete_installed_model(out_dir, manifest_path, "tiny-gpt2", context.allocator)
+	defer destroy_clean_delete_result(&del_res)
+	testing.expect(t, del_res.ok && del_res.deleted_count > 0, "delete_installed_model succeeded")
+	testing.expect(t, !model_installed(out_dir, "tiny-gpt2", gpt2.ADAPTER_NAME), "weights removed")
+	testing.expect(t, os.exists(user_note), "user file preserved")
+	testing.expect(t, is_model_user_deleted(out_dir, "tiny-gpt2"), "user_deleted marker written")
+
+	// 5. Explicit re-fetch clears .user_deleted marker.
+	res2 := fetch_model(Fetch_Options{
+		model_name    = "tiny-gpt2",
+		out_dir       = out_dir,
+		manifest_path = manifest_path,
+		base_url      = base_url,
+	})
+	defer delete(res2.err_msg)
+	testing.expectf(t, res2.ok, "re-fetch failed: %s", res2.err_msg)
+	testing.expect(t, !is_model_user_deleted(out_dir, "tiny-gpt2"), "re-fetch cleared user_deleted marker")
+
+	// 6. Symlink at `.download.lock` is refused by O_NOFOLLOW in all lock openers.
+	sym_dir, _ := filepath.join({tmp_dir, "sym_models"}, context.allocator)
+	sym_target, _ := filepath.join({tmp_dir, "outside.txt"}, context.allocator)
+	sym_lock, _ := filepath.join({sym_dir, DOWNLOAD_LOCK_FILE}, context.allocator)
+	defer { delete(sym_dir); delete(sym_target); delete(sym_lock) }
+	testing.expect(t, os.make_directory(sym_dir) == nil, "mkdir sym_dir")
+	testing.expect(t, os.write_entire_file(sym_target, transmute([]u8)string("target")) == nil, "write target")
+	ctarget, _ := strings.clone_to_cstring(sym_target, context.allocator)
+	clock, _ := strings.clone_to_cstring(sym_lock, context.allocator)
+	defer { delete(ctarget); delete(clock) }
+	testing.expect(t, posix.symlink(ctarget, clock) == .OK, "create symlink lock")
+
+	lh, lacq, lbusy := acquire_download_lock(sym_dir, "tiny-gpt2", context.allocator)
+	if lacq { release_download_lock(&lh) }
+	testing.expect(t, !lacq && !lbusy, "acquire_download_lock refuses symlink .download.lock")
+
+	mfd, macq, mbusy := try_acquire_download_mutex(sym_dir, context.allocator)
+	if macq { release_download_mutex(&mfd) }
+	testing.expect(t, !macq && !mbusy, "try_acquire_download_mutex refuses symlink .download.lock")
+	testing.expect(t, !read_active_download(sym_dir, context.allocator).active, "read_active_download refuses symlink .download.lock")
 }

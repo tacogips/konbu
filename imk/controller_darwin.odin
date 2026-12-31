@@ -37,6 +37,8 @@ foreign objc_lib {
 @(private = "file", default_calling_convention = "c")
 foreign system_lib {
 	pthread_main_np :: proc() -> i32 ---
+	_NSGetExecutablePath :: proc(buf: [^]u8, bufsize: ^u32) -> c.int ---
+	realpath :: proc(file_name: cstring, resolved_name: [^]u8) -> cstring ---
 }
 
 @(private = "file", default_calling_convention = "c")
@@ -777,6 +779,7 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	}
 
 	sync_model_status_from_worker(&g_session_table)
+	auto_download_refresh_menu_state(&g_session_table)
 	model_buf: [256]u8
 	model_label := format_model_status_label(&g_session_table, model_buf[:])
 
@@ -954,11 +957,11 @@ imp_menu_action :: proc "c" (self: rawptr, _cmd: NS.SEL, sender: rawptr) {
 	case .Toggle_Live:
 		session_toggle_live(&g_session_table, id, client)
 	case .Mode_Japanese:
-		session_select_mode(&g_session_table, id, INPUT_MODE_JAPANESE, client)
+		session_select_mode(&g_session_table, id, input_mode_id_for_table(&g_session_table, .Romaji), client)
 	case .Mode_Kana:
-		session_select_mode(&g_session_table, id, INPUT_MODE_KANA, client)
+		session_select_mode(&g_session_table, id, input_mode_id_for_table(&g_session_table, .Kana), client)
 	case .Mode_Roman:
-		session_select_mode(&g_session_table, id, INPUT_MODE_ROMAN, client)
+		session_select_mode(&g_session_table, id, input_mode_id_for_table(&g_session_table, .Roman), client)
 	case .Commit_Composition:
 		if !is_secure {
 			session_commit(&g_session_table, id, client)
@@ -1285,9 +1288,59 @@ controller_hover_panel :: proc(ctrl: rawptr, x, y: f64) -> bool {
 	return panel.hover_at(&g_session_table.cand_panel, x, y)
 }
 
+@(private = "file")
+resolve_bundle_from_real_executable :: proc(bundle_cls: Id) -> Id {
+	raw_buf: [4096]u8
+	buf_size := u32(len(raw_buf))
+	if _NSGetExecutablePath(&raw_buf[0], &buf_size) != 0 {
+		return nil
+	}
+	resolved_buf: [4096]u8
+	res_c := realpath(cstring(&raw_buf[0]), &resolved_buf[0])
+	if res_c == nil {
+		return nil
+	}
+	p := string(res_c)
+	for len(p) > 1 && p[len(p) - 1] == '/' {
+		p = p[:len(p) - 1]
+	}
+	// Strip /Contents/MacOS/<exe> to locate the enclosing *.app bundle root.
+	last_slash :: proc "contextless" (s: string) -> int {
+		for i := len(s) - 1; i >= 0; i -= 1 {
+			if s[i] == '/' {
+				return i
+			}
+		}
+		return -1
+	}
+	idx1 := last_slash(p)
+	if idx1 <= 0 {
+		return nil
+	}
+	macos_dir := p[:idx1]
+	idx2 := last_slash(macos_dir)
+	if idx2 <= 0 || macos_dir[idx2 + 1:] != "MacOS" {
+		return nil
+	}
+	contents_dir := macos_dir[:idx2]
+	idx3 := last_slash(contents_dir)
+	if idx3 <= 0 || contents_dir[idx3 + 1:] != "Contents" {
+		return nil
+	}
+	root := contents_dir[:idx3]
+	if len(root) <= 4 || root[len(root) - 4:] != ".app" {
+		return nil
+	}
+	ns_root := Id(nsstring_autoreleased(root))
+	if ns_root == nil {
+		return nil
+	}
+	return intrinsics.objc_send(Id, bundle_cls, "bundleWithPath:", ns_root)
+}
+
 // Start the production IMKServer and run [NSApp run] (never called during --self-test).
 // With start_only the server is created and released again without entering the event loop.
-run_imk_server :: proc(connection_name: string, start_only := false) -> bool {
+run_imk_server :: proc(connection_name: string, start_only := false, bundle_id_override := "") -> bool {
 	if !on_main() {
 		return false
 	}
@@ -1314,11 +1367,23 @@ run_imk_server :: proc(connection_name: string, start_only := false) -> bool {
 	if bundle_cls == nil {
 		return false
 	}
-	main_bundle := intrinsics.objc_send(Id, bundle_cls, "mainBundle")
-	if main_bundle == nil {
-		return false
+	// Resolve the physical bundle when invoked through a symlink (e.g. Homebrew bin/konbu)
+	// so NSBundle loads the real Konbu.app Info.plist and bundleIdentifier.
+	resolved_bundle := resolve_bundle_from_real_executable(bundle_cls)
+	bundle_id: Id = nil
+	if len(bundle_id_override) > 0 {
+		bundle_id = Id(nsstring_autoreleased(bundle_id_override))
+	} else {
+		if resolved_bundle != nil {
+			bundle_id = intrinsics.objc_send(Id, resolved_bundle, "bundleIdentifier")
+		}
+		if bundle_id == nil {
+			main_bundle := intrinsics.objc_send(Id, bundle_cls, "mainBundle")
+			if main_bundle != nil {
+				bundle_id = intrinsics.objc_send(Id, main_bundle, "bundleIdentifier")
+			}
+		}
 	}
-	bundle_id := intrinsics.objc_send(Id, main_bundle, "bundleIdentifier")
 	if bundle_id == nil {
 		return false
 	}

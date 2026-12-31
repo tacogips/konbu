@@ -1,13 +1,18 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <Carbon/Carbon.h>
+#import <Network/Network.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 _Static_assert((uint64_t)NSNotFound == 0x7FFFFFFFFFFFFFFFULL, "NSNotFound must match imk.NOT_FOUND");
 _Static_assert((uint32_t)kTextServiceInputModePropertyTag == 0x696D696DU, "kTextServiceInputModePropertyTag must match imk.TEXT_SERVICE_INPUT_MODE_TAG");
@@ -528,6 +533,290 @@ void konbu_proc_watch_destroy(void *watch) {
 	}
 	dispatch_source_t src = (dispatch_source_t)CFBridgingRelease(watch);
 	dispatch_source_cancel(src);
+}
+
+typedef struct {
+	void *src_ref;
+	pid_t pid;
+	bool done;
+} konbu_reaper_t;
+
+static dispatch_queue_t konbu_reaper_queue(void) {
+	static dispatch_queue_t q = NULL;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		q = dispatch_queue_create("dev.tacogips.konbu.reaper", DISPATCH_QUEUE_SERIAL);
+	});
+	return q;
+}
+
+static void konbu_reaper_try_reap(konbu_reaper_t *rp) {
+	if (!rp || rp->done) {
+		return;
+	}
+	int st = 0;
+	pid_t w;
+	do {
+		w = waitpid(rp->pid, &st, WNOHANG);
+	} while (w < 0 && errno == EINTR);
+	if (w == rp->pid || (w < 0 && errno == ECHILD)) {
+		rp->done = true;
+		if (rp->src_ref) {
+			dispatch_source_t src = (__bridge dispatch_source_t)rp->src_ref;
+			dispatch_source_cancel(src);
+		}
+	}
+}
+
+static void konbu_reaper_event(void *raw) {
+	konbu_reaper_t *rp = (konbu_reaper_t *)raw;
+	if (!rp || rp->done || !rp->src_ref) {
+		return;
+	}
+	dispatch_source_t src = (__bridge dispatch_source_t)rp->src_ref;
+	if (dispatch_source_testcancel(src) != 0) {
+		return;
+	}
+	konbu_reaper_try_reap(rp);
+	if (!rp->done) {
+		// On macOS/XNU, NOTE_EXIT can fire inside exit1() microseconds before
+		// p_stat becomes SZOMB, making waitpid(WNOHANG) return 0 while NOTE_EXIT
+		// will not fire again. Finish reaping off the main/reaper queue.
+		pid_t pid = rp->pid;
+		rp->done = true;
+		dispatch_source_cancel(src);
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			int st = 0;
+			pid_t w;
+			do {
+				w = waitpid(pid, &st, 0);
+			} while (w < 0 && errno == EINTR);
+		});
+	}
+}
+
+static void konbu_reaper_cancel(void *raw) {
+	konbu_reaper_t *rp = (konbu_reaper_t *)raw;
+	if (!rp) {
+		return;
+	}
+	if (rp->src_ref) {
+		(void)CFBridgingRelease(rp->src_ref);
+		rp->src_ref = NULL;
+	}
+	free(rp);
+}
+
+static void konbu_reaper_start(void *raw) {
+	konbu_reaper_t *rp = (konbu_reaper_t *)raw;
+	if (!rp) {
+		return;
+	}
+	int st = 0;
+	pid_t w;
+	do {
+		w = waitpid(rp->pid, &st, WNOHANG);
+	} while (w < 0 && errno == EINTR);
+	if (w == rp->pid || (w < 0 && errno == ECHILD)) {
+		free(rp);
+		return;
+	}
+	dispatch_source_t src = dispatch_source_create(
+		DISPATCH_SOURCE_TYPE_PROC,
+		(uintptr_t)rp->pid,
+		NOTE_EXIT,
+		konbu_reaper_queue()
+	);
+	if (!src) {
+		free(rp);
+		return;
+	}
+	rp->src_ref = (void *)CFBridgingRetain(src);
+	dispatch_set_context(src, rp);
+	dispatch_source_set_event_handler_f(src, konbu_reaper_event);
+	dispatch_source_set_cancel_handler_f(src, konbu_reaper_cancel);
+	dispatch_resume(src);
+	konbu_reaper_try_reap(rp);
+}
+
+// Detached NOTE_EXIT reaper owning only `pid` (no pointer to Auto_Download_Host),
+// so stopped children are always reaped without leaking zombies or risking UAF.
+void konbu_reap_pid_async(int32_t pid) {
+	if (pid <= 0) {
+		return;
+	}
+	int st = 0;
+	pid_t w;
+	do {
+		w = waitpid((pid_t)pid, &st, WNOHANG);
+	} while (w < 0 && errno == EINTR);
+	if (w == (pid_t)pid || (w < 0 && errno == ECHILD)) {
+		return;
+	}
+	konbu_reaper_t *rp = (konbu_reaper_t *)calloc(1, sizeof(konbu_reaper_t));
+	if (!rp) {
+		return;
+	}
+	rp->pid = (pid_t)pid;
+	dispatch_async_f(konbu_reaper_queue(), rp, konbu_reaper_start);
+}
+
+typedef struct {
+	dispatch_source_t src;
+	void (*handler)(int32_t fd, void *ctx);
+	void *ctx;
+	int32_t fd;
+	bool cancelled;
+} konbu_fd_watch_t;
+
+static void konbu_fd_watch_event(void *raw) {
+	konbu_fd_watch_t *w = (konbu_fd_watch_t *)raw;
+	if (!w || w->cancelled || !w->src || dispatch_source_testcancel(w->src) != 0) {
+		return;
+	}
+	if (w->handler) {
+		w->handler(w->fd, w->ctx);
+	}
+}
+
+static void konbu_fd_watch_cancel(void *raw) {
+	konbu_fd_watch_t *w = (konbu_fd_watch_t *)raw;
+	if (!w) {
+		return;
+	}
+	if (w->fd >= 0) {
+		close((int)w->fd);
+		w->fd = -1;
+	}
+	w->src = NULL;
+	free(w);
+}
+
+void *konbu_fd_read_watch_create(int32_t fd, void (*handler)(int32_t fd, void *ctx), void *ctx) {
+	if (fd < 0 || !handler) {
+		return NULL;
+	}
+	konbu_fd_watch_t *w = (konbu_fd_watch_t *)calloc(1, sizeof(konbu_fd_watch_t));
+	if (!w) {
+		return NULL;
+	}
+	dispatch_source_t src = dispatch_source_create(
+		DISPATCH_SOURCE_TYPE_READ,
+		(uintptr_t)fd,
+		0,
+		dispatch_get_main_queue()
+	);
+	if (!src) {
+		free(w);
+		return NULL;
+	}
+	w->src = src;
+	w->handler = handler;
+	w->ctx = ctx;
+	w->fd = fd;
+	dispatch_set_context(src, w);
+	dispatch_source_set_event_handler_f(src, konbu_fd_watch_event);
+	dispatch_source_set_cancel_handler_f(src, konbu_fd_watch_cancel);
+	dispatch_resume(src);
+	return (void *)CFBridgingRetain(src);
+}
+
+void konbu_fd_read_watch_destroy(void *watch) {
+	if (!watch) {
+		return;
+	}
+	dispatch_source_t src = (dispatch_source_t)CFBridgingRelease(watch);
+	konbu_fd_watch_t *w = (konbu_fd_watch_t *)dispatch_get_context(src);
+	if (w) {
+		w->cancelled = true;
+	}
+	dispatch_source_cancel(src);
+}
+
+typedef struct {
+	void *monitor;
+	void (*handler)(int32_t status, void *ctx);
+	void *ctx;
+	bool cancelled;
+} konbu_net_mon_t;
+
+void *konbu_net_monitor_create(void (*handler)(int32_t status, void *ctx), void *ctx) {
+	if (!handler) {
+		return NULL;
+	}
+	konbu_net_mon_t *m = (konbu_net_mon_t *)calloc(1, sizeof(konbu_net_mon_t));
+	if (!m) {
+		return NULL;
+	}
+	nw_path_monitor_t mon = nw_path_monitor_create();
+	if (!mon) {
+		free(m);
+		return NULL;
+	}
+	m->monitor = (void *)CFBridgingRetain(mon);
+	m->handler = handler;
+	m->ctx = ctx;
+	m->cancelled = false;
+	nw_path_monitor_set_queue(mon, dispatch_get_main_queue());
+	nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
+		if (m->cancelled) {
+			return;
+		}
+		nw_path_status_t st = nw_path_get_status(path);
+		int32_t code = 1; // Offline
+		if (st == nw_path_status_satisfied) {
+			if (nw_path_is_expensive(path)) {
+				code = 2; // Expensive
+			} else if (nw_path_is_constrained(path)) {
+				code = 3; // Constrained
+			} else {
+				code = 0; // Ok
+			}
+		}
+		if (m->handler) {
+			m->handler(code, m->ctx);
+		}
+	});
+	nw_path_monitor_set_cancel_handler(mon, ^{
+		if (m->monitor) {
+			(void)CFBridgingRelease(m->monitor);
+			m->monitor = NULL;
+		}
+		free(m);
+	});
+	nw_path_monitor_start(mon);
+	return (void *)m;
+}
+
+void konbu_net_monitor_destroy(void *handle) {
+	if (!handle) {
+		return;
+	}
+	konbu_net_mon_t *m = (konbu_net_mon_t *)handle;
+	m->cancelled = true;
+	if (m->monitor) {
+		nw_path_monitor_t mon = (__bridge nw_path_monitor_t)m->monitor;
+		nw_path_monitor_cancel(mon);
+	}
+}
+
+bool konbu_free_disk_bytes(const char *path, uint64_t *out_bytes) {
+	if (!path || !out_bytes) {
+		return false;
+	}
+	*out_bytes = 0;
+	struct statvfs sv;
+	if (statvfs(path, &sv) != 0) {
+		return false;
+	}
+	uint64_t frsize = (uint64_t)(sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize);
+	uint64_t avail = (uint64_t)sv.f_bavail;
+	if (frsize > 0 && avail > UINT64_MAX / frsize) {
+		*out_bytes = UINT64_MAX;
+	} else {
+		*out_bytes = avail * frsize;
+	}
+	return true;
 }
 
 bool konbu_activate_pid(int32_t pid) {
