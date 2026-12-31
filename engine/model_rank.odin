@@ -17,7 +17,14 @@ ROUND2_MAX_CANDS            :: u32(8)
 BEAM_MIN_REMAINING_MS       :: int(rank.BEAM_MIN_REMAINING_MS)
 DEFAULT_BEAM_MASS_THRESHOLD :: f32(rank.DEFAULT_BEAM_MASS_THRESHOLD_PPM) / f32(rank.PROB_SCALE)
 DEFAULT_CONTEXT_DICT_WEIGHT :: rank.DEFAULT_CONTEXT_DICT_WEIGHT
-DEFAULT_BEAM_DICT_PENALTY   :: rank.DEFAULT_BEAM_DICT_PENALTY
+// Out-of-dictionary beam candidate dictionary penalty (selected on the tune half via
+// 5-fold CV as the minimum-perturbation point on the flat plateau across 2500..6000).
+// Raising the penalty from rank.DEFAULT_BEAM_DICT_PENALTY (1500) to 2500 prevents
+// low-margin hallucinated non-dictionary beam surfaces from undercutting real lattice
+// entries on isolated readings, while preserving legitimate high-margin beam rescues and
+// having zero effect when surrounding context is present (effective_dict_weight == 0).
+// Passed into Lean-proved `core/rank.beam_candidate_cost`.
+DEFAULT_BEAM_DICT_PENALTY   :: i32(2500)
 MAX_PREFIX_BYTES            :: int(lattice.MAX_CAND_BYTES)
 
 // Exported bounds matching `core/rank` no-fault preconditions (design 5.4, S08b L1).
@@ -44,7 +51,7 @@ default_rank_params :: proc() -> Rank_Params {
 		context_dict_weight = rank.DEFAULT_CONTEXT_DICT_WEIGHT,
 		use_context_weight  = true,
 		name_margin         = rank.DEFAULT_NAME_MARGIN,
-		beam_dict_penalty   = rank.DEFAULT_BEAM_DICT_PENALTY,
+		beam_dict_penalty   = DEFAULT_BEAM_DICT_PENALTY,
 	}
 }
 
@@ -854,7 +861,7 @@ rank_two_round :: proc(
 		context_dict_weight = rank.DEFAULT_CONTEXT_DICT_WEIGHT,
 		use_context_weight  = true,
 		name_margin         = rank.DEFAULT_NAME_MARGIN,
-		beam_dict_penalty   = rank.DEFAULT_BEAM_DICT_PENALTY,
+		beam_dict_penalty   = DEFAULT_BEAM_DICT_PENALTY,
 	},
 	deadline_ms: u16 = 0,
 	allocator := context.allocator,
@@ -896,7 +903,7 @@ session_score_sync :: proc(
 		context_dict_weight = rank.DEFAULT_CONTEXT_DICT_WEIGHT,
 		use_context_weight  = true,
 		name_margin         = rank.DEFAULT_NAME_MARGIN,
-		beam_dict_penalty   = rank.DEFAULT_BEAM_DICT_PENALTY,
+		beam_dict_penalty   = DEFAULT_BEAM_DICT_PENALTY,
 	},
 	deadline_ms: u16 = 0,
 	live: bool = false,

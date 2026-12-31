@@ -963,7 +963,7 @@ convert_and_rank :: proc(
 		context_dict_weight = rank.DEFAULT_CONTEXT_DICT_WEIGHT,
 		use_context_weight  = true,
 		name_margin         = rank.DEFAULT_NAME_MARGIN,
-		beam_dict_penalty   = rank.DEFAULT_BEAM_DICT_PENALTY,
+		beam_dict_penalty   = DEFAULT_BEAM_DICT_PENALTY,
 	},
 	deadline_ms: u16 = 0,
 	check_feas: bool = false,

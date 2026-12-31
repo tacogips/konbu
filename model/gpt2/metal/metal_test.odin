@@ -2158,3 +2158,80 @@ test_gpt2_metal_q6_and_wte_q8_parity :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_gpt2_metal_fused_kkc_self_lm_single_cb_and_parity :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-gpt2-metal-fused-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	valid_dir, _ := filepath.join({tmp_dir, "valid"})
+	sf_path, _ := filepath.join({tmp_dir, "model.safetensors"})
+	out_path, _ := filepath.join({valid_dir, "konbu.weights"})
+	defer { delete(valid_dir); delete(sf_path); delete(out_path) }
+	_ = os.make_directory(valid_dir)
+
+	cfg := gpt2.Model_Config{
+		vocab_size        = 260,
+		hidden_size       = 64,
+		intermediate_size = 128,
+		num_layers        = 2,
+		num_heads         = 1,
+		head_dim          = 64,
+		max_seq           = 128,
+		norm_eps          = 1e-5,
+	}
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "make vocab")
+	defer delete(tok_blob)
+	testing.expect(t, write_synthetic_safetensors(sf_path, cfg, bias_eos_and_ascii = true), "write synthetic safetensors")
+	sha: [32]u8
+	_, cerr, ok := gpt2.convert_safetensors(sf_path, tok_blob, cfg, "tiny-fused", sha, out_path, context.allocator, quant_mode = .Q6_G64, quantize_wte_q8 = true)
+	defer delete(cerr)
+	testing.expectf(t, ok, "convert q6: %s", cerr)
+
+	hm, em := adapter().open(valid_dir, context.allocator)
+	ha, ea := gpt2.accelerate_adapter().open(valid_dir, context.allocator)
+	testing.expect(t, em == .None && ea == .None, "open handles")
+	defer adapter().close(hm)
+	defer gpt2.accelerate_adapter().close(ha)
+
+	// 1. Small batch (B_k + B_l <= 64, fused_head == true) with left + right context:
+	//    must execute in 1 GPU command buffer and match CPU Accelerate.
+	cands1 := []string{"ab", "cd", "ef", "gh"}
+	tr1: model.Trace
+	req1 := model.Request{left = "xy", right = "zz", reading = "ab", candidates = cands1, trace = &tr1}
+	sm1, sa1: [4]model.Score
+	testing.expect_value(t, adapter().score(hm, req1, nil, sm1[:]), model.Status.Done)
+	testing.expect_value(t, gpt2.accelerate_adapter().score(ha, model.Request{left = "xy", right = "zz", reading = "ab", candidates = cands1}, nil, sa1[:]), model.Status.Done)
+	for i in 0 ..< 4 {
+		testing.expectf(t, math.abs(sm1[i].kkc_log_prob - sa1[i].kkc_log_prob) < 2e-3, "fused1 kkc[%d]", i)
+		testing.expectf(t, math.abs(sm1[i].log_prob - sa1[i].log_prob) < 2e-3, "fused1 total[%d] metal=%f accel=%f", i, sm1[i].log_prob, sa1[i].log_prob)
+		testing.expect_value(t, sm1[i].diverge_at, sa1[i].diverge_at)
+	}
+	if !(^Metal_Engine)(hm).using_fallback {
+		testing.expect_value(t, tr1.total_gpu_cbs, u32(1))
+	}
+
+	// 2. Larger batch (64 < B_k + B_l <= 128, exercising fused_kkc_tail / non-fused head) with empty left:
+	//    still 1 GPU command buffer and exact parity with CPU Accelerate.
+	cands2 := []string{
+		"abcdefghij", "abcdefghik", "abcdefghil", "abcdefghim",
+		"abcdexxxxx", "abcdeyyyyy", "abcdezzzzz", "abcdewwwww",
+	}
+	tr2: model.Trace
+	req2 := model.Request{left = "", right = "", reading = "abcdefghij", candidates = cands2, trace = &tr2}
+	sm2, sa2: [8]model.Score
+	testing.expect_value(t, adapter().score(hm, req2, nil, sm2[:]), model.Status.Done)
+	testing.expect_value(t, gpt2.accelerate_adapter().score(ha, model.Request{left = "", right = "", reading = "abcdefghij", candidates = cands2}, nil, sa2[:]), model.Status.Done)
+	for i in 0 ..< 8 {
+		testing.expectf(t, math.abs(sm2[i].kkc_log_prob - sa2[i].kkc_log_prob) < 3e-3, "fused2 kkc[%d]", i)
+		testing.expectf(t, math.abs(sm2[i].log_prob - sa2[i].log_prob) < 3e-3, "fused2 total[%d] metal=%f accel=%f", i, sm2[i].log_prob, sa2[i].log_prob)
+		testing.expect_value(t, sm2[i].diverge_at, sa2[i].diverge_at)
+	}
+	if !(^Metal_Engine)(hm).using_fallback {
+		testing.expect_value(t, tr2.total_gpu_cbs, u32(1))
+	}
+}
