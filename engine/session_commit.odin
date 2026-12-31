@@ -262,6 +262,7 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		if trigger == .Finish {
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		return .None
 	}
@@ -310,8 +311,8 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 	if ceff.insert > 0 {
 		stage_pending := trigger != .Secure
 		reserve_undo := trigger == .Enter
-		// Stage exactly the visible word, retaining its Japanese reading for
-		// undo. A zero boundary keeps Japanese segments out of the surface.
+		// Stage exactly the visible word (or previewed whole-composition choice), retaining its
+		// Japanese reading for undo. A zero boundary keeps Japanese segments out of the surface.
 		boundary := s.comp.reading
 		surface, reading := flushed_str, flushed_str
 		word_reading: [int(compose.MAX_READING) * 4 + MAX_KANA_EMIT_BYTES]u8
@@ -321,6 +322,21 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
 			copy(word_reading[s.reading_bytes:], buf[:out_len])
 			reading = string(word_reading[:s.reading_bytes + out_len])
+		} else if s.comp.mode == .Choose && s.whole_comp_preview &&
+		          s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+			boundary = 0
+			surface = s.seg_cands[s.focused_cand].surface
+			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
+			copy(word_reading[s.reading_bytes:], buf[:out_len])
+			reading = string(word_reading[:s.reading_bytes + out_len])
+		}
+		saved_keys: Typed_Keys
+		if stage_pending && trigger == .Enter {
+			saved_keys = s.typed
+			if n_runes > 0 && !saved_keys.overflowed && saved_keys.count > 0 {
+				saved_keys.entries[saved_keys.count - 1].reading = u8(s.comp.reading + u16(n_runes))
+				saved_keys.entries[saved_keys.count - 1].pending = 0
+			}
 		}
 		_, _, serr := stage_prefix_text(
 			s, boundary, trigger == .Secure, stage_pending, reserve_undo, surface, reading,
@@ -337,15 +353,23 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 			s.kana_state = kana.State{}
 			strings.builder_reset(&s.pending_commit_reading)
 			strings.builder_reset(&s.pending_commit_surface)
+			s.pending_commit_keys = {}
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		} else {
+			if stage_pending && trigger == .Enter {
+				s.pending_commit_keys = saved_keys
+			} else {
+				s.pending_commit_keys = {}
+			}
 			if !s.staged_commits && s.comp.pending_insert > 0 {
 				_ = session_commit_done(s, .Confirmed)
 			}
 			if trigger == .Finish || trigger == .Pass_Mod {
 				strings.builder_reset(&s.last_commit_reading)
 				strings.builder_reset(&s.last_commit_surface)
+				s.last_commit_keys = {}
 			}
 		}
 		return .None
@@ -358,8 +382,10 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		clear_active_composition_buffers(s)
 		strings.builder_reset(&s.pending_commit_reading)
 		strings.builder_reset(&s.pending_commit_surface)
+		s.pending_commit_keys = {}
 		strings.builder_reset(&s.last_commit_reading)
 		strings.builder_reset(&s.last_commit_surface)
+		s.last_commit_keys = {}
 		agg.keep = ceff.keep
 		agg.cancel = agg.cancel || teff.cancel || ceff.cancel
 		agg.close_list = agg.close_list || teff.close_list || ceff.close_list
@@ -374,6 +400,7 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 			_ = compose.finish(&s.comp)
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		agg.keep = s.comp.reading
 		return .None
@@ -384,6 +411,7 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 	if trigger == .Finish || trigger == .Pass_Mod {
 		strings.builder_reset(&s.last_commit_reading)
 		strings.builder_reset(&s.last_commit_surface)
+		s.last_commit_keys = {}
 	}
 	return .None
 }
@@ -458,6 +486,9 @@ commit_prefix_boundary :: proc(s: ^Session, boundary: u16, reset_bos: bool) -> (
 		return compose.Effect{}, .Out_Of_Memory
 	}
 	s.comp = next_comp
+	s.pending_commit_keys = {}
+	typed_keys_on_prefix_trim(s, cut_n)
+	s.step_trim_cut += cut_n
 	if !s.staged_commits && s.comp.pending_insert > 0 {
 		_ = session_commit_done(s, .Confirmed)
 	}

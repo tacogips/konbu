@@ -1,0 +1,51 @@
+# Ambiguous English words, written for konbu 2026-12-31. want(J|E) left right reading japanese typed
+J	今日の試合は	です	まけ	負け	make
+J	昨日の試合は完全に		まけ	負け	make
+J	私の		まけ	負け	make
+J	この勝負は君の	だ	まけ	負け	make
+J	ここで諦めたら		まけ	負け	make
+J	じゃんけんは	ました	まけ	負け	make
+J	決勝戦でまた	てしまった	まけ	負け	make
+J	巨人が阪神に	た	まけ	負け	make
+E	ビルドするには	コマンドを実行します	まけ	負け	make
+E	ターミナルで	 installと入力する	まけ	負け	make
+E	Makefileを書いて	で実行する	まけ	負け	make
+E	英単語の	は作るという意味です	まけ	負け	make
+E	cmakeと	の違いを教えて	まけ	負け	make
+E	I want to 	 a cake	まけ	負け	make
+E	ソースコードをダウンロードして		まけ	負け	make
+E	コンパイルは	で行う	まけ	負け	make
+J	この	に書いてください	よう	よう	you
+J	彼は来ない		よう	よう	you
+J	まるで夢の	だ	よう	よう	you
+J	明日は晴れる	です	よう	よう	you
+J	次の	に設定する	よう	よう	you
+J	急ぐ	に伝えて	よう	よう	you
+J	使えない	にする	よう	よう	you
+J	同じ	なものを探す	よう	よう	you
+E	I love 		よう	よう	you
+E	thank 	 very much	よう	よう	you
+E	How are 	?	よう	よう	you
+E	英語の「	」は二人称です	よう	よう	you
+E	Nice to meet 		よう	よう	you
+E	See 	 tomorrow	よう	よう	you
+E	Do 	 like it?	よう	よう	you
+E	歌詞に I need 	 と書いてある	よう	よう	you
+J	飴を	る	なめ	舐め	name
+J	猫が手を	ている	なめ	舐め	name
+J	相手を	てはいけない	なめ	舐め	name
+J	犬に顔を	られた	なめ	舐め	name
+E	変数の	を変更する	なめ	舐め	name
+E	ファイルの	属性	なめ	舐め	name
+E	My 	 is Taro	なめ	舐め	name
+E	テーブルに	列を追加する	なめ	舐め	name
+J	理由を	ば許す	もうせ	申せ	mouse
+J	正直に	と命じた	もうせ	申せ	mouse
+E	パソコンの	を買った	もうせ	申せ	mouse
+E	ワイヤレス	が動かない	もうせ	申せ	mouse
+E	キーボードと	を接続する	もうせ	申せ	mouse
+J	一人で	ない	だた	立た	data
+J	腹が	なかった	だた	立た	data
+E	ユーザーの	を保存する	だた	立た	data
+E	big 		だた	立た	data
+E	JSONの	フィールドを読む	だた	立た	data

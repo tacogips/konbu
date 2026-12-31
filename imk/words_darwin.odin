@@ -11,6 +11,7 @@ import "konbu:panel"
 word_selection :: proc(s: ^engine.Session, total: u64) -> UTF16_Range {
 	caret := UTF16_Range{location = total}
 	if s.comp.mode != .Choose do return caret
+	if s.whole_comp_preview do return UTF16_Range{0, total}
 	start: u64
 	for sg, i in s.display_segs {
 		n, ok := utf16_len_of_utf8(sg.surface)
@@ -78,6 +79,7 @@ request_word_scores :: proc(st: ^Session_Table, entry: ^Session_Entry, first: in
 		ticket, ok := worker.publish(st.model_worker, .Rank, meta, req)
 		if ok {
 			entry.active_ticket = ticket
+			entry.active_round = WORD_ROUND
 			st.model_requests_published += 1
 		}
 		return
@@ -95,9 +97,12 @@ deliver_word_scores :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 		n, ok := engine.quantize_scores(worker.result_scores(res), lp[:])
 		if ok && engine.apply_word_scores(s, index, res.job.candidates, lp[:n]) {
 			buf: [4096]u8
-			if text, valid := capture_visible_marked(entry, buf[:]); valid {
-				_ = set_client_marked_combined(st, entry, gc, text)
+			if text, valid := capture_real_marked(entry, buf[:]); valid {
+				mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
 				if entry.closed || entry.deferred_commit || entry.deferred_deactivate do return
+				if accepted && mstat != .Refused {
+					_ = calm_sync_from_real(st, entry)
+				}
 				sync_panel_for_session(st, entry, gc, .Char)
 			}
 		}

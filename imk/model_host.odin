@@ -1,6 +1,7 @@
 package imk
 
 import "base:runtime"
+import "core:math"
 import "core:strings"
 import "core:time"
 import "konbu:engine"
@@ -191,15 +192,183 @@ free_candidate_slice :: proc(cands: []engine.Candidate_Output, allocator: runtim
 }
 
 @(private = "package")
+clear_entry_english_pending :: proc(entry: ^Session_Entry) {
+	if entry == nil {
+		return
+	}
+	entry.english_pending_valid = false
+	entry.english_pending_gen = 0
+	entry.english_pending_jp_score = {}
+	entry.english_pending_en_score = {}
+	entry.english_pending_jp_buf = {}
+	entry.english_pending_jp_len = 0
+	entry.english_pending_en_buf = {}
+	entry.english_pending_en_len = 0
+}
+
+@(private = "package")
+clear_english_base_cache :: proc(st: ^Session_Table) {
+	if st == nil {
+		return
+	}
+	st.english_base_cache = {}
+	st.english_base_count = 0
+	st.english_base_lru_seq = 0
+}
+
+@(private = "package")
+expire_english_base_cache :: proc(st: ^Session_Table, now: i64, expire_ns: i64) -> (min_rem: i64, has_pending: bool, expired_any: bool) {
+	if st == nil || st.english_base_count <= 0 {
+		return 0, false, false
+	}
+	count := 0
+	for &e in st.english_base_cache {
+		if !e.occupied {
+			continue
+		}
+		if now - e.used_ns >= expire_ns {
+			e = {}
+			expired_any = true
+			continue
+		}
+		count += 1
+		rem := expire_ns - (now - e.used_ns)
+		if rem < 0 do rem = 0
+		if !has_pending || rem < min_rem {
+			min_rem = rem
+			has_pending = true
+		}
+	}
+	st.english_base_count = count
+	return min_rem, has_pending, expired_any
+}
+
+@(private = "package")
+fire_english_base_privacy_gen :: proc(st: ^Session_Table, gen: u64, now: i64, expire_ns: i64) -> bool {
+	if st == nil || gen == 0 || st.english_base_count <= 0 {
+		return false
+	}
+	cleared := false
+	for &e in st.english_base_cache {
+		if e.occupied && e.privacy_gen == gen && now - e.used_ns >= expire_ns {
+			e = {}
+			if st.english_base_count > 0 {
+				st.english_base_count -= 1
+			}
+			cleared = true
+		}
+	}
+	return cleared
+}
+
+@(private = "file")
+english_base_cache_lookup :: proc(st: ^Session_Table, jp: string, en: string) -> (diff: f32, found: bool) {
+	if st == nil || !st.initialized || st.english_base_count <= 0 {
+		return 0, false
+	}
+	now := current_time_ns(st)
+	expire_ns := effective_privacy_expire_ns(st)
+	_, _, expired_any := expire_english_base_cache(st, now, expire_ns)
+	if expired_any {
+		sync_privacy_timer_after_clear(st)
+	}
+	if len(jp) == 0 || len(jp) > len(English_Base_Entry{}.jp) || len(en) == 0 || len(en) > len(English_Base_Entry{}.en) {
+		return 0, false
+	}
+	for &e in st.english_base_cache {
+		if !e.occupied {
+			continue
+		}
+		if int(e.jp_len) == len(jp) && int(e.en_len) == len(en) &&
+		   string(e.jp[:e.jp_len]) == jp && string(e.en[:e.en_len]) == en {
+			st.english_base_lru_seq += 1
+			e.lru_seq = st.english_base_lru_seq
+			e.used_ns = now
+			e.privacy_gen = next_privacy_token(st)
+			schedule_privacy_timer(st, 0, e.privacy_gen)
+			return e.diff, true
+		}
+	}
+	return 0, false
+}
+
+@(private = "file")
+english_base_cache_store :: proc(st: ^Session_Table, jp: string, en: string, diff: f32) {
+	if st == nil || !st.initialized || !st.use_context || !model_is_active(st) {
+		return
+	}
+	if st.is_secure_input != nil && st.is_secure_input() {
+		return
+	}
+	if len(jp) == 0 || len(jp) > len(English_Base_Entry{}.jp) || len(en) == 0 || len(en) > len(English_Base_Entry{}.en) {
+		return
+	}
+	if math.is_nan(diff) || math.is_inf(diff, 0) {
+		return
+	}
+	now := current_time_ns(st)
+	expire_ns := effective_privacy_expire_ns(st)
+	_, _, _ = expire_english_base_cache(st, now, expire_ns)
+
+	target := -1
+	free_slot := -1
+	lru_slot := 0
+	for &e, i in st.english_base_cache {
+		if !e.occupied {
+			if free_slot < 0 {
+				free_slot = i
+			}
+			continue
+		}
+		if int(e.jp_len) == len(jp) && int(e.en_len) == len(en) &&
+		   string(e.jp[:e.jp_len]) == jp && string(e.en[:e.en_len]) == en {
+			target = i
+			break
+		}
+		if !st.english_base_cache[lru_slot].occupied || e.lru_seq < st.english_base_cache[lru_slot].lru_seq {
+			lru_slot = i
+		}
+	}
+	was_new := false
+	if target < 0 {
+		if free_slot >= 0 {
+			target = free_slot
+			was_new = true
+		} else {
+			target = lru_slot
+			st.english_base_cache[target] = {}
+		}
+	}
+	slot := &st.english_base_cache[target]
+	slot^ = {}
+	copy(slot.jp[:len(jp)], transmute([]u8)jp)
+	copy(slot.en[:len(en)], transmute([]u8)en)
+	slot.jp_len = u8(len(jp))
+	slot.en_len = u8(len(en))
+	slot.diff = diff
+	slot.used_ns = now
+	st.english_base_lru_seq += 1
+	slot.lru_seq = st.english_base_lru_seq
+	slot.privacy_gen = next_privacy_token(st)
+	slot.occupied = true
+	if was_new {
+		st.english_base_count += 1
+	}
+	schedule_privacy_timer(st, 0, slot.privacy_gen)
+}
+
+@(private = "package")
 invalidate_entry_request :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if entry == nil {
 		return
 	}
 	clear_entry_round2_cands(st, entry)
+	clear_entry_english_pending(entry)
 	if st != nil && st.model_worker != nil && entry.active_ticket != 0 {
 		_ = worker.invalidate(st.model_worker, entry.active_ticket)
 	}
 	entry.active_ticket = 0
+	entry.active_round = 0
 }
 
 @(private = "file")
@@ -259,6 +428,14 @@ sync_model_status_from_worker :: proc(st: ^Session_Table) {
 		_ = session_table_set_model_status(st, next_state, display_name)
 	}
 	model_off := !model_is_active(st)
+	if snap.have != st.english_base_model_have || snap.want != st.english_base_model_want || model_off {
+		if st.english_base_count > 0 {
+			clear_english_base_cache(st)
+			sync_privacy_timer_after_clear(st)
+		}
+		st.english_base_model_have = snap.have
+		st.english_base_model_want = snap.want
+	}
 	for _, entry in st.entries {
 		if entry != nil && entry.has_sess {
 			entry.sess.model_off = model_off
@@ -287,6 +464,10 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 		st.worker_started = false
 		st.worker_start_attempted = false
 	}
+	clear_english_base_cache(st)
+	st.english_base_model_have = 0
+	st.english_base_model_want = 0
+	sync_privacy_timer_after_clear(st)
 	free_model_host_config(st)
 
 	next := Model_Host_Config{
@@ -353,6 +534,9 @@ session_table_set_context_range :: proc(st: ^Session_Table, cr: model.Context_Ra
 		return
 	}
 	st.context_range = model.resolve_context_range(cr)
+	for _, entry in st.entries {
+		trim_entry_own_left_to_range(st, entry)
+	}
 }
 
 @(private = "file")
@@ -373,8 +557,10 @@ session_table_set_use_context :: proc(st: ^Session_Table, on: bool) {
 	}
 	st.use_context = on
 	if !on {
+		clear_english_base_cache(st)
 		for _, entry in st.entries {
 			clear_entry_context(st, entry)
+			clear_entry_own_left(st, entry)
 		}
 		sync_privacy_timer_after_clear(st)
 	}
@@ -388,6 +574,10 @@ session_table_reload_model :: proc(st: ^Session_Table, cfg: worker.Model_Config,
 	}
 	set_configured_model_name(st, display_name)
 	set_active_model_cfg(st, cfg)
+	if st.english_base_count > 0 {
+		clear_english_base_cache(st)
+		sync_privacy_timer_after_clear(st)
+	}
 	err := worker.reload(st.model_worker, st.active_model_cfg)
 	if err == .None {
 		sync_model_status_from_worker(st)
@@ -425,10 +615,16 @@ apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_r
 		}
 	}
 	if !lr.settings.use_context {
+		clear_english_base_cache(st)
 		for _, e in st.entries {
 			clear_entry_context(st, e)
+			clear_entry_own_left(st, e)
 		}
 		sync_privacy_timer_after_clear(st)
+	} else {
+		for _, e in st.entries {
+			trim_entry_own_left_to_range(st, e)
+		}
 	}
 
 	if !st.dict_error && (!is_reload || lr.settings.live != prev.live) {
@@ -550,6 +746,104 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 	}
 }
 
+// Worker round tags beyond standard Rank rounds 1 and 2 (`WORD_ROUND = 3` in words_darwin.odin).
+@(private = "package")
+ENGLISH_ROUND      :: u8(4)
+@(private = "package")
+ENGLISH_BASE_ROUND :: u8(5)
+
+@(private = "file")
+publish_english_request :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	round: u8,
+	gen: u32,
+	reading: string,
+	jp_surface: string,
+	en_word: string,
+	left: string,
+	right: string,
+	ctx_range: model.Context_Range,
+	deadline: time.Tick,
+) -> bool {
+	if st == nil || st.model_worker == nil || entry == nil || !model_is_active(st) {
+		return false
+	}
+	if len(reading) == 0 || len(jp_surface) == 0 || len(en_word) == 0 || jp_surface == en_word {
+		return false
+	}
+	if time.tick_diff(time.tick_now(), deadline) <= 0 {
+		return false
+	}
+	cands := [2]string{jp_surface, en_word}
+	req := model.Request{
+		left                   = left,
+		right                  = right,
+		reading                = reading,
+		candidates             = cands[:],
+		deadline               = deadline,
+		allow_self_lm_skip     = false,
+		context_range          = ctx_range,
+		context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
+	}
+	meta := worker.Job_Meta{
+		session_id      = u64(entry.id),
+		gen             = gen,
+		round           = round,
+		allow_generate  = false,
+		live            = true,
+		has_constraints = len(entry.sess.constraints) > 0,
+	}
+	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
+	if !pok {
+		return false
+	}
+	entry.active_ticket = ticket
+	entry.active_round = round
+	entry.rank_gen = gen
+	entry.rank_deadline = deadline
+	st.model_requests_published += 1
+	return true
+}
+
+@(private = "file")
+publish_english_decision :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	gen: u32,
+	reading: string,
+	jp_surface: string,
+	en_word: string,
+	left: string,
+	right: string,
+	ctx_range: model.Context_Range,
+	deadline: time.Tick,
+) -> bool {
+	clear_entry_english_pending(entry)
+	if entry.sess.kana_mode {
+		entry.kana_english_attempt_gen = gen
+	}
+	return publish_english_request(
+		st, entry, ENGLISH_ROUND, gen, reading, jp_surface, en_word, left, right, ctx_range, deadline,
+	)
+}
+
+@(private = "file")
+publish_english_base_decision :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	gen: u32,
+	reading: string,
+	jp_surface: string,
+	en_word: string,
+	ctx_range: model.Context_Range,
+	deadline: time.Tick,
+) -> bool {
+	return publish_english_request(
+		st, entry, ENGLISH_BASE_ROUND, gen, reading, jp_surface, en_word, "", "", ctx_range, deadline,
+	)
+}
+
 // Step 4 of `apply_step_to_client` (design 12): cancel stale requests and publish a new
 // Rank request to the background worker whenever `core/compose` asks for one.
 @(private = "package")
@@ -565,21 +859,113 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 		return
 	}
 
-	if out.effect.cancel || entry.sess.comp.mode == .Empty || entry.sess.comp.secure {
-		clear_entry_round2_cands(st, entry)
-		if !out.effect.request && entry.active_ticket != 0 {
-			_ = worker.invalidate(st.model_worker, entry.active_ticket)
-			entry.active_ticket = 0
-		}
-	}
-
 	if entry.sess.words.refresh && entry.sess.comp.mode == .Choose {
 		entry.sess.words.refresh = false
 		invalidate_entry_request(st, entry)
 		request_word_scores(st, entry, 0)
 		return
 	}
+
+	if entry.sess.comp.mode == .Choose {
+		if entry.sess.choose_touched {
+			if entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND {
+				invalidate_entry_request(st, entry)
+			}
+			return
+		}
+		if !entry.sess.kana_list_reordered &&
+		   (!entry.sess.kana_list_decided || entry.sess.kana_list_gen != entry.sess.comp.gen) {
+			kana_buf: [engine.MAX_TYPED_KEYS]u8
+			if kana_word, is_kana_list := engine.kana_list_english_candidate(&entry.sess, kana_buf[:]); is_kana_list {
+				if entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND && entry.rank_gen == entry.sess.comp.gen {
+					// Keep an already in-flight ENGLISH_ROUND alive so the open Choose list
+					// can reorder once when it arrives, while the user has not moved or scrolled.
+					clear_entry_round2_cands(st, entry)
+					clear_entry_english_pending(entry)
+					return
+				}
+				if entry.kana_english_attempt_gen != entry.sess.comp.gen &&
+				   (entry.sess.comp.refined != entry.sess.comp.gen || entry.sess.comp.has_result) &&
+				   !st.dict_error && !entry.sess.comp.secure && entry.sess.comp.pending_insert == 0 && len(out.reading) > 0 {
+					sync_model_status_from_worker(st)
+					if model_is_active(st) {
+						jp_buf: [1024]u8
+						if jp_surf, jp_ok := capture_real_marked(entry, jp_buf[:]); jp_ok && len(jp_surf) > 0 {
+							left := entry.ctx_left if (st.use_context && entry.has_context) else ""
+							right := entry.ctx_right if (st.use_context && entry.has_context) else ""
+							ctx_range := entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range)
+							deadline_ms := worker.rank_deadline_ms(st.model_worker)
+							deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
+							clear_entry_round2_cands(st, entry)
+							_ = publish_english_decision(
+								st, entry, entry.sess.comp.gen, out.reading, jp_surf,
+								kana_word, left, right, ctx_range, deadline,
+							)
+							return
+						}
+					}
+				}
+			}
+		}
+		if out.effect.cancel {
+			invalidate_entry_request(st, entry)
+		}
+		return
+	}
+
+	if out.effect.cancel || entry.sess.comp.mode == .Empty || entry.sess.comp.secure {
+		clear_entry_round2_cands(st, entry)
+		clear_entry_english_pending(entry)
+		if !out.effect.request && entry.active_ticket != 0 {
+			_ = worker.invalidate(st.model_worker, entry.active_ticket)
+			entry.active_ticket = 0
+			entry.active_round = 0
+		}
+	}
+
 	if !out.effect.request {
+		// Backspacing into a letters-only Kana word or an ambiguous Romaji English word does not
+		// emit a Japanese Rank request, so check English vs. current Japanese directly.
+		if !entry.sess.english.visible &&
+		   entry.sess.comp.mode == .Edit && entry.sess.comp.live && !entry.sess.comp.escaped &&
+		   !entry.sess.comp.secure && entry.sess.comp.pending_insert == 0 && !st.dict_error &&
+		   entry.sess.comp.refined != entry.sess.comp.gen && !entry.sess.comp.held &&
+		   len(out.reading) > 0 {
+			sync_model_status_from_worker(st)
+			left := entry.ctx_left if (st.use_context && entry.has_context) else ""
+			right := entry.ctx_right if (st.use_context && entry.has_context) else ""
+			ctx_range := entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range)
+			if kana_word, is_kana_en := engine.kana_english_candidate(&entry.sess); is_kana_en {
+				if entry.kana_english_attempt_gen != entry.sess.comp.gen &&
+				   !(entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND && entry.rank_gen == entry.sess.comp.gen) &&
+				   model_is_active(st) {
+					jp_buf: [1024]u8
+					if jp_surf, jp_ok := capture_real_marked(entry, jp_buf[:]); jp_ok && len(jp_surf) > 0 {
+						deadline_ms := worker.rank_deadline_ms(st.model_worker)
+						deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
+						clear_entry_round2_cands(st, entry)
+						_ = publish_english_decision(
+							st, entry, entry.sess.comp.gen, out.reading, jp_surf,
+							kana_word, left, right, ctx_range, deadline,
+						)
+					}
+				}
+			} else if entry.sess.english.ambiguous {
+				has_left, has_right := engine.english_has_context(left, right, ctx_range)
+				if model_is_active(st) && (has_left || has_right) {
+					jp_buf: [1024]u8
+					if jp_surf, jp_ok := capture_real_marked(entry, jp_buf[:]); jp_ok && len(jp_surf) > 0 {
+						deadline_ms := worker.rank_deadline_ms(st.model_worker)
+						deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
+						clear_entry_round2_cands(st, entry)
+						_ = publish_english_decision(
+							st, entry, entry.sess.comp.gen, out.reading, jp_surf,
+							engine.english_word(&entry.sess), left, right, ctx_range, deadline,
+						)
+					}
+				}
+			}
+		}
 		return
 	}
 	if st.dict_error || entry.sess.comp.secure || entry.sess.comp.pending_insert > 0 {
@@ -594,6 +980,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 		if entry.active_ticket != 0 {
 			_ = worker.invalidate(st.model_worker, entry.active_ticket)
 			entry.active_ticket = 0
+			entry.active_round = 0
 		}
 		clear_entry_round2_cands(st, entry)
 		return
@@ -605,6 +992,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 		if entry.active_ticket != 0 {
 			_ = worker.invalidate(st.model_worker, entry.active_ticket)
 			entry.active_ticket = 0
+			entry.active_round = 0
 		}
 		clear_entry_round2_cands(st, entry)
 		return
@@ -625,6 +1013,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	req.allow_self_lm_skip = true
 
 	clear_entry_round2_cands(st, entry)
+	clear_entry_english_pending(entry)
 	is_live := entry.sess.comp.live && entry.sess.comp.mode == .Edit
 	meta := worker.Job_Meta{
 		session_id      = u64(entry.id),
@@ -637,6 +1026,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
 	if pok {
 		entry.active_ticket = ticket
+		entry.active_round = 1
 		entry.rank_gen = entry.sess.comp.gen
 		entry.rank_deadline = deadline
 		st.model_requests_published += 1
@@ -644,16 +1034,34 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 		if entry.active_ticket != 0 {
 			_ = worker.invalidate(st.model_worker, entry.active_ticket)
 			entry.active_ticket = 0
+			entry.active_round = 0
 		}
 	}
 }
 
-// Capture the current visible marked string into `buf` so we can detect whether
-// an async model result actually changed the displayed text.
+// Capture the current real conversion marked string into `buf` (from `entry.sess.display_segs`
+// or `english_word` when `english.visible`), independent of any calm presentation deferral.
 @(private = "package")
-capture_visible_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) {
+capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) {
 	if entry == nil || !entry.has_sess {
 		return "", false
+	}
+	if entry.sess.english.visible {
+		w := engine.english_word(&entry.sess)
+		if len(w) > len(buf) {
+			return "", false
+		}
+		copy(buf[:len(w)], transmute([]u8)w)
+		return string(buf[:len(w)]), true
+	}
+	if entry.sess.comp.mode == .Choose && entry.sess.whole_comp_preview &&
+	   entry.sess.focused_cand >= 0 && entry.sess.focused_cand < len(entry.sess.seg_cands) {
+		w := entry.sess.seg_cands[entry.sess.focused_cand].surface
+		if len(w) > len(buf) {
+			return "", false
+		}
+		copy(buf[:len(w)], transmute([]u8)w)
+		return string(buf[:len(w)]), true
 	}
 	pos := 0
 	for sg in engine.session_display_segs(&entry.sess) {
@@ -685,39 +1093,126 @@ apply_async_model_output :: proc(
 	gen: u32,
 	prev_marked: string,
 	has_prev_marked: bool,
-) {
+) -> bool {
 	if entry == nil || entry.closed || gc == nil || client_aborted(gc) {
-		return
+		return false
 	}
 	entry.path_ok_failures += u64(out.path_ok_failures)
 	st.total_path_ok_failures += u64(out.path_ok_failures)
 	if !out.effect.apply {
-		return
+		return false
 	}
 	if entry.deferred_commit || entry.deferred_deactivate {
-		return
+		return false
 	}
 	if entry.sess.comp.mode == .Empty || entry.sess.comp.mode == .Choose {
-		return
+		return false
 	}
 	if entry.sess.comp.mode == .Edit && !entry.sess.comp.live {
-		return
+		return false
 	}
 	if entry.mark_state == .None || len(out.marked) == 0 {
-		return
+		return false
+	}
+
+	// Live Edit uses calm presentation: at most one non-pause update per key, touching only
+	// segments before the last one, while the last segment waits for a follow-up segment or pause.
+	if entry_in_calm_live_edit(entry) {
+		aok, drew := calm_apply_nonfinal_to_client(st, entry, gc, gen, is_fallback = false)
+		if entry.closed || !aok {
+			return false
+		}
+		if drew {
+			entry.model_revisions += 1
+			st.model_results_applied += 1
+		}
+		entry.last_applied_gen = gen
+		engine.session_scrub_buffers(&entry.sess)
+		return true
 	}
 
 	changed := !has_prev_marked || out.marked != prev_marked
 	if changed {
-		_ = set_client_marked_combined(st, entry, gc, out.marked)
-		if entry.closed {
-			return
+		mstat, accepted, called := set_client_marked_combined_ex(st, entry, gc, out.marked)
+		if entry.closed || !accepted || mstat == .Refused {
+			return false
 		}
-		entry.model_revisions += 1
-		st.model_results_applied += 1
+		if called {
+			entry.model_revisions += 1
+			st.model_results_applied += 1
+		}
 	}
 	entry.last_applied_gen = gen
 	engine.session_scrub_buffers(&entry.sess)
+	return true
+}
+
+@(private = "file")
+finish_english_decision :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	gc: ^Client,
+	res: ^worker.Result,
+	prefer_en: bool,
+	en_word: string,
+	params: engine.Rank_Params,
+	req_left: string,
+	req_right: string,
+	req_ctx_range: model.Context_Range,
+	prev_marked: string,
+	has_prev: bool,
+) {
+	was_held := entry.sess.comp.held
+	out, err := engine.session_scores(&entry.sess, res.meta.gen, prefer_en, false, nil, nil, params, req_left, req_right, req_ctx_range)
+	if err != .None {
+		return
+	}
+	if !out.effect.accepted {
+		st.model_results_ignored += 1
+		return
+	}
+	if prefer_en {
+		entry.path_ok_failures += u64(out.path_ok_failures)
+		st.total_path_ok_failures += u64(out.path_ok_failures)
+		if entry.closed || gc == nil || client_aborted(gc) ||
+		   entry.deferred_commit || entry.deferred_deactivate ||
+		   entry.mark_state == .None || !entry_in_calm_live_edit(entry) || len(en_word) == 0 {
+			return
+		}
+		entry.sess.english.visible = true
+		entry.calm.fallback_deadline_ns = 0
+		entry.calm.fallback_gen = 0
+		entry.calm.nonfinal_updated_gen = res.meta.gen
+		if entry.calm.pause_applied_gen == res.meta.gen {
+			aok, drew := calm_apply_post_pause_to_client(st, entry, gc, res.meta.gen)
+			if entry.closed || !aok {
+				return
+			}
+			if drew {
+				entry.model_revisions += 1
+				st.model_results_applied += 1
+			}
+		} else {
+			// Keep the English switch calm until typing pauses so an ambiguous prefix word
+			// never flashes before the next key; Return/Space still commit the real English word.
+			calm_sync_entry_pause(st, entry)
+		}
+		entry.last_applied_gen = res.meta.gen
+		engine.session_scrub_buffers(&entry.sess)
+		return
+	}
+	if was_held {
+		_ = apply_async_model_output(st, entry, gc, out, res.meta.gen, prev_marked, has_prev)
+	} else {
+		if res.delivery != .Scores || res.status != .Scores {
+			st.model_results_ignored += 1
+		}
+		if entry_in_calm_live_edit(entry) {
+			entry.calm.fallback_deadline_ns = 0
+			entry.calm.fallback_gen = 0
+			calm_sync_entry_pause(st, entry)
+		}
+	}
 }
 
 // Main-thread result callback registered with `worker.Worker` (design 5.3, 7.1, 9.2, 12).
@@ -792,12 +1287,169 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	if res.meta.round == WORD_ROUND {
 		if res.ticket != 0 && res.ticket == entry.active_ticket {
 			entry.active_ticket = 0
+			entry.active_round = 0
 			deliver_word_scores(st, entry, gc, res)
+		} else {
+			st.model_results_ignored += 1
 		}
+		return
+	}
+	if res.meta.round == ENGLISH_ROUND || res.meta.round == ENGLISH_BASE_ROUND {
+		if entry.active_ticket == 0 || res.ticket != entry.active_ticket {
+			st.model_results_ignored += 1
+			return
+		}
+		entry.active_ticket = 0
+		entry.active_round = 0
+
+		params := effective_rank_params(st)
+		prev_buf: [1024]u8
+		prev_marked, has_prev := capture_real_marked(entry, prev_buf[:])
+		en_word := engine.english_word(&entry.sess)
+
+		if res.meta.round == ENGLISH_ROUND {
+			clear_entry_english_pending(entry)
+			if entry.sess.comp.mode == .Choose {
+				kana_buf: [engine.MAX_TYPED_KEYS]u8
+				if kana_word, is_kana_list := engine.kana_list_english_candidate(&entry.sess, kana_buf[:]); is_kana_list &&
+				   res.delivery == .Scores && res.status == .Scores &&
+				   res.job != nil && len(res.job.candidates) == 2 && res.job.candidates[1] == kana_word {
+					sc := worker.result_scores(res)
+					if len(sc) == 2 {
+						lead_list := engine.should_lead_kana_letters_list(sc[0], sc[1])
+						engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, lead_list)
+						if lead_list && !entry.sess.choose_touched && !entry.sess.kana_list_reordered {
+							if engine.session_reorder_kana_letters_first(&entry.sess) {
+								buf: [4096]u8
+								if text, valid := capture_real_marked(entry, buf[:]); valid {
+									mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
+									if entry.closed || entry.deferred_commit || entry.deferred_deactivate {
+										return
+									}
+									if accepted && mstat != .Refused {
+										_ = calm_sync_from_real(st, entry)
+									}
+									sync_panel_for_session(st, entry, gc, .Char)
+									entry.model_revisions += 1
+									st.model_results_applied += 1
+									engine.session_scrub_buffers(&entry.sess)
+								}
+							}
+						}
+						return
+					}
+				}
+				st.model_results_ignored += 1
+				return
+			}
+			req_left := res.job.left if res.job != nil else (entry.ctx_left if (st.use_context && entry.has_context) else "")
+			req_right := res.job.right if res.job != nil else (entry.ctx_right if (st.use_context && entry.has_context) else "")
+			req_ctx_range := res.job.context_range if res.job != nil else (entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range))
+			prefer_en := false
+			if kana_word, is_kana_en := engine.kana_english_candidate(&entry.sess); is_kana_en {
+				if res.delivery == .Scores && res.status == .Scores &&
+				   res.job != nil && len(res.job.candidates) == 2 && res.job.candidates[1] == kana_word {
+					sc := worker.result_scores(res)
+					if len(sc) == 2 {
+						prefer_en = engine.should_prefer_kana_letters(sc[0], sc[1])
+						lead_list := engine.should_lead_kana_letters_list(sc[0], sc[1])
+						engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, lead_list)
+					}
+				}
+				finish_english_decision(
+					st, entry, gc, res, prefer_en, kana_word, params, req_left, req_right, req_ctx_range, prev_marked, has_prev,
+				)
+				return
+			}
+			if res.delivery == .Scores && res.status == .Scores &&
+			   entry.sess.english.ambiguous && !entry.sess.english.visible &&
+			   entry.sess.comp.mode == .Edit && entry.sess.comp.live && !entry.sess.comp.escaped && !entry.sess.comp.secure &&
+			   res.job != nil && len(res.job.candidates) == 2 && len(en_word) > 0 && res.job.candidates[1] == en_word {
+				sc := worker.result_scores(res)
+				if len(sc) == 2 {
+					has_left, has_right := engine.english_has_context(req_left, req_right, req_ctx_range)
+					if has_right {
+						prefer_en = engine.should_prefer_english(sc[0], sc[1], req_left, req_right, req_ctx_range)
+					} else if has_left {
+						if _, d_ok := engine.english_self_lm_diff(sc[0], sc[1]); d_ok {
+							jp_surface := res.job.candidates[0]
+							if base_diff, base_found := english_base_cache_lookup(st, jp_surface, en_word); base_found {
+								prefer_en = engine.should_prefer_english(
+									sc[0], sc[1], req_left, req_right, req_ctx_range,
+									has_base = true, base_diff = base_diff,
+								)
+							} else if len(jp_surface) > 0 && len(jp_surface) <= len(entry.english_pending_jp_buf) &&
+							          len(en_word) <= len(entry.english_pending_en_buf) &&
+							          len(res.job.reading) > 0 &&
+							          publish_english_base_decision(
+								          st, entry, res.meta.gen, res.job.reading, jp_surface, en_word,
+								          req_ctx_range, entry.rank_deadline,
+							          ) {
+								entry.english_pending_valid = true
+								entry.english_pending_gen = res.meta.gen
+								entry.english_pending_jp_score = sc[0]
+								entry.english_pending_en_score = sc[1]
+								copy(entry.english_pending_jp_buf[:len(jp_surface)], transmute([]u8)jp_surface)
+								entry.english_pending_jp_len = u8(len(jp_surface))
+								copy(entry.english_pending_en_buf[:len(en_word)], transmute([]u8)en_word)
+								entry.english_pending_en_len = u8(len(en_word))
+								// Hold display until ENGLISH_BASE_ROUND completes within the same deadline.
+								return
+							}
+						}
+					}
+				}
+			}
+			finish_english_decision(
+				st, entry, gc, res, prefer_en, en_word, params, req_left, req_right, req_ctx_range, prev_marked, has_prev,
+			)
+			return
+		}
+
+		// ENGLISH_BASE_ROUND result: resolve the pending left-only English decision using `b`.
+		p_valid := entry.english_pending_valid
+		p_gen := entry.english_pending_gen
+		p_jp_sc := entry.english_pending_jp_score
+		p_en_sc := entry.english_pending_en_score
+		p_jp_buf := entry.english_pending_jp_buf
+		p_jp_len := entry.english_pending_jp_len
+		p_en_buf := entry.english_pending_en_buf
+		p_en_len := entry.english_pending_en_len
+		clear_entry_english_pending(entry)
+
+		cur_left := entry.ctx_left if (st.use_context && entry.has_context) else ""
+		cur_right := entry.ctx_right if (st.use_context && entry.has_context) else ""
+		cur_cr := entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range)
+		p_jp := string(p_jp_buf[:p_jp_len])
+		p_en := string(p_en_buf[:p_en_len])
+
+		prefer_en := false
+		if p_valid && p_gen == res.meta.gen &&
+		   res.delivery == .Scores && res.status == .Scores &&
+		   entry.sess.english.ambiguous && !entry.sess.english.visible &&
+		   entry.sess.comp.mode == .Edit && entry.sess.comp.live && !entry.sess.comp.escaped && !entry.sess.comp.secure &&
+		   res.job != nil && len(res.job.candidates) == 2 &&
+		   len(en_word) > 0 && p_en == en_word &&
+		   res.job.candidates[0] == p_jp && res.job.candidates[1] == p_en {
+			sc := worker.result_scores(res)
+			if len(sc) == 2 {
+				if base_diff, base_ok := engine.english_self_lm_diff(sc[0], sc[1]); base_ok {
+					english_base_cache_store(st, p_jp, p_en, base_diff)
+					prefer_en = engine.should_prefer_english(
+						p_jp_sc, p_en_sc, cur_left, cur_right, cur_cr,
+						has_base = true, base_diff = base_diff,
+					)
+				}
+			}
+		}
+		finish_english_decision(
+			st, entry, gc, res, prefer_en, en_word, params, cur_left, cur_right, cur_cr, prev_marked, has_prev,
+		)
 		return
 	}
 	if res.ticket == entry.active_ticket {
 		entry.active_ticket = 0
+		entry.active_round = 0
 	}
 
 	params := effective_rank_params(st)
@@ -806,7 +1458,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	req_ctx_range := res.job.context_range if res.job != nil else (entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range))
 	eff_params := engine.effective_rank_params(params, req_left, req_right, req_ctx_range)
 	prev_buf: [1024]u8
-	prev_marked, has_prev := capture_visible_marked(entry, prev_buf[:])
+	prev_marked, has_prev := capture_real_marked(entry, prev_buf[:])
 
 	if res.meta.round == 2 {
 		r2_cands: []engine.Candidate_Output = nil
@@ -845,6 +1497,9 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	if res.delivery != .Scores || res.status != .Scores {
 		_, _ = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 		st.model_results_ignored += 1
+		if entry_in_calm_live_edit(entry) {
+			_, _ = calm_apply_nonfinal_to_client(st, entry, gc, res.meta.gen, is_fallback = true)
+		}
 		return
 	}
 
@@ -854,6 +1509,9 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	if !qok1 || qn1 == 0 {
 		_, _ = engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
 		st.model_results_ignored += 1
+		if entry_in_calm_live_edit(entry) {
+			_, _ = calm_apply_nonfinal_to_client(st, entry, gc, res.meta.gen, is_fallback = true)
+		}
 		return
 	}
 
@@ -897,6 +1555,88 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 					st.model_generations_delivered += u64(beam_n)
 				}
 			}
+		}
+	}
+
+	// Kana-mode letters-only Self-LM decision (Point 7): hold Round 1 and score
+	// [best_japanese, typed_letters] in the present context (including no context at all)
+	// without subtracting an empty-context baseline; show letters when d > 0.5.
+	if kana_word, is_kana_en := engine.kana_english_candidate(&entry.sess); is_kana_en &&
+	   st.model_worker != nil && model_is_active(st) &&
+	   entry.sess.comp.refined != res.meta.gen && !entry.sess.comp.held &&
+	   entry.rank_gen == res.meta.gen && len(rd) > 0 {
+		if time.tick_diff(time.tick_now(), entry.rank_deadline) > 0 {
+			hold_out, hold_err := engine.session_scores(&entry.sess, res.meta.gen, true, true, lp1[:qn1], nil, params, req_left, req_right, req_ctx_range)
+			if hold_err == .None && hold_out.effect.second {
+				jp_surface := ""
+				if entry.sess.has_pending_model && len(entry.sess.pending_model_cand.surface) > 0 {
+					jp_surface = entry.sess.pending_model_cand.surface
+				} else if has_prev {
+					jp_surface = prev_marked
+				}
+				if publish_english_decision(
+					st, entry, res.meta.gen, rd, jp_surface,
+					kana_word, req_left, req_right, req_ctx_range, entry.rank_deadline,
+				) {
+					return
+				}
+				fb_out, fb_err := engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
+				if fb_err == .None {
+					apply_async_model_output(st, entry, gc, fb_out, res.meta.gen, prev_marked, has_prev)
+				}
+				return
+			}
+			if hold_err == .None && hold_out.effect.apply {
+				apply_async_model_output(st, entry, gc, hold_out, res.meta.gen, prev_marked, has_prev)
+			}
+			return
+		}
+	}
+
+	// Ambiguous English word check (Part A): hold Round 1 and score [best_japanese, english_word]
+	// with Self-LM (`allow_self_lm_skip = false`) when usable surrounding context exists so the
+	// marked text changes at most once per key and once per final result.
+	can_english := st.model_worker != nil &&
+		model_is_active(st) &&
+		entry.sess.english.ambiguous &&
+		!entry.sess.english.visible &&
+		entry.sess.comp.mode == .Edit &&
+		entry.sess.comp.live &&
+		!entry.sess.comp.escaped &&
+		!entry.sess.comp.secure &&
+		entry.sess.comp.refined != res.meta.gen &&
+		!entry.sess.comp.held &&
+		entry.rank_gen == res.meta.gen &&
+		len(rd) > 0
+
+	if can_english {
+		has_left, has_right := engine.english_has_context(req_left, req_right, req_ctx_range)
+		if (has_left || has_right) && time.tick_diff(time.tick_now(), entry.rank_deadline) > 0 {
+			hold_out, hold_err := engine.session_scores(&entry.sess, res.meta.gen, true, true, lp1[:qn1], nil, params, req_left, req_right, req_ctx_range)
+			if hold_err == .None && hold_out.effect.second {
+				jp_surface := ""
+				if entry.sess.has_pending_model && len(entry.sess.pending_model_cand.surface) > 0 {
+					jp_surface = entry.sess.pending_model_cand.surface
+				} else if has_prev {
+					jp_surface = prev_marked
+				}
+				if publish_english_decision(
+					st, entry, res.meta.gen, rd, jp_surface,
+					engine.english_word(&entry.sess), req_left, req_right, req_ctx_range, entry.rank_deadline,
+				) {
+					// Round 1 is held; display stays untouched until ENGLISH_ROUND resolves.
+					return
+				}
+				fb_out, fb_err := engine.session_scores(&entry.sess, res.meta.gen, false, false, nil, nil, params, req_left, req_right, req_ctx_range)
+				if fb_err == .None {
+					apply_async_model_output(st, entry, gc, fb_out, res.meta.gen, prev_marked, has_prev)
+				}
+				return
+			}
+			if hold_err == .None && hold_out.effect.apply {
+				apply_async_model_output(st, entry, gc, hold_out, res.meta.gen, prev_marked, has_prev)
+			}
+			return
 		}
 	}
 
@@ -964,6 +1704,7 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 									entry.round2_cands = pref_res.candidates
 									entry.round2_gen = res.meta.gen
 									entry.active_ticket = ticket2
+									entry.active_round = 2
 									st.model_round2_published += 1
 									// Round 1 is held; display stays untouched until round 2 resolves.
 									return

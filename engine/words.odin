@@ -112,16 +112,29 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 	for j in 1 ..= count {
 		i := (focus+j)%count
 		s.focused_seg = i
-		if err := open_current_list(s); err != .None {
+		if err := open_current_list(s, inject_typed = false); err != .None {
 			clear_seg_cands(s)
 			s.focused_seg = focus
 			return err
 		}
 		promote_word(s.seg_cands, s.focused_cand)
 		s.focused_cand, s.cand_scroll = 0, 0
+		if ierr := inject_typed_candidates(s); ierr != .None {
+			clear_seg_cands(s)
+			s.focused_seg = focus
+			return ierr
+		}
 		if i != focus {
 			s.words.other[i] = s.seg_cands
 			s.seg_cands = nil
+		}
+	}
+	if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
+	   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+		if perr := preview_focused_candidate(s); perr != .None {
+			clear_seg_cands(s)
+			s.focused_seg = focus
+			return perr
 		}
 	}
 	return .None
@@ -133,6 +146,16 @@ pin_word :: proc(s: ^Session) -> Error {
 	if err := fix_display_word(s, sg); err != .None do return err
 	sg.fixed = true
 	promote_word(s.seg_cands, s.focused_cand)
+	for &c in s.seg_cands {
+		switch c.typed_slot {
+		case .First_Whole:
+			c.typed_slot = .Second_Whole
+		case .First_Seg:
+			c.typed_slot = .Second_Seg
+		case .None, .Second_Whole, .Second_Seg, .Page1_Last:
+		}
+	}
+	session_clear_kana_list_decision(s)
 	s.focused_cand, s.cand_scroll = 0, 0
 	s.words.preview = false
 	s.words.refresh = true
@@ -142,7 +165,11 @@ pin_word :: proc(s: ^Session) -> Error {
 
 @(private = "package")
 move_word :: proc(s: ^Session, target: int) -> Error {
-	if s.words.preview {
+	if s.whole_comp_preview {
+		s.whole_comp_preview = false
+		s.words.preview = false
+		if err := restore_pre_list_snapshot(s); err != .None do return err
+	} else if s.words.preview {
 		if err := pin_word(s); err != .None do return err
 	} else if err := restore_pre_list_snapshot(s); err != .None do return err
 	if err := capture_pre_list_snapshot(s, target); err != .None do return err
@@ -151,12 +178,25 @@ move_word :: proc(s: ^Session, target: int) -> Error {
 	s.words.other[target] = nil
 	s.focused_seg = target
 	s.focused_cand, s.cand_scroll = 0, 0
+	if target >= 0 && target < len(s.display_segs) && len(s.seg_cands) > 0 &&
+	   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+		want_surf := s.display_segs[target].surface
+		for c, ci in s.seg_cands {
+			if !c.whole_comp && c.surface == want_surf {
+				s.focused_cand = ci
+				break
+			}
+		}
+		sync_cand_scroll_to_focus(s)
+	}
 	s.seg_cands_gen += 1
 	return .None
 }
 
 // Stable partial ordering. The worker scores a bounded prefix, and the tail
 // (including transliterations) stays available in its original order.
+// Typed-letter candidates pinned to a required slot (`typed_slot != .None`) never
+// move out of that slot and never displace the top Japanese candidate.
 apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: []i32) -> bool {
 	if s.comp.mode != .Choose || index < 0 || index >= s.words.count || index >= len(s.display_segs) do return false
 	if index == s.focused_seg && (s.words.preview || s.focused_cand != 0 || s.cand_scroll != 0) do return false
@@ -164,29 +204,149 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 	n := len(scores)
 	if n < 2 || n > len(list) || n != len(surfaces) || n > int(MAX_CANDIDATES) do return false
 	sg := &s.display_segs[index]
-	if list[0].surface != sg.surface do return false
-	order: [MAX_CANDIDATES]Seg_Candidate
-	keys: [MAX_CANDIDATES]i32
-	start := 1 if sg.fixed else 0
-	for score,i in scores {
+	has_leading_typed := list[0].typed_slot == .First_Whole || list[0].typed_slot == .First_Seg
+	jp_slot := 1 if has_leading_typed else 0
+	if jp_slot >= n || list[jp_slot].surface != sg.surface do return false
+	for i in 0 ..< n {
 		if list[i].surface != surfaces[i] do return false
-		j := i
-		for j > start && keys[j-1] < score {
-			order[j], keys[j] = order[j-1], keys[j-1]
+	}
+
+	sorted: [MAX_CANDIDATES]Seg_Candidate
+	keys: [MAX_CANDIDATES]i32
+	sorted_n := 0
+
+	has_first := false
+	first_item: Seg_Candidate
+	has_whole := false
+	whole_item: Seg_Candidate
+	has_seg := false
+	seg_item: Seg_Candidate
+	has_page1 := false
+	page1_item: Seg_Candidate
+
+	for i in 0 ..< n {
+		if sg.fixed && i == jp_slot {
+			continue
+		}
+		item := list[i]
+		score := scores[i]
+		switch item.typed_slot {
+		case .First_Whole:
+			if has_leading_typed && i == 0 && !has_first {
+				has_first = true
+				first_item = item
+				continue
+			}
+			if !has_whole {
+				item.typed_slot = .Second_Whole
+				has_whole = true
+				whole_item = item
+				continue
+			}
+		case .First_Seg:
+			if has_leading_typed && i == 0 && !has_first {
+				has_first = true
+				first_item = item
+				continue
+			}
+			if !has_seg {
+				item.typed_slot = .Second_Seg
+				has_seg = true
+				seg_item = item
+				continue
+			}
+		case .Second_Whole:
+			if !has_whole {
+				has_whole = true
+				whole_item = item
+				continue
+			}
+		case .Second_Seg:
+			if !has_seg {
+				has_seg = true
+				seg_item = item
+				continue
+			}
+		case .Page1_Last:
+			if !has_page1 {
+				has_page1 = true
+				page1_item = item
+				continue
+			}
+		case .None:
+		}
+		j := sorted_n
+		for j > 0 && keys[j - 1] < score {
+			sorted[j], keys[j] = sorted[j - 1], keys[j - 1]
 			j -= 1
 		}
-		order[j], keys[j] = list[i], score
+		sorted[j], keys[j] = item, score
+		sorted_n += 1
 	}
+
+	order: [MAX_CANDIDATES]Seg_Candidate
+	used: [MAX_CANDIDATES]bool
+	if sg.fixed {
+		order[jp_slot] = list[jp_slot]
+		used[jp_slot] = true
+	}
+	if has_first {
+		if !used[0] {
+			order[0] = first_item
+			used[0] = true
+		} else {
+			sorted[sorted_n] = first_item
+			sorted_n += 1
+		}
+	}
+	if has_whole {
+		if 1 < n && !used[1] {
+			order[1] = whole_item
+			used[1] = true
+		} else {
+			sorted[sorted_n] = whole_item
+			sorted_n += 1
+		}
+	}
+	if has_seg {
+		p := 2 if (has_first || has_whole) else 1
+		if p < n && !used[p] {
+			order[p] = seg_item
+			used[p] = true
+		} else {
+			sorted[sorted_n] = seg_item
+			sorted_n += 1
+		}
+	}
+	if has_page1 {
+		p := min(CAND_PAGE_SIZE - 1, n - 1)
+		if p >= 1 && !used[p] {
+			order[p] = page1_item
+			used[p] = true
+		} else {
+			sorted[sorted_n] = page1_item
+			sorted_n += 1
+		}
+	}
+	si := 0
+	for i in 0 ..< n {
+		if !used[i] && si < sorted_n {
+			order[i] = sorted[si]
+			used[i] = true
+			si += 1
+		}
+	}
+
 	changed := false
-	for item,i in order[:n] {
-		if item.surface != list[i].surface {
+	for item, i in order[:n] {
+		if item.surface != list[i].surface || item.whole_comp != list[i].whole_comp || item.typed_slot != list[i].typed_slot {
 			changed = true
 			break
 		}
 	}
 	if !changed do return false
-	if order[0].surface != sg.surface {
-		best := order[0]
+	if order[jp_slot].surface != sg.surface {
+		best := order[jp_slot]
 		text, err := strings.clone(best.surface, s.allocator)
 		if err != .None do return false
 		if index == s.focused_seg {

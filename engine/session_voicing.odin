@@ -38,7 +38,7 @@ free_prepared_settle :: proc(ps: ^Prepared_Settle, allocator: ^Session) {
 // Compute and allocate any new settled segments and constraints for `disp` without mutating `s`.
 @(private = "file")
 prepare_settle_for_display :: proc(s: ^Session, comp: compose.Compose, disp: []Session_Segment) -> (Prepared_Settle, Error) {
-	if comp.mode != .Edit || !comp.live || comp.escaped || len(disp) == 0 {
+	if !can_settle_reading(comp, len(disp)) {
 		return {}, .None
 	}
 	m := min(len(disp), int(segs.MAX_SEGMENTS))
@@ -246,6 +246,7 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 		s.raw_last_seg = false
 		strings.builder_reset(&s.last_commit_reading)
 		strings.builder_reset(&s.last_commit_surface)
+		s.last_commit_keys = {}
 		return eff, true, .None
 	}
 
@@ -325,5 +326,6 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 	s.raw_last_seg = false
 	strings.builder_reset(&s.last_commit_reading)
 	strings.builder_reset(&s.last_commit_surface)
+	s.last_commit_keys = {}
 	return eff, true, .None
 }

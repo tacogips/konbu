@@ -48,11 +48,18 @@ main :: proc() {
 	bench_mode := false
 	soak_mode := false
 	eval_app_mode := false
+	eval_english_mode := false
+	eval_kana_letters_mode := false
+	eval_calm_mode := false
+	calm_pace_ms := i64(90)
+	calm_pause_ms := i64(200)
+	calm_full := false
 	soak_keys := 200_000
 	server_check := false
 	dict_arg := ""
 	typing_arg := "eval/typing.tsv"
 	eval_dir_arg := "eval"
+	english_file_arg := ""
 	model_dir_arg := ".raven/models/genmai-90M"
 	out_arg := ".raven/eval/keys.json"
 
@@ -74,6 +81,28 @@ main :: proc() {
 		} else if a == "--eval-app" {
 			eval_app_mode = true
 			i += 1
+		} else if a == "--eval-english" {
+			eval_english_mode = true
+			i += 1
+		} else if a == "--eval-kana-letters" {
+			eval_kana_letters_mode = true
+			i += 1
+		} else if a == "--eval-calm" {
+			eval_calm_mode = true
+			i += 1
+		} else if a == "--pace-ms" && i + 1 < len(args) {
+			if v, ok := strconv.parse_i64(args[i + 1]); ok && v > 0 {
+				calm_pace_ms = v
+			}
+			i += 2
+		} else if a == "--pause-ms" && i + 1 < len(args) {
+			if v, ok := strconv.parse_i64(args[i + 1]); ok && v > 0 {
+				calm_pause_ms = v
+			}
+			i += 2
+		} else if a == "--calm-full" {
+			calm_full = true
+			i += 1
 		} else if a == "--soak-keys" && i + 1 < len(args) {
 			if v, ok := strconv.parse_int(args[i + 1]); ok && v > 0 {
 				soak_keys = v
@@ -87,6 +116,9 @@ main :: proc() {
 			i += 2
 		} else if a == "--eval-dir" && i + 1 < len(args) {
 			eval_dir_arg = args[i + 1]
+			i += 2
+		} else if a == "--english-file" && i + 1 < len(args) {
+			english_file_arg = args[i + 1]
 			i += 2
 		} else if a == "--model-dir" && i + 1 < len(args) {
 			model_dir_arg = args[i + 1]
@@ -112,6 +144,20 @@ main :: proc() {
 				app_out = ".raven/eval/app.json"
 			}
 			ok = run_app_path_eval(dict_path, eval_dir_arg, model_dir_arg, app_out)
+		} else if eval_english_mode {
+			en_out := out_arg
+			if en_out == ".raven/eval/keys.json" {
+				en_out = ".raven/eval/english.json"
+			}
+			ok = run_english_eval(dict_path, eval_dir_arg, model_dir_arg, en_out, english_file_arg)
+		} else if eval_kana_letters_mode {
+			kl_out := out_arg
+			if kl_out == ".raven/eval/keys.json" {
+				kl_out = ".raven/eval/kana_letters.json"
+			}
+			ok = run_kana_letters_eval(dict_path, eval_dir_arg, model_dir_arg, kl_out)
+		} else if eval_calm_mode {
+			ok = run_calm_eval(dict_path, eval_dir_arg, model_dir_arg, calm_pace_ms, calm_pause_ms, calm_full)
 		} else if soak_mode {
 			soak_out := out_arg
 			if soak_out == ".raven/eval/keys.json" {

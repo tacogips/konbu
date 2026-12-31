@@ -95,7 +95,9 @@ Step_Output :: struct {
 
 Session :: struct {
 	english:             English_Word,
+	typed:               Typed_Keys,
 	english_lookup:      proc(word: string) -> bool,
+	kana_mode:           bool,
 	eng:                 ^Engine,
 	allocator:           runtime.Allocator,
 
@@ -140,6 +142,12 @@ Session :: struct {
 	focused_cand:             int,
 	cand_scroll:              int,
 	seg_cands_gen:            u64,
+	whole_comp_preview:       bool,
+	kana_list_decided:        bool,
+	kana_list_lead:           bool,
+	kana_list_gen:            u32,
+	kana_list_reordered:      bool,
+	choose_touched:           bool,
 	pre_list_valid:           bool,
 	pre_list_seg_idx:         int,
 	pre_list_surface:         string,
@@ -157,14 +165,17 @@ Session :: struct {
 	last_path_ok_fails:     u32,
 	step_started_new_comp:  bool,
 	step_prefix_committed:  bool,
+	step_trim_cut:          u16,
 
 	// Saved staged commit awaiting client confirmation (synchronized with comp.pending_insert).
 	pending_commit_reading: strings.Builder,
 	pending_commit_surface: strings.Builder,
+	pending_commit_keys:    Typed_Keys,
 
 	// Saved last confirmed Enter commit (for one-shot undo: Control + Backspace).
 	last_commit_reading:    strings.Builder,
 	last_commit_surface:    strings.Builder,
+	last_commit_keys:       Typed_Keys,
 
 	// Reusable output builders (borrowed by Step_Output).
 	out_inserted:        strings.Builder,
@@ -255,6 +266,7 @@ clear_current_list :: proc(s: ^Session) {
 	}
 	s.focused_cand = 0
 	s.cand_scroll = 0
+	s.whole_comp_preview = false
 	clear_pre_list_snapshot(s)
 }
 
@@ -621,6 +633,15 @@ session_destroy :: proc(s: ^Session) {
 
 session_reset :: proc(s: ^Session) {
 	s.english = {}
+	s.typed = {}
+	s.pending_commit_keys = {}
+	s.last_commit_keys = {}
+	s.whole_comp_preview = false
+	s.kana_list_decided = false
+	s.kana_list_lead = false
+	s.kana_list_gen = 0
+	s.kana_list_reordered = false
+	s.choose_touched = false
 	live := s.comp.live
 	secure := s.comp.secure
 	next_g := s.comp.gen
@@ -677,6 +698,8 @@ session_scrub_buffers :: proc(s: ^Session) {
 		strings.builder_reset(&s.out_marked)
 		strings.builder_reset(&s.out_pending)
 		s.english = {}
+		s.typed = {}
+		s.whole_comp_preview = false
 		s.reading_buf = {}
 		s.reading_bytes = 0
 		s.rune_offs[0] = 0
@@ -684,10 +707,12 @@ session_scrub_buffers :: proc(s: ^Session) {
 	if s.comp.undo == 0 && !s.comp.undoing {
 		strings.builder_reset(&s.last_commit_reading)
 		strings.builder_reset(&s.last_commit_surface)
+		s.last_commit_keys = {}
 	}
 	if s.comp.pending_insert == 0 {
 		strings.builder_reset(&s.pending_commit_reading)
 		strings.builder_reset(&s.pending_commit_surface)
+		s.pending_commit_keys = {}
 	}
 }
 
@@ -761,26 +786,33 @@ session_commit_done :: proc(s: ^Session, status: compose.Commit_Result) -> compo
 				strings.builder_reset(&s.last_commit_reading)
 				_ = append_builder_exact(&s.last_commit_surface, psurf)
 				_ = append_builder_exact(&s.last_commit_reading, pread)
+				s.last_commit_keys = s.pending_commit_keys
 			} else {
 				strings.builder_reset(&s.last_commit_surface)
 				strings.builder_reset(&s.last_commit_reading)
+				s.last_commit_keys = {}
 				s.comp.undo = 0
 			}
 		} else {
 			strings.builder_reset(&s.last_commit_surface)
 			strings.builder_reset(&s.last_commit_reading)
+			s.last_commit_keys = {}
 		}
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
+		s.pending_commit_keys = {}
 	case .Failed:
 		// Keep pending_commit_surface and pending_commit_reading intact for retry; undo is not offered.
 		strings.builder_reset(&s.last_commit_surface)
 		strings.builder_reset(&s.last_commit_reading)
+		s.last_commit_keys = {}
 	case .Unknown:
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
+		s.pending_commit_keys = {}
 		strings.builder_reset(&s.last_commit_surface)
 		strings.builder_reset(&s.last_commit_reading)
+		s.last_commit_keys = {}
 	}
 	return eff
 }
@@ -1215,10 +1247,17 @@ display_segs_valid :: proc(s: ^Session, segs_slice: []Session_Segment) -> bool {
 	return ok && cnt == len(segs_slice)
 }
 
+// Settling only activates once the composition passes `segs.CAP_KEEP_TAIL` (24 kana)
+// so short texts keep their entire beginning open to context and model revisions.
+@(private = "package")
+can_settle_reading :: proc(comp: compose.Compose, seg_count: int) -> bool {
+	return comp.mode == .Edit && comp.live && !comp.escaped && seg_count > 0 && comp.reading > segs.CAP_KEEP_TAIL
+}
+
 // Run verified `core/segs.settle` and `core/compose.settle` during live Edit (design 7.2).
 @(private = "package")
 try_settle :: proc(s: ^Session) -> Error {
-	if s.comp.mode != .Edit || !s.comp.live || s.comp.escaped || len(s.display_segs) == 0 {
+	if !can_settle_reading(s.comp, len(s.display_segs)) {
 		return .None
 	}
 	m := min(len(s.display_segs), int(segs.MAX_SEGMENTS))
@@ -1373,6 +1412,13 @@ populate_classic_cands :: proc(s: ^Session) {
 @(private = "package")
 clear_active_composition_buffers :: proc(s: ^Session) {
 	s.english = {}
+	s.typed = {}
+	s.whole_comp_preview = false
+	s.kana_list_decided = false
+	s.kana_list_lead = false
+	s.kana_list_gen = 0
+	s.kana_list_reordered = false
+	s.choose_touched = false
 	s.reading_bytes = 0
 	s.rune_offs[0] = 0
 	clear_session_segs(&s.display_segs, s.allocator)

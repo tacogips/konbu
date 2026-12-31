@@ -21,7 +21,7 @@ import "konbu:panel"
 // Synthetic dictionary builder for offline controller tests (no downloads)
 // ---------------------------------------------------------------------------
 
-@(private = "file")
+@(private = "package")
 Test_Dict_Entry :: struct {
 	key:   string,
 	value: string,
@@ -30,7 +30,7 @@ Test_Dict_Entry :: struct {
 	cost:  u16,
 }
 
-@(private = "file")
+@(private = "package")
 Test_Romaji_Rule :: struct {
 	inp:   string,
 	out:   string,
@@ -83,7 +83,10 @@ test_mock_dict_destroy :: proc(m: ^Test_Mock_Dict) {
 }
 
 @(private = "package")
-build_test_mock_dict :: proc() -> Test_Mock_Dict {
+build_test_mock_dict :: proc(
+	extra_entries: []Test_Dict_Entry = nil,
+	extra_romaji: []Test_Romaji_Rule = nil,
+) -> Test_Mock_Dict {
 	entries := [?]Test_Dict_Entry{
 		{"きょう", "今日", 3, 3, 2000},
 		{"きょう", "京", 3, 3, 4500},
@@ -173,6 +176,27 @@ build_test_mock_dict :: proc() -> Test_Mock_Dict {
 	}
 
 	for ent in entries {
+		vidx, vok := val_map[ent.value]
+		if !vok {
+			vidx = u32(len(m.value_offsets) - 1)
+			append(&m.value_bytes, ..transmute([]u8)ent.value)
+			append(&m.value_offsets, u32(len(m.value_bytes)))
+			val_map[ent.value] = vidx
+		}
+		kidx, kok := key_map[ent.key]
+		if !kok {
+			kidx = u32(len(buckets))
+			key_map[ent.key] = kidx
+			append(&buckets, Key_Bucket{key = ent.key})
+		}
+		append(&buckets[kidx].toks, dict.Token{
+			lid       = ent.lid,
+			rid       = ent.rid,
+			cost      = ent.cost,
+			value_idx = vidx,
+		})
+	}
+	for ent in extra_entries {
 		vidx, vok := val_map[ent.value]
 		if !vok {
 			vidx = u32(len(m.value_offsets) - 1)
@@ -294,6 +318,22 @@ build_test_mock_dict :: proc() -> Test_Mock_Dict {
 	}
 
 	for r in romaji {
+		in_off := u32(len(m.rom_str_bytes))
+		append(&m.rom_str_bytes, ..transmute([]u8)r.inp)
+		out_off := u32(len(m.rom_str_bytes))
+		append(&m.rom_str_bytes, ..transmute([]u8)r.out)
+		car_off := u32(len(m.rom_str_bytes))
+		append(&m.rom_str_bytes, ..transmute([]u8)r.carry)
+		append(&m.rom_entries, dictfile.Romaji_Entry{
+			in_off    = u32le(in_off),
+			out_off   = u32le(out_off),
+			carry_off = u32le(car_off),
+			in_len    = u8(len(r.inp)),
+			out_len   = u8(len(r.out)),
+			carry_len = u8(len(r.carry)),
+		})
+	}
+	for r in extra_romaji {
 		in_off := u32(len(m.rom_str_bytes))
 		append(&m.rom_str_bytes, ..transmute([]u8)r.inp)
 		out_off := u32(len(m.rom_str_bytes))
@@ -2718,6 +2758,8 @@ test_ll4_secure_input_all_entry_points :: proc(t: ^testing.T) {
 
 	testing.expect(t, send_ascii_string(ctrl, "kyou"))
 	testing.expect(t, fc.has_marked)
+	testing.expect_value(t, fake_client_text(&fc), "左右きょう")
+	fire_calm_pause_for_test(runtime_table())
 	testing.expect_value(t, fake_client_text(&fc), "左右今日")
 
 	marks_before := fc.set_marked_calls
@@ -3253,6 +3295,8 @@ test_l1_lp12_controller_live_toggle_and_lt12_cap_flush :: proc(t: ^testing.T) {
 		controller_activate(ctrl)
 
 		testing.expect(t, send_ascii_string(ctrl, "kyou"))
+		testing.expect_value(t, fake_client_text(&fc), "きょう")
+		fire_calm_pause_for_test(runtime_table())
 		testing.expect_value(t, fake_client_text(&fc), "今日")
 		testing.expect(t, fc.has_marked)
 
@@ -3266,9 +3310,11 @@ test_l1_lp12_controller_live_toggle_and_lt12_cap_flush :: proc(t: ^testing.T) {
 		testing.expect(t, !fc.has_marked)
 		testing.expect_value(t, fc.insert_text_calls, 1)
 
-		// Toggle live back ON, type "kyouk" (pending 'k'), toggle live OFF -> "きょうk".
+		// Toggle live back ON, type "kyouk" (pending 'k'), pause -> "今日k", toggle live OFF -> "きょうk".
 		session_toggle_live(runtime_table(), id, &c)
 		testing.expect(t, send_ascii_string(ctrl, "kyouk"))
+		testing.expect_value(t, fake_client_text(&fc), "きょうきょうk")
+		fire_calm_pause_for_test(runtime_table())
 		testing.expect_value(t, fake_client_text(&fc), "きょう今日k")
 		session_toggle_live(runtime_table(), id, &c)
 		testing.expect_value(t, fake_client_text(&fc), "きょうきょうk")
@@ -4899,11 +4945,19 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 	// 1. Live mode + candidate selection: number-row digit '2' chooses 2nd candidate (NOT 'ふ'),
 	//    while Shift+3 ('ぁ') commits and starts a new composition.
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
-	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し -> 橋
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し -> stays はし until pause
 	testing.expect(t, fc.has_marked)
+	testing.expect_value(t, fake_client_text(&fc), "はし")
+	fire_calm_pause_for_test(runtime_table())
 	testing.expect_value(t, fake_client_text(&fc), "橋")
-	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space})) // Choose: 1=橋, 2=箸, 3=端
-	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("2", 0x13))) // digit 2 -> 箸
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space})) // Choose: 1=橋, 2=fd (typed letters), 3=箸, 4=端
+	{
+		e_k1, ok_k1 := session_table_lookup(runtime_table(), id)
+		if !testing.expect(t, ok_k1) do return
+		k1_cands, _ := engine.session_seg_candidates(&e_k1.sess)
+		testing.expect(t, len(k1_cands) >= 3 && k1_cands[0].surface == "橋" && k1_cands[1].surface == "fd" && k1_cands[2].surface == "箸")
+	}
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("3", 0x14))) // digit 3 -> 箸
 	testing.expect(t, fc.has_marked)
 	testing.expect_value(t, fake_client_text(&fc), "箸")
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
@@ -5899,6 +5953,8 @@ test_u5_undo_remarks_offset_clear_and_selection_composition :: proc(t: ^testing.
 		testing.expect(t, send_ascii_string(ctrl, "kikai"))
 		testing.expect_value(t, fc.imk_marked_offset, i64(0))
 		testing.expect(t, !entry.has_marked_offset)
+		testing.expect_value(t, fake_client_text(&fc), "abきかいef")
+		fire_calm_pause_for_test(runtime_table())
 		testing.expect_value(t, fake_client_text(&fc), "ab機会ef")
 		raw_mr, mr_ok := c.marked_range(c.data)
 		testing.expect(t, mr_ok)
@@ -5948,6 +6004,7 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 	for mode in ([?]string{INPUT_MODE_KANA, INPUT_MODE_JAPANESE}) {
 		controller_set_mode(ctrl, mode)
 		testing.expect(t, hello(ctrl))
+		fire_calm_pause_for_test(runtime_table())
 		testing.expect(t, fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello"))
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 		testing.expect(t, !fc.has_marked && strings.has_suffix(fake_client_text(&fc), "Hello"))
@@ -5962,11 +6019,13 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 	testing.expect(t, !fc.has_marked)
 	controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
 	testing.expect(t, send_ascii_string(ctrl, "test"))
+	fire_calm_pause_for_test(runtime_table())
 	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "test"))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect_value(t, fake_client_text(&fc), "HelloHelloくいりりらtest")
 	testing.expect(t, send_ascii_string(ctrl, "hellox"))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Backspace}))
+	fire_calm_pause_for_test(runtime_table())
 	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "hello"))
 	fc.config.throw_on_insert_count = 1
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
@@ -5975,6 +6034,7 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 	testing.expect(t, !fc.has_marked)
 
 	testing.expect(t, send_ascii_string(ctrl, "keyboard"))
+	fire_calm_pause_for_test(runtime_table())
 	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "keyboard"))
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
 	testing.expect(t, fc.has_marked && !strings.has_suffix(fake_client_text(&fc), "keyboard"))
@@ -5983,6 +6043,7 @@ test_live_english_both_input_modes :: proc(t: ^testing.T) {
 	if !testing.expect(t, found) do return
 	testing.expect(t, entry.sess.english == engine.English_Word{})
 	testing.expect(t, send_ascii_string(ctrl, "kyou"))
+	fire_calm_pause_for_test(runtime_table())
 	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "今日"))
 }
 
@@ -5993,5 +6054,755 @@ test_likely_english :: proc(t: ^testing.T) {
 	}
 	for w in ([?]string{"", "a", "ka", "kyou", "kikai", "nihongo", "sake", "kana", "sushi", "arigatou", "kanji", "hoge", "dddfgh", "こんにちは"}) {
 		testing.expect(t, !likely_english(w), w)
+	}
+}
+
+@(test)
+test_kana_shift_quote_and_review_fixes :: proc(t: ^testing.T) {
+	pool := NS.AutoreleasePool.alloc()->init()
+	defer pool->drain()
+
+	// 1. Point 8: Shift + 0x27 in Kana mode gives '"' when event char is '"' (US keyboard),
+	//    keeps 'ヶ' when event char is '*' (JIS keyboard), and does not disturb JIS Shift+2,
+	//    unshifted 0x27 ('け'), Romaji mode, choose_digits, or fix_showing.
+	us_quote, us_ok := translate_nsevent(make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT), true)
+	testing.expect(t, us_ok && us_quote.r == '"' && !us_quote.jis_kana && us_quote.latin == 0)
+
+	jis_ke, jis_ok := translate_nsevent(make_raw_char_event("*", 0x27, NSEVENT_MOD_SHIFT), true)
+	testing.expect(t, jis_ok && jis_ke.r == 'ヶ' && jis_ke.jis_kana && jis_ke.latin == 0)
+
+	jis_shift2, s2_ok := translate_nsevent(make_raw_char_event("\"", 0x13, NSEVENT_MOD_SHIFT), true)
+	testing.expect(t, s2_ok && jis_shift2.r == 'ふ' && jis_shift2.jis_kana)
+
+	// A US keyboard presented as JIS by Karabiner sends Option+Shift+quote for '"' in Kana mode only.
+	opt_shift := NSEVENT_MOD_OPTION | NSEVENT_MOD_SHIFT
+	testing.expect(t, us_quote.kind == .Char && us_quote.mods == {.Shift})
+	for ch in ([?]string{"Æ", "\""}) {
+		remapped, rm_ok := translate_nsevent(make_raw_char_event(ch, KEYCODE_QUOTE, opt_shift), true)
+		testing.expect(t, rm_ok && remapped == us_quote)
+
+		// Caps Lock is ignored for Kana translation; Option+Shift+quote still produces '"' without .Option.
+		caps_remapped, caps_ok := translate_nsevent(make_raw_char_event(ch, KEYCODE_QUOTE, opt_shift | NSEVENT_MOD_CAPS_LOCK), true)
+		testing.expect(t, caps_ok && caps_remapped == us_quote)
+
+		// choose_digits and fix_showing must not hijack Option+Shift+quote.
+		dig_remapped, dig_ok := translate_nsevent(make_raw_char_event(ch, KEYCODE_QUOTE, opt_shift), true, choose_digits = true)
+		testing.expect(t, dig_ok && dig_remapped == us_quote)
+		fix_remapped, fix_ok := translate_nsevent(make_raw_char_event(ch, KEYCODE_QUOTE, opt_shift), true, fix_showing = true)
+		testing.expect(t, fix_ok && fix_remapped == us_quote)
+	}
+
+	// Non-matching single characters on Option+Shift+quote keep raw rune and .Option; multi-scalar fails cleanly.
+	for tc in ([?]struct {
+		s: string,
+		r: rune,
+	}{{"™", '™'}, {"@", '@'}, {"2", '2'}}) {
+		other, other_ok := translate_nsevent(make_raw_char_event(tc.s, KEYCODE_QUOTE, opt_shift), true)
+		testing.expect(t, other_ok && other.kind == .Char && other.r == tc.r && other.mods == {.Option, .Shift} && !other.jis_kana && other.latin == 0)
+	}
+	_, multi_euro_ok := translate_nsevent(make_raw_char_event("Æa", KEYCODE_QUOTE, opt_shift), true)
+	testing.expect(t, !multi_euro_ok)
+
+	// Modifier mixes: Control / Command return .Pass_Mod; Option-only 0x27 keeps raw rune and .Option.
+	ctrl_opt_shift, cos_ok := translate_nsevent(make_raw_char_event("Æ", KEYCODE_QUOTE, opt_shift | NSEVENT_MOD_CONTROL), true)
+	testing.expect(t, cos_ok && ctrl_opt_shift.kind == .Pass_Mod && ctrl_opt_shift.mods == {.Control, .Option, .Shift})
+	cmd_opt_shift, cmos_ok := translate_nsevent(make_raw_char_event("Æ", KEYCODE_QUOTE, opt_shift | NSEVENT_MOD_COMMAND), true)
+	testing.expect(t, cmos_ok && cmd_opt_shift.kind == .Pass_Mod && cmd_opt_shift.mods == {.Command, .Option, .Shift})
+	for tc in ([?]struct {
+		s: string,
+		r: rune,
+	}{{"™", '™'}, {"Æ", 'Æ'}, {"\"", '"'}}) {
+		opt_only, opt_only_ok := translate_nsevent(make_raw_char_event(tc.s, KEYCODE_QUOTE, NSEVENT_MOD_OPTION), true)
+		testing.expect(t, opt_only_ok && opt_only.kind == .Char && opt_only.r == tc.r && opt_only.mods == {.Option} && !opt_only.jis_kana && opt_only.latin == 0)
+	}
+
+	// Romaji mode keeps 'Æ' (and '"') with {.Option, .Shift} and !jis_kana.
+	euro, euro_ok := translate_nsevent(make_raw_char_event("Æ", KEYCODE_QUOTE, opt_shift), false)
+	testing.expect(t, euro_ok && euro.kind == .Char && euro.r == 'Æ' && euro.mods == {.Option, .Shift} && !euro.jis_kana && euro.latin == 0)
+	rom_opt_q, roq_ok := translate_nsevent(make_raw_char_event("\"", KEYCODE_QUOTE, opt_shift), false)
+	testing.expect(t, roq_ok && rom_opt_q.kind == .Char && rom_opt_q.r == '"' && rom_opt_q.mods == {.Option, .Shift} && !rom_opt_q.jis_kana && rom_opt_q.latin == 0)
+
+	unshifted_quote, uq_ok := translate_nsevent(make_raw_char_event("'", 0x27), true)
+	testing.expect(t, uq_ok && unshifted_quote.r == 'け' && unshifted_quote.jis_kana)
+
+	romaji_quote, rq_ok := translate_nsevent(make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT), false)
+	testing.expect(t, rq_ok && romaji_quote.r == '"' && !romaji_quote.jis_kana)
+
+	// Candidate digit 2 (unshifted) and fix_showing 'a' (unshifted) still work undisturbed.
+	dig2, dig2_ok := translate_nsevent(make_raw_char_event("2", 0x13), true, choose_digits = true)
+	testing.expect(t, dig2_ok && dig2.r == '2' && !dig2.jis_kana)
+	fix_a, fix_a_ok := translate_nsevent(make_raw_char_event("a", 0x00), true, fix_showing = true)
+	testing.expect(t, fix_a_ok && fix_a.r == 'a' && !fix_a.jis_kana)
+
+	// 2. Full controller test for '"' at start, inside, end, twice in a row, beside English letters,
+	//    and 'ヶ' reachable via conversion of け/か.
+	extra := [?]Test_Dict_Entry{
+		{"ちり", "地理", 3, 3, 1800},
+		{"くいりりら", "くいりりら", 3, 3, 2000},
+		{"か", "か", 5, 5, 900},
+		{"か", "ヶ", 3, 3, 2500},
+		{"け", "け", 3, 3, 1800},
+		{"け", "ヶ", 3, 3, 2400},
+	}
+	mock := build_test_mock_dict(extra[:])
+	defer test_mock_dict_destroy(&mock)
+	eng, eerr := engine.init(mock.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	fc: Fake_Client
+	if !testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"})) do return
+	defer fake_client_destroy(&fc)
+	client := fake_client_table(&fc)
+
+	ctrl := create_controller_for_test()
+	if !testing.expect(t, ctrl != nil) do return
+	defer release_controller(ctrl)
+	id := controller_session_id(ctrl)
+	if !testing.expect(t, session_set_client_override(st, id, &client)) do return
+	controller_activate(ctrl)
+	controller_set_mode(ctrl, INPUT_MODE_KANA)
+
+	send_us_quote := proc(c: rawptr) -> bool {
+		return controller_send_key_event(c, make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT))
+	}
+
+	// Start, inside, end, twice in a row.
+	testing.expect(t, send_us_quote(ctrl))
+	testing.expect(t, send_us_quote(ctrl))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc), "\"\"")
+
+	// Beside English letters: " + alt (choose al from seg 1) + " -> "alか"
+	testing.expect(t, send_us_quote(ctrl))
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("a", 0x00))) // ち
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("l", 0x25))) // り
+	testing.expect(t, send_us_quote(ctrl))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Right})) // focus ちり segment
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("2", 0x13))) // choose "al"
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc), "\"\"\"al\"")
+
+	// ヶ remains reachable by converting け (unshifted 0x27).
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("'", 0x27))) // け
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	ke_cands, _ := engine.session_seg_candidates(&entry.sess)
+	found_small_ke := false
+	for c in ke_cands {
+		if c.surface == "ヶ" do found_small_ke = true
+	}
+	testing.expect(t, found_small_ke)
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+
+	// 2b. End-to-end controller dispatch of Karabiner Option+Shift+0x27 ('Æ' and '"'):
+	//     start/inside/end of composition, next to typed letters, candidate list,
+	//     word columns (Option+Space and Option+Left), range panel (.Checking/.Showing/notice),
+	//     and Romaji mode.
+	{
+		fc_k: Fake_Client
+		if !testing.expect(t, fake_client_init(&fc_k, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"})) do return
+		defer fake_client_destroy(&fc_k)
+		c_k := fake_client_table(&fc_k)
+		if !testing.expect(t, session_set_client_override(st, id, &c_k)) do return
+		defer session_set_client_override(st, id, &client)
+		controller_set_mode(ctrl, INPUT_MODE_KANA)
+
+		send_karabiner_quote := proc(c: rawptr, ch := "Æ") -> bool {
+			return controller_send_key_event(c, make_raw_char_event(ch, KEYCODE_QUOTE, NSEVENT_MOD_OPTION | NSEVENT_MOD_SHIFT))
+		}
+
+		// Start, inside (between kana), and end of a composition (using both "Æ" and "\"").
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, send_karabiner_quote(ctrl, "\""))
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"")
+
+		// Next to typed letters: " + al + " keeps segment "al" in Space and keeps English auto-switch off.
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("a", 0x00))) // ち
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("l", 0x25))) // り
+		testing.expect(t, send_karabiner_quote(ctrl, "\""))
+		testing.expect(t, entry.sess.english == engine.English_Word{})
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Right})) // focus ちり segment
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("2", u16(0x13)))) // choose "al"
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"")
+
+		// Typing an English word ("hello") then Option+Shift+0x27 clears whole-composition English
+		// auto-switch while preserving "hello" at slot 2 in the segment candidate list.
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("h", 0x04))) // く
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("e", 0x0E))) // い
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("l", 0x25))) // り
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("l", 0x25))) // り
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("o", 0x1F))) // ら
+		testing.expect(t, entry.sess.english.matched)
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, entry.sess.english == engine.English_Word{})
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		hello_cands, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(hello_cands) >= 2 && hello_cands[1].surface == "hello")
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("2", u16(0x13))))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"")
+
+		// While candidate list is open: commits focused candidate (箸, index 2), does NOT pick digit 2 ("fd"),
+		// closes panel, and starts a new '"' composition.
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, entry.sess.comp.mode == .Choose && panel.is_open(&st.cand_panel))
+		hashi_cands, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(hashi_cands) >= 3 && hashi_cands[1].surface == "fd" && hashi_cands[2].surface == "箸")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down})) // focus "fd" (index 1, digit 2)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down})) // focus 箸 (index 2, digit 3)
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, !panel.is_open(&st.cand_panel))
+		testing.expect(t, entry.sess.comp.mode == .Edit && fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "\"")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"箸\"")
+
+		// While word columns are open via Option+Space: commits word-column composition, closes panel, starts '"'.
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space, mods = {.Option}}))
+		testing.expect(t, entry.sess.comp.mode == .Choose && entry.sess.words.count == 2 && entry.sess.words.by_word && panel.is_open(&st.cand_panel))
+		// Column 0 in Kana mode has: 0=橋, 1="fdfd" (whole_comp), 2="fd", 3=箸.
+		word_cands, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(word_cands) >= 4 && word_cands[3].surface == "箸")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down})) // "fdfd"
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down})) // "fd"
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Down})) // preview 箸 in column 0
+		testing.expect(t, send_karabiner_quote(ctrl, "\""))
+		testing.expect(t, !panel.is_open(&st.cand_panel))
+		testing.expect(t, entry.sess.words.count == 0 && entry.sess.comp.mode == .Edit && fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "\"")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"箸\"箸橋\"")
+
+		// While word columns are open via Option+Left from Choose: same commit + panel close + '"'.
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Left, mods = {.Option}}))
+		testing.expect(t, entry.sess.comp.mode == .Choose && entry.sess.words.count == 2 && entry.sess.words.by_word && panel.is_open(&st.cand_panel))
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, !panel.is_open(&st.cand_panel))
+		testing.expect(t, entry.sess.words.count == 0 && entry.sess.comp.mode == .Edit && fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "\"")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"箸\"箸橋\"橋橋\"")
+
+		// While range panel is open: .Checking, .Showing (matching selection), and notice_open all close and start '"'.
+		entry.fix_state.sm.phase = .Checking
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, entry.fix_state.sm.phase == .Idle && fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "\"")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+
+		end_u16, _ := utf16_len_of_utf8(fake_client_text(&fc_k))
+		fc_k.sel_start_u16 = end_u16
+		fc_k.sel_len_u16 = 0
+		entry.fix_state.sm.phase = .Showing
+		entry.fix_state.sm.count = 1
+		entry.fix_state.expected_sel = UTF16_Range{location = u64(end_u16), length = 0}
+		testing.expect(t, send_karabiner_quote(ctrl, "\""))
+		testing.expect(t, entry.fix_state.sm.phase == .Idle && fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "\"")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+
+		entry.fix_state.sm.phase = .Idle
+		entry.fix_state.notice_open = true
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, !entry.fix_state.notice_open && fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "\"")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"箸\"箸橋\"橋橋\"\"\"\"")
+
+		// Romaji mode keeps 'Æ' for Option+Shift+0x27 and commits 'Æ'.
+		controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
+		testing.expect(t, send_karabiner_quote(ctrl, "Æ"))
+		testing.expect(t, fc_k.has_marked)
+		testing.expect_value(t, host_marked_text(&fc_k), "Æ")
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !fc_k.has_marked)
+		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"箸\"箸橋\"橋橋\"\"\"\"Æ")
+	}
+
+	// 3. REVIEW.md #1: flush_pending_commit clears last_marked_text in the .Unknown branch.
+	{
+		fc_unk: Fake_Client
+		testing.expect(t, fake_client_init(&fc_unk, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_unk)
+		c_unk := fake_client_table(&fc_unk)
+		testing.expect(t, session_set_client_override(st, id, &c_unk))
+		controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
+
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, entry.has_last_marked)
+
+		// Force .Unknown on insertText (throw + post-check unreadable).
+		fc_unk.config.throw_on_insert_count = 1
+		fc_unk.config.selected_range_not_found = true
+		fc_unk.config.throw_on_length = true
+		fc_unk.config.throw_on_marked_range = true
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect(t, !entry.has_last_marked)
+		testing.expect_value(t, strings.to_string(entry.last_marked_text), "")
+	}
+
+	// 4. REVIEW.md #2: handle_session_undo uses raw reading in calm when client refuses converted mark.
+	{
+		fc_undo: Fake_Client
+		testing.expect(t, fake_client_init(&fc_undo, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_undo)
+		c_undo := fake_client_table(&fc_undo)
+		testing.expect(t, session_set_client_override(st, id, &c_undo))
+
+		testing.expect(t, send_ascii_string(ctrl, "hashi"))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_undo), "橋")
+
+		// First setMarkedText during Undo restores raw reading "はし"; refuse the second
+		// setMarkedText (converting "はし" -> "橋") via mutate_before_call.
+		fc_undo.config.mutate_on_op = .Set_Marked_Text
+		fc_undo.config.mutate_at_call = fc_undo.set_marked_calls + 2
+		fc_undo.config.mutate_before_call = proc(f: ^Fake_Client) {
+			f.config.throw_on_set_marked = true
+		}
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Undo}))
+		calm_buf: [128]u8
+		calm_txt, cok := calm_render_current(entry, calm_buf[:])
+		testing.expect(t, cok)
+		testing.expect_value(t, calm_txt, "はし")
+		fc_undo.config.throw_on_set_marked = false
+		fc_undo.config.mutate_before_call = nil
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Escape}))
+	}
+}
+
+@(private = "file")
+g_part_a_source_id: string
+@(private = "file")
+g_part_a_source_calls: int
+@(private = "file")
+g_part_a_sync_ctrl: rawptr
+@(private = "file")
+g_part_a_sync_commit: bool
+
+@(private = "file")
+part_a_mock_input_source :: proc(buf: []u8) -> (id: string, ok: bool) {
+	g_part_a_source_calls += 1
+	if len(g_part_a_source_id) == 0 || len(g_part_a_source_id) > len(buf) {
+		return "", false
+	}
+	copy(buf[:len(g_part_a_source_id)], transmute([]u8)g_part_a_source_id)
+	return string(buf[:len(g_part_a_source_id)]), true
+}
+
+@(private = "file")
+part_a_sync_select_cb :: proc(fc: ^Fake_Client, mode_id: string) {
+	_ = fc
+	if g_part_a_sync_ctrl == nil {
+		return
+	}
+	if g_part_a_sync_commit {
+		controller_commit(g_part_a_sync_ctrl)
+	}
+	controller_set_mode(g_part_a_sync_ctrl, mode_id)
+}
+
+@(test)
+test_part_a_mode_sync_menu_restart_and_two_documents :: proc(t: ^testing.T) {
+	md := build_test_mock_dict()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	st.is_secure_input = test_secure_hook
+	g_test_secure = false
+	g_part_a_source_id = ""
+	g_part_a_source_calls = 0
+	g_part_a_sync_ctrl = nil
+	g_part_a_sync_commit = false
+	defer {
+		g_test_secure = false
+		g_part_a_source_id = ""
+		g_part_a_source_calls = 0
+		g_part_a_sync_ctrl = nil
+		g_part_a_sync_commit = false
+	}
+
+	// Default test runtime must NOT wire the real system input source.
+	testing.expect(t, st.current_input_source == nil)
+
+	check_menu_marks :: proc(t: ^testing.T, ctrl: rawptr, want: Input_Mode) {
+		pool := NS.AutoreleasePool.alloc()->init()
+		defer pool->drain()
+		menu := controller_menu(ctrl)
+		if !testing.expect(t, menu != nil) do return
+		jp_item := intrinsics.objc_send(rawptr, (^NS.Object)(menu), "itemWithTag:", NS.Integer(Menu_Tag.Mode_Japanese))
+		ka_item := intrinsics.objc_send(rawptr, (^NS.Object)(menu), "itemWithTag:", NS.Integer(Menu_Tag.Mode_Kana))
+		rm_item := intrinsics.objc_send(rawptr, (^NS.Object)(menu), "itemWithTag:", NS.Integer(Menu_Tag.Mode_Roman))
+		if !testing.expect(t, jp_item != nil && ka_item != nil && rm_item != nil) do return
+		testing.expect_value(t, intrinsics.objc_send(NS.Integer, (^NS.Object)(jp_item), "state"), NS.Integer(1 if want == .Romaji else 0))
+		testing.expect_value(t, intrinsics.objc_send(NS.Integer, (^NS.Object)(ka_item), "state"), NS.Integer(1 if want == .Kana else 0))
+		testing.expect_value(t, intrinsics.objc_send(NS.Integer, (^NS.Object)(rm_item), "state"), NS.Integer(1 if want == .Roman else 0))
+	}
+
+	click_mode_menu :: proc(t: ^testing.T, ctrl: rawptr, tag: Menu_Tag, via_dict := false) {
+		pool := NS.AutoreleasePool.alloc()->init()
+		defer pool->drain()
+		menu := controller_menu(ctrl)
+		if !testing.expect(t, menu != nil) do return
+		item := intrinsics.objc_send(rawptr, (^NS.Object)(menu), "itemWithTag:", NS.Integer(tag))
+		if !testing.expect(t, item != nil) do return
+		if via_dict {
+			cmd_key := command_menu_item_key()
+			dict_cls := ObjC.objc_lookUpClass("NSDictionary")
+			cmd_dict := intrinsics.objc_send(
+				rawptr,
+				(^NS.Object)(dict_cls),
+				"dictionaryWithObject:forKey:",
+				(^NS.Object)(item),
+				(^NS.Object)(cmd_key),
+			)
+			controller_menu_action(ctrl, cmd_dict)
+		} else {
+			controller_menu_action(ctrl, item)
+		}
+	}
+
+	// 1. Each menu item calls client selectInputMode:, works when client calls setValue: back
+	//    synchronously (no loop) and when client never calls setValue: back, and updates checkmarks.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id            = "com.apple.TextEdit",
+			on_select_input_mode = part_a_sync_select_cb,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		if !testing.expect(t, ctrl != nil) do return
+		defer {
+			controller_will_close(ctrl)
+			release_controller(ctrl)
+		}
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		controller_activate(ctrl)
+		entry, ok := session_table_lookup(st, id)
+		if !testing.expect(t, ok) do return
+
+		// Synchronous setValue: callback inside selectInputMode: -> no loop, exact 1 call per click.
+		g_part_a_sync_ctrl = ctrl
+		g_part_a_sync_commit = false
+		click_mode_menu(t, ctrl, .Mode_Kana, via_dict = true)
+		testing.expect_value(t, fc.select_input_mode_calls, 1)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc), INPUT_MODE_KANA)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Kana)
+		testing.expect(t, entry.sess.kana_mode)
+		check_menu_marks(t, ctrl, .Kana)
+
+		click_mode_menu(t, ctrl, .Mode_Roman)
+		testing.expect_value(t, fc.select_input_mode_calls, 2)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc), INPUT_MODE_ROMAN)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Roman)
+		testing.expect(t, !entry.sess.kana_mode)
+		check_menu_marks(t, ctrl, .Roman)
+
+		click_mode_menu(t, ctrl, .Mode_Japanese, via_dict = true)
+		testing.expect_value(t, fc.select_input_mode_calls, 3)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc), INPUT_MODE_JAPANESE)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Romaji)
+		check_menu_marks(t, ctrl, .Romaji)
+
+		// Client accepts selectInputMode: but never calls setValue: back -> session still follows!
+		g_part_a_sync_ctrl = nil
+		click_mode_menu(t, ctrl, .Mode_Kana)
+		testing.expect_value(t, fc.select_input_mode_calls, 4)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc), INPUT_MODE_KANA)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Kana)
+		testing.expect(t, entry.sess.kana_mode)
+		check_menu_marks(t, ctrl, .Kana)
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("t", 0x11))) // か
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "か")
+	}
+
+	// 2. Client that refuses selectInputMode: -> session follows anyway and keeps mode across re-activate.
+	{
+		st.current_input_source = part_a_mock_input_source
+		g_part_a_source_id = INPUT_MODE_JAPANESE
+		g_part_a_source_calls = 0
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                  = "com.apple.TextEdit",
+			throw_on_select_input_mode = true,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		if !testing.expect(t, ctrl != nil) do return
+		defer {
+			controller_will_close(ctrl)
+			release_controller(ctrl)
+		}
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		controller_activate(ctrl)
+		entry, ok := session_table_lookup(st, id)
+		if !testing.expect(t, ok) do return
+
+		click_mode_menu(t, ctrl, .Mode_Kana)
+		testing.expect_value(t, fc.select_input_mode_calls, 1)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Kana)
+		testing.expect(t, entry.sess.kana_mode)
+		check_menu_marks(t, ctrl, .Kana)
+
+		// Even though mock system source still reports Japanese, re-activation keeps explicit Kana.
+		calls_before := g_part_a_source_calls
+		controller_deactivate(ctrl)
+		controller_activate(ctrl)
+		testing.expect_value(t, g_part_a_source_calls, calls_before)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Kana)
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("t", 0x11))) // か
+		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "か")
+	}
+
+	// 3. Switching during a composition (committed ONCE, even when client synchronously fires
+	//    commitComposition: and setValue:forTag:client: inside selectInputMode:).
+	{
+		st.current_input_source = nil
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id            = "com.apple.TextEdit",
+			on_select_input_mode = part_a_sync_select_cb,
+		}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+
+		ctrl := create_controller_for_test()
+		if !testing.expect(t, ctrl != nil) do return
+		defer {
+			controller_will_close(ctrl)
+			release_controller(ctrl)
+		}
+		id := controller_session_id(ctrl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		controller_activate(ctrl)
+		entry, ok := session_table_lookup(st, id)
+		if !testing.expect(t, ok) do return
+
+		g_part_a_sync_ctrl = ctrl
+		g_part_a_sync_commit = true
+		testing.expect(t, send_ascii_string(ctrl, "kyou"))
+		testing.expect(t, fc.has_marked)
+		inserts_before := fc.insert_text_calls
+		click_mode_menu(t, ctrl, .Mode_Kana)
+		testing.expect_value(t, fc.insert_text_calls, inserts_before + 1)
+		testing.expect_value(t, fc.select_input_mode_calls, 1)
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), "今日")
+		testing.expect_value(t, entry.input_mode, Input_Mode.Kana)
+
+		// Also with a refusing client while composing in Kana -> committed once, switches to Roman.
+		g_part_a_sync_ctrl = nil
+		fc.config.throw_on_select_input_mode = true
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し
+		testing.expect(t, fc.has_marked)
+		inserts_before = fc.insert_text_calls
+		click_mode_menu(t, ctrl, .Mode_Roman)
+		testing.expect_value(t, fc.insert_text_calls, inserts_before + 1)
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), "今日橋")
+		testing.expect_value(t, entry.input_mode, Input_Mode.Roman)
+	}
+
+	// 4. Activation after process restart in each mode (Japanese, Kana, Roman, and non-Konbu),
+	//    later setValue: always wins, cost skipped after setValue:, and secure input skips lookup.
+	{
+		st.current_input_source = part_a_mock_input_source
+
+		Restart_Case :: struct {
+			source_id: string,
+			want_mode: Input_Mode,
+		}
+		cases := [4]Restart_Case{
+			{INPUT_MODE_JAPANESE, .Romaji},
+			{INPUT_MODE_KANA, .Kana},
+			{INPUT_MODE_ROMAN, .Roman},
+			{"com.apple.keylayout.US", .Romaji},
+		}
+		for tc in cases {
+			g_part_a_source_id = tc.source_id
+			ctrl := create_controller_for_test()
+			if !testing.expect(t, ctrl != nil) do return
+			id := controller_session_id(ctrl)
+			entry, ok := session_table_lookup(st, id)
+			if testing.expect(t, ok) {
+				// Already synced at creation, before activateServer:.
+				testing.expect_value(t, entry.input_mode, tc.want_mode)
+				testing.expect_value(t, entry.sess.kana_mode, tc.want_mode == .Kana)
+				check_menu_marks(t, ctrl, tc.want_mode)
+				controller_activate(ctrl)
+				testing.expect_value(t, entry.input_mode, tc.want_mode)
+				testing.expect_value(t, entry.sess.kana_mode, tc.want_mode == .Kana)
+				check_menu_marks(t, ctrl, tc.want_mode)
+			}
+			controller_will_close(ctrl)
+			release_controller(ctrl)
+		}
+
+		// Created while non-Konbu, then activated without setValue: when Konbu Kana is selected -> adopts Kana.
+		// Then a later setValue: (Japanese) ALWAYS wins, and subsequent activations do not re-query TIS.
+		g_part_a_source_id = "com.apple.keylayout.US"
+		ctrl := create_controller_for_test()
+		if !testing.expect(t, ctrl != nil) do return
+		defer {
+			controller_will_close(ctrl)
+			release_controller(ctrl)
+		}
+		id := controller_session_id(ctrl)
+		entry, ok := session_table_lookup(st, id)
+		if !testing.expect(t, ok) do return
+		testing.expect_value(t, entry.input_mode, Input_Mode.Romaji)
+
+		g_part_a_source_id = INPUT_MODE_KANA
+		controller_activate(ctrl)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Kana)
+		testing.expect(t, entry.sess.kana_mode)
+		check_menu_marks(t, ctrl, .Kana)
+
+		controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Romaji)
+		testing.expect(t, !entry.sess.kana_mode)
+		check_menu_marks(t, ctrl, .Romaji)
+
+		calls_after_set := g_part_a_source_calls
+		controller_deactivate(ctrl)
+		controller_activate(ctrl)
+		testing.expect_value(t, g_part_a_source_calls, calls_after_set)
+		testing.expect_value(t, entry.input_mode, Input_Mode.Romaji)
+
+		// Under secure input: creation and activation do not query input source, and menu mode
+		// switch makes zero selectInputMode: client calls.
+		g_test_secure = true
+		g_part_a_source_id = INPUT_MODE_KANA
+		calls_sec := g_part_a_source_calls
+		fc_sec: Fake_Client
+		testing.expect(t, fake_client_init(&fc_sec, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_sec)
+		c_sec := fake_client_table(&fc_sec)
+
+		ctrl_sec := create_controller_for_test()
+		if !testing.expect(t, ctrl_sec != nil) do return
+		defer {
+			controller_will_close(ctrl_sec)
+			release_controller(ctrl_sec)
+		}
+		id_sec := controller_session_id(ctrl_sec)
+		testing.expect(t, session_set_client_override(st, id_sec, &c_sec))
+		controller_activate(ctrl_sec)
+		testing.expect_value(t, g_part_a_source_calls, calls_sec)
+		entry_sec, ok_sec := session_table_lookup(st, id_sec)
+		if !testing.expect(t, ok_sec) do return
+		testing.expect_value(t, entry_sec.input_mode, Input_Mode.Romaji)
+		click_mode_menu(t, ctrl_sec, .Mode_Kana)
+		testing.expect_value(t, fc_sec.select_input_mode_calls, 0)
+		testing.expect_value(t, entry_sec.input_mode, Input_Mode.Kana)
+		g_test_secure = false
+	}
+
+	// 5. Two documents with different modes: independent modes, typing, and per-session menu checkmarks.
+	{
+		st.current_input_source = part_a_mock_input_source
+		g_part_a_source_id = INPUT_MODE_KANA
+
+		fc1, fc2: Fake_Client
+		testing.expect(t, fake_client_init(&fc1, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc1)
+		testing.expect(t, fake_client_init(&fc2, "", Fake_Client_Config{bundle_id = "com.apple.Notes"}))
+		defer fake_client_destroy(&fc2)
+		c1 := fake_client_table(&fc1)
+		c2 := fake_client_table(&fc2)
+
+		ctrl1 := create_controller_for_test()
+		ctrl2 := create_controller_for_test()
+		if !testing.expect(t, ctrl1 != nil && ctrl2 != nil) do return
+		defer {
+			controller_will_close(ctrl1)
+			release_controller(ctrl1)
+			controller_will_close(ctrl2)
+			release_controller(ctrl2)
+		}
+		id1 := controller_session_id(ctrl1)
+		id2 := controller_session_id(ctrl2)
+		testing.expect(t, session_set_client_override(st, id1, &c1))
+		testing.expect(t, session_set_client_override(st, id2, &c2))
+
+		controller_activate(ctrl1)
+		controller_set_mode(ctrl1, INPUT_MODE_JAPANESE)
+		controller_deactivate(ctrl1)
+
+		controller_activate(ctrl2)
+		controller_set_mode(ctrl2, INPUT_MODE_KANA)
+
+		check_menu_marks(t, ctrl1, .Romaji)
+		check_menu_marks(t, ctrl2, .Kana)
+
+		// Type in doc 2 (Kana): 't' -> か.
+		testing.expect(t, controller_send_key_event(ctrl2, make_raw_char_event("t", 0x11)))
+		testing.expect(t, send_key(ctrl2, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc2), "か")
+
+		// Switch focus back to doc 1 (Romaji): stays Romaji even though global source is Kana.
+		controller_deactivate(ctrl2)
+		controller_activate(ctrl1)
+		check_menu_marks(t, ctrl1, .Romaji)
+		check_menu_marks(t, ctrl2, .Kana)
+		testing.expect(t, send_ascii_string(ctrl1, "ka"))
+		testing.expect(t, send_key(ctrl1, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc1), "か")
+
+		// Switch doc 2 via menu to Roman: doc 1 remains Romaji with its own checkmark.
+		controller_deactivate(ctrl1)
+		controller_activate(ctrl2)
+		click_mode_menu(t, ctrl2, .Mode_Roman)
+		check_menu_marks(t, ctrl2, .Roman)
+		check_menu_marks(t, ctrl1, .Romaji)
+		testing.expect_value(t, fake_client_last_selected_mode(&fc2), INPUT_MODE_ROMAN)
 	}
 }

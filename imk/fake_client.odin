@@ -28,13 +28,16 @@ Fake_Client_Config :: struct {
 	ignore_replacement_range: bool, // insertText and setMarkedText ignore replacementRange and use cursor/marked
 	shorter_range_limit:      u32,  // if > 0, cap stringFromRange to at most this many UTF-16 units
 	shorter_keep_tail:        bool, // when capping left-side reads, keep the suffix closest to the cursor
-	throw_past_end:           bool, // stringFromRange returns false (exception) when req extends past doc end
+	throw_past_end:             bool, // stringFromRange returns false (exception) when req extends past doc end
+	throw_on_string_from_range: bool, // stringFromRange always returns false (unreadable text)
 	throw_on_insert:          bool, // insertText fails before mutating on every call
 	throw_on_insert_count:    int,  // if > 0, insertText fails before mutating and decrements this count
 	throw_after_insert:       bool, // insertText mutates document first, then returns false (post-mutation exception)
 	throw_after_insert_count: int,  // if > 0, insertText mutates first, decrements count, then returns false
-	throw_on_set_marked:      bool,
-	throw_on_bundle_id:       bool,
+	throw_on_set_marked:        bool,
+	throw_on_select_input_mode: bool,
+	on_select_input_mode:       proc(fc: ^Fake_Client, mode_id: string),
+	throw_on_bundle_id:         bool,
 	throw_on_marked_range:    bool,
 	throw_on_length:          bool,
 	throw_on_first_rect:      bool,
@@ -70,8 +73,11 @@ Fake_Client :: struct {
 	marked_range_calls:   int,
 	length_calls:         int,
 	string_from_calls:    int,
-	insert_text_calls:    int,
-	set_marked_calls:     int,
+	insert_text_calls:         int,
+	set_marked_calls:          int,
+	select_input_mode_calls:   int,
+	last_selected_mode_buf:    [128]u8,
+	last_selected_mode_len:    int,
 }
 
 // Initialize a Fake_Client with `initial_text` and cursor at the end of the text.
@@ -133,6 +139,7 @@ fake_client_table :: proc(fc: ^Fake_Client) -> Client {
 		string_from_range = fake_string_from_range,
 		insert_text       = fake_insert_text,
 		set_marked_text   = fake_set_marked_text,
+		select_input_mode = fake_select_input_mode,
 		window_level      = fake_window_level,
 		first_rect        = fake_first_rect,
 	}
@@ -338,7 +345,7 @@ fake_string_from_range :: proc(
 	fc.string_from_calls += 1
 	fake_maybe_mutate(fc, .String_From_Range, fc.string_from_calls)
 
-	if !range_valid(req) {
+	if fc.config.throw_on_string_from_range || !range_valid(req) {
 		return String_Result{actual = NOT_FOUND_RANGE}, false
 	}
 
@@ -576,6 +583,33 @@ fake_set_marked_text :: proc(
 			fc.sel_start_u16 = target_start + u32(sel_loc)
 			fc.sel_len_u16 = u32(sel_len)
 		}
+	}
+	return true
+}
+
+// Borrowed view of the last mode ID passed to Client.select_input_mode on `fc`.
+fake_client_last_selected_mode :: proc(fc: ^Fake_Client) -> string {
+	if fc == nil || fc.last_selected_mode_len <= 0 || fc.last_selected_mode_len > len(fc.last_selected_mode_buf) {
+		return ""
+	}
+	return string(fc.last_selected_mode_buf[:fc.last_selected_mode_len])
+}
+
+@(private = "file")
+fake_select_input_mode :: proc(data: rawptr, mode_id: string) -> (ok: bool) {
+	fc := (^Fake_Client)(data)
+	if fc == nil || len(mode_id) == 0 {
+		return false
+	}
+	fc.select_input_mode_calls += 1
+	if fc.config.throw_on_select_input_mode {
+		return false
+	}
+	n := min(len(mode_id), len(fc.last_selected_mode_buf))
+	copy(fc.last_selected_mode_buf[:n], transmute([]u8)mode_id[:n])
+	fc.last_selected_mode_len = n
+	if fc.config.on_select_input_mode != nil {
+		fc.config.on_select_input_mode(fc, mode_id)
 	}
 	return true
 }

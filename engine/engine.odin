@@ -106,12 +106,23 @@ Seg_Candidate_Kind :: enum u8 {
 	Single_Kanji,
 }
 
+Typed_Slot :: enum u8 {
+	None,
+	First_Whole,  // whole-composition typed letters at index 0 (Kana mode unless Japanese nearly certain)
+	First_Seg,    // single-segment typed letters at index 0 (Kana mode unless Japanese nearly certain)
+	Second_Whole, // whole-composition typed letters at index 1
+	Second_Seg,   // segment's own typed letters at index 1 (or 2 after whole-comp slot)
+	Page1_Last,   // Romaji unmatched typed letters at last place on page 1
+}
+
 Seg_Candidate :: struct {
 	surface:         string,
 	kind:            Seg_Candidate_Kind,
 	first_lid:       u16,
 	last_rid:        u16,
 	has_proper_noun: bool,
+	whole_comp:      bool,
+	typed_slot:      Typed_Slot,
 }
 
 Engine :: struct {
@@ -1616,7 +1627,7 @@ is_all_digits_surface :: proc(s: string) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "package")
 translit_pos_id :: proc(e: ^Engine, surface: string, kind: Seg_Candidate_Kind) -> u16 {
 	if !dict_loaded(e.dict) {
 		return 0

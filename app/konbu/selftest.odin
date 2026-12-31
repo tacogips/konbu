@@ -905,6 +905,10 @@ check_live_sequences :: proc() -> bool {
 		if !send_ascii_keys(ctrl, keys) || !fc.has_marked {
 			return false
 		}
+		// Advance the self-test synthetic clock past the calm typing-pause delay so the
+		// unfinished last segment also converts.
+		g_st_clock_ns += imk.CALM_PAUSE_MS * 1_000_000
+		imk.session_calm_timer_poll(st)
 		fmt.printf("fixture %s live=%s ", keys, imk.fake_client_text(&fc))
 		if imk.fake_client_text(&fc) != expected[i] {
 			fmt.eprintf("self-test FAIL: expected live %s\n", expected[i])
@@ -2433,6 +2437,13 @@ run_self_test :: proc(dict_path: string, typing_path: string, model_dir: string 
 	// 6d. Soak mid-focus lost-second-half and exact reading detection (S13 low 2).
 	scen_total += 1
 	if !check_soak_lost_second_half_detection(eng) {
+		return false
+	}
+	scen_passed += 1
+
+	// 6e. English eval settled-state scoring vs passing mid-word English switch.
+	scen_total += 1
+	if !check_english_eval_passing_switch(eng) {
 		return false
 	}
 	scen_passed += 1

@@ -10,7 +10,9 @@ import "core:unicode/utf8"
 import "konbu:core/compose"
 import "konbu:core/dict"
 import "konbu:core/kana"
+import "konbu:core/segs"
 import "konbu:dictfile"
+import "konbu:model"
 
 // ---------------------------------------------------------------------------
 // Synthetic dictionary + romaji builder for offline session tests (no downloads)
@@ -548,19 +550,26 @@ test_settling :: proc(t: ^testing.T) {
 	_, _ = type_ascii_string(&sess, "kyouha", &doc)
 	testing.expect_value(t, sess.comp.settled, u16(0))
 
-	// Add `いいてんき` (+5 kana, total 9 kana): `[0, 4)` (`きょうは`) has tail = 5 >= 4 and unchanged >= 2 displays -> settles!
-	_, _ = type_ascii_string(&sess, "iitenki", &doc)
-	testing.expect(t, sess.comp.settled >= 4, "first segment must settle once >= 4 kana follow and unchanged in 2 displays")
+	// Short texts up to `segs.CAP_KEEP_TAIL` (24 kana) must NOT settle early so context can revise them.
+	_, _ = type_ascii_string(&sess, "iitenkiiitenkiiitenkiiitenki", &doc) // 4 + 20 = 24 kana
+	testing.expect_value(t, sess.comp.reading, segs.CAP_KEEP_TAIL)
+	testing.expect_value(t, sess.comp.settled, u16(0))
+
+	// Crossing 24 kana activates settling: leading unchanged segments with >= 4 trailing kana settle.
+	_, _ = type_ascii_string(&sess, "iitenki", &doc) // 29 kana > 24
+	testing.expect(t, sess.comp.settled >= 4, "first segment must settle once reading > 24 and >= 4 kana follow")
 	settled_end := sess.comp.settled
 
 	// Verify settled segment is a fixed constraint: model scores trying to change it are rejected by rank.admissible.
-	settled_surface := ""
+	settled_buf: strings.Builder
+	strings.builder_init(&settled_buf)
+	defer strings.builder_destroy(&settled_buf)
 	for sg in session_display_segs(&sess) {
 		if sg.end <= settled_end {
-			settled_surface = strings.concatenate({settled_surface, sg.surface})
+			strings.write_string(&settled_buf, sg.surface)
 		}
 	}
-	defer delete(settled_surface)
+	settled_surface := strings.to_string(settled_buf)
 
 	cands := session_candidates(&sess)
 	if len(cands) > 0 {
@@ -1524,14 +1533,14 @@ test_backspace_into_settled_segment :: proc(t: ^testing.T) {
 	strings.builder_init(&doc)
 	defer strings.builder_destroy(&doc)
 
-	// Type "きょうはいいてんき" (9 kana) so "きょうは" -> "今日は" settles (4 settled, 5 trailing >= 4).
-	last, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+	// Type 29 kana (> 24) so "きょうは" -> "今日は" settles.
+	last, err := type_ascii_string(&sess, "kyouhaiitenkiiitenkiiitenkiiitenkiiitenki", &doc)
 	testing.expect_value(t, err, Error.None)
 	testing.expect(t, sess.comp.settled >= 4, fmt.tprintf("expected settled >= 4, got %d", sess.comp.settled))
-	testing.expect_value(t, last.reading, "きょうはいいてんき")
+	testing.expect_value(t, last.reading, "きょうはいいてんきいいてんきいいてんきいいてんきいいてんき")
 
-	// Backspace 5 times to remove "いいてんき", leaving settled "今日は" intact.
-	for _ in 0 ..< 5 {
+	// Backspace 25 times to remove the trailing 5x "いいてんき", leaving settled "今日は" intact.
+	for _ in 0 ..< 25 {
 		st, berr := session_key(&sess, Key{kind = .Backspace})
 		testing.expect_value(t, berr, Error.None)
 		last = st
@@ -1613,7 +1622,7 @@ test_resize_guards_and_stale_scores :: proc(t: ^testing.T) {
 		strings.builder_init(&doc)
 		defer strings.builder_destroy(&doc)
 
-		st, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+		st, err := type_ascii_string(&sess, "kyouhaiitenkiiitenkiiitenkiiitenkiiitenki", &doc)
 		testing.expect_value(t, err, Error.None)
 		testing.expect(t, sess.settled_end >= 4, "expected settled_end >= 4")
 		settled_before := sess.settled_end
@@ -1627,14 +1636,18 @@ test_resize_guards_and_stale_scores :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.marked, marked_before)
 		testing.expect_value(t, session_display_segs(&sess)[0].end, u16(4))
 
-		// Move focus to unsettled segment 1 (`いい`, [4, 6)) and shrink it: settled prefix [0, 4) stays intact!
-		_, _ = session_key(&sess, Key{kind = .Right})
+		// Move focus to the final unsettled segment and shrink it: settled prefix [0, 4) stays intact!
+		last_seg := len(session_display_segs(&sess)) - 1
+		for _ in 0 ..< last_seg {
+			_, _ = session_key(&sess, Key{kind = .Right})
+		}
+		last_end_before := session_display_segs(&sess)[last_seg].end
 		st, err = session_key(&sess, Key{kind = .Left, mods = {.Shift}})
 		testing.expect_value(t, err, Error.None)
 		testing.expect_value(t, sess.settled_end, settled_before)
 		testing.expect_value(t, session_display_segs(&sess)[0].end, u16(4))
 		testing.expect_value(t, session_display_segs(&sess)[0].surface, "今日は")
-		testing.expect_value(t, session_display_segs(&sess)[1].end, u16(5))
+		testing.expect_value(t, session_display_segs(&sess)[last_seg].end, last_end_before - 1)
 	}
 
 	// (d1) Pre-resize scores arriving after resize must NOT apply to post-resize candidates.
@@ -1845,13 +1858,13 @@ test_backspace_into_settled_then_type_and_score :: proc(t: ^testing.T) {
 		strings.builder_init(&doc)
 		defer strings.builder_destroy(&doc)
 
-		// Settle `[0, 4)` (`きょうは` -> `今日は`).
-		_, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+		// Settle `[0, 4)` (`きょうは` -> `今日は`) once reading exceeds 24 kana.
+		_, err := type_ascii_string(&sess, "kyouhaiitenkiiitenkiiitenkiiitenkiiitenki", &doc)
 		testing.expect_value(t, err, Error.None)
 		testing.expect(t, sess.settled_end >= 4, "expected settled_end >= 4")
 
-		// Backspace 6 times: `きょうはいいてんき` (9) -> `きょう` (3), shrinking into settled `[0, 4)`.
-		for _ in 0 ..< 6 {
+		// Backspace 26 times: 29 kana -> `きょう` (3), shrinking into settled `[0, 4)`.
+		for _ in 0 ..< 26 {
 			_, berr := session_key(&sess, Key{kind = .Backspace})
 			testing.expect_value(t, berr, Error.None)
 		}
@@ -1895,11 +1908,11 @@ test_backspace_into_settled_then_type_and_score :: proc(t: ^testing.T) {
 		strings.builder_init(&doc)
 		defer strings.builder_destroy(&doc)
 
-		_, err := type_ascii_string(&sess, "kyouhaiitenki", &doc)
+		_, err := type_ascii_string(&sess, "kyouhaiitenkiiitenkiiitenkiiitenkiiitenki", &doc)
 		testing.expect_value(t, err, Error.None)
 		testing.expect(t, sess.settled_end >= 4, "expected settled_end >= 4")
 
-		for _ in 0 ..< 6 {
+		for _ in 0 ..< 26 {
 			_, berr := session_key(&sess, Key{kind = .Backspace})
 			testing.expect_value(t, berr, Error.None)
 		}
@@ -2753,15 +2766,16 @@ test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
 		strings.builder_init(&doc)
 		defer strings.builder_destroy(&doc)
 
-		for r in "わたしはねこです" {
+		base_rd := "わたしはねこですわたしはねこですわたしはねこですねこ" // 26 kana (> 24)
+		for r in base_rd {
 			_, err := session_key(&sess, Key{kind = .Char, r = r})
 			testing.expect_value(t, err, Error.None)
 			assert_display_segs_cover_reading(t, &sess, "LT1-c1-type")
 		}
 		st := deliver_equal_scores(t, &sess)
 		assert_display_segs_cover_reading(t, &sess, "LT1-c1-scores1")
-		testing.expect_value(t, sess.comp.settled, u16(4))
-		testing.expect_value(t, st.marked, "私は猫です")
+		testing.expect(t, sess.comp.settled >= 4)
+		testing.expect_value(t, st.marked, "私は猫です私は猫です私は猫です猫")
 
 		err: Error
 		st, err = session_set_live(&sess, false)
@@ -2780,12 +2794,12 @@ test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
 		assert_display_segs_cover_reading(t, &sess, "LT1-c1-space")
 		testing.expect_value(t, st.mode, compose.Mode.Convert)
 		testing.expect(t, strings.has_prefix(st.marked, "私は"))
-		testing.expect_value(t, st.marked, "私は猫ですよ")
+		testing.expect_value(t, st.marked, "私は猫です私は猫です私は猫です猫よ")
 
 		st, err = session_key(&sess, Key{kind = .Enter})
 		testing.expect_value(t, err, Error.None)
-		testing.expect_value(t, st.inserted, "私は猫ですよ")
-		testing.expect_value(t, st.inserted_reading, "わたしはねこですよ")
+		testing.expect_value(t, st.inserted, "私は猫です私は猫です私は猫です猫よ")
+		testing.expect_value(t, st.inserted_reading, "わたしはねこですわたしはねこですわたしはねこですねこよ")
 	}
 
 	// Case 2: scores arrive AFTER Space
@@ -2794,12 +2808,12 @@ test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr, runtime.Allocator_Error.None)
 		defer session_destroy(&sess)
 
-		for r in "わたしはねこです" {
+		for r in "わたしはねこですわたしはねこですわたしはねこですねこ" {
 			_, err := session_key(&sess, Key{kind = .Char, r = r})
 			testing.expect_value(t, err, Error.None)
 		}
 		_ = deliver_equal_scores(t, &sess)
-		testing.expect_value(t, sess.comp.settled, u16(4))
+		testing.expect(t, sess.comp.settled >= 4)
 
 		_, err := session_set_live(&sess, false)
 		testing.expect_value(t, err, Error.None)
@@ -2813,12 +2827,12 @@ test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
 
 		st = deliver_equal_scores(t, &sess)
 		assert_display_segs_cover_reading(t, &sess, "LT1-c2-scores-after")
-		testing.expect_value(t, st.marked, "私は猫ですよ")
+		testing.expect_value(t, st.marked, "私は猫です私は猫です私は猫です猫よ")
 
 		st, err = session_key(&sess, Key{kind = .Enter})
 		testing.expect_value(t, err, Error.None)
-		testing.expect_value(t, st.inserted, "私は猫ですよ")
-		testing.expect_value(t, st.inserted_reading, "わたしはねこですよ")
+		testing.expect_value(t, st.inserted, "私は猫です私は猫です私は猫です猫よ")
+		testing.expect_value(t, st.inserted_reading, "わたしはねこですわたしはねこですわたしはねこですねこよ")
 	}
 
 	// Case 3: live off -> scores arrive -> live back ON
@@ -2827,12 +2841,12 @@ test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr, runtime.Allocator_Error.None)
 		defer session_destroy(&sess)
 
-		for r in "わたしはねこです" {
+		for r in "わたしはねこですわたしはねこですわたしはねこですねこ" {
 			_, err := session_key(&sess, Key{kind = .Char, r = r})
 			testing.expect_value(t, err, Error.None)
 		}
 		_ = deliver_equal_scores(t, &sess)
-		testing.expect_value(t, sess.comp.settled, u16(4))
+		testing.expect(t, sess.comp.settled >= 4)
 
 		_, err := session_set_live(&sess, false)
 		testing.expect_value(t, err, Error.None)
@@ -2843,12 +2857,12 @@ test_l1_lt1_settled_prefix_preserved_across_live_toggle :: proc(t: ^testing.T) {
 		st, err2 := session_set_live(&sess, true)
 		testing.expect_value(t, err2, Error.None)
 		assert_display_segs_cover_reading(t, &sess, "LT1-c3-live-back-on")
-		testing.expect_value(t, st.marked, "私は猫ですよ")
+		testing.expect_value(t, st.marked, "私は猫です私は猫です私は猫です猫よ")
 
 		st, err = session_key(&sess, Key{kind = .Enter})
 		testing.expect_value(t, err, Error.None)
-		testing.expect_value(t, st.inserted, "私は猫ですよ")
-		testing.expect_value(t, st.inserted_reading, "わたしはねこですよ")
+		testing.expect_value(t, st.inserted, "私は猫です私は猫です私は猫です猫よ")
+		testing.expect_value(t, st.inserted_reading, "わたしはねこですわたしはねこですわたしはねこですねこよ")
 	}
 }
 
@@ -5422,13 +5436,18 @@ test_k1_direct_kana_voicing_and_punctuation :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(st48.inserted_reading, "か゛"), "committed reading has が, not か゛")
 	}
 
-	// 4. Voicing after a settled part preserves settled prefix segments intact.
+	// 4. Voicing after a settled part preserves settled prefix segments intact (and <= 24 kana stays unsettled).
 	{
 		sess, serr := session_init(&eng, live = true, model_off = true)
 		testing.expect_value(t, serr, runtime.Allocator_Error.None)
 		defer session_destroy(&sess)
 
-		for r in ([]rune{'き', 'ょ', 'う', 'は', 'い', 'い', 'て', 'ん', 'き'}) {
+		for r in "きょうはいいてんきいいてんきいいてんきいいてんき" { // 24 kana
+			_, err := session_key(&sess, Key{kind = .Char, r = r, jis_kana = true})
+			testing.expect_value(t, err, Error.None)
+		}
+		testing.expect_value(t, sess.settled_end, u16(0))
+		for r in "いいてんき" { // 29 kana (> 24)
 			_, err := session_key(&sess, Key{kind = .Char, r = r, jis_kana = true})
 			testing.expect_value(t, err, Error.None)
 		}
@@ -5536,8 +5555,17 @@ test_k1_direct_kana_voicing_and_punctuation :: proc(t: ^testing.T) {
 		live_kana := [?]rune{'き', 'か'}
 		sweep_voicing_oom(t, &eng, true, live_kana[:], "きか", "気化", "きが", "飢餓")
 
-		settle_kana := [?]rune{'き', 'ょ', 'う', 'い', 'い', 'き', 'か'}
-		sweep_voicing_oom(t, &eng, true, settle_kana[:], "きょういいきか", "今日いい気化", "きょういいきが", "今日いい飢餓")
+		settle_kana := [?]rune{
+			'き', 'ょ', 'う',
+			'い', 'い', 'い', 'い', 'い', 'い', 'い', 'い', 'い', 'い',
+			'い', 'い', 'い', 'い', 'い', 'い', 'い', 'い', 'い', 'い',
+			'き', 'か',
+		}
+		sweep_voicing_oom(t, &eng, true, settle_kana[:],
+			"きょういいいいいいいいいいいいいいいいいいいいきか",
+			"今日いいいいいいいいいいいいいいいいいいいい気化",
+			"きょういいいいいいいいいいいいいいいいいいいいきが",
+			"今日いいいいいいいいいいいいいいいいいいいい飢餓")
 
 		classic_kana := [?]rune{'き', 'か'}
 		sweep_voicing_oom(t, &eng, false, classic_kana[:], "きか", "きか", "きが", "きが")
@@ -5802,7 +5830,7 @@ test_split_settled_word_keeps_neighbor :: proc(t: ^testing.T) {
 	s, _ := session_init(&eng, live = true, model_off = true)
 	defer session_destroy(&s)
 	s.word_navigation = true
-	for r in "はしをみるあした" {
+	for r in "はしをみるあしたはしをみるあしたはしをみるあしたみる" { // 26 kana (> 24)
 		_, err := session_key(&s, Key{kind = .Char, r = r})
 		testing.expect_value(t, err, Error.None)
 	}
@@ -5820,4 +5848,1358 @@ test_split_settled_word_keeps_neighbor :: proc(t: ^testing.T) {
 	if !testing.expect(t,len(s.settled_segs) >= 2) do return
 	testing.expect_value(t, s.settled_segs[0].surface,"箸")
 	testing.expect_value(t, s.settled_segs[1].surface,"を")
+}
+
+@(test)
+test_english_ambiguity_and_candidate_list :: proc(t: ^testing.T) {
+	local_entries := [?]Sess_Mock_Entry{
+		{"まけ", "負け", 3, 3, 2000},
+		{"まけ", "負", 3, 3, 2600},
+		{"よう", "よう", 3, 3, 1800},
+		{"よう", "用", 3, 3, 2200},
+		{"を", "を", 5, 5, 1000},
+		{"ま", "ま", 3, 3, 2500},
+		{"くいり", "杭入り", 3, 3, 2000}, // Kana-mode dictionary word test
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(local_entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	lookup :: proc(w: string) -> bool {
+		switch strings.to_lower(w, context.temp_allocator) {
+		case "make", "you", "hello", "test", "abc":
+			return true
+		}
+		return false
+	}
+	type_latin :: proc(s: ^Session, text: string) -> (Step_Output, Error) {
+		out: Step_Output
+		for i in 0 ..< len(text) {
+			c := text[i]
+			var_out, err := session_key(s, Key{kind = .Char, r = rune(c), latin = c})
+			if err != .None do return var_out, err
+			out = var_out
+		}
+		return out, .None
+	}
+
+	// 1. Ambiguous word ("make" -> "まけ", single dict word): shows Japanese at once, not English.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.english_lookup = lookup
+
+		out, err := type_latin(&s, "make")
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, s.english.matched)
+		testing.expect(t, s.english.ambiguous)
+		testing.expect(t, !s.english.visible)
+		testing.expect_value(t, out.marked, "負け")
+
+		// Space opens candidate list holding both Japanese candidates and typed English spelling.
+		out, err = session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Choose)
+		cands, focused := session_seg_candidates(&s)
+		testing.expect(t, len(cands) >= 2)
+		testing.expect_value(t, focused, 0)
+		testing.expect_value(t, cands[0].surface, "負け")
+		testing.expect_value(t, cands[1].surface, "make")
+
+		// Picking English ("2") fixes it; typing more kana keeps the picked English word fixed.
+		out, err = session_key(&s, Key{kind = .Char, r = '2'})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Edit)
+		testing.expect_value(t, out.marked, "make")
+		out, err = type_latin(&s, "wo")
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, out.marked, "makeを")
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		testing.expect_value(t, fin.inserted, "makeを")
+	}
+
+	// 2. Capital letters & non-ambiguous words ("Make", "test"): English shown at once,
+	//    Space opens list with Japanese first and exact typed capitalization second, Escape restores English.
+	{
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.english_lookup = lookup
+
+		out, err := type_latin(&s, "Make")
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, s.english.matched && !s.english.ambiguous && s.english.visible)
+		testing.expect_value(t, out.marked, "Make")
+
+		out, err = session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Choose)
+		cands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(cands) >= 2)
+		testing.expect(t, cands[0].surface != "Make")
+		testing.expect_value(t, cands[1].surface, "Make")
+
+		// Escape restores shown English word without committing.
+		out, err = session_key(&s, Key{kind = .Escape})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Edit)
+		testing.expect(t, s.english.visible)
+		testing.expect_value(t, out.marked, "Make")
+
+		// Second Space still offers both Japanese and "Make"; Down selects "Make" and Enter commits it.
+		out, err = session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, err, Error.None)
+		out, err = session_key(&s, Key{kind = .Down})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, out.marked, "Make")
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		testing.expect_value(t, fin.inserted, "Make")
+	}
+
+	// 3. Backspace into and out of an ambiguous word ("makex" -> BS -> "make" -> BS -> "ま").
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.english_lookup = lookup
+
+		_, err := type_latin(&s, "makex")
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, !s.english.matched && !s.english.ambiguous && !s.english.visible)
+
+		out, berr := session_key(&s, Key{kind = .Backspace})
+		testing.expect_value(t, berr, Error.None)
+		testing.expect(t, s.english.matched && s.english.ambiguous && !s.english.visible)
+		testing.expect_value(t, english_word(&s), "make")
+		testing.expect_value(t, out.marked, "負け")
+
+		// Backspace out of the word clears matched/ambiguous.
+		out, berr = session_key(&s, Key{kind = .Backspace})
+		testing.expect_value(t, berr, Error.None)
+		testing.expect(t, !s.english.matched && !s.english.ambiguous && !s.english.visible)
+		testing.expect_value(t, out.marked, "ま")
+	}
+
+	// 4. Kana mode: without a model (`model_off = true`), dictionary word ("くいり") is marked
+	//    matched + ambiguous via `english_lookup`; with a model active (`model_off = false`),
+	//    Point 7 replaces `likely_english` with `kana_decide` and keeps Japanese shown until decision.
+	{
+		s_off, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s_off)
+		s_off.english_lookup = lookup
+
+		kana_word := [3]rune{'く', 'い', 'り'}
+		latin_word := [3]u8{'a', 'b', 'c'}
+		out_off: Step_Output
+		for i in 0 ..< 3 {
+			var_out, err := session_key(&s_off, Key{kind = .Char, r = kana_word[i], latin = latin_word[i], jis_kana = true})
+			testing.expect_value(t, err, Error.None)
+			out_off = var_out
+		}
+		testing.expect(t, s_off.english.matched && s_off.english.ambiguous && !s_off.english.visible)
+		testing.expect_value(t, out_off.marked, "杭入り")
+
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.english_lookup = lookup
+
+		out: Step_Output
+		for i in 0 ..< 3 {
+			var_out, err := session_key(&s, Key{kind = .Char, r = kana_word[i], latin = latin_word[i], jis_kana = true})
+			testing.expect_value(t, err, Error.None)
+			out = var_out
+		}
+		testing.expect(t, s.english.kana_decide && !s.english.matched && !s.english.ambiguous && !s.english.visible)
+		testing.expect_value(t, out.marked, "杭入り")
+	}
+
+	// 5. Pure Self-LM decision rule (`should_prefer_english`) & whitespace-only left context:
+	//    ignores kkc_log_prob, requires non-whitespace left or lexical right context,
+	//    margin 0 with lexical right context, baseline-adjusted d - b > 0.5 with left context only.
+	{
+		// Finding 4: whitespace-only left context counts as no left context.
+		testing.expect(t, !english_has_left_context(""))
+		testing.expect(t, !english_has_left_context("   "))
+		testing.expect(t, !english_has_left_context("\t"))
+		testing.expect(t, !english_has_left_context("　"))
+		testing.expect(t, !english_has_left_context(" \t　 "))
+		testing.expect(t, !english_has_left_context("前の文\n   \t"))
+		testing.expect(t, english_has_left_context("前の文"))
+		testing.expect(t, english_has_left_context("前の文 "))
+		testing.expect(t, english_has_left_context("a "))
+
+		jp := model.Score{kkc_log_prob = -0.2, log_prob = -0.2 - 3.0, has_kkc_log_prob = true}         // self_lm = -3.0
+		en_win := model.Score{kkc_log_prob = -14.0, log_prob = -14.0 - 2.0, has_kkc_log_prob = true}   // self_lm = -2.0 (d = +1.0)
+		en_small := model.Score{kkc_log_prob = -14.0, log_prob = -14.0 - 2.7, has_kkc_log_prob = true} // self_lm = -2.7 (d = +0.3)
+		// Biased Japanese-trained model: empty context has b = -2.0; English left context shifts d to -0.5
+		// (raw d < 0, but d - b = +1.5 > 0.5), whereas small lift d = -1.7 gives d - b = +0.3 <= 0.5.
+		jp_bias := model.Score{kkc_log_prob = -0.2, log_prob = -0.2 - 1.0, has_kkc_log_prob = true}         // self_lm = -1.0
+		en_bias_win := model.Score{kkc_log_prob = -14.0, log_prob = -14.0 - 1.5, has_kkc_log_prob = true}   // self_lm = -1.5 (d = -0.5)
+		en_bias_small := model.Score{kkc_log_prob = -14.0, log_prob = -14.0 - 2.7, has_kkc_log_prob = true} // self_lm = -2.7 (d = -1.7)
+		en_bias_jp := model.Score{kkc_log_prob = -14.0, log_prob = -14.0 - 3.3, has_kkc_log_prob = true}    // self_lm = -3.3 (d = -2.3)
+		no_sep := model.Score{log_prob = -0.1, has_kkc_log_prob = false}
+
+		// No context or whitespace-only left context -> always false.
+		testing.expect(t, !should_prefer_english(jp, en_win, "", "", {}, true, -2.0))
+		testing.expect(t, !should_prefer_english(jp, en_win, "   \t　", "", {}, true, -2.0))
+		// Missing KKC/Self-LM separation -> always false.
+		testing.expect(t, !should_prefer_english(no_sep, en_win, "I love ", " very much"))
+		// Both sides (lexical right context): d > 0.0 -> true even without base_diff; tie -> false.
+		testing.expect(t, should_prefer_english(jp, en_small, "ビルドするには", "コマンドを実行します"))
+		testing.expect(t, !should_prefer_english(jp, jp, "ビルドするには", "コマンドを実行します"))
+		// Left context only: without base_diff (`has_base == false`) stays Japanese.
+		testing.expect(t, !should_prefer_english(jp, en_win, "ソースコードをダウンロードして", ""))
+		// Left context only with baseline b = -2.0:
+		//   d = -0.5 -> d - b = +1.5 > 0.5 -> English (even though raw d < 0!)
+		//   d = -1.7 -> d - b = +0.3 <= 0.5 -> Japanese
+		//   d = -2.3 -> d - b = -0.3 <= 0.5 -> Japanese
+		testing.expect(t, should_prefer_english(jp_bias, en_bias_win, "ソースコードをダウンロードして", "", {}, true, -2.0))
+		testing.expect(t, !should_prefer_english(jp_bias, en_bias_small, "ソースコードをダウンロードして", "", {}, true, -2.0))
+		testing.expect(t, !should_prefer_english(jp_bias, en_bias_jp, "試合は", "", {}, true, -2.0))
+	}
+}
+
+@(test)
+test_short_text_does_not_settle_early :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, _ := init(md.view)
+	defer destroy(&eng)
+
+	// 1. Short texts <= 24 kana stay unsettled (both normal typing and JIS voicing),
+	//    while a user's own candidate choice stays fixed.
+	sess, _ := session_init(&eng, live = true, model_off = true)
+	defer session_destroy(&sess)
+	doc: strings.Builder
+	strings.builder_init(&doc)
+	defer strings.builder_destroy(&doc)
+
+	_, err := type_ascii_string(&sess, "kyouhaiitenki", &doc) // 9 kana
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.comp.settled, u16(0))
+	testing.expect_value(t, sess.settled_end, u16(0))
+
+	// JIS voicing on <= 24 kana must also not settle.
+	_, err = session_key(&sess, Key{kind = .Char, r = 'か', jis_kana = true})
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Char, r = '゛', jis_kana = true})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, sess.comp.settled, u16(0))
+	testing.expect_value(t, sess.settled_end, u16(0))
+
+	// User choice in Choose still pins segment 0 even though settled_end == 0.
+	_, err = session_key(&sess, Key{kind = .Space})
+	testing.expect_value(t, err, Error.None)
+	_, err = session_key(&sess, Key{kind = .Char, r = '1'})
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, sess.display_segs[0].fixed)
+	testing.expect_value(t, sess.settled_end, u16(0))
+}
+
+@(test)
+test_typed_letters_kana_and_romaji_all_points :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"ちり", "地理", 3, 3, 1800},
+		{"ちり", "散り", 3, 3, 2400},
+		{"か", "か", 3, 3, 900},
+		{"か", "蚊", 3, 3, 2600},
+		{"が", "が", 3, 3, 900},
+		{"ち", "血", 3, 3, 2000},
+		{"らの", "らの", 3, 3, 2000},
+		{"のら", "野良", 3, 3, 1800},
+		{"みこ", "巫女", 3, 3, 1800},
+		{"な", "な", 5, 5, 900},
+		{"こんぶ", "昆布", 3, 3, 1800},
+		{"を", "を", 5, 5, 900},
+		{"ぬ", "ぬ", 3, 3, 2000},
+		{"はし", "橋", 3, 3, 1800},
+		{"はし", "箸", 3, 3, 2100},
+		{"はし", "端", 3, 3, 2400},
+		{"きかい", "機会", 3, 3, 1500},
+		{"きかい", "機械", 3, 3, 1600},
+		{"きかい", "奇怪", 3, 3, 1700},
+		{"きかい", "喜界", 3, 3, 1800},
+		{"きかい", "気海", 3, 3, 1900},
+		{"きかい", "鬼界", 3, 3, 2000},
+		{"きかい", "器械", 3, 3, 2100},
+		{"きかい", "鬼海", 3, 3, 2200},
+		{"きかい", "気会", 3, 3, 2300},
+		{"きかい", "棋界", 3, 3, 2400},
+		{"まけ", "負け", 3, 3, 1800},
+		{"あ", "あ", 3, 3, 1800},
+		{"あ", "亜", 3, 3, 1900},
+		{"あ", "阿", 3, 3, 2000},
+		{"あ", "唖", 3, 3, 2100},
+		{"あ", "娃", 3, 3, 2200},
+		{"あ", "蛙", 3, 3, 2300},
+		{"あ", "鴉", 3, 3, 2400},
+		{"あ", "窪", 3, 3, 2500},
+		{"あ", "吾", 3, 3, 2600},
+		{"きゃ", "キャ", 3, 3, 2000},
+		{"き", "木", 3, 3, 2000},
+		{"ちりか", "地理か", 3, 3, 3200}, // higher cost than 地理+か so 2-segment path wins!
+	}
+	romaji := [?]Sess_Mock_Romaji{
+		{"a", "あ", ""}, {"i", "い", ""}, {"u", "う", ""}, {"e", "え", ""}, {"o", "お", ""},
+		{"ka", "か", ""}, {"ki", "き", ""}, {"ku", "く", ""}, {"ke", "け", ""}, {"ko", "こ", ""},
+		{"kya", "きゃ", ""}, {"bu", "ぶ", ""}, {"ma", "ま", ""}, {"wo", "を", ""},
+		{"n", "ん", ""}, {"nn", "ん", ""},
+	}
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, err := init(md.view)
+	testing.expect_value(t, err, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	lookup :: proc(w: string) -> bool {
+		return w == "make" || w == "Make"
+	}
+
+	type_kana_letters :: proc(s: ^Session, kanas: []rune, letters: string) -> (Step_Output, Error) {
+		out: Step_Output
+		for r, i in kanas {
+			c: u8 = letters[i] if i < len(letters) else 0
+			o, e := session_key(s, Key{kind = .Char, r = r, latin = c, jis_kana = true})
+			if e != .None do return o, e
+			out = o
+		}
+		return out, .None
+	}
+
+	type_romaji :: proc(s: ^Session, text: string) -> (Step_Output, Error) {
+		out: Step_Output
+		for i in 0 ..< len(text) {
+			c := text[i]
+			latin := c if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) else u8(0)
+			o, e := session_key(s, Key{kind = .Char, r = rune(c), latin = latin})
+			if e != .None do return o, e
+			out = o
+		}
+		return out, .None
+	}
+
+	// 1 & 2. Kana mode `alt` (ちりか -> 2 segments 地理|か, unknown to lookup):
+	//        NOT collapsed on Space; seg 0 offers [0] 地理, [1] alt (whole_comp), [2] al;
+	//        seg 1 (か, 1 letter) offers no letters; choosing alt replaces whole composition.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+		s.english_lookup = lookup
+
+		out, e := type_kana_letters(&s, []rune{'ち', 'り', 'か'}, "alt")
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.marked, "地理か")
+		testing.expect_value(t, len(s.display_segs), 2)
+
+		out, e = session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Choose)
+		// Segments must NOT be collapsed before choosing!
+		testing.expect_value(t, len(s.display_segs), 2)
+		testing.expect_value(t, s.focused_seg, 0)
+		cands, focused := session_seg_candidates(&s)
+		testing.expect_value(t, focused, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, "地理")
+		testing.expect_value(t, cands[1].surface, "alt")
+		testing.expect(t, cands[1].whole_comp)
+		testing.expect_value(t, cands[1].typed_slot, Typed_Slot.Second_Whole)
+		testing.expect_value(t, cands[2].surface, "al")
+		testing.expect(t, !cands[2].whole_comp)
+		testing.expect_value(t, cands[2].typed_slot, Typed_Slot.Second_Seg)
+
+		// Segment 1 (1 letter 't') must NOT offer single-letter "t".
+		seg1_cands := word_candidates(&s, 1)
+		for sc in seg1_cands {
+			testing.expect(t, sc.surface != "t")
+		}
+
+		// Previewing whole-comp "alt" (Down) shows "alt"; Up restores "地理か" without collapsing!
+		out, e = session_key(&s, Key{kind = .Down})
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.marked, "alt")
+		testing.expect(t, s.whole_comp_preview)
+		testing.expect_value(t, len(s.display_segs), 2)
+
+		// Moving Right while previewing whole-comp restores Japanese segments cleanly.
+		out, e = session_key(&s, Key{kind = .Right})
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, s.focused_seg, 1)
+		testing.expect_value(t, out.marked, "地理か")
+		testing.expect(t, !s.whole_comp_preview)
+
+		// Back Left to seg 0, choose digit 3 ("al") -> fixes only seg 0 -> "alか".
+		out, e = session_key(&s, Key{kind = .Left})
+		testing.expect_value(t, e, Error.None)
+		out, e = session_key(&s, Key{kind = .Char, r = '3'})
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Edit)
+		testing.expect_value(t, out.marked, "alか")
+		testing.expect_value(t, len(s.display_segs), 2)
+		testing.expect(t, s.display_segs[0].fixed)
+
+		// Re-open Space, choose digit 2 ("alt") -> replaces whole composition!
+		out, e = session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, e, Error.None)
+		out, e = session_key(&s, Key{kind = .Char, r = '2'})
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.mode, compose.Mode.Edit)
+		testing.expect_value(t, out.marked, "alt")
+		testing.expect_value(t, len(s.display_segs), 1)
+		testing.expect(t, s.display_segs[0].fixed)
+
+		// Typing more kana keeps "alt" fixed; Enter commits "altを".
+		out, e = session_key(&s, Key{kind = .Char, r = 'を', jis_kana = true})
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.marked, "altを")
+		fin, ferr := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, ferr, Error.None)
+		testing.expect_value(t, fin.inserted, "altを")
+	}
+
+	// 1b. Capitals, unknown words, 2-letter words, Japanese word with letter keys only, 1-letter only, classic mode.
+	{
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+
+		// Capitals ("Alt") kept verbatim as second candidate.
+		_, _ = type_kana_letters(&s, []rune{'ち', 'り', 'か'}, "Alt")
+		_, _ = session_key(&s, Key{kind = .Space})
+		cands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(cands) >= 3 && cands[0].surface == "地理" && cands[1].surface == "Alt" && cands[2].surface == "Al")
+		// Enter while focused on "Alt" commits "Alt" directly; Undo restores reading and Space still offers both!
+		_, _ = session_key(&s, Key{kind = .Down})
+		fin, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, fin.inserted, "Alt")
+		undo_out, uerr := session_key(&s, Key{kind = .Undo})
+		testing.expect_value(t, uerr, Error.None)
+		testing.expect_value(t, undo_out.marked, "地理か")
+		testing.expect(t, s.english.suppress_auto)
+		_, _ = session_key(&s, Key{kind = .Space})
+		ucands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(ucands) >= 2 && ucands[0].surface == "地理" && ucands[1].surface == "Alt")
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// 1-letter only in Kana mode ("a" -> ち): nothing offered.
+		_, _ = type_kana_letters(&s, []rune{'ち'}, "a")
+		_, _ = session_key(&s, Key{kind = .Space})
+		one_cands, _ := session_seg_candidates(&s)
+		for c in one_cands {
+			testing.expect(t, c.surface != "a")
+		}
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// 2-letter Japanese word typed with letter keys only ("fd" -> はし -> 橋): "fd" second.
+		_, _ = type_kana_letters(&s, []rune{'は', 'し'}, "fd")
+		_, _ = session_key(&s, Key{kind = .Space})
+		jp_cands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(jp_cands) >= 3 && jp_cands[0].surface == "橋" && jp_cands[1].surface == "fd" && jp_cands[2].surface == "箸")
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// Classic mode (live=false): Space converts, second Space opens list with typed letters second.
+		_, _ = session_set_live(&s, false)
+		_, _ = type_kana_letters(&s, []rune{'ら', 'の'}, "ok")
+		_, _ = session_key(&s, Key{kind = .Space}) // Convert
+		_, _ = session_key(&s, Key{kind = .Space}) // Choose
+		ok_cands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(ok_cands) >= 2 && ok_cands[0].surface == "らの" && ok_cands[1].surface == "ok")
+	}
+
+	// 2b & 4. Kana mode mixed keys (digits, symbols, voicing), Backspace, Escape, resize, cap-trim.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		// Letters followed by digit ('1' -> ぬ, latin=0): whole comp NOT offered; seg 0 ("al") IS offered.
+		_, _ = type_kana_letters(&s, []rune{'ち', 'り'}, "al")
+		_, _ = session_key(&s, Key{kind = .Char, r = 'ぬ', jis_kana = true})
+		_, _ = session_key(&s, Key{kind = .Space})
+		c0, _ := session_seg_candidates(&s)
+		testing.expect(t, len(c0) >= 2 && c0[0].surface == "地理" && c0[1].surface == "al" && !c0[1].whole_comp)
+		for c in c0 {
+			testing.expect(t, !c.whole_comp)
+		}
+		_, _ = session_key(&s, Key{kind = .Escape})
+		// Backspace removes ぬ -> now letters-only again!
+		_, _ = session_key(&s, Key{kind = .Backspace})
+		_, _ = type_kana_letters(&s, []rune{'か'}, "t")
+		// Voicing key (゛) voices か -> が: whole-comp no longer letters-only, seg 0 still offers "al"!
+		_, _ = session_key(&s, Key{kind = .Char, r = '゛', jis_kana = true})
+		testing.expect_value(t, active_reading(&s), "ちりが")
+		testing.expect(t, !s.english.kana_decide && !s.english.visible)
+		_, _ = session_key(&s, Key{kind = .Space})
+		vc, _ := session_seg_candidates(&s)
+		testing.expect(t, len(vc) >= 2 && vc[0].surface == "地理" && vc[1].surface == "al" && !vc[1].whole_comp)
+		// Resize seg 0 right to include voiced が (Shift+Right -> [0..3) ちりが): not all Latin -> nothing offered!
+		_, _ = session_key(&s, Key{kind = .Right, mods = {.Shift}})
+		rc, _ := session_seg_candidates(&s)
+		for c in rc {
+			testing.expect(t, c.typed_slot == .None)
+		}
+		// Resize back left (Shift+Left -> [0..2) ちり): exact letters "al" offered again!
+		_, _ = session_key(&s, Key{kind = .Left, mods = {.Shift}})
+		rc2, _ := session_seg_candidates(&s)
+		testing.expect(t, len(rc2) >= 2 && rc2[1].surface == "al")
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// First Escape (raw kana) keeps letters tracked for Space!
+		_, _ = session_key(&s, Key{kind = .Backspace}) // remove が -> ちり ("al")
+		_, _ = session_key(&s, Key{kind = .Escape})    // raw kana ちり
+		_, _ = session_key(&s, Key{kind = .Space})
+		ec, _ := session_seg_candidates(&s)
+		testing.expect(t, len(ec) >= 2 && ec[1].surface == "al")
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// Automatic cap-trim (>40 kana): remaining segments keep exact letters!
+		for _ in 0 ..< 22 {
+			_, _ = type_kana_letters(&s, []rune{'ち', 'り'}, "al")
+		}
+		testing.expect(t, s.typed.prefix_trimmed)
+		testing.expect(t, s.comp.reading > 0 && s.comp.reading <= 40)
+		_, _ = session_key(&s, Key{kind = .Space})
+		tc, _ := session_seg_candidates(&s)
+		// Every 2-kana segment ちり still offers "al" as second candidate!
+		testing.expect(t, len(tc) >= 2 && tc[1].surface == "al")
+	}
+
+	// 3 & 6. Romaji mode: matched -> index 1; unmatched -> last place on page 1 (Japanese 0..7 unchanged);
+	//        no duplicate with transliteration; 1 letter -> nothing; multi-seg `alt` offers `alt` on page 1.
+	{
+		s, _ := session_init(&eng, live = true, model_off = true)
+		defer session_destroy(&s)
+		s.english_lookup = lookup
+		s.word_navigation = true
+
+		// Unmatched with >= 9 candidates ("kikai"): Japanese 0..7 stay put, "kikai" at index 8 (last on page 1).
+		out, _ := type_romaji(&s, "kikai")
+		testing.expect_value(t, out.marked, "機会")
+		testing.expect(t, !s.english.visible)
+		_, _ = session_key(&s, Key{kind = .Space})
+		kc, _ := session_seg_candidates(&s)
+		testing.expect(t, len(kc) >= CAND_PAGE_SIZE)
+		testing.expect_value(t, kc[0].surface, "機会")
+		testing.expect_value(t, kc[1].surface, "機械")
+		testing.expect_value(t, kc[7].surface, "鬼海")
+		testing.expect_value(t, kc[CAND_PAGE_SIZE - 1].surface, "kikai")
+		testing.expect_value(t, kc[CAND_PAGE_SIZE - 1].typed_slot, Typed_Slot.Page1_Last)
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// Unmatched with < 9 candidates ("konbu"): appended at last place on page 1 without moving 昆布/こんぶ/コンブ/ｺﾝﾌﾞ.
+		_, _ = type_romaji(&s, "konbu")
+		_, _ = session_key(&s, Key{kind = .Space})
+		kbc, _ := session_seg_candidates(&s)
+		testing.expect(t, len(kbc) >= 2 && len(kbc) <= CAND_PAGE_SIZE)
+		testing.expect_value(t, kbc[0].surface, "昆布")
+		testing.expect_value(t, kbc[len(kbc) - 1].surface, "konbu")
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// Unmatched multi-segment Romaji ("alt" -> あ|lt): seg 0 offers "alt" (whole_comp) at last place on page 1.
+		_, _ = type_romaji(&s, "alt")
+		_, _ = session_key(&s, Key{kind = .Space})
+		ac, _ := session_seg_candidates(&s)
+		testing.expect(t, len(ac) >= CAND_PAGE_SIZE)
+		testing.expect_value(t, ac[0].surface, "あ")
+		testing.expect_value(t, ac[CAND_PAGE_SIZE - 1].surface, "alt")
+		testing.expect(t, ac[CAND_PAGE_SIZE - 1].whole_comp)
+		out, _ = session_key(&s, Key{kind = .Char, r = '9'})
+		testing.expect_value(t, out.marked, "alt")
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// No duplicate with transliteration ("xyz"): appears exactly once.
+		_, _ = type_romaji(&s, "xyz")
+		_, _ = session_key(&s, Key{kind = .Space})
+		xc, _ := session_seg_candidates(&s)
+		xyz_count := 0
+		for c in xc {
+			if c.surface == "xyz" do xyz_count += 1
+		}
+		testing.expect_value(t, xyz_count, 1)
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// 1 letter only in Romaji ("a"): nothing offered.
+		_, _ = type_romaji(&s, "a")
+		_, _ = session_key(&s, Key{kind = .Space})
+		a1c, _ := session_seg_candidates(&s)
+		for c in a1c {
+			testing.expect(t, c.surface != "a")
+		}
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+
+		// Backspace inside multi-rune romaji ("kya" -> BS -> "き"): exact keys unknown -> nothing offered.
+		_, _ = type_romaji(&s, "kya")
+		_, _ = session_key(&s, Key{kind = .Backspace})
+		_, _ = session_key(&s, Key{kind = .Space})
+		kyc, _ := session_seg_candidates(&s)
+		for c in kyc {
+			testing.expect(t, c.typed_slot == .None)
+		}
+	}
+
+	// 5. Model re-ranking (`apply_word_scores`) never removes typed letters from their required slots!
+	{
+		s, _ := session_init(&eng, live = true, model_off = false)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		_, _ = type_kana_letters(&s, []rune{'ち', 'り', 'か'}, "alt")
+		_, _ = session_key(&s, Key{kind = .Space})
+		// Column 0: [0]=地理, [1]=alt (Second_Whole), [2]=al (Second_Seg), [3]=散り, ...
+		c0 := word_candidates(&s, 0)
+		testing.expect(t, len(c0) >= 4 && c0[0].surface == "地理" && c0[1].surface == "alt" && c0[2].surface == "al" && c0[3].surface == "散り")
+		// Give 散り the highest score and alt/al terrible scores: 散り becomes [0], alt STAYS [1], al STAYS [2]!
+		surfs := [4]string{c0[0].surface, c0[1].surface, c0[2].surface, c0[3].surface}
+		scores := [4]i32{100, -9999, -9999, 500}
+		changed := apply_word_scores(&s, 0, surfs[:], scores[:])
+		testing.expect(t, changed)
+		c0_after := word_candidates(&s, 0)
+		testing.expect_value(t, c0_after[0].surface, "散り")
+		testing.expect_value(t, c0_after[1].surface, "alt")
+		testing.expect_value(t, c0_after[2].surface, "al")
+		testing.expect_value(t, c0_after[3].surface, "地理")
+	}
+}
+
+@(private = "file")
+g_test_lookup_calls: int
+
+@(private = "file")
+test_counting_english_lookup :: proc(w: string) -> bool {
+	g_test_lookup_calls += 1
+	return w == "make" || w == "Make"
+}
+
+@(test)
+test_staged_commits_typed_keys_rollover_and_cap_trim :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"ちり", "地理", 3, 3, 1800},
+		{"ちり", "散り", 3, 3, 2400},
+		{"か", "か", 3, 3, 900},
+		{"はし", "橋", 3, 3, 1800},
+		{"はし", "箸", 3, 3, 2100},
+		{"まけ", "負け", 3, 3, 1800},
+		{"ちりか", "地理か", 3, 3, 3200},
+		{"。", "。", 3, 3, 500},
+	}
+	romaji := [?]Sess_Mock_Romaji{
+		{"a", "あ", ""}, {"i", "い", ""}, {"u", "う", ""}, {"e", "え", ""}, {"o", "お", ""},
+		{"ka", "か", ""}, {"ki", "き", ""}, {"ku", "く", ""}, {"ke", "け", ""}, {"ko", "こ", ""},
+		{"sa", "さ", ""}, {"si", "し", ""}, {"ha", "は", ""}, {"ma", "ま", ""},
+		{".", "。", ""},
+	}
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+
+	eng, err := init(md.view)
+	testing.expect_value(t, err, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	step_confirm :: proc(s: ^Session, k: Key) -> (Step_Output, Error, u16) {
+		out, e := session_key(s, k)
+		staged := s.comp.pending_insert
+		if e == .None && staged > 0 {
+			_ = session_commit_done(s, .Confirmed)
+		}
+		return out, e, staged
+	}
+
+	// 1. Finding 2: Active-model Kana mode NEVER calls s.english_lookup; Romaji and no-model Kana still do.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.english_lookup = test_counting_english_lookup
+
+		g_test_lookup_calls = 0
+		for pair in ([?]struct{r: rune, c: u8}{{'ち', 'a'}, {'り', 'l'}, {'か', 't'}, {'は', 'f'}, {'し', 'd'}}) {
+			_, e, _ := step_confirm(&s, Key{kind = .Char, r = pair.r, latin = pair.c, jis_kana = true})
+			testing.expect_value(t, e, Error.None)
+		}
+		testing.expect_value(t, g_test_lookup_calls, 0)
+		testing.expect(t, !s.english.matched && !s.english.ambiguous && s.english.kana_decide)
+
+		// No-model Kana mode falls back to english_lookup.
+		s.model_off = true
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		g_test_lookup_calls = 0
+		for pair in ([?]struct{r: rune, c: u8}{{'も', 'm'}, {'ち', 'a'}, {'の', 'k'}, {'い', 'e'}}) {
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = pair.r, latin = pair.c, jis_kana = true})
+		}
+		testing.expect(t, g_test_lookup_calls > 0)
+		testing.expect(t, s.english.matched && s.english.visible)
+	}
+
+	// 2. Sentence-end rollover with staged_commits = true:
+	//    (a) Kana `はし。` + `alt` must record `'a'` and track `"alt"` (not `"lt"`).
+	//    (b) Kana `はし。` + `"alt` must record `'"'` (latin=0) and NOT treat `"ちりか` as `"alt"`.
+	//    (c) Romaji `hasi.` + `make` must record `'m'` across the staged commit.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+		s.english_lookup = test_counting_english_lookup
+
+		// (a) `はし。` + `alt`
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'は', latin = 'f', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'し', latin = 'd', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = '。', latin = 0, jis_kana = false})
+		o1, e1, staged1 := step_confirm(&s, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		testing.expect_value(t, e1, Error.None)
+		testing.expect(t, staged1 == 3 && o1.started_new_composition)
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+
+		cand_w, cand_ok := kana_english_candidate(&s)
+		testing.expect(t, cand_ok)
+		testing.expect_value(t, cand_w, "alt")
+		_, _, _ = step_confirm(&s, Key{kind = .Space})
+		cands, _ := session_seg_candidates(&s)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[1].surface, "alt")
+		testing.expect(t, cands[1].whole_comp)
+		testing.expect_value(t, cands[2].surface, "al")
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+
+		// (b) `はし。` + `"alt`
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'は', latin = 'f', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'し', latin = 'd', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = '。', latin = 0, jis_kana = false})
+		oq, eq, stagedq := step_confirm(&s, Key{kind = .Char, r = '"', latin = 0, jis_kana = false})
+		testing.expect_value(t, eq, Error.None)
+		testing.expect(t, stagedq == 3 && oq.started_new_composition)
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+
+		_, q_ok := kana_english_candidate(&s)
+		testing.expect(t, !q_ok)
+		testing.expect(t, !s.english.kana_decide)
+		buf: [MAX_TYPED_KEYS]u8
+		_, _, whole_ok := typed_keys_whole_live(&s, buf[:])
+		testing.expect(t, !whole_ok)
+		span_w, span_kana, span_ok := typed_keys_span(&s, 1, 4, buf[:])
+		testing.expect(t, span_ok && span_kana)
+		testing.expect_value(t, span_w, "alt")
+
+		// (c) Romaji `hasi.` + `make`
+		s.kana_mode = false
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		for ch in "hasi." {
+			lat := u8(ch) if (ch >= 'a' && ch <= 'z') else u8(0)
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = ch, latin = lat})
+		}
+		om, em, stagedm := step_confirm(&s, Key{kind = .Char, r = 'm', latin = 'm'})
+		testing.expect_value(t, em, Error.None)
+		testing.expect(t, stagedm == 3 && om.started_new_composition)
+		for ch in "ake" {
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		rw, rkana, rok := typed_keys_whole_live(&s, buf[:])
+		testing.expect(t, rok && !rkana)
+		testing.expect_value(t, rw, "make")
+		testing.expect(t, s.english.matched)
+	}
+
+	// 3. `.Choose` and `.Convert` rollover with staged_commits = true (Kana and Romaji).
+	{
+		s, _ := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.english_lookup = test_counting_english_lookup
+
+		// Kana `.Choose` rollover -> `alt`
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'は', latin = 'f', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'し', latin = 'd', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Space})
+		testing.expect_value(t, s.comp.mode, compose.Mode.Choose)
+		o1, _, staged1 := step_confirm(&s, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		testing.expect(t, staged1 == 2 && o1.started_new_composition)
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+		w, ok := kana_english_candidate(&s)
+		testing.expect(t, ok)
+		testing.expect_value(t, w, "alt")
+
+		// Kana `.Choose` rollover -> `"alt` must NOT treat `"ちりか` as `"alt"`.
+		_, _, _ = step_confirm(&s, Key{kind = .Space})
+		_, _, staged2 := step_confirm(&s, Key{kind = .Char, r = '"', latin = 0, jis_kana = false})
+		testing.expect(t, staged2 == 3)
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+		_, q_ok := kana_english_candidate(&s)
+		testing.expect(t, !q_ok)
+
+		// Romaji `.Choose` rollover -> `make`
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		_, _, _ = step_confirm(&s, Key{kind = .Escape})
+		s.kana_mode = false
+		for ch in "hasi" {
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		_, _, _ = step_confirm(&s, Key{kind = .Space})
+		testing.expect_value(t, s.comp.mode, compose.Mode.Choose)
+		om, _, stagedm := step_confirm(&s, Key{kind = .Char, r = 'm', latin = 'm'})
+		testing.expect(t, stagedm == 2 && om.started_new_composition)
+		for ch in "ake" {
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		buf: [MAX_TYPED_KEYS]u8
+		rw, _, rok := typed_keys_whole_live(&s, buf[:])
+		testing.expect(t, rok)
+		testing.expect_value(t, rw, "make")
+		testing.expect(t, s.english.matched)
+
+		// Classic `.Convert` rollover -> Kana `alt`
+		sc, _ := session_init(&eng, live = false, model_off = false, staged_commits = true)
+		defer session_destroy(&sc)
+		sc.kana_mode = true
+		_, _, _ = step_confirm(&sc, Key{kind = .Char, r = 'は', latin = 'f', jis_kana = true})
+		_, _, _ = step_confirm(&sc, Key{kind = .Char, r = 'し', latin = 'd', jis_kana = true})
+		_, _, _ = step_confirm(&sc, Key{kind = .Space})
+		testing.expect_value(t, sc.comp.mode, compose.Mode.Convert)
+		oc, _, stagedc := step_confirm(&sc, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		testing.expect(t, stagedc == 2 && oc.started_new_composition)
+		_, _, _ = step_confirm(&sc, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&sc, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+		cw, ckana, cok := typed_keys_span(&sc, 0, 3, buf[:])
+		testing.expect(t, cok && ckana)
+		testing.expect_value(t, cw, "alt")
+	}
+
+	// 4. Automatic long-text cap-trim (> 40 kana) with staged_commits = true in Kana and Romaji modes.
+	{
+		// Kana mode: 20x `はし` (40 kana), then `ち` ('a', triggers cap-trim with pending_insert > 0),
+		// then `り` ('l'), `か` ('t'). Triggering key 'a' must be preserved!
+		s, _ := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+
+		for _ in 0 ..< 20 {
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'は', latin = 'f', jis_kana = true})
+			_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'し', latin = 'd', jis_kana = true})
+		}
+		testing.expect_value(t, s.comp.reading, u16(40))
+		ot, et, stagedt := step_confirm(&s, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		testing.expect_value(t, et, Error.None)
+		testing.expect(t, ot.prefix_committed && stagedt > 0)
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+
+		buf: [MAX_TYPED_KEYS]u8
+		tail_start := s.comp.reading - 3
+		tw, tkana, tok := typed_keys_span(&s, tail_start, s.comp.reading, buf[:])
+		testing.expect(t, tok && tkana)
+		testing.expect_value(t, tw, "alt")
+		// Also check the `ちり` segment itself (`[tail_start, tail_start + 2)`): offers `"al"`.
+		tw2, tkana2, tok2 := typed_keys_span(&s, tail_start, tail_start + 2, buf[:])
+		testing.expect(t, tok2 && tkana2)
+		testing.expect_value(t, tw2, "al")
+
+		// Romaji mode: 20x `hasi` (40 kana), then `k`+`a` (triggers cap-trim), then `make`.
+		sr, _ := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		defer session_destroy(&sr)
+		for _ in 0 ..< 20 {
+			for ch in "hasi" {
+				_, _, _ = step_confirm(&sr, Key{kind = .Char, r = ch, latin = u8(ch)})
+			}
+		}
+		testing.expect_value(t, sr.comp.reading, u16(40))
+		_, _, _ = step_confirm(&sr, Key{kind = .Char, r = 'k', latin = 'k'})
+		ort, ert, stagedrt := step_confirm(&sr, Key{kind = .Char, r = 'a', latin = 'a'})
+		testing.expect_value(t, ert, Error.None)
+		testing.expect(t, ort.prefix_committed && stagedrt > 0)
+		for ch in "make" {
+			_, _, _ = step_confirm(&sr, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		r_tail_start := sr.comp.reading - 3 // か + ま + け
+		rw, rkana, rok := typed_keys_span(&sr, r_tail_start, sr.comp.reading, buf[:])
+		testing.expect(t, rok && !rkana)
+		testing.expect_value(t, rw, "kamake")
+	}
+
+	// 5. Defense in depth: typed_keys_span and typed_keys_whole_live reject skipped leading reading positions.
+	{
+		s, _ := session_init(&eng, live = true, model_off = false, staged_commits = true)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = '"', latin = 0, jis_kana = false})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'ち', latin = 'a', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'り', latin = 'l', jis_kana = true})
+		_, _, _ = step_confirm(&s, Key{kind = .Char, r = 'か', latin = 't', jis_kana = true})
+
+		// Simulate a dropped leading entry (`"` at reading 1 omitted).
+		s.typed.entries[0] = s.typed.entries[1]
+		s.typed.entries[1] = s.typed.entries[2]
+		s.typed.entries[2] = s.typed.entries[3]
+		s.typed.entries[3] = {}
+		s.typed.count = 3
+		buf: [MAX_TYPED_KEYS]u8
+		_, _, ok_span := typed_keys_span(&s, 0, 4, buf[:])
+		_, _, ok_whole := typed_keys_whole_live(&s, buf[:])
+		testing.expect(t, !ok_span)
+		testing.expect(t, !ok_whole)
+
+		// Even if prev_reading were forged to 0, JIS kana must advance by 1 per key.
+		s.typed.entries[0].prev_reading = 0
+		_, _, ok_span2 := typed_keys_span(&s, 0, 4, buf[:])
+		_, _, ok_whole2 := typed_keys_whole_live(&s, buf[:])
+		testing.expect(t, !ok_span2)
+		testing.expect(t, !ok_whole2)
+	}
+}
+
+@(test)
+test_part_b_kana_letters_list_leading_rule_and_segments :: proc(t: ^testing.T) {
+	// 1. Threshold derived from P(jp) = 0.95 at weight 0.5: -0.5 * ln(19) (~ -1.4722195).
+	{
+		th := kana_list_letters_threshold()
+		testing.expect(t, th < -1.472 && th > -1.473)
+
+		mk_score :: proc(lm: f32) -> model.Score {
+			return model.Score{log_prob = -1.0 + lm, kkc_log_prob = -1.0, has_kkc_log_prob = true}
+		}
+		// Japanese nearly certain (P >= 0.95 -> d <= -1.4722): Japanese leads (false).
+		testing.expect(t, !should_lead_kana_letters_list(mk_score(0.0), mk_score(-2.5)))
+		testing.expect(t, !should_lead_kana_letters_list(mk_score(0.0), mk_score(-1.48)))
+		testing.expect(t, !should_lead_kana_letters_list(mk_score(0.0), mk_score(th)))
+		// Otherwise (d > -1.4722): letters lead (true), while auto-switch stays d > 0.5.
+		testing.expect(t, should_lead_kana_letters_list(mk_score(0.0), mk_score(-1.46)))
+		testing.expect(t, should_lead_kana_letters_list(mk_score(0.0), mk_score(-1.1)))
+		testing.expect(t, !should_prefer_kana_letters(mk_score(0.0), mk_score(-1.1)))
+		testing.expect(t, should_lead_kana_letters_list(mk_score(0.0), mk_score(0.5)))
+		testing.expect(t, !should_prefer_kana_letters(mk_score(0.0), mk_score(0.5)))
+		testing.expect(t, should_prefer_kana_letters(mk_score(0.0), mk_score(0.51)))
+		testing.expect(t, should_lead_kana_letters_list(mk_score(0.0), mk_score(0.51)))
+	}
+
+	// Build mock dict where `ちり` (地理/散り) + `か` (蚊/か) form 2 segments, `らの` (らの/羅の)
+	// and `はし` (橋/箸) form 1 segment, and `はしはし` forms 2 segments.
+	entries := [?]Sess_Mock_Entry{
+		{"ちり", "地理", 3, 3, 1500},
+		{"ちり", "散り", 3, 3, 2200},
+		{"か", "か", 3, 3, 1400},
+		{"か", "蚊", 3, 3, 2000},
+		{"らの", "らの", 3, 3, 1500},
+		{"らの", "羅の", 3, 3, 2300},
+		{"はし", "橋", 3, 3, 1500},
+		{"はし", "箸", 3, 3, 2100},
+	}
+	md := build_sess_mock_dict(entries[:], nil)
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	type_kana :: proc(s: ^Session, kanas: []rune, letters: string) -> (Step_Output, Error) {
+		out: Step_Output
+		err: Error
+		for r, i in kanas {
+			out, err = session_key(s, Key{kind = .Char, r = r, latin = letters[i], jis_kana = true})
+			if err != .None do return out, err
+		}
+		return out, .None
+	}
+
+	// 2. Single-segment `ok` (`らの`): decided lead=true -> Space opens with `ok` first, `らの` second;
+	//    2nd Space previews `らの`; Escape restores `らの`; Return from 1st Space commits `ok`;
+	//    Undo restores Japanese and Space puts Japanese first again.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		out, e := type_kana(&s, []rune{'ら', 'の'}, "ok")
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, out.marked, "らの")
+
+		session_set_kana_list_decision(&s, s.comp.gen, true)
+		o1, _ := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, o1.marked, "ok")
+		cands, focused := session_seg_candidates(&s)
+		testing.expect_value(t, focused, 0)
+		testing.expect(t, len(cands) >= 2 && cands[0].surface == "ok" && cands[0].typed_slot == .First_Seg && cands[1].surface == "らの")
+
+		// 2nd Space gives best Japanese.
+		o2, _ := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, o2.marked, "らの")
+		_, focused2 := session_seg_candidates(&s)
+		testing.expect_value(t, focused2, 1)
+
+		// Escape restores pre-list Japanese (`らの`).
+		oesc, _ := session_key(&s, Key{kind = .Escape})
+		testing.expect_value(t, oesc.marked, "らの")
+
+		// Re-open Space (still same gen -> `ok` first again), Return commits `ok`, Undo restores Japanese.
+		o3, _ := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, o3.marked, "ok")
+		oent, _ := session_key(&s, Key{kind = .Enter})
+		testing.expect_value(t, oent.inserted, "ok")
+		testing.expect_value(t, oent.inserted_reading, "らの")
+
+		oundo, _ := session_key(&s, Key{kind = .Undo})
+		testing.expect_value(t, oundo.marked, "らの")
+		_, _ = session_key(&s, Key{kind = .Space})
+		ucands, ufocus := session_seg_candidates(&s)
+		testing.expect_value(t, ufocus, 0)
+		testing.expect(t, len(ucands) >= 2 && ucands[0].surface == "らの" && ucands[1].surface == "ok")
+	}
+
+	// 3. Multi-segment `alt` (`ちり` + `か`): whole spelling leads seg 0 without collapsing segments;
+	//    2nd Space gives best Japanese; Left, Right, and Escape all return to Japanese segments without loss;
+	//    apply_word_scores preserves First_Whole at index 0 and Second_Seg at index 2 while re-ranking Japanese!
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		_, _ = type_kana(&s, []rune{'ち', 'り', 'か'}, "alt")
+		testing.expect_value(t, len(s.display_segs), 2)
+		session_set_kana_list_decision(&s, s.comp.gen, true)
+
+		o1, _ := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, len(s.display_segs), 2) // NOT collapsed!
+		testing.expect_value(t, s.words.count, 2)
+		testing.expect(t, s.whole_comp_preview)
+		testing.expect_value(t, o1.marked, "alt")
+		c0, f0 := session_seg_candidates(&s)
+		testing.expect_value(t, f0, 0)
+		testing.expect(t, len(c0) >= 4)
+		testing.expect(t, c0[0].surface == "alt" && c0[0].whole_comp && c0[0].typed_slot == .First_Whole)
+		testing.expect_value(t, c0[1].surface, "地理")
+		testing.expect(t, c0[2].surface == "al" && !c0[2].whole_comp && c0[2].typed_slot == .Second_Seg)
+
+		// Left at segment 0 while whole_comp_preview hides segments -> reveals Japanese segments!
+		ol, _ := session_key(&s, Key{kind = .Left})
+		testing.expect(t, !s.whole_comp_preview)
+		testing.expect_value(t, len(s.display_segs), 2)
+		testing.expect_value(t, ol.marked, "地理か")
+		testing.expect_value(t, s.focused_seg, 0)
+		testing.expect_value(t, s.focused_cand, 1)
+
+		// Escape -> re-open Space -> Right moves to seg 1 revealing Japanese segments, Left returns to seg 0 Japanese!
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Space})
+		testing.expect(t, s.whole_comp_preview)
+		oright, _ := session_key(&s, Key{kind = .Right})
+		testing.expect(t, !s.whole_comp_preview)
+		testing.expect_value(t, oright.marked, "地理か")
+		testing.expect_value(t, s.focused_seg, 1)
+
+		// While focused on seg 1, apply_word_scores on seg 0 keeps "alt" at index 0, promotes "散り" to index 1,
+		// and keeps "al" at index 2!
+		seg0_list := word_candidates(&s, 0)
+		surfs := make([]string, len(seg0_list))
+		defer delete(surfs)
+		scores := make([]i32, len(seg0_list))
+		defer delete(scores)
+		for cand, i in seg0_list {
+			surfs[i] = cand.surface
+			if cand.surface == "散り" {
+				scores[i] = -100
+			} else if cand.surface == "地理" {
+				scores[i] = -500
+			} else {
+				scores[i] = -1000
+			}
+		}
+		testing.expect(t, apply_word_scores(&s, 0, surfs, scores))
+		testing.expect_value(t, seg0_list[0].surface, "alt")
+		testing.expect_value(t, seg0_list[0].typed_slot, Typed_Slot.First_Whole)
+		testing.expect_value(t, seg0_list[1].surface, "散り")
+		testing.expect_value(t, seg0_list[2].surface, "al")
+		testing.expect_value(t, seg0_list[2].typed_slot, Typed_Slot.Second_Seg)
+		testing.expect_value(t, s.display_segs[0].surface, "散り")
+
+		// Moving Left back to seg 0 aligns focus to "散り" (index 1), not "alt".
+		oback, _ := session_key(&s, Key{kind = .Left})
+		testing.expect_value(t, s.focused_seg, 0)
+		testing.expect_value(t, s.focused_cand, 1)
+		testing.expect_value(t, oback.marked, "散りか")
+
+		// Escape cancels Choose and returns to Japanese segments without loss.
+		oesc, _ := session_key(&s, Key{kind = .Escape})
+		testing.expect_value(t, len(s.display_segs), 2)
+		testing.expect_value(t, oesc.marked, "散りか")
+	}
+
+	// 4. Multi-segment `fdfd` (`はし` + `はし`): seg 1's own letters `fd` stay 2nd (no score for single segment).
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		_, _ = type_kana(&s, []rune{'は', 'し', 'は', 'し'}, "fdfd")
+		session_set_kana_list_decision(&s, s.comp.gen, true)
+		_, _ = session_key(&s, Key{kind = .Space})
+		c0, _ := session_seg_candidates(&s)
+		testing.expect(t, len(c0) >= 3 && c0[0].surface == "fdfd" && c0[0].whole_comp && c0[1].surface == "橋" && c0[2].surface == "fd")
+		_, _ = session_key(&s, Key{kind = .Right})
+		c1, f1 := session_seg_candidates(&s)
+		testing.expect_value(t, f1, 0)
+		testing.expect(t, len(c1) >= 2 && c1[0].surface == "橋" && c1[1].surface == "fd" && c1[1].typed_slot == .Second_Seg)
+	}
+
+	// 5. Late reorder (`session_reorder_kana_letters_first`): works once while untouched, refused after move.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		_, _ = type_kana(&s, []rune{'ら', 'の'}, "ok")
+		o1, _ := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, o1.marked, "らの")
+		session_set_kana_list_decision(&s, s.comp.gen, true)
+		testing.expect(t, session_reorder_kana_letters_first(&s))
+		cands, f := session_seg_candidates(&s)
+		testing.expect_value(t, f, 0)
+		testing.expect_value(t, cands[0].surface, "ok")
+		testing.expect_value(t, s.display_segs[0].surface, "ok")
+		// Second call is a no-op (at most once).
+		testing.expect(t, !session_reorder_kana_letters_first(&s))
+
+		// After moving (Down then Up back to 0): late reorder MUST NOT happen.
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = session_key(&s, Key{kind = .Escape})
+		_, _ = type_kana(&s, []rune{'ら', 'の'}, "ok")
+		_, _ = session_key(&s, Key{kind = .Space})
+		_, _ = session_key(&s, Key{kind = .Down})
+		_, _ = session_key(&s, Key{kind = .Up})
+		session_set_kana_list_decision(&s, s.comp.gen, true)
+		testing.expect(t, !session_reorder_kana_letters_first(&s))
+		cands2, _ := session_seg_candidates(&s)
+		testing.expect_value(t, cands2[0].surface, "らの")
+	}
+
+	// 6. Regression (High Finding #1): pinning segment 0 when First_Whole leads and running
+	//    apply_word_scores must demote First_Whole -> Second_Whole, keep pinned surface at index 0,
+	//    never drop/leak a candidate, never insert an empty candidate, and never corrupt marked text.
+	{
+		check_no_empty_or_dup :: proc(t: ^testing.T, list: []Seg_Candidate) {
+			for c, i in list {
+				testing.expect(t, len(c.surface) > 0)
+				for j in i + 1 ..< len(list) {
+					testing.expect(t, !(list[j].surface == c.surface && list[j].whole_comp == c.whole_comp))
+				}
+			}
+		}
+
+		// 6a. Second Space/Down to "地理" -> Right (move_word -> pin_word) -> apply_word_scores on seg 0.
+		{
+			s, serr := session_init(&eng, live = true, model_off = false)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&s)
+			s.kana_mode = true
+			s.word_navigation = true
+
+			_, _ = type_kana(&s, []rune{'ち', 'り', 'か'}, "alt")
+			session_set_kana_list_decision(&s, s.comp.gen, true)
+			_, _ = session_key(&s, Key{kind = .Space})
+			o2, _ := session_key(&s, Key{kind = .Space})
+			testing.expect_value(t, o2.marked, "地理か")
+
+			oright, _ := session_key(&s, Key{kind = .Right})
+			testing.expect_value(t, oright.marked, "地理か")
+			testing.expect(t, s.display_segs[0].fixed)
+			testing.expect_value(t, s.display_segs[0].surface, "地理")
+			testing.expect(t, !s.kana_list_decided)
+			testing.expect(t, s.words.refresh)
+
+			seg0_list := word_candidates(&s, 0)
+			orig_len := len(seg0_list)
+			testing.expect(t, orig_len >= 4)
+			testing.expect_value(t, seg0_list[0].surface, "地理")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, Typed_Slot.Second_Whole)
+
+			surfs := make([]string, orig_len)
+			defer delete(surfs)
+			scores := make([]i32, orig_len)
+			defer delete(scores)
+			for cand, i in seg0_list {
+				surfs[i] = cand.surface
+				if cand.surface == "チリ" {
+					scores[i] = -50
+				} else if cand.surface == "散り" {
+					scores[i] = -100
+				} else {
+					scores[i] = -500
+				}
+			}
+			testing.expect(t, apply_word_scores(&s, 0, surfs, scores))
+			testing.expect_value(t, len(seg0_list), orig_len)
+			check_no_empty_or_dup(t, seg0_list)
+			testing.expect_value(t, s.display_segs[0].surface, "地理")
+			testing.expect_value(t, seg0_list[0].surface, "地理")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, Typed_Slot.Second_Whole)
+			testing.expect_value(t, seg0_list[2].surface, "al")
+			testing.expect_value(t, seg0_list[2].typed_slot, Typed_Slot.Second_Seg)
+			testing.expect_value(t, seg0_list[3].surface, "チリ")
+
+			oback, _ := session_key(&s, Key{kind = .Left})
+			testing.expect_value(t, oback.marked, "地理か")
+			testing.expect_value(t, s.focused_cand, 0)
+		}
+
+		// 6b. Option+Space (by_word) + digit '2' ("地理" -> session_choose -> pin_word) -> apply_word_scores on seg 0.
+		{
+			s, serr := session_init(&eng, live = true, model_off = false)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&s)
+			s.kana_mode = true
+			s.word_navigation = true
+
+			_, _ = type_kana(&s, []rune{'ち', 'り', 'か'}, "alt")
+			session_set_kana_list_decision(&s, s.comp.gen, true)
+			_, _ = session_key(&s, Key{kind = .Space, mods = {.Option}})
+			testing.expect(t, s.words.by_word)
+			odig, _ := session_key(&s, Key{kind = .Char, r = '2'})
+			testing.expect_value(t, odig.marked, "地理か")
+			testing.expect(t, s.display_segs[0].fixed)
+			testing.expect_value(t, s.display_segs[0].surface, "地理")
+			testing.expect(t, !s.kana_list_decided)
+
+			seg0_list := word_candidates(&s, 0)
+			orig_len := len(seg0_list)
+			testing.expect(t, orig_len >= 4)
+			surfs := make([]string, orig_len)
+			defer delete(surfs)
+			scores := make([]i32, orig_len)
+			defer delete(scores)
+			for cand, i in seg0_list {
+				surfs[i] = cand.surface
+				scores[i] = -50 if cand.surface == "チリ" else -500
+			}
+			testing.expect(t, apply_word_scores(&s, 0, surfs, scores))
+			testing.expect_value(t, len(seg0_list), orig_len)
+			check_no_empty_or_dup(t, seg0_list)
+			testing.expect_value(t, s.display_segs[0].surface, "地理")
+			testing.expect_value(t, seg0_list[0].surface, "地理")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, Typed_Slot.Second_Whole)
+			testing.expect_value(t, seg0_list[2].surface, "al")
+			testing.expect_value(t, seg0_list[2].typed_slot, Typed_Slot.Second_Seg)
+			testing.expect_value(t, seg0_list[3].surface, "チリ")
+		}
+
+		// 6c. Pinning segment 0's own letters ("al", Second_Seg) via Down, Down -> Right -> apply_word_scores.
+		{
+			s, serr := session_init(&eng, live = true, model_off = false)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&s)
+			s.kana_mode = true
+			s.word_navigation = true
+
+			_, _ = type_kana(&s, []rune{'ち', 'り', 'か'}, "alt")
+			session_set_kana_list_decision(&s, s.comp.gen, true)
+			_, _ = session_key(&s, Key{kind = .Space})
+			_, _ = session_key(&s, Key{kind = .Down}) // "地理"
+			oal, _ := session_key(&s, Key{kind = .Down}) // "al"
+			testing.expect_value(t, oal.marked, "alか")
+			oright, _ := session_key(&s, Key{kind = .Right})
+			testing.expect_value(t, oright.marked, "alか")
+			testing.expect(t, s.display_segs[0].fixed)
+			testing.expect_value(t, s.display_segs[0].surface, "al")
+
+			seg0_list := word_candidates(&s, 0)
+			orig_len := len(seg0_list)
+			testing.expect(t, orig_len >= 4)
+			surfs := make([]string, orig_len)
+			defer delete(surfs)
+			scores := make([]i32, orig_len)
+			defer delete(scores)
+			for cand, i in seg0_list {
+				surfs[i] = cand.surface
+				scores[i] = -50 if cand.surface == "散り" else -500
+			}
+			testing.expect(t, apply_word_scores(&s, 0, surfs, scores))
+			testing.expect_value(t, len(seg0_list), orig_len)
+			check_no_empty_or_dup(t, seg0_list)
+			testing.expect_value(t, s.display_segs[0].surface, "al")
+			testing.expect_value(t, seg0_list[0].surface, "al")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, Typed_Slot.Second_Whole)
+			testing.expect_value(t, seg0_list[2].surface, "散り")
+		}
+
+		// 6d. Defensive apply_word_scores test: even if a displaced .First_Whole sits at i > 0 with sg.fixed,
+		//     apply_word_scores treats it as .Second_Whole and never drops or overwrites order[0].
+		{
+			s, serr := session_init(&eng, live = true, model_off = false)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			defer session_destroy(&s)
+			s.kana_mode = true
+			s.word_navigation = true
+
+			_, _ = type_kana(&s, []rune{'ち', 'り', 'か'}, "alt")
+			session_set_kana_list_decision(&s, s.comp.gen, true)
+			_, _ = session_key(&s, Key{kind = .Space})
+			_, _ = session_key(&s, Key{kind = .Space})
+			_, _ = session_key(&s, Key{kind = .Right})
+
+			seg0_list := word_candidates(&s, 0)
+			// Simulate a displaced .First_Whole at index 1.
+			seg0_list[1].typed_slot = .First_Whole
+			orig_len := len(seg0_list)
+			surfs := make([]string, orig_len)
+			defer delete(surfs)
+			scores := make([]i32, orig_len)
+			defer delete(scores)
+			for cand, i in seg0_list {
+				surfs[i] = cand.surface
+				scores[i] = -50 if cand.surface == "チリ" else -500
+			}
+			testing.expect(t, apply_word_scores(&s, 0, surfs, scores))
+			testing.expect_value(t, len(seg0_list), orig_len)
+			check_no_empty_or_dup(t, seg0_list)
+			testing.expect_value(t, s.display_segs[0].surface, "地理")
+			testing.expect_value(t, seg0_list[0].surface, "地理")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, Typed_Slot.Second_Whole)
+		}
+	}
 }

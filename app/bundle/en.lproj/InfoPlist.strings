@@ -2,6 +2,6 @@
 "dev.tacogips.inputmethod.konbu" = "Konbu";
 "CFBundleName" = "Konbu";
 "CFBundleDisplayName" = "Konbu";
-"dev.tacogips.inputmethod.konbu.Japanese" = "Konbu Japanese (Romaji)";
-"dev.tacogips.inputmethod.konbu.Kana" = "Konbu Japanese (Kana)";
-"dev.tacogips.inputmethod.konbu.Roman" = "Konbu Alphanumeric";
+"dev.tacogips.inputmethod.konbu.Japanese" = "Konbu romaji";
+"dev.tacogips.inputmethod.konbu.Kana" = "Konbu kana";
+"dev.tacogips.inputmethod.konbu.Roman" = "Konbu alphanumeric";

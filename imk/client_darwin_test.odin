@@ -40,10 +40,13 @@ Mock_State :: struct {
 	first_rect_calls: int,
 	selected_calls:   int,
 	length_calls:     int,
-	insert_calls:     int,
-	set_marked_calls: int,
-	last_rep_range:   NS.Range,
-	last_sel_range:   NS.Range,
+	insert_calls:      int,
+	set_marked_calls:  int,
+	select_mode_calls: int,
+	last_mode_buf:     [128]u8,
+	last_mode_len:     int,
+	last_rep_range:    NS.Range,
+	last_sel_range:    NS.Range,
 }
 
 @(private = "file")
@@ -204,6 +207,20 @@ imp_set_marked_text :: proc "c" (
 }
 
 @(private = "file")
+imp_select_input_mode :: proc "c" (self: rawptr, _cmd: NS.SEL, mode_obj: rawptr) {
+	context = runtime.default_context()
+	g_mock.select_mode_calls += 1
+	if g_mock.throw_all {
+		raise_nsexception()
+	}
+	if mode_obj != nil {
+		if s, ok := copy_nsstring_utf8(mode_obj, g_mock.last_mode_buf[:]); ok {
+			g_mock.last_mode_len = len(s)
+		}
+	}
+}
+
+@(private = "file")
 imp_window_level :: proc "c" (self: rawptr, _cmd: NS.SEL) -> i32 {
 	context = runtime.default_context()
 	if g_mock.throw_all {
@@ -272,6 +289,7 @@ ensure_mock_class :: proc() -> NS.Class {
 		rawptr(imp_set_marked_text),
 		"v@:@{_NSRange=QQ}{_NSRange=QQ}",
 	)
+	_ = class_addMethod(cls, ObjC.sel_registerName("selectInputMode:"), rawptr(imp_select_input_mode), "v@:@")
 	_ = class_addMethod(cls, ObjC.sel_registerName("windowLevel"), rawptr(imp_window_level), "i@:")
 	_ = class_addMethod(
 		cls,
@@ -509,4 +527,40 @@ test_client_call_length_and_first_rect_shifted_marked_range :: proc(t: ^testing.
 	testing.expect_value(t, g_mock.attr_calls, 0)
 	testing.expect_value(t, g_mock.first_rect_calls, 1)
 	testing.expect_value(t, u64(g_mock.last_first_req.location), u64(5))
+}
+
+@(test)
+test_client_call_select_input_mode_and_unimplemented :: proc(t: ^testing.T) {
+	obj := new_mock_client()
+	defer release_objc(obj)
+	defer g_mock = {}
+
+	c := objc_client(obj)
+
+	// 1. Delivers each Konbu mode identifier cleanly over ObjC selectInputMode:.
+	for mode_id in ([3]string{INPUT_MODE_JAPANESE, INPUT_MODE_KANA, INPUT_MODE_ROMAN}) {
+		g_mock = Mock_State{}
+		testing.expect(t, c.select_input_mode(c.data, mode_id))
+		testing.expect_value(t, g_mock.select_mode_calls, 1)
+		testing.expect_value(t, string(g_mock.last_mode_buf[:g_mock.last_mode_len]), mode_id)
+	}
+
+	// 2. Empty mode string or nil client returns false without calling ObjC.
+	g_mock = Mock_State{}
+	testing.expect(t, !c.select_input_mode(c.data, ""))
+	testing.expect(t, !c.select_input_mode(nil, INPUT_MODE_KANA))
+	testing.expect_value(t, g_mock.select_mode_calls, 0)
+
+	// 3. Throwing client is caught cleanly and returns false.
+	g_mock = Mock_State{throw_all = true}
+	testing.expect(t, !c.select_input_mode(c.data, INPUT_MODE_KANA))
+	testing.expect_value(t, g_mock.select_mode_calls, 1)
+
+	// 4. Client object that does not answer selectInputMode: returns false without crashing.
+	ns_obj_cls := ObjC.objc_lookUpClass("NSObject")
+	plain := intrinsics.objc_send(Id, Id(ns_obj_cls), "alloc")
+	plain = intrinsics.objc_send(Id, plain, "init")
+	defer release_objc(rawptr(plain))
+	c_plain := objc_client(rawptr(plain))
+	testing.expect(t, !c_plain.select_input_mode(c_plain.data, INPUT_MODE_KANA))
 }

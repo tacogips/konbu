@@ -44,6 +44,16 @@ foreign {
 		rep_loc: u64,
 		rep_len: u64,
 	) -> bool ---
+	konbu_client_select_input_mode :: proc(
+		client: rawptr,
+		utf8: [^]u8,
+		utf8_len: c.size_t,
+	) -> bool ---
+	konbu_current_input_source_id :: proc(
+		out_utf8: [^]u8,
+		cap: c.size_t,
+		out_len: ^c.size_t,
+	) -> bool ---
 	konbu_client_window_level :: proc(client: rawptr, out_level: ^i32) -> bool ---
 	konbu_client_first_rect :: proc(
 		client: rawptr,
@@ -81,6 +91,7 @@ objc_client :: proc(client_obj: rawptr) -> Client {
 		string_from_range = objc_string_from_range,
 		insert_text       = objc_insert_text,
 		set_marked_text   = objc_set_marked_text,
+		select_input_mode = objc_select_input_mode,
 		window_level      = objc_window_level,
 		first_rect        = objc_first_rect,
 		first_rect_inline = objc_first_rect_inline,
@@ -221,6 +232,29 @@ objc_set_marked_text :: proc(
 		replacement.location,
 		replacement.length,
 	)
+}
+
+@(private = "file")
+objc_select_input_mode :: proc(data: rawptr, mode_id: string) -> (ok: bool) {
+	if data == nil || len(mode_id) == 0 {
+		return false
+	}
+	return konbu_client_select_input_mode(data, raw_data(mode_id), c.size_t(len(mode_id)))
+}
+
+@(private = "package")
+darwin_current_input_source_id :: proc(buf: []u8) -> (id: string, ok: bool) {
+	if len(buf) == 0 {
+		return "", false
+	}
+	n: c.size_t = 0
+	if !konbu_current_input_source_id(raw_data(buf), c.size_t(len(buf)), &n) {
+		return "", false
+	}
+	if n == 0 || int(n) > len(buf) {
+		return "", false
+	}
+	return string(buf[:int(n)]), true
 }
 
 @(private = "file")

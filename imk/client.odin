@@ -46,6 +46,7 @@ Client :: struct {
 	string_from_range: proc(data: rawptr, req: UTF16_Range, allocator: runtime.Allocator) -> (res: String_Result, ok: bool),
 	insert_text:       proc(data: rawptr, text: string, replacement: UTF16_Range) -> (ok: bool),
 	set_marked_text:   proc(data: rawptr, text: string, selection: UTF16_Range, replacement: UTF16_Range) -> (ok: bool),
+	select_input_mode: proc(data: rawptr, mode_id: string) -> (ok: bool),
 	window_level:      proc(data: rawptr) -> (level: i32, ok: bool),
 	first_rect:        proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
 	first_rect_inline: proc(data: rawptr, req: UTF16_Range, marked_offset: i64) -> (rect: Rect, actual: UTF16_Range, ok: bool),

@@ -255,6 +255,72 @@ bool konbu_client_set_marked_text(
 	}
 }
 
+bool konbu_client_select_input_mode(
+	void *client,
+	const char *utf8,
+	size_t utf8_len
+) {
+	if (!client || !utf8 || utf8_len == 0) {
+		return false;
+	}
+	@autoreleasepool {
+		@try {
+			NSString *s = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)utf8_len encoding:NSUTF8StringEncoding];
+			if (!s) {
+				return false;
+			}
+			[(__bridge id<IMKTextInput>)client selectInputMode:s];
+			return true;
+		} @catch (id e) {
+			(void)e;
+			return false;
+		}
+	}
+}
+
+bool konbu_current_input_source_id(char *out_utf8, size_t cap, size_t *out_len) {
+	if (!out_utf8 || cap == 0 || !out_len) {
+		return false;
+	}
+	*out_len = 0;
+	@autoreleasepool {
+		TISInputSourceRef src = NULL;
+		@try {
+			src = TISCopyCurrentKeyboardInputSource();
+			if (!src) {
+				return false;
+			}
+			bool ok = false;
+			CFStringRef sid = (CFStringRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
+			if (sid && CFGetTypeID(sid) == CFStringGetTypeID()) {
+				NSString *ns = (__bridge NSString *)sid;
+				NSUInteger n = [ns lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+				if (n > 0 && n <= (NSUInteger)cap) {
+					NSUInteger used = 0;
+					if ([ns getBytes:out_utf8
+						maxLength:(NSUInteger)cap
+						usedLength:&used
+						encoding:NSUTF8StringEncoding
+						options:0
+						range:NSMakeRange(0, [ns length])
+						remainingRange:NULL]) {
+						*out_len = (size_t)used;
+						ok = true;
+					}
+				}
+			}
+			return ok;
+		} @catch (id e) {
+			(void)e;
+			return false;
+		} @finally {
+			if (src) {
+				CFRelease(src);
+			}
+		}
+	}
+}
+
 bool konbu_client_window_level(void *client, int32_t *out_level) {
 	if (!client || !out_level) {
 		return false;

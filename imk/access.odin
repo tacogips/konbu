@@ -9,9 +9,13 @@ import "konbu:model"
 
 // Context strings read around the cursor (design 10.4). Both strings are owned by the caller's allocator.
 Context_Result :: struct {
-	left:      string,
-	right:     string,
-	supported: bool,
+	left:          string,
+	right:         string,
+	supported:     bool,
+	left_read_ok:  bool, // true iff left-side stringFromRange succeeded (even if trimmed to "" at a line break)
+	right_read_ok: bool, // true iff right-side stringFromRange succeeded (even if trimmed to "" at a line break)
+	left_end:      u64,  // UTF-16 offset before selection/cursor
+	right_start:   u64,  // UTF-16 offset after selection/cursor
 }
 
 Exact_Status :: enum u8 {
@@ -141,6 +145,10 @@ destroy_context_result :: proc(r: ^Context_Result, allocator := context.allocato
 	r.left = ""
 	r.right = ""
 	r.supported = false
+	r.left_read_ok = false
+	r.right_read_ok = false
+	r.left_end = 0
+	r.right_start = 0
 }
 
 // UTF-16 code-unit length of a UTF-8 string computed exclusively through core/text.
@@ -194,8 +202,9 @@ read_context_around :: proc(
 		return Context_Result{supported = false}
 	}
 	left_str := ""
+	left_ok := false
 	if left_end > 0 {
-		left_str = read_context_side_chars(c, left_end, .Left, context_range, allocator)
+		left_str, left_ok = read_context_side_chars(c, left_end, .Left, context_range, allocator)
 	}
 	if client_aborted(c) {
 		if len(left_str) > 0 {
@@ -205,8 +214,9 @@ read_context_around :: proc(
 	}
 
 	right_str := ""
+	right_ok := false
 	if right_start < NOT_FOUND - 1 {
-		right_str = read_context_side_chars(c, right_start, .Right, context_range, allocator)
+		right_str, right_ok = read_context_side_chars(c, right_start, .Right, context_range, allocator)
 	}
 	if client_aborted(c) {
 		if len(left_str) > 0 {
@@ -219,9 +229,13 @@ read_context_around :: proc(
 	}
 
 	return Context_Result{
-		left      = left_str,
-		right     = right_str,
-		supported = true,
+		left          = left_str,
+		right         = right_str,
+		supported     = true,
+		left_read_ok  = left_ok,
+		right_read_ok = right_ok,
+		left_end      = left_end,
+		right_start   = right_start,
 	}
 }
 
@@ -1158,29 +1172,42 @@ reconcile_indeterminate_undo :: proc(
 }
 
 // Set non-empty marked text and classify whether the client accepted, refused, or left it unknown (LP2).
+// `direct_ok` is true iff `c.set_marked_text` itself returned true (proving the client accepted
+// the new text and selection rather than merely retaining a prior mark after throwing).
+set_marked_text_checked_ex :: proc(
+	c: ^Client,
+	text_utf8: string,
+	selection: UTF16_Range,
+	replacement: UTF16_Range,
+) -> (outcome: Mark_Outcome, direct_ok: bool) {
+	if client_aborted(c) || c.set_marked_text == nil {
+		return .Unknown, false
+	}
+	if c.set_marked_text(c.data, text_utf8, selection, replacement) {
+		return .Applied, true
+	}
+	if client_aborted(c) || c.marked_range == nil {
+		return .Unknown, false
+	}
+	mr, mr_ok := client_marked_range(c)
+	if client_aborted(c) || !mr_ok {
+		return .Unknown, false
+	}
+	if range_valid(mr) && mr.length > 0 {
+		return .Applied, false
+	}
+	return .Refused, false
+}
+
+// Set non-empty marked text and classify whether the client accepted, refused, or left it unknown (LP2).
 set_marked_text_checked :: proc(
 	c: ^Client,
 	text_utf8: string,
 	selection: UTF16_Range,
 	replacement: UTF16_Range,
 ) -> Mark_Outcome {
-	if client_aborted(c) || c.set_marked_text == nil {
-		return .Unknown
-	}
-	if c.set_marked_text(c.data, text_utf8, selection, replacement) {
-		return .Applied
-	}
-	if client_aborted(c) || c.marked_range == nil {
-		return .Unknown
-	}
-	mr, mr_ok := client_marked_range(c)
-	if client_aborted(c) || !mr_ok {
-		return .Unknown
-	}
-	if range_valid(mr) && mr.length > 0 {
-		return .Applied
-	}
-	return .Refused
+	outcome, _ := set_marked_text_checked_ex(c, text_utf8, selection, replacement)
+	return outcome
 }
 
 // Clear active marked text safely without deleting an existing selection when no mark is active (LP2).
@@ -1446,13 +1473,13 @@ read_context_side_chars :: proc(
 	side: Context_Side,
 	cr: model.Context_Range,
 	allocator: runtime.Allocator,
-) -> string {
+) -> (string, bool) {
 	if client_aborted(c) {
-		return ""
+		return "", false
 	}
 	avail := cursor if side == .Left else (NOT_FOUND - 1) - cursor
 	if avail == 0 {
-		return ""
+		return "", false
 	}
 	max_chars := model.context_range_limit(cr)
 	is_line := model.context_range_is_line(cr)
@@ -1463,10 +1490,10 @@ read_context_side_chars :: proc(
 		if len(s1) > 0 {
 			delete(s1, allocator)
 		}
-		return ""
+		return "", false
 	}
 	if !ok1 || len(s1) == 0 {
-		return ""
+		return "", false
 	}
 
 	// When supplementary characters (2 UTF-16 units each) reduced the character count below max_chars
@@ -1482,7 +1509,7 @@ read_context_side_chars :: proc(
 				delete(s2, allocator)
 			}
 			delete(s1, allocator)
-			return ""
+			return "", false
 		}
 		if ok2 && len(s2) > 0 {
 			delete(s1, allocator)
@@ -1493,7 +1520,7 @@ read_context_side_chars :: proc(
 	if is_line {
 		s1 = trim_context_to_line(s1, side, allocator)
 	}
-	return trim_context_chars(s1, side, max_chars, allocator)
+	return trim_context_chars(s1, side, max_chars, allocator), true
 }
 
 @(private = "file")

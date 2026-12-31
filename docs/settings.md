@@ -6,9 +6,9 @@ Settings are stored in `~/Library/Application Support/konbu/settings.json` (or `
 
 | Key | Allowed values | Default | Meaning |
 |---|---|---|---|
-| `live` | `true`, `false` | `true` | Convert hiragana automatically while typing (live conversion). |
+| `live` | `true`, `false` | `true` | Convert hiragana automatically while typing (calm live conversion: keys append without mid-word flicker, segments before the last update at most once per key, and the unfinished last segment converts when another segment follows or after a 120 ms pause; `false` uses classic Space conversion). |
 | `model` | `"genmai-90M"`, `"genmai-310M"`, `"none"` | `"genmai-90M"` | Language model for ranking and range correction. Retired model names load as `"genmai-90M"` with a note and are not overwritten until saved. |
-| `context` | `true`, `false` | `true` | Read surrounding text before and after the cursor when the app supports document access (never read under secure input or in Microsoft Word / Excel / PowerPoint). When `false`, no surrounding text is read or sent regardless of `context_range`. |
+| `context` | `true`, `false` | `true` | Read surrounding text before and after the cursor when the app supports document access (never read under secure input or in Microsoft Word / Excel / PowerPoint). In apps without document access (such as many Electron apps and terminals), falls back to text konbu itself just confirmed-committed in the same session (trimmed to `context_range`, dropped on focus/client change, 60 s privacy timeout, any pass-through key, or secure input; real document context always wins). When `false`, no surrounding text is read, retained, or sent regardless of `context_range`. |
 | `context_range` | integer `1..=200` or `"line"` | `40` | Amount of surrounding text per side passed to the model and range correction check. See details and latency cost below. |
 | `punctuation` | `"kuten_touten"`, `"comma_period"`, `"kuten_period"`, `"comma_touten"` | `"kuten_touten"` | Punctuation style (`、。`, `，．`, `、．`, `，。`). |
 

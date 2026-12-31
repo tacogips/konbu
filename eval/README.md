@@ -1,6 +1,6 @@
 # Evaluation Datasets
 
-All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design 16); `mozc.tsv`, `context.tsv`, and `long.tsv` are also driven through the real `Konbu.app` path (`KonbuInputController` + worker + `genmai-90M`) by `konbu --self-test --eval-app` (`mise run eval:app`).
+All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design 16); `mozc.tsv`, `context.tsv`, `long.tsv`, and `english.tsv` are also driven through the real `Konbu.app` path (`KonbuInputController` + worker + `genmai-90M`) by `konbu --self-test --eval-app` (`mise run eval:app`) and `konbu --self-test --eval-english`, and `--eval-app` additionally runs the natural-pace calm live conversion gate across `typing.tsv` and samples of `long.tsv` and `mozc.tsv` (also runnable standalone via `--eval-calm --pace-ms N --pause-ms M`).
 
 ## Files
 
@@ -15,6 +15,8 @@ All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design
 | `correct.tsv` | 136 | Written for konbu | Correct Japanese sentences for range-correction false-alarm and automatic-correction gates (including 16 multi-sentence single-line rows beyond 40 characters) |
 | `planted.tsv` | 116 | Written for konbu | Japanese sentences with 1–3 planted homophone errors and their positions for range-correction recall (including 16 multi-sentence single-line rows disambiguated beyond 40 characters) |
 | `long.tsv` | 40 | Written for konbu | Long Japanese readings (> 64 characters; punctuated and unpunctuated) for chunked long-text conversion and key-by-key vs at-once equivalence |
+| `english.tsv` | 50 | Written for konbu | Ambiguous words (`make`, `you`, `name`, `mouse`, `data`, `time`, etc.) evaluated through the app path with both-sides, left-only, and no context |
+| `kana_letters.tsv` | 100 | Written for konbu | Kana-mode letters-only evaluation (50 Japanese words typed with letter keys only + 50 English words, names, commands, abbreviations; half with context, half without) evaluated through the real controller in Kana mode |
 
 ## `context.tsv` Format and Split Rules
 
@@ -43,3 +45,13 @@ pair_id	context_side	left	reading	right	expected
 - Every `reading` is strictly longer than 64 characters (spanning multi-chunk punctuated and unpunctuated prose, including protected ASCII/digit spans) so every row exercises `core/segs` chunking.
 - **Tune / Test split**: Assigned deterministically by `core/dict.key_hash(id) & 1` (`0` = `tune`, `1` = `test`), balanced 20 tune / 20 test.
 - **Authoring discipline**: All 40 rows were written for konbu before running any model or long-text measurement on them, with zero overlap with external benchmarks.
+
+## `english.tsv` Format
+
+- `english.tsv` has 6 tab-separated columns: `want<TAB>left<TAB>right<TAB>reading<TAB>japanese<TAB>typed`, where `want` is `J` (Japanese) or `E` (English).
+- Evaluated through the real `Konbu.app` controller + worker + `genmai-90M` path by `konbu --self-test --eval-english` (and included in `konbu --self-test --eval-app`), scoring the settled final `english.visible` state for both sides, left context only, and without context (where all ambiguous rows must stay Japanese), counting passing mid-sequence switches to English separately as information, and reporting the count of `mozc`, `context`, `long`, and `typing` rows changed by context-aware English selection (checking English prefixes both at composition start and after sentence ends, with `0` wrong switches to English). Pass `--english-file <path>` to `konbu --self-test --eval-english` to evaluate a custom TSV file with any positive number of rows.
+
+## `kana_letters.tsv` Format
+
+- `kana_letters.tsv` uses the same 6 tab-separated columns (`want<TAB>left<TAB>right<TAB>reading<TAB>japanese<TAB>typed`), with 50 `J` rows (Japanese words whose JIS kana are all on Latin letter keys) and 50 `E` rows (English words, names, commands, and abbreviations), split evenly between with-context and no-context rows.
+- Evaluated through the real `Konbu.app` controller + worker + `genmai-90M` path in Kana mode by `konbu --self-test --eval-kana-letters`, which also drives letters-only Japanese rows of `mozc.tsv`, `context.tsv`, `long.tsv`, and `typing.tsv` (plus `english.tsv`) in Kana mode, verifies `>= 97%` pre-Space Japanese retention on letters-only Japanese rows, and reports how often letters vs Japanese lead the Space candidate list on `kana_letters.tsv` (with and without context, gating `>= 95%` Japanese-first on Japanese rows with context).

@@ -61,6 +61,7 @@ foreign carbon_lib {
 foreign imk_lib {
 	IMKControllerClass: rawptr
 	kIMKCommandMenuItemName: rawptr
+	kIMKCommandClientName: rawptr
 }
 
 @(private = "file")
@@ -108,6 +109,10 @@ g_session_table: Session_Table
 // Process-wide main-queue libdispatch timer for 60 s privacy expiry (design 13, LL5).
 @(private = "file")
 g_privacy_timer: rawptr
+
+// Process-wide main-queue libdispatch timer for calm live conversion pause/fallback (design 7.2).
+@(private = "file")
+g_calm_timer: rawptr
 
 // Monotonic table incarnation epoch for safe off-main-thread dealloc dispatch (LL3).
 @(private = "file")
@@ -233,6 +238,62 @@ darwin_disarm_privacy_timer :: proc(st: ^Session_Table) {
 }
 
 @(private = "file")
+darwin_calm_timer_cb :: proc "c" (ctx: rawptr) {
+	_ = ctx
+	if !on_main() {
+		return
+	}
+	context = runtime.default_context()
+	pool := NS.AutoreleasePool.alloc()->init()
+	defer pool->drain()
+	if !g_session_table.initialized {
+		return
+	}
+	session_calm_timer_poll(&g_session_table)
+}
+
+@(private = "file")
+darwin_schedule_calm_timer :: proc(st: ^Session_Table, delay_ns: i64) {
+	if !on_main() || st != &g_session_table || !st.initialized {
+		return
+	}
+	if delay_ns <= 0 {
+		if g_calm_timer != nil {
+			konbu_privacy_timer_disarm(g_calm_timer)
+		}
+		return
+	}
+	if g_calm_timer == nil {
+		g_calm_timer = konbu_privacy_timer_create(darwin_calm_timer_cb, rawptr(&g_session_table))
+		if g_calm_timer == nil {
+			return
+		}
+	}
+	delay := delay_ns
+	if st.now_mono_ns != nil && delay > 5_000_000 {
+		// Synthetic test clock injected: poll briefly when a timer is pending so pumping
+		// the run loop fires after advancing the test clock.
+		delay = 5_000_000
+	}
+	if delay < 1_000_000 {
+		delay = 1_000_000
+	}
+	leeway := u64(min(delay / 8, i64(5_000_000)))
+	konbu_privacy_timer_arm(g_calm_timer, delay, leeway)
+}
+
+@(private = "file")
+darwin_disarm_calm_timer :: proc(st: ^Session_Table) {
+	if !on_main() || st != &g_session_table {
+		return
+	}
+	if g_calm_timer != nil {
+		konbu_privacy_timer_destroy(g_calm_timer)
+		g_calm_timer = nil
+	}
+}
+
+@(private = "file")
 on_main :: proc "contextless" () -> bool {
 	return pthread_main_np() == 1
 }
@@ -241,6 +302,7 @@ on_main :: proc "contextless" () -> bool {
 anchor_frameworks :: proc() {
 	_ = IMKControllerClass
 	_ = kIMKCommandMenuItemName
+	_ = kIMKCommandClientName
 	_ = NSApplicationMain
 }
 
@@ -250,6 +312,16 @@ system_is_secure_input :: proc() -> bool {
 		return true
 	}
 	return IsSecureEventInputEnabled()
+}
+
+// Default current keyboard input source lookup using Carbon TIS (main thread only).
+// Only wired when `use_system_secure_input` is true (live IMK server), so tests never read
+// or depend on the real system input source unless injected explicitly.
+system_current_input_source :: proc(buf: []u8) -> (id: string, ok: bool) {
+	if !on_main() {
+		return "", false
+	}
+	return darwin_current_input_source_id(buf)
 }
 
 // Initialize the main-thread IMK runtime session table.
@@ -276,10 +348,13 @@ runtime_init :: proc(
 	g_session_table.resolve_client = lookup_session_client
 	g_session_table.on_schedule_privacy = darwin_schedule_privacy_timer
 	g_session_table.on_disarm_privacy = darwin_disarm_privacy_timer
+	g_session_table.on_schedule_calm = darwin_schedule_calm_timer
+	g_session_table.on_disarm_calm = darwin_disarm_calm_timer
 	g_session_table.on_init_controller_ref = darwin_init_controller_weak
 	g_session_table.on_destroy_controller_ref = darwin_destroy_controller_weak
 	if use_system_secure_input {
 		g_session_table.is_secure_input = system_is_secure_input
+		g_session_table.current_input_source = system_current_input_source
 	}
 	return true
 }
@@ -489,8 +564,11 @@ imp_handle_event :: proc "c" (
 	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys)
 	if !key_ok {
 		// Unhandled keyDown events (Tab, ForwardDelete, Home, End, JIS mode keys, function or
-		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3).
+		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3),
+		// flush any calm-deferred display to the real current conversion, and drop fallback own-text context.
 		if is_nsevent_key_down(event) {
+			session_flush_calm_for_passthrough(&g_session_table, id, client)
+			session_note_passthrough_key(&g_session_table, id)
 			if e2, ok2 := session_table_lookup(&g_session_table, id); ok2 && e2.in_flight == 0 && fix_is_open(e2) {
 				fix_end_session(&g_session_table, e2)
 			}
@@ -811,11 +889,26 @@ imp_menu_action :: proc "c" (self: rawptr, _cmd: NS.SEL, sender: rawptr) {
 	if !found {
 		return
 	}
+	item_obj := sender
+	dict_client_obj: rawptr = nil
+	dict_cls := ObjC.objc_lookUpClass("NSDictionary")
+	if dict_cls != nil && intrinsics.objc_send(bool, Id(sender), "isKindOfClass:", dict_cls) {
+		if kIMKCommandMenuItemName != nil {
+			item_obj = intrinsics.objc_send(rawptr, Id(sender), "objectForKey:", Id(kIMKCommandMenuItemName))
+		}
+		if kIMKCommandClientName != nil {
+			dict_client_obj = intrinsics.objc_send(rawptr, Id(sender), "objectForKey:", Id(kIMKCommandClientName))
+		}
+	}
+
 	client: ^Client = nil
 	objc_c: Client
 	is_secure: bool
 	if entry.in_flight == 0 {
 		client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
+		if client_obj == nil {
+			client_obj = dict_client_obj
+		}
 		client = resolve_callback_client(entry, client_obj, &objc_c)
 		is_secure = enter_secure_if_needed(&g_session_table, id, client)
 		if _, still_found := session_table_lookup(&g_session_table, id); !still_found {
@@ -825,13 +918,6 @@ imp_menu_action :: proc "c" (self: rawptr, _cmd: NS.SEL, sender: rawptr) {
 		is_secure = enter_secure_if_needed(&g_session_table, id, nil)
 	}
 
-	item_obj := sender
-	dict_cls := ObjC.objc_lookUpClass("NSDictionary")
-	if dict_cls != nil && intrinsics.objc_send(bool, Id(sender), "isKindOfClass:", dict_cls) {
-		if kIMKCommandMenuItemName != nil {
-			item_obj = intrinsics.objc_send(rawptr, Id(sender), "objectForKey:", Id(kIMKCommandMenuItemName))
-		}
-	}
 	if item_obj == nil {
 		return
 	}
@@ -847,11 +933,11 @@ imp_menu_action :: proc "c" (self: rawptr, _cmd: NS.SEL, sender: rawptr) {
 	case .Toggle_Live:
 		session_toggle_live(&g_session_table, id, client)
 	case .Mode_Japanese:
-		session_set_mode(&g_session_table, id, INPUT_MODE_JAPANESE, client)
+		session_select_mode(&g_session_table, id, INPUT_MODE_JAPANESE, client)
 	case .Mode_Kana:
-		session_set_mode(&g_session_table, id, INPUT_MODE_KANA, client)
+		session_select_mode(&g_session_table, id, INPUT_MODE_KANA, client)
 	case .Mode_Roman:
-		session_set_mode(&g_session_table, id, INPUT_MODE_ROMAN, client)
+		session_select_mode(&g_session_table, id, INPUT_MODE_ROMAN, client)
 	case .Commit_Composition:
 		if !is_secure {
 			session_commit(&g_session_table, id, client)

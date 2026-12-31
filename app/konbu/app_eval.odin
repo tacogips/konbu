@@ -20,7 +20,7 @@ import "konbu:worker"
 // + `worker.Worker` thread + real `genmai-90M` Metal model) compared against `engine.rank_two_round`
 // / `engine.convert_and_rank` across `eval/mozc.tsv`, `eval/context.tsv`, and `eval/long.tsv`.
 
-@(private = "file")
+@(private = "package")
 App_Mozc_Row :: struct {
 	id:       string,
 	reading:  string,
@@ -28,7 +28,7 @@ App_Mozc_Row :: struct {
 	is_test:  bool,
 }
 
-@(private = "file")
+@(private = "package")
 App_Context_Row :: struct {
 	pair_id:  string,
 	is_right: bool,
@@ -39,7 +39,7 @@ App_Context_Row :: struct {
 	expected: string,
 }
 
-@(private = "file")
+@(private = "package")
 App_Long_Row :: struct {
 	id:       string,
 	reading:  string,
@@ -72,7 +72,7 @@ App_Diff_Entry :: struct {
 	reason:         string,
 }
 
-@(private = "file")
+@(private = "package")
 load_mozc_rows :: proc(path: string) -> ([dynamic]App_Mozc_Row, []u8, bool) {
 	rows := make([dynamic]App_Mozc_Row)
 	data, err := os.read_entire_file_from_path(path, context.allocator)
@@ -103,7 +103,7 @@ load_mozc_rows :: proc(path: string) -> ([dynamic]App_Mozc_Row, []u8, bool) {
 	return rows, data, len(rows) == 307
 }
 
-@(private = "file")
+@(private = "package")
 load_context_rows :: proc(path: string) -> ([dynamic]App_Context_Row, []u8, bool) {
 	rows := make([dynamic]App_Context_Row)
 	data, err := os.read_entire_file_from_path(path, context.allocator)
@@ -146,7 +146,7 @@ load_context_rows :: proc(path: string) -> ([dynamic]App_Context_Row, []u8, bool
 	return rows, data, len(rows) == 270
 }
 
-@(private = "file")
+@(private = "package")
 load_long_rows :: proc(path: string) -> ([dynamic]App_Long_Row, []u8, bool) {
 	rows := make([dynamic]App_Long_Row)
 	data, err := os.read_entire_file_from_path(path, context.allocator)
@@ -178,7 +178,7 @@ load_long_rows :: proc(path: string) -> ([dynamic]App_Long_Row, []u8, bool) {
 	return rows, data, len(rows) == 40
 }
 
-@(private = "file")
+@(private = "package")
 pump_until_settled :: proc(st: ^imk.Session_Table, entry: ^imk.Session_Entry, timeout: time.Duration) {
 	dl := time.tick_add(time.tick_now(), timeout)
 	for time.tick_diff(time.tick_now(), dl) > 0 {
@@ -461,6 +461,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 	app_peak_phys: u64 = 0
 	app_peak_rss: u64 = 0
 	app_steady_metrics := Proc_Metrics{}
+	en_summary := App_English_Summary{}
+	calm_summary := Calm_Eval_Summary{}
 
 	// ---------------- Phase 1: Real App Path (Controller + Worker + Real genmai-90M) ----------------
 	{
@@ -548,6 +550,12 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 			long_app_live[i] = ol
 			if (i % 10) == 9 { sample_mem(&app_peak_phys, &app_peak_rss) }
 		}
+
+		// 1d. english.tsv (50 rows, both sides / left only / no context) + Part A impact on mozc/context/long/typing.
+		en_summary = evaluate_english_on_live_controller(st, ctrl, entry, id, eval_dir, mozc_rows[:], ctx_rows[:], long_rows[:])
+
+		// 1e. Natural-pace calm live conversion measurement (90 ms key spacing, CALM_PAUSE_MS pause).
+		calm_summary = evaluate_calm_on_live_controller(st, ctrl, entry, id, eval_dir, 90, imk.CALM_PAUSE_MS, false)
 
 		sample_mem(&app_peak_phys, &app_peak_rss)
 		app_steady_metrics = read_proc_metrics()
@@ -797,6 +805,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 	live_p50, live_p95, live_p99, _ := percentiles_ms(app_live_lats[:])
 	pause_p50, pause_p95, pause_p99, _ := percentiles_ms(app_pause_lats[:])
 
+	CALM_REWRITES_PER_10_KEYS_GATE :: 2.5
+
 	gate_mozc_pause := mozc_app_pause_pct >= 79.0
 	gate_mozc_live := mozc_app_live_pct >= 79.0
 	gate_ctx_pause := ctx_app_pause_test_pct >= 60.0 && ctx_app_pause_gain >= 15.0
@@ -804,7 +814,10 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 	gate_invariants := reading_errors == 0 && prot_errors == 0 && app_path_ok_fails == 0
 	gate_key_p99 := key_p99 <= 16.0
 	gate_fp := app_steady_metrics.ok && app_steady_metrics.phys_footprint_bytes <= MODEL_FOOTPRINT_GATE_BYTES
-	all_passed := gate_mozc_pause && gate_mozc_live && gate_ctx_pause && gate_ctx_live && gate_invariants && gate_key_p99 && gate_fp
+	gate_english := en_summary.loaded && en_summary.no_ctx_stayed_jp == en_summary.total && en_summary.wrong_switches_en == 0
+	gate_calm_second := calm_summary.loaded && calm_summary.second_changes == 0
+	gate_calm_rewrites := calm_summary.loaded && calm_summary.rewrites_per_10_keys <= CALM_REWRITES_PER_10_KEYS_GATE
+	all_passed := gate_mozc_pause && gate_mozc_live && gate_ctx_pause && gate_ctx_live && gate_invariants && gate_key_p99 && gate_fp && gate_english && gate_calm_second && gate_calm_rewrites
 
 	// Write JSON report.
 	if len(out_path) > 0 {
@@ -847,6 +860,36 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		fmt.sbprintf(&jb, "    \"app_live_matches_engine_pause\": %d,\n", long_live_vs_pause_match)
 		fmt.sbprintf(&jb, "    \"app_live_matches_engine_live\": %d\n", long_live_vs_live_match)
 		fmt.sbprintln(&jb, "  },")
+		fmt.sbprintln(&jb, "  \"english\": {")
+		fmt.sbprintf(&jb, "    \"total\": %d, \"want_jp\": %d, \"want_en\": %d,\n", en_summary.total, en_summary.want_jp, en_summary.want_en)
+		fmt.sbprintf(&jb, "    \"both_hits\": %d, \"both_pct\": %.2f, \"both_jp_hits\": %d, \"both_en_hits\": %d, \"both_jp_exact\": %d,\n",
+			en_summary.both_hits, 100.0 * f64(en_summary.both_hits) / f64(max(en_summary.total, 1)),
+			en_summary.both_jp_hits, en_summary.both_en_hits, en_summary.both_jp_exact)
+		fmt.sbprintf(&jb, "    \"both_mean_ms\": %.3f, \"both_p50_ms\": %.3f, \"both_p95_ms\": %.3f,\n",
+			en_summary.both_mean_ms, en_summary.both_p50_ms, en_summary.both_p95_ms)
+		fmt.sbprintf(&jb, "    \"left_only_hits\": %d, \"left_only_pct\": %.2f, \"left_only_jp_hits\": %d, \"left_only_en_hits\": %d,\n",
+			en_summary.left_only_hits, 100.0 * f64(en_summary.left_only_hits) / f64(max(en_summary.total, 1)),
+			en_summary.left_only_jp_hits, en_summary.left_only_en_hits)
+		fmt.sbprintf(&jb, "    \"no_context_stayed_jp\": %d,\n", en_summary.no_ctx_stayed_jp)
+		fmt.sbprintf(&jb, "    \"passing_switches\": {{\"both\": %d, \"left_only\": %d, \"no_context\": %d}},\n",
+			en_summary.both_passing_en, en_summary.left_only_passing_en, en_summary.no_ctx_passing_en)
+		fmt.sbprintf(&jb, "    \"changed_by_a\": {{\"mozc\": %d, \"context\": %d, \"long\": %d, \"typing\": %d, \"wrong_switches_to_english\": %d}}\n",
+			en_summary.mozc_changed, en_summary.context_changed, en_summary.long_changed, en_summary.typing_changed, en_summary.wrong_switches_en)
+		fmt.sbprintln(&jb, "  },")
+		fmt.sbprintln(&jb, "  \"calm_live\": {")
+		fmt.sbprintf(&jb, "    \"pace_ms\": %d, \"pause_ms\": %d,\n", calm_summary.pace_ms, calm_summary.pause_ms)
+		fmt.sbprintf(&jb, "    \"typing_rows\": %d, \"long_rows\": %d, \"mozc_rows\": %d, \"total_keys\": %d,\n",
+			calm_summary.typing_rows, calm_summary.long_rows, calm_summary.mozc_rows, calm_summary.total_keys)
+		fmt.sbprintf(&jb, "    \"set_marked_calls\": %d, \"rewrite_events\": %d, \"rewrites_per_10_keys\": %.3f,\n",
+			calm_summary.set_marked_calls, calm_summary.rewrite_events, calm_summary.rewrites_per_10_keys)
+		fmt.sbprintf(&jb, "    \"replaced_chars\": %d, \"replaced_per_10_keys\": %.3f,\n",
+			calm_summary.replaced_chars, calm_summary.replaced_per_10_keys)
+		fmt.sbprintf(&jb, "    \"second_changes\": %d, \"pause_updates\": %d,\n",
+			calm_summary.second_changes, calm_summary.pause_updates)
+		fmt.sbprintf(&jb, "    \"last_key_to_final_mean_ms\": %.2f, \"last_key_to_final_p50_ms\": %.2f, \"last_key_to_final_p95_ms\": %.2f, \"last_key_to_final_max_ms\": %.2f\n",
+			calm_summary.last_key_to_final_mean_ms, calm_summary.last_key_to_final_p50_ms,
+			calm_summary.last_key_to_final_p95_ms, calm_summary.last_key_to_final_max_ms)
+		fmt.sbprintln(&jb, "  },")
 		fmt.sbprintln(&jb, "  \"app_path_timing\": {")
 		fmt.sbprintf(&jb, "    \"keys_measured\": %d, \"key_p50_ms\": %.4f, \"key_p95_ms\": %.4f, \"key_p99_ms\": %.4f,\n", len(app_key_lats), key_p50, key_p95, key_p99)
 		fmt.sbprintf(&jb, "    \"live_rows\": %d, \"live_p50_ms\": %.3f, \"live_p95_ms\": %.3f, \"live_p99_ms\": %.3f,\n", len(app_live_lats), live_p50, live_p95, live_p99)
@@ -874,6 +917,9 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		fmt.sbprintf(&jb, "    \"zero_invariants\": %v,\n", gate_invariants)
 		fmt.sbprintf(&jb, "    \"key_p99_le_16ms\": %v,\n", gate_key_p99)
 		fmt.sbprintf(&jb, "    \"footprint_le_160mb\": %v,\n", gate_fp)
+		fmt.sbprintf(&jb, "    \"english_no_context_all_jp_and_zero_wrong_switches\": %v,\n", gate_english)
+		fmt.sbprintf(&jb, "    \"calm_zero_second_changes\": %v,\n", gate_calm_second)
+		fmt.sbprintf(&jb, "    \"calm_rewrites_per_10_keys_le_2_5\": %v,\n", gate_calm_rewrites)
 		fmt.sbprintf(&jb, "    \"all_passed\": %v\n", all_passed)
 		fmt.sbprintln(&jb, "  },")
 		fmt.sbprintln(&jb, "  \"differences\": [")
@@ -916,6 +962,23 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		ctx_pause_match, ctx_live_vs_pause_match, ctx_live_vs_live_match)
 	fmt.printf("  long (40):     engine(pause=%d/40 live=%d/40) | app(live=%d/40) | match(live_vs_pause=%d/40 live_vs_live=%d/40)\n",
 		long_eng_pause_hits, long_eng_live_hits, long_app_live_hits, long_live_vs_pause_match, long_live_vs_live_match)
+	fmt.printf("  english (%d):  both=%d/%d (%.2f%%, J=%d/%d exact=%d E=%d/%d, mean=%.2fms) | left_only=%d/%d (%.2f%%, J=%d/%d E=%d/%d) | no_ctx_jp=%d/%d | passing_en(both=%d left=%d none=%d) | changed_by_a(mozc=%d ctx=%d long=%d typing=%d wrong_en=%d)\n",
+		en_summary.total, en_summary.both_hits, en_summary.total,
+		100.0 * f64(en_summary.both_hits) / f64(max(en_summary.total, 1)),
+		en_summary.both_jp_hits, en_summary.want_jp, en_summary.both_jp_exact, en_summary.both_en_hits, en_summary.want_en, en_summary.both_mean_ms,
+		en_summary.left_only_hits, en_summary.total,
+		100.0 * f64(en_summary.left_only_hits) / f64(max(en_summary.total, 1)),
+		en_summary.left_only_jp_hits, en_summary.want_jp, en_summary.left_only_en_hits, en_summary.want_en,
+		en_summary.no_ctx_stayed_jp, en_summary.total,
+		en_summary.both_passing_en, en_summary.left_only_passing_en, en_summary.no_ctx_passing_en,
+		en_summary.mozc_changed, en_summary.context_changed, en_summary.long_changed, en_summary.typing_changed, en_summary.wrong_switches_en)
+	fmt.printf("  calm live:     pace=%dms pause=%dms keys=%d set_marked=%d rewrites=%d (%.2f/10keys) replaced=%d (%.2f/10keys) second_changes=%d pause_updates=%d last_key_to_final=(mean=%.1fms p50=%.1fms p95=%.1fms max=%.1fms)\n",
+		calm_summary.pace_ms, calm_summary.pause_ms, calm_summary.total_keys, calm_summary.set_marked_calls,
+		calm_summary.rewrite_events, calm_summary.rewrites_per_10_keys,
+		calm_summary.replaced_chars, calm_summary.replaced_per_10_keys,
+		calm_summary.second_changes, calm_summary.pause_updates,
+		calm_summary.last_key_to_final_mean_ms, calm_summary.last_key_to_final_p50_ms,
+		calm_summary.last_key_to_final_p95_ms, calm_summary.last_key_to_final_max_ms)
 	fmt.printf("  app timing:    keys(%d) p50=%.4fms p99=%.4fms | live(%d) p50=%.2fms p95=%.2fms | pause(%d) p50=%.2fms p95=%.2fms | gens=%d r2=%d\n",
 		len(app_key_lats), key_p50, key_p99, len(app_live_lats), live_p50, live_p95, len(app_pause_lats), pause_p50, pause_p95,
 		app_gens_delivered, app_r2_published)
@@ -926,6 +989,17 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		f64(app_peak_rss) / f64(DECIMAL_MB_BYTES))
 	fmt.printf("  invariants:    reading_err=%d prot_err=%d path_ok_fail=%d | total_diffs=%d\n",
 		reading_errors, prot_errors, app_path_ok_fails, len(diffs))
+	h_mozc_p, h_mozc_l := fnv1a_init(), fnv1a_init()
+	for o in mozc_app_pause { h_mozc_p = fnv1a_feed(h_mozc_p, o.surface) }
+	for o in mozc_app_live  { h_mozc_l = fnv1a_feed(h_mozc_l, o.surface) }
+	h_ctx_p, h_ctx_l := fnv1a_init(), fnv1a_init()
+	for o in ctx_app_pause  { h_ctx_p = fnv1a_feed(h_ctx_p, o.surface) }
+	for o in ctx_app_live   { h_ctx_l = fnv1a_feed(h_ctx_l, o.surface) }
+	h_long_l := fnv1a_init()
+	for o in long_app_live  { h_long_l = fnv1a_feed(h_long_l, o.surface) }
+	fmt.printf("  commit hashes: mozc_p=%016x mozc_l=%016x ctx_p=%016x ctx_l=%016x long_l=%016x typing=%016x en_both=%016x en_left=%016x en_none=%016x\n",
+		h_mozc_p, h_mozc_l, h_ctx_p, h_ctx_l, h_long_l,
+		en_summary.typing_commit_hash, en_summary.both_commit_hash, en_summary.left_commit_hash, en_summary.none_commit_hash)
 	for d in diffs {
 		fmt.printf("  diff [%s %s %s] reason=%s app=%q(hit=%v) eng=%q(hit=%v) exp=%q\n",
 			d.dataset, d.mode, d.row_id, d.reason, d.app_surface, d.app_hit, d.engine_surface, d.engine_hit, d.expected)

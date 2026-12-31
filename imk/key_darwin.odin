@@ -23,8 +23,17 @@ NSEVENT_MOD_COMMAND   :: NS.UInteger(1 << 20)
 // macOS virtual key codes (HIToolbox/Events.h).
 KEYCODE_A         :: u16(0x00)
 KEYCODE_Z         :: u16(0x06)
+KEYCODE_QUOTE     :: u16(0x27)
 KEYCODE_SLASH     :: u16(0x2C)
 KEYCODE_R         :: u16(0x0F)
+KEYCODE_H         :: u16(0x04)
+KEYCODE_F         :: u16(0x03)
+KEYCODE_G         :: u16(0x05)
+KEYCODE_B         :: u16(0x0B)
+KEYCODE_P         :: u16(0x23)
+KEYCODE_N         :: u16(0x2D)
+KEYCODE_J         :: u16(0x26)
+KEYCODE_K         :: u16(0x28)
 KEYCODE_RETURN    :: u16(0x24)
 KEYCODE_TAB       :: u16(0x30)
 KEYCODE_SPACE     :: u16(0x31)
@@ -148,10 +157,24 @@ translate_nsevent :: proc(
 	}
 
 	// Command or Control combinations: Control + Backspace is Undo (design 7.3);
-	// Control + Shift + R is range correction (design 10, S10).
+	// Control + Shift + R is range correction (design 10, S10). Control alone with H, N, P and G
+	// means Backspace, Down, Up and Escape; J / K go to the word on the left / right and B / F shrink /
+	// extend the chosen word; with nothing composed the event itself passes to the application.
 	if .Command in mods || .Control in mods {
 		if kc == KEYCODE_DELETE && .Control in mods && !(.Command in mods) {
 			return engine.Key{kind = .Undo, mods = mods}, true
+		}
+		if mods == {.Control} {
+			switch kc {
+			case KEYCODE_H: return engine.Key{kind = .Backspace}, true
+			case KEYCODE_N: return engine.Key{kind = .Down}, true
+			case KEYCODE_P: return engine.Key{kind = .Up}, true
+			case KEYCODE_J: return engine.Key{kind = .Left}, true
+			case KEYCODE_K: return engine.Key{kind = .Right}, true
+			case KEYCODE_B: return engine.Key{kind = .Left, mods = {.Shift}}, true
+			case KEYCODE_F: return engine.Key{kind = .Right, mods = {.Shift}}, true
+			case KEYCODE_G: return engine.Key{kind = .Escape}, true
+			}
 		}
 		if kc == KEYCODE_R && .Control in mods && .Shift in mods && !(.Command in mods) && !(.Option in mods) {
 			return engine.Key{kind = .Pass_Mod, r = 'r', mods = mods}, true
@@ -229,6 +252,18 @@ translate_nsevent :: proc(
 	if kana_mode && kc == KEYCODE_SLASH && .Option in mods && .Shift in mods &&
 	   (r == '¿' || r == '?' || r == '？') {
 		return engine.Key{kind = .Char, r = '？', mods = mods, jis_kana = true}, true
+	}
+	// On a US keyboard Shift+0x27 (right of ';') produces '"'; keep '"' as typed
+	// instead of JIS 'ヶ' while leaving JIS keyboards (which give '*') on 'ヶ'.
+	if kana_mode && kc == KEYCODE_QUOTE && .Option not_in mods && .Shift in mods && r == '"' {
+		return engine.Key{kind = .Char, r = '"', mods = mods}, true
+	}
+	// A US keyboard that Karabiner presents as JIS sends '*' for Shift+0x27, the key of 'ヶ'.
+	// Option+Shift on the same key (otherwise 'Æ') stands for '"' there, as Option+Shift+/ does
+	// for '？'. From here on it is an ordinary Shift key. Option+Shift+digit is no choice:
+	// window managers bind it.
+	if kana_mode && kc == KEYCODE_QUOTE && .Option in mods && .Shift in mods && (r == 'Æ' || r == '"') {
+		return engine.Key{kind = .Char, r = '"', mods = mods - {.Option}}, true
 	}
 	if kana_mode && .Option not_in mods && (r < 0x7F || r == '¥') {
 		if choose_digits && .Shift not_in mods {

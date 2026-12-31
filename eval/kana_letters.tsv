@@ -1,0 +1,101 @@
+# Kana-mode letters vs Japanese evaluation set, written for konbu 2026-12-31. want(J|E) left right reading japanese typed
+J	明日の	を調べる	てんき	天気	wyg
+J	広い	を見る	せかい	世界	pte
+J	明るい	を描く	みらい	未来	noe
+J	静かな	を歩く	もり	森	ml
+J	青い	が広がる	そら	空	co
+J	赤い	が咲く	はな	花	fu
+J	新鮮な	を食べる	さかな	魚	xtu
+J	満開の	を見る	さくら	桜	xho
+J	夏の	に行く	まつり	祭り	jzl
+J	古い	を歩く	まち	街	ja
+J	長い	を歩く	みち	道	na
+J	川に	をかける	はし	橋	fd
+J	大切な	を守る	いのち	命	eka
+J	強い	が光る	ひかり	光	vtl
+J	とても	な対応だった	しんせつ	親切	dypz
+J	今の	を伝える	きもち	気持ち	gma
+J	正しい	を身につける	ちしき	知識	adg
+J	次の	に乗る	ちかてつ	地下鉄	atwz
+J	東京から	に乗る	しんかんせん	新幹線	dytypy
+J	学校の	に聞く	せんせい	先生	pype
+J	とても	な問題だ	かんたん	簡単	tyqy
+J	とても	な約束だ	たいせつ	大切	qepz
+J	親切な	に出会う	ひと	人	vs
+J	新しい	を使う	きかい	機械	gte
+J	少し	がある	しつもん	質問	dzmy
+J			きた	北	gq
+J			にし	西	id
+J			みなみ	南	nun
+J			なつ	夏	uz
+J			くも	雲	hm
+J			とり	鳥	sl
+J			くに	国	hi
+J			もの	物	mk
+J			こと	事	bs
+J			とき	時	sg
+J			なか	中	ut
+J			した	下	dq
+J			かたち	形	tqa
+J			ちから	力	ato
+J			はなし	話	fud
+J			たしか	確か	qdt
+J			しかた	仕方	dtq
+J			きせつ	季節	gpz
+J			きかん	期間	gty
+J			みかん	みかん	nty
+J			ちいさい	小さい	aexe
+J			たかい	高い	qte
+J			ちかい	近い	ate
+J			たのしい	楽しい	qkde
+J			しっかり	しっかり	dZtl
+E	ターミナルで	と入力する	らの	らの	ok
+E	キーの	を押す	ちりか	ちりか	alt
+E	入力メソッドの	を使う	のらみこな	のらみこな	konbu
+E	コマンドで	を実行する	きにか	きにか	git
+E	サーバーに	で接続する	ととく	ととく	ssh
+E	外部の	を呼び出す	ちせに	ちせに	api
+E	画面に	を貼る	なすり	なすり	url
+E	資料を	で保存する	せしは	せしは	pdf
+E	データベースの	を書く	とたり	とたり	sql
+E	マシンの	使用率を見る	そせな	そせな	cpu
+E	処理に	を使う	きせな	きせな	gpu
+E	ツールの	を動かす	そりに	そりに	cli
+E	スタイルを	で書く	そとと	そとと	css
+E	ファイルを	で開く	ひにも	ひにも	vim
+E	シェルに	を使う	つとく	つとく	zsh
+E	コードを	で書く	せんかくらみ	せんかくらみ	python
+E	アプリを	で作る	とてにはか	とてにはか	swift
+E	環境を	で動かす	しらそのいす	しらそのいす	docker
+E	ソースを	に上げる	きにかくなこ	きにかくなこ	GitHub
+E	モデルの	を試す	らせいみちに	らせいみちに	OpenAI
+E	最新の	に更新する	もちそらと	もちそらと	macOS
+E	通信は	で行う	くかかせ	くかかせ	HTTP
+E	設定は	で書く	まとらみ	まとらみ	JSON
+E	コメントに	を残す	からしら	からしら	TODO
+E	関数で	が起きた	いすすらす	いすすらす	error
+E			ちりか	ちりか	alt
+E			のらみこな	のらみこな	konbu
+E			くいりりら	くいりりら	hello
+E			てらすりし	てらすりし	world
+E			こなにりし	こなにりし	build
+E			しいこなき	しいこなき	debug
+E			そちそくい	そちそくい	cache
+E			もいすきい	もいすきい	merge
+E			りらきにみ	りらきにみ	login
+E			からのいみ	からのいみ	token
+E			りにみなさ	りにみなさ	linux
+E			ちせせりい	ちせせりい	apple
+E			きららきりい	きららきりい	google
+E			もいかちり	もいかちり	metal
+E			そらみはにき	そらみはにき	config
+E			とかちかなと	とかちかなと	status
+E			こすちみそく	こすちみそく	branch
+E			そらももにか	そらももにか	commit
+E			すぃちしもぃ	すぃちしもぃ	README
+E			もちのいはにりい	もちのいはにりい	Makefile
+E			そりちなしい	そりちなしい	Claude
+E			きいもにみに	きいもにみに	Gemini
+E			からのんら	からのんら	Tokyo
+E			ちとそにに	ちとそにに	ASCII
+E			はにさもぃ	はにさもぃ	FIXME

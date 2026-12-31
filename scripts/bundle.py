@@ -37,6 +37,12 @@ EXPECTED_MODES = (
     "dev.tacogips.inputmethod.konbu.Kana",
     "dev.tacogips.inputmethod.konbu.Roman",
 )
+# The owner's names, the same in every language.
+EXPECTED_MODE_NAMES = {
+    "dev.tacogips.inputmethod.konbu.Japanese": "Konbu romaji",
+    "dev.tacogips.inputmethod.konbu.Kana": "Konbu kana",
+    "dev.tacogips.inputmethod.konbu.Roman": "Konbu alphanumeric",
+}
 EXPECTED_LOCALIZATIONS = ("en", "ja")
 
 
@@ -335,8 +341,8 @@ def check_bundle(app_path: Path, typing_path: Path) -> int:
                 print(f"error: {strings_path} reuses duplicate mode name {label!r}", file=sys.stderr)
                 return 1
             seen_names.add(label)
-            if lang == "ja" and not any("\u3040" <= ch <= "\u9fff" for ch in label):
-                print(f"error: {strings_path} mode {m} label {label!r} lacks Japanese text", file=sys.stderr)
+            if label != EXPECTED_MODE_NAMES[m]:
+                print(f"error: {strings_path} mode {m} label {label!r} is not {EXPECTED_MODE_NAMES[m]!r}", file=sys.stderr)
                 return 1
 
     # 2. Icon header check.

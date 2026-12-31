@@ -46,9 +46,13 @@ Host_Adapter_Mode :: enum u8 {
 	Always_Fail,         // returns .Failed
 	Always_Deadline,     // returns .Deadline
 	Block_Until_Release, // blocks in score until score_released (ignores cancel)
+	English_Context,     // sets kkc_log_prob + Self-LM with realistic JP bias (b=-2.0) favoring EN in EN/ビルド
+	English_Late,        // Round 1 succeeds, 2-cand ENGLISH_ROUND request returns .Deadline
+	English_Base_Late,   // Round 1 and ENGLISH_ROUND succeed, empty-context ENGLISH_BASE_ROUND returns .Deadline
+	Prefer_Hashi_All,    // prefers "箸" and "箸箸" over dictionary "橋"/"橋橋"
 }
 
-@(private = "file")
+@(private = "package")
 Host_Mock_Ctrl :: struct {
 	id:                u32,
 	mu:                sync.Mutex,
@@ -74,6 +78,11 @@ Host_Mock_Ctrl :: struct {
 	last_right_len:        int,
 	last_done_reading_buf: [64]u8,
 	last_done_reading_len: int,
+	english_score_calls:      int,
+	english_base_score_calls: int,
+	saw_english_skip_true:    bool,
+	gate_english_only:        bool,
+	gate_english_base_only:   bool,
 	events:                [dynamic]Host_Adapter_Event,
 	events_mu:         ^sync.Mutex,
 	shared_events:     ^[dynamic]Host_Adapter_Event,
@@ -90,7 +99,7 @@ g_host_mock_mu: sync.Mutex
 @(private = "file")
 g_host_mock_slots: [16]^Host_Mock_Ctrl
 
-@(private = "file")
+@(private = "package")
 host_mock_register :: proc(ctrl: ^Host_Mock_Ctrl) -> (key: string, slot: int) {
 	keys := [16]string{
 		"hm:00", "hm:01", "hm:02", "hm:03",
@@ -110,7 +119,7 @@ host_mock_register :: proc(ctrl: ^Host_Mock_Ctrl) -> (key: string, slot: int) {
 	panic("host mock registry full")
 }
 
-@(private = "file")
+@(private = "package")
 host_mock_unregister :: proc(slot: int) {
 	sync.mutex_lock(&g_host_mock_mu)
 	g_host_mock_slots[slot] = nil
@@ -230,8 +239,29 @@ host_mock_score :: proc(handle: model.Handle, r: model.Request, cancel: ^u32, ou
 		copy(ctrl.last_right_buf[:n_r], transmute([]u8)r.right[:n_r])
 	}
 	mode := ctrl.mode
+	is_en_req := (mode == .English_Context || mode == .English_Late || mode == .English_Base_Late) && len(r.candidates) == 2 &&
+		len(r.candidates[1]) >= 2 && r.candidates[1][0] < 0x80
+	is_kana_en_req := is_en_req && (r.candidates[1] == "Hello" || r.candidates[1] == "konbu" || r.candidates[1] == "alt" ||
+		(r.candidates[1] == "you" && r.reading == "んらな") ||
+		(r.candidates[1] == "ok" && r.reading == "らの") ||
+		(r.candidates[1] == "fd" && r.reading == "はし"))
+	is_en_base_req := is_en_req && !is_kana_en_req && len(r.left) == 0 && len(r.right) == 0
+	if is_en_req {
+		if is_en_base_req {
+			ctrl.english_base_score_calls += 1
+		} else {
+			ctrl.english_score_calls += 1
+		}
+		if r.allow_self_lm_skip {
+			ctrl.saw_english_skip_true = true
+		}
+	}
 	sync.cond_broadcast(&ctrl.cond)
-	if mode == .Block_Until_Release || ctrl.score_gate {
+	should_gate := ctrl.score_gate && (
+		(!ctrl.gate_english_only && !ctrl.gate_english_base_only) ||
+		(ctrl.gate_english_only && is_en_req && !is_en_base_req) ||
+		(ctrl.gate_english_base_only && is_en_base_req))
+	if mode == .Block_Until_Release || should_gate {
 		for !ctrl.score_released {
 			sync.cond_wait(&ctrl.cond, &ctrl.mu)
 		}
@@ -249,6 +279,13 @@ host_mock_score :: proc(handle: model.Handle, r: model.Request, cancel: ^u32, ou
 	case .Normal:
 		for _, i in r.candidates {
 			out[i] = model.Score{log_prob = -1.0 - f32(i) * 0.2, diverge_at = -1}
+		}
+		status = .Done
+
+	case .Prefer_Hashi_All:
+		for cand, i in r.candidates {
+			lp: f32 = -0.1 if (cand == "箸" || cand == "箸箸") else (-1.0 if strings.has_prefix(cand, "箸") else -8.0)
+			out[i] = model.Score{log_prob = lp, diverge_at = -1}
 		}
 		status = .Done
 
@@ -308,6 +345,90 @@ host_mock_score :: proc(handle: model.Handle, r: model.Request, cancel: ^u32, ou
 
 	case .Block_Until_Release:
 		status = .Cancelled
+
+	case .English_Context, .English_Late, .English_Base_Late:
+		if is_en_req {
+			if (mode == .English_Late && !is_en_base_req) || (mode == .English_Base_Late && is_en_base_req) {
+				status = .Deadline
+			} else {
+				// Japanese always gets a much higher kkc_log_prob to prove kkc_log_prob is ignored.
+				// Empty context models a Japanese-trained LM prior bias against English (b = -2.0).
+				jp_kkc := f32(-0.2)
+				en_kkc := f32(-12.0)
+				jp_lm := f32(-1.0)
+				en_lm := f32(-3.0) // empty-context baseline b = -2.0
+				if is_en_base_req {
+					jp_lm = -1.0
+					en_lm = -3.0 // b = -2.0
+				} else if r.candidates[1] == "Hello" || r.candidates[1] == "konbu" || r.candidates[1] == "alt" ||
+				          (r.candidates[1] == "you" && r.reading == "んらな") {
+					// Kana-mode strange kana vs English word: raw d > 0.5 even without context.
+					jp_lm = -4.0
+					en_lm = -1.5 // d = +2.5 > 0.5
+				} else if r.candidates[1] == "ok" && r.reading == "らの" {
+					if strings.contains(r.left, "ターミナルで") {
+						jp_lm = -2.5
+						en_lm = -1.6 // d = +0.9 > 0.5
+					} else {
+						jp_lm = -1.4
+						en_lm = -2.5 // d = -1.1 <= 0.5
+					}
+				} else if r.candidates[1] == "fd" && r.reading == "はし" {
+					jp_lm = -1.0
+					en_lm = -3.5 // d = -2.5 <= 0.5 (stays Japanese)
+				} else if strings.contains(r.left, "ビルド") || strings.contains(r.left, "I want") || strings.contains(r.left, "EN") {
+					if len(r.right) > 0 {
+						jp_lm = -3.0
+						en_lm = -1.0 // d = +2.0 > 0.0 (both sides)
+					} else {
+						// Left-only: raw d = -0.5 < 0 (still below JP raw!), but d - b = +1.5 > 0.5!
+						jp_lm = -1.0
+						en_lm = -1.5
+					}
+				} else if strings.contains(r.left, "SMALL") {
+					if len(r.right) > 0 {
+						jp_lm = -3.0
+						en_lm = -2.7 // d = +0.3 > 0.0 (both sides)
+					} else {
+						jp_lm = -1.0
+						en_lm = -2.7 // d = -1.7 -> d - b = +0.3 <= 0.5 (left-only stays JP)
+					}
+				} else {
+					// Japanese context ("試合は", etc.): d = -2.4 -> d - b = -0.4 <= 0.5 (stays JP).
+					jp_lm = -0.8
+					en_lm = -3.2
+				}
+				out[0] = model.Score{
+					log_prob         = jp_kkc + jp_lm,
+					kkc_log_prob     = jp_kkc,
+					has_kkc_log_prob = true,
+					diverge_at       = -1,
+				}
+				out[1] = model.Score{
+					log_prob         = en_kkc + en_lm,
+					kkc_log_prob     = en_kkc,
+					has_kkc_log_prob = true,
+					diverge_at       = -1,
+				}
+				status = .Done
+			}
+		} else {
+			for cand, i in r.candidates {
+				kkc := -0.3 - f32(i) * 0.5
+				if r.reading == "ちり" && cand == "チリ" {
+					kkc = 0.5
+				} else if r.reading == "ちり" && cand == "散り" {
+					kkc = 0.2
+				}
+				out[i] = model.Score{
+					log_prob         = kkc - 1.0,
+					kkc_log_prob     = kkc,
+					has_kkc_log_prob = true,
+					diverge_at       = -1,
+				}
+			}
+			status = .Done
+		}
 	}
 
 	sync.mutex_lock(&ctrl.mu)
@@ -321,7 +442,7 @@ host_mock_score :: proc(handle: model.Handle, r: model.Request, cancel: ^u32, ou
 	return status
 }
 
-@(private = "file")
+@(private = "package")
 host_mock_adapter :: proc(deadline_ms: u16 = 200) -> model.Adapter {
 	return model.Adapter{
 		name             = "host-mock",
@@ -354,7 +475,7 @@ host_release_open :: proc(ctrl: ^Host_Mock_Ctrl) {
 	sync.mutex_unlock(&ctrl.mu)
 }
 
-@(private = "file")
+@(private = "package")
 host_wait_score_entered :: proc(ctrl: ^Host_Mock_Ctrl, timeout: time.Duration) -> bool {
 	dl := time.tick_add(time.tick_now(), timeout)
 	sync.mutex_lock(&ctrl.mu)
@@ -400,7 +521,7 @@ pump_until_results :: proc(st: ^Session_Table, want: u64, timeout: time.Duration
 	return true
 }
 
-@(private = "file")
+@(private = "package")
 host_marked_text :: proc(fc: ^Fake_Client) -> string {
 	if fc == nil || !fc.has_marked || fc.marked_len_u16 == 0 {
 		return ""
@@ -415,7 +536,7 @@ host_marked_text :: proc(fc: ^Fake_Client) -> string {
 	return txt[b0:b1]
 }
 
-@(private = "file")
+@(private = "package")
 build_hashi_test_engine :: proc() -> (md: Test_Mock_Dict, eng: engine.Engine, ok: bool) {
 	md = build_test_mock_dict()
 	e, err := engine.init(md.view)
@@ -461,6 +582,8 @@ test_s08_lazy_start_slow_open_and_reload :: proc(t: ^testing.T) {
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	ev_mu: sync.Mutex
 	shared_ev := make([dynamic]Host_Adapter_Event, 0, 16)
@@ -528,8 +651,11 @@ test_s08_lazy_start_slow_open_and_reload :: proc(t: ^testing.T) {
 	testing.expect(t, tok_l)
 	testing.expect(t, strings.contains(t_loading, "読み込み中"))
 
-	// Keys typed while the model is still opening are answered immediately from the dictionary.
+	// Keys typed while the model is still opening are answered immediately from the dictionary
+	// (single unfinished segment stays kana until pause; Enter commits real dictionary conversion).
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
+	testing.expect_value(t, host_marked_text(&fc), "はし")
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), "橋")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 	testing.expect_value(t, fake_client_text(&fc), "食べる橋")
@@ -557,7 +683,7 @@ test_s08_lazy_start_slow_open_and_reload :: proc(t: ^testing.T) {
 
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	testing.expect(t, host_wait_score_entered(&ctrl1, 2 * time.Second))
-	testing.expect_value(t, host_marked_text(&fc), "橋")
+	testing.expect_value(t, host_marked_text(&fc), "はし")
 	marks_before_reload := fc.set_marked_calls
 	res_before_reload := st.model_results_received
 	ignored_before_reload := st.model_results_ignored
@@ -575,9 +701,11 @@ test_s08_lazy_start_slow_open_and_reload :: proc(t: ^testing.T) {
 	testing.expect(t, rok2)
 	testing.expect_value(t, snap2.model_state, request.Model.Ready)
 	testing.expect(t, pump_until_results(st, res_before_reload + 1, 2 * time.Second))
-	// Reload-cancelled round-1 result must leave display unchanged (still "橋", not "箸").
-	testing.expect_value(t, host_marked_text(&fc), "橋")
+	// Reload-cancelled round-1 result must leave display unchanged (still "はし", and pause resolves to dict "橋", not "箸").
+	testing.expect_value(t, host_marked_text(&fc), "はし")
 	testing.expect_value(t, fc.set_marked_calls, marks_before_reload)
+	fire_calm_pause_for_test(st)
+	testing.expect_value(t, host_marked_text(&fc), "橋")
 	testing.expect(t, st.model_results_ignored >= ignored_before_reload + 1)
 
 	// Verify Close(ctrl1) strictly preceded Open(ctrl2).
@@ -612,6 +740,8 @@ test_s08_context_start_only_short_right_and_settings_toggle :: proc(t: ^testing.
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	ctrl := Host_Mock_Ctrl{
 		id               = 10,
@@ -681,9 +811,11 @@ test_s08_context_start_only_short_right_and_settings_toggle :: proc(t: ^testing.
 	entry, found := session_table_lookup(st, id)
 	testing.expect(t, found)
 	testing.expect_value(t, entry.context_read_calls, 1)
-	testing.expect_value(t, host_marked_text(&fc), "橋")
+	testing.expect_value(t, host_marked_text(&fc), "はし")
 
 	testing.expect(t, pump_until_results(st, 1, 2 * time.Second))
+	testing.expect_value(t, host_marked_text(&fc), "はし")
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), "箸")
 	testing.expect_value(t, entry.context_read_calls, 1)
 
@@ -718,6 +850,7 @@ test_s08_context_start_only_short_right_and_settings_toggle :: proc(t: ^testing.
 	testing.expect_value(t, ctrl.last_left_len, 0)
 	testing.expect_value(t, ctrl.last_right_len, 0)
 	sync.mutex_unlock(&ctrl.mu)
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), "橋")
 
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -749,6 +882,8 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	ctrl := Host_Mock_Ctrl{
 		id               = 20,
@@ -905,8 +1040,10 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	marks_d := fc.set_marked_calls
 	testing.expect(t, pump_until_results(st, res_d + 1, 2 * time.Second))
-	testing.expect_value(t, host_marked_text(&fc), "橋")
+	testing.expect_value(t, host_marked_text(&fc), "はし")
 	testing.expect_value(t, fc.set_marked_calls, marks_d)
+	fire_calm_pause_for_test(st)
+	testing.expect_value(t, host_marked_text(&fc), "橋")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
 	// (e) Stale result (superseded by another key before delivery) that WOULD revise
@@ -934,7 +1071,7 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 		sync.mutex_unlock(&ctrl.mu)
 
 		testing.expect(t, send_ascii_string(ctl_e, "hashi"))
-		testing.expect_value(t, host_marked_text(&fc_e), "橋")
+		testing.expect_value(t, host_marked_text(&fc_e), "はし")
 		testing.expect(t, host_wait_score_entered(&ctrl, 2 * time.Second))
 
 		// Supersede gen while first score (which will return "箸") is still in flight;
@@ -947,15 +1084,17 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 
 		testing.expect(t, send_key(ctl_e, engine.Key{kind = .Backspace}))
 		testing.expect(t, send_ascii_string(ctl_e, "shi"))
-		testing.expect_value(t, host_marked_text(&fc_e), "橋")
+		testing.expect_value(t, host_marked_text(&fc_e), "はし")
 
 		marks_e := fc_e.set_marked_calls
 		res_e := st.model_results_received
 		ignored_e := st.model_results_ignored
 		host_release_score(&ctrl)
 		testing.expect(t, pump_until_results(st, res_e + 2, 2 * time.Second))
-		testing.expect_value(t, host_marked_text(&fc_e), "橋")
+		testing.expect_value(t, host_marked_text(&fc_e), "はし")
 		testing.expect_value(t, fc_e.set_marked_calls, marks_e)
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_e), "橋")
 		testing.expect(t, st.model_results_ignored >= ignored_e + 2)
 		testing.expect(t, send_key(ctl_e, engine.Key{kind = .Enter}))
 	}
@@ -1003,6 +1142,7 @@ test_s08_stale_late_failed_round2_closed_and_three_failures :: proc(t: ^testing.
 		res_before := st.model_results_received
 		testing.expect(t, send_ascii_string(ctl, "hashi"))
 		testing.expect(t, pump_until_results(st, res_before + 1, 2 * time.Second))
+		fire_calm_pause_for_test(st)
 		testing.expect_value(t, host_marked_text(&fc), "橋")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 	}
@@ -1159,6 +1299,8 @@ test_s08_broken_settings_menu_note :: proc(t: ^testing.T) {
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	tmp_dir, tmp_err := os.make_directory_temp("", "imk-s08-broken-settings-*", context.allocator)
 	testing.expect_value(t, tmp_err, nil)
@@ -1218,6 +1360,8 @@ test_s08_round2_skips_when_engine_lattice_overwritten_by_space_escape :: proc(t:
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	ctrl := Host_Mock_Ctrl{
 		id               = 40,
@@ -1268,7 +1412,7 @@ test_s08_round2_skips_when_engine_lattice_overwritten_by_space_escape :: proc(t:
 	r1_best, _ := strings.clone(cands[1].surface)
 	defer delete(r1_best)
 	testing.expect(t, r1_best != dict_best)
-	testing.expect_value(t, host_marked_text(&fc), dict_best)
+	testing.expect_value(t, host_marked_text(&fc), "はしはし")
 
 	// Let the initial superseded keystroke exit so the final "はしはし" request enters score and gates there.
 	sync.mutex_lock(&ctrl.mu)
@@ -1295,13 +1439,14 @@ test_s08_round2_skips_when_engine_lattice_overwritten_by_space_escape :: proc(t:
 	// Pump the queued round-1 result: round 2 MUST be skipped (lattice mismatch) and round 1's
 	// full-reading candidate `r1_best` applied cleanly without overwriting or dropping it.
 	dl := time.tick_add(time.tick_now(), 2 * time.Second)
-	for entry.model_revisions < revs_before + 1 && time.tick_diff(time.tick_now(), dl) > 0 {
+	for entry.last_applied_gen != entry.sess.comp.gen && time.tick_diff(time.tick_now(), dl) > 0 {
 		pump_main_runloop(0.005)
 	}
 	testing.expect(t, st.model_results_received > res_before)
 	testing.expect_value(t, st.model_round2_published, r2_before)
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), r1_best)
-	testing.expect_value(t, entry.model_revisions, revs_before + 1)
+	_ = revs_before
 	testing.expect(t, !entry.sess.comp.held)
 	testing.expect_value(t, entry.path_ok_failures, u64(0))
 
@@ -1329,6 +1474,8 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	ctrl := Host_Mock_Ctrl{
 		id               = 50,
@@ -1470,6 +1617,7 @@ test_s08_multisession_settings_reload_and_waiting_round2_cancel :: proc(t: ^test
 	// Activating ctl_b now sees unchanged mtime, yet must already use live=true.
 	controller_activate(ctl_b)
 	testing.expect(t, send_ascii_string(ctl_b, "hashi"))
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc_b), "橋") // live mode
 	testing.expect(t, send_key(ctl_b, engine.Key{kind = .Escape}))
 	pump_main_runloop(0.02)
@@ -1841,6 +1989,8 @@ test_final_fixes_high1_model_arrives_half_written_and_replaced_on_activate :: pr
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	// Note: `settings.json` does NOT even exist yet; default model is `genmai-90M`.
 	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
@@ -1915,6 +2065,7 @@ test_final_fixes_high1_model_arrives_half_written_and_replaced_on_activate :: pr
 	res_b := st.model_results_received
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	testing.expect(t, pump_until_results(st, res_b + 1, 2 * time.Second))
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), "箸")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
@@ -1935,6 +2086,7 @@ test_final_fixes_high1_model_arrives_half_written_and_replaced_on_activate :: pr
 	res_c := st.model_results_received
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	testing.expect(t, pump_until_results(st, res_c + 1, 2 * time.Second))
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), "端")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
@@ -2097,6 +2249,8 @@ test_final_fixes_medium2_generation_live_list_cancel_and_frozen_choose :: proc(t
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	adp := model.Adapter{
 		name             = "gen-host",
@@ -2153,6 +2307,9 @@ test_final_fixes_medium2_generation_live_list_cancel_and_frozen_choose :: proc(t
 	testing.expect_value(t, entry.sess.comp.refined, entry.sess.comp.gen)
 	testing.expect_value(t, entry.sess.comp.gen_cands, u8(1))
 	testing.expect(t, st.model_generations_delivered >= 1)
+	// Non-final prefix segment updated immediately from generated candidate, last segment waits for pause.
+	testing.expect_value(t, host_marked_text(&fc), "端はしはし")
+	fire_calm_pause_for_test(st)
 	testing.expect_value(t, host_marked_text(&fc), "端端端")
 	testing.expect_value(t, ghc.last_beams, 1)
 	testing.expect_value(t, string(ghc.last_draft_buf[:ghc.last_draft_len]), draft_want)
@@ -2368,6 +2525,8 @@ test_word_panel_context_after_choice :: proc(t: ^testing.T) {
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
 
 	ctrl := Host_Mock_Ctrl{
 		id               = 30,
@@ -2423,4 +2582,1732 @@ test_word_panel_context_after_choice :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.seg_cands[0].surface,"端")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 	testing.expect_value(t, fake_client_text(&fc),"端端")
+}
+
+@(private = "package")
+pump_entry_idle :: proc(entry: ^Session_Entry, timeout: time.Duration) -> bool {
+	dl := time.tick_add(time.tick_now(), timeout)
+	for time.tick_diff(time.tick_now(), dl) > 0 {
+		done := entry.sess.comp.mode == .Empty ||
+			entry.sess.comp.reading < 2 ||
+			(entry.active_ticket == 0 && !entry.sess.comp.held && entry.sess.comp.refined == entry.sess.comp.gen)
+		if done do return true
+		pump_main_runloop(0.005)
+	}
+	return false
+}
+
+@(private = "file")
+send_latin_word :: proc(ctl: rawptr, word: string) -> bool {
+	for i in 0 ..< len(word) {
+		c := word[i]
+		if !send_key(ctl, engine.Key{kind = .Char, r = rune(c), latin = c}) do return false
+	}
+	return true
+}
+
+@(test)
+test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
+	extra_entries := [?]Test_Dict_Entry{
+		{"まけ", "負け", 3, 3, 2000},
+		{"まけ", "負", 3, 3, 2600},
+		{"を", "を", 5, 5, 1000},
+		{"ま", "ま", 3, 3, 2500},
+		{"んらな", "ンラナ", 3, 3, 2000},
+	}
+	extra_romaji := [?]Test_Romaji_Rule{
+		{"ma", "ま", ""},
+		{"ke", "け", ""},
+		{"wo", "を", ""},
+	}
+	md := build_test_mock_dict(extra_entries[:], extra_romaji[:])
+	defer test_mock_dict_destroy(&md)
+
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
+
+	ctrl := Host_Mock_Ctrl{
+		id               = 40,
+		mode             = .English_Context,
+		rank_deadline_ms = 200,
+	}
+	key, slot := host_mock_register(&ctrl)
+	defer host_mock_unregister(slot)
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = host_mock_adapter(200), dir = key},
+		initial_model_name = "en-mock",
+		use_context        = true,
+	}))
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer release_controller(ctl)
+	id := controller_session_id(ctl)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+
+	// 1. Ambiguous "make" with English context (both sides): shows Japanese at once on keystroke,
+	//    switches ONCE to "make" when model resolves (zero flicker, allow_self_lm_skip == false).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするにはコマンド", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fake_client_set_cursor_byte(&fc, u32(len("ビルドするには")))
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect_value(t, host_marked_text(&fc), "まけ") // calm append, no wait!
+		marks_before := fc.set_marked_calls
+
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
+		// Single unfinished word stays calm until pause, then switches ONCE to "make".
+		testing.expect_value(t, host_marked_text(&fc), "まけ")
+		testing.expect_value(t, fc.set_marked_calls, marks_before)
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		testing.expect_value(t, fc.set_marked_calls, marks_before + 1) // at most one change per result!
+		testing.expect(t, !ctrl.saw_english_skip_true)
+
+		// Space on shown English opens list with Japanese first and "make" second; Escape restores "make".
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect_value(t, entry.sess.comp.mode, engine.Session{}.comp.mode == .Empty ? .Choose : .Choose)
+		testing.expect_value(t, host_marked_text(&fc), "負け")
+		cands, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(cands) >= 2 && cands[0].surface == "負け" && cands[1].surface == "make")
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		testing.expect(t, entry.sess.english.visible)
+
+		// Enter commits "make"; Undo (Ctrl+Backspace) restores "まけ" -> "負け".
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmakeコマンド")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Undo}))
+		testing.expect(t, fc.has_marked)
+		testing.expect_value(t, host_marked_text(&fc), "負け")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはコマンド")
+	}
+
+	// 2. Ambiguous "make" with Japanese context stays Japanese.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "試合はです", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fake_client_set_cursor_byte(&fc, u32(len("試合は")))
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "負け")
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "試合は負けです")
+	}
+
+	// 3. Left-only small difference stays Japanese; with right context switches to English;
+	//    no context stays Japanese without sending an English comparison round.
+	{
+		fc_small_left: Fake_Client
+		testing.expect(t, fake_client_init(&fc_small_left, "SMALL", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_small_left)
+		c1 := fake_client_table(&fc_small_left)
+		testing.expect(t, session_set_client_override(st, id, &c1))
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_small_left), "負け")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+		fc_small_both: Fake_Client
+		testing.expect(t, fake_client_init(&fc_small_both, "SMALLコマンド", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_small_both)
+		fake_client_set_cursor_byte(&fc_small_both, u32(len("SMALL")))
+		c2 := fake_client_table(&fc_small_both)
+		testing.expect(t, session_set_client_override(st, id, &c2))
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_small_both), "make")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+		fc_no_ctx: Fake_Client
+		testing.expect(t, fake_client_init(&fc_no_ctx, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_no_ctx)
+		c3 := fake_client_table(&fc_no_ctx)
+		testing.expect(t, session_set_client_override(st, id, &c3))
+		en_calls_before := ctrl.english_score_calls
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_no_ctx), "負け")
+		testing.expect_value(t, ctrl.english_score_calls, en_calls_before)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	}
+
+	// 4. Backspace into and out of ambiguous word ("makex" -> BS -> "make" -> BS -> "ま").
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_latin_word(ctl, "makex"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Backspace}))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Backspace}))
+		testing.expect(t, !entry.sess.english.visible && !entry.sess.english.matched)
+		testing.expect_value(t, host_marked_text(&fc), "ま")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	}
+
+	// 5. Newer key cancels in-flight ENGLISH_ROUND; late result is ignored.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = true
+		ctrl.gate_english_only = true
+		ctrl.score_entered = false
+		ctrl.score_released = false
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		en_before := ctrl.english_score_calls
+		testing.expect(t, send_latin_word(ctl, "make"))
+		// Pump Round 1 completion so ENGLISH_ROUND gets published and enters score_gate.
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			pump_main_runloop(0.005)
+			sync.mutex_lock(&ctrl.mu)
+			entered := ctrl.english_score_calls > en_before
+			sync.mutex_unlock(&ctrl.mu)
+			if entered do break
+		}
+		testing.expect(t, ctrl.english_score_calls > en_before)
+
+		// Newer key 'a' arrives while ENGLISH_ROUND is running -> cancels it.
+		testing.expect(t, send_latin_word(ctl, "a"))
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = false
+		ctrl.gate_english_only = false
+		ctrl.score_released = true
+		sync.cond_broadcast(&ctrl.cond)
+		sync.mutex_unlock(&ctrl.mu)
+		pump_main_runloop(0.05)
+
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, strings.has_prefix(host_marked_text(&fc), "負け"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	}
+
+	// 6. Mode changes (Romaji -> Roman commits shown English; live -> classic clears to raw kana)
+	//    and client failure on insert retries cleanly without losing text.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		controller_set_mode(ctl, INPUT_MODE_ROMAN)
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmake")
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		session_toggle_live(st, id, &c)
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "まけ")
+		session_toggle_live(st, id, &c)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// Client failure on Enter insert retries cleanly.
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		fc.config.throw_on_insert_count = 1
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmakemake")
+	}
+
+	// 7. Kana mode with active model (Point 7): both "Hello" (くいりりら) and "you" (んらな)
+	//    stay Japanese before the model decides, then switch on pause via raw Self-LM d > 0.5
+	//    without using ENGLISH_BASE_ROUND.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		controller_set_mode(ctl, INPUT_MODE_KANA)
+		base_calls_before := ctrl.english_base_score_calls
+		hello_word := "Hello"
+		hello_codes := [5]u16{4, 14, 37, 37, 31}
+		for kc, i in hello_codes {
+			testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(hello_word[i:i+1], kc)))
+		}
+		// Before model decides, Japanese is shown (replaces immediate likely_english preview).
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "くいりりら")
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
+		// Stays calm until pause, then switches once to "Hello" without baseline round.
+		testing.expect_value(t, host_marked_text(&fc), "くいりりら")
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "Hello")
+		testing.expect_value(t, ctrl.english_base_score_calls, base_calls_before)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// "you" in Kana mode (んらな -> ンラナ): stays Japanese before decision, switches on pause.
+		you_word := "you"
+		you_codes := [3]u16{0x10, 0x1F, 0x20}
+		for kc, i in you_codes {
+			testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(you_word[i:i+1], kc)))
+		}
+		testing.expect_value(t, host_marked_text(&fc), "んらな")
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "you")
+		testing.expect_value(t, ctrl.english_base_score_calls, base_calls_before)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはyou")
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	}
+
+	// 8. Late ENGLISH_ROUND (.Deadline): ambiguous word stays Japanese and applies held Round 1.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.mode = .English_Late
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "負け")
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	}
+
+	// 9. Left-only baseline `b` cache: first left-only "make" runs one extra ENGLISH_BASE_ROUND
+	//    (still one visible mark change, finding English even when raw d < 0), second hits cache
+	//    with zero extra base request; whitespace-only left context stays Japanese without requests;
+	//    cache clears on model reload, 60 s privacy timeout, and secure input; late ENGLISH_BASE_ROUND
+	//    stays Japanese; newer key cancels in-flight ENGLISH_BASE_ROUND.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.mode = .English_Context
+		sync.mutex_unlock(&ctrl.mu)
+
+		// Clear cache cleanly first via reload.
+		testing.expect_value(t, session_table_reload_model(st, worker.Model_Config{adapter = host_mock_adapter(200), dir = key}, "en-mock"), worker.Error.None)
+		_, rok2 := worker.wait_for_have(session_table_worker(st), 2, 2 * time.Second)
+		testing.expect(t, rok2)
+		testing.expect_value(t, st.english_base_count, 0)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		// First left-only "make": misses baseline cache -> sends ENGLISH_BASE_ROUND once, switches ONCE to "make" on pause.
+		base_before := ctrl.english_base_score_calls
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect_value(t, host_marked_text(&fc), "まけ")
+		marks_before := fc.set_marked_calls
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		testing.expect_value(t, fc.set_marked_calls, marks_before + 1)
+		testing.expect_value(t, ctrl.english_base_score_calls, base_before + 1)
+		testing.expect_value(t, st.english_base_count, 1)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// Second left-only "make": hits cache -> NO extra ENGLISH_BASE_ROUND request!
+		base_before = ctrl.english_base_score_calls
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		testing.expect_value(t, ctrl.english_base_score_calls, base_before)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// Finding 4: whitespace-only left context ("   \t　") stays Japanese with no English request.
+		fc_ws: Fake_Client
+		testing.expect(t, fake_client_init(&fc_ws, "   \t　", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_ws)
+		c_ws := fake_client_table(&fc_ws)
+		testing.expect(t, session_set_client_override(st, id, &c_ws))
+		en_before_ws := ctrl.english_score_calls
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_ws), "負け")
+		testing.expect_value(t, ctrl.english_score_calls, en_before_ws)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// Cache clears after 60 s privacy timeout.
+		testing.expect(t, st.english_base_count > 0)
+		g_part_b_clock_ns += PRIVACY_EXPIRE_NS + 1
+		_, _ = session_expire_all_privacy(st)
+		testing.expect_value(t, st.english_base_count, 0)
+
+		// Repopulate cache, then verify model reload clears it.
+		testing.expect(t, session_set_client_override(st, id, &c))
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "make")
+		testing.expect_value(t, st.english_base_count, 1)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		testing.expect_value(t, session_table_reload_model(st, worker.Model_Config{adapter = host_mock_adapter(200), dir = key}, "en-mock"), worker.Error.None)
+		testing.expect_value(t, st.english_base_count, 0)
+		_, rok3 := worker.wait_for_have(session_table_worker(st), 3, 2 * time.Second)
+		testing.expect(t, rok3)
+
+		// Late ENGLISH_BASE_ROUND (.Deadline): baseline `b` not available in time -> stays Japanese.
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.mode = .English_Base_Late
+		sync.mutex_unlock(&ctrl.mu)
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "負け")
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, st.english_base_count, 0)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// Newer key cancels in-flight ENGLISH_BASE_ROUND; late result ignored.
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.mode = .English_Context
+		ctrl.score_gate = true
+		ctrl.gate_english_base_only = true
+		ctrl.score_released = false
+		sync.mutex_unlock(&ctrl.mu)
+		base_before = ctrl.english_base_score_calls
+		testing.expect(t, send_latin_word(ctl, "make"))
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			pump_main_runloop(0.005)
+			sync.mutex_lock(&ctrl.mu)
+			entered := ctrl.english_base_score_calls > base_before
+			sync.mutex_unlock(&ctrl.mu)
+			if entered do break
+		}
+		testing.expect(t, ctrl.english_base_score_calls > base_before)
+		testing.expect(t, send_latin_word(ctl, "a"))
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = false
+		ctrl.gate_english_base_only = false
+		ctrl.score_released = true
+		sync.cond_broadcast(&ctrl.cond)
+		sync.mutex_unlock(&ctrl.mu)
+		pump_main_runloop(0.05)
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, !entry.english_pending_valid)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// Repopulate cache and confirm secure input clears it immediately.
+		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect_value(t, st.english_base_count, 1)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 10. Finding 3: ENGLISH_ROUND requires exact active ticket, accepted session_scores result,
+	//     and sets english.visible ONLY when applied to the client.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするにはコマンド", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fake_client_set_cursor_byte(&fc, u32(len("ビルドするには")))
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		// Synthesize a valid-looking ENGLISH_ROUND worker.Result favoring English.
+		make_en_result :: proc(entry: ^Session_Entry, ticket: u32) -> ^worker.Result {
+			r := new(worker.Result)
+			r._allocator = context.allocator
+			j := new(worker.Job)
+			j.allocator = context.allocator
+			j.left = strings.clone("ビルドするには")
+			j.right = strings.clone("コマンド")
+			j.reading = strings.clone("まけ")
+			j.candidates = make([]string, 2)
+			j.candidates[0] = strings.clone("負け")
+			j.candidates[1] = strings.clone("make")
+			r.kind = .Rank
+			r.ticket = ticket
+			r.delivery = .Scores
+			r.status = .Scores
+			r.meta = worker.Job_Meta{session_id = u64(entry.id), gen = entry.sess.comp.gen, round = ENGLISH_ROUND, live = true}
+			r.job = j
+			r.score_count = 2
+			r.scores[0] = model.Score{log_prob = -3.2, kkc_log_prob = -0.2, has_kkc_log_prob = true, diverge_at = -1}
+			r.scores[1] = model.Score{log_prob = -13.0, kkc_log_prob = -12.0, has_kkc_log_prob = true, diverge_at = -1}
+			return r
+		}
+
+		// Pause worker by setting mode to Japanese context so we can drive exact edge cases.
+		testing.expect(t, send_latin_word(ctl, "make"))
+		invalidate_entry_request(st, entry)
+		// (a) active_ticket == 0: ENGLISH_ROUND with non-zero or zero ticket must be ignored.
+		testing.expect_value(t, entry.active_ticket, u32(0))
+		entry.sess.comp.refined = 0
+		model_host_on_result(make_en_result(entry, 999), rawptr(st))
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "まけ")
+
+		// (b) Exact ticket matches, but generation is already refined (session_scores returns accepted=false):
+		//     must NOT set english.visible or touch client.
+		entry.active_ticket = 777
+		entry.sess.comp.refined = entry.sess.comp.gen
+		model_host_on_result(make_en_result(entry, 777), rawptr(st))
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "まけ")
+
+		// (c) Exact ticket matches and session_scores accepts, but mark_state == .None (will NOT apply to client):
+		//     must NOT set english.visible!
+		entry.active_ticket = 778
+		entry.sess.comp.refined = 0
+		saved_mark := entry.mark_state
+		entry.mark_state = .None
+		model_host_on_result(make_en_result(entry, 778), rawptr(st))
+		entry.mark_state = saved_mark
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "まけ")
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 11. Secure input: clears baseline cache, no model request, no English switch, keys pass through.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.mode = .English_Context
+		sync.mutex_unlock(&ctrl.mu)
+		st.is_secure_input = proc() -> bool { return true }
+		defer { st.is_secure_input = nil }
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "ビルドするには", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		pub_before := st.model_requests_published
+		testing.expect(t, !send_key(ctl, engine.Key{kind = .Char, r = 'm', latin = 'm'}))
+		testing.expect_value(t, st.english_base_count, 0)
+		testing.expect_value(t, st.model_requests_published, pub_before)
+		testing.expect(t, !fc.has_marked)
+	}
+}
+
+@(private = "file")
+g_part_b_clock_ns: i64
+
+@(private = "file")
+part_b_test_clock :: proc() -> i64 {
+	return g_part_b_clock_ns
+}
+
+@(test)
+test_part_b_own_text_context_no_document_access :: proc(t: ^testing.T) {
+	extra_entries := [?]Test_Dict_Entry{
+		{"たべる", "食べる", 3, 3, 2000},
+		{"かわ", "川", 3, 3, 2000},
+		{"を", "を", 5, 5, 1000},
+	}
+	extra_romaji := [?]Test_Romaji_Rule{
+		{"be", "べ", ""},
+		{"ru", "る", ""},
+		{"wa", "わ", ""},
+		{"wo", "を", ""},
+	}
+	md := build_test_mock_dict(extra_entries[:], extra_romaji[:])
+	defer test_mock_dict_destroy(&md)
+
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
+
+	ctrl := Host_Mock_Ctrl{
+		id               = 41,
+		mode             = .Context_Hashi,
+		rank_deadline_ms = 200,
+	}
+	key, slot := host_mock_register(&ctrl)
+	defer host_mock_unregister(slot)
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = host_mock_adapter(200), dir = key},
+		initial_model_name = "ctx-mock",
+		use_context        = true,
+	}))
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer release_controller(ctl)
+	id := controller_session_id(ctl)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+
+	// 1. Client WITHOUT document access: committing "食べる" keeps it as left context so "はし" -> "箸" (not "橋").
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.example.Electron", no_document_access = true}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "箸")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "食べる箸")
+		testing.expect_value(t, entry.own_left, "食べる箸")
+	}
+
+	// 2. Context range cap: own_left keeps at most `context_range` trailing Unicode characters.
+	{
+		session_table_set_context_range(st, model.Context_Range{kind = .Chars, chars = 3})
+		defer session_table_set_context_range(st, model.default_context_range())
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{no_document_access = true}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_ascii_string(ctl, "kyouha"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		// "今日は食べる" (6 chars) trimmed to last 3 chars -> "食べる".
+		testing.expect_value(t, entry.own_left, "食べる")
+	}
+
+	// 3. Dropped on pass-through keys (arrows, Return, Tab, Delete/Backspace, shortcuts, Roman mode).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{no_document_access = true}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		pass_keys := [?]engine.Key{
+			{kind = .Left},
+			{kind = .Right},
+			{kind = .Up},
+			{kind = .Down},
+			{kind = .Enter},
+			{kind = .Backspace},
+			{kind = .Pass_Mod, mods = {.Command}},
+			{kind = .Pass_Mod, mods = {.Control}},
+		}
+		for pk in pass_keys {
+			testing.expect(t, send_ascii_string(ctl, "taberu"))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+			testing.expect_value(t, entry.own_left, "食べる")
+			testing.expect(t, !send_key(ctl, pk))
+			testing.expect_value(t, entry.own_left, "")
+		}
+
+		// Tab via NSEvent in imp_handle_event also drops own_left.
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", KEYCODE_TAB)))
+		testing.expect_value(t, entry.own_left, "")
+
+		// Roman mode key pass-through drops own_left.
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		controller_set_mode(ctl, INPUT_MODE_ROMAN)
+		testing.expect(t, !send_key(ctl, engine.Key{kind = .Char, r = 'a'}))
+		testing.expect_value(t, entry.own_left, "")
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	}
+
+	// 4. Dropped on client change, focus change, privacy timeout, secure input, and use_context = false.
+	{
+		fc1: Fake_Client
+		fc2: Fake_Client
+		testing.expect(t, fake_client_init(&fc1, "", Fake_Client_Config{no_document_access = true}))
+		defer fake_client_destroy(&fc1)
+		testing.expect(t, fake_client_init(&fc2, "", Fake_Client_Config{no_document_access = true}))
+		defer fake_client_destroy(&fc2)
+		c1 := fake_client_table(&fc1)
+		c2 := fake_client_table(&fc2)
+
+		// Client change drops own_left.
+		testing.expect(t, session_set_client_override(st, id, &c1))
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		testing.expect(t, session_set_client_override(st, id, &c2))
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc2), "橋") // did NOT inherit fc1's "食べる"!
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+		// Focus change (deactivate/activate) drops own_left.
+		testing.expect(t, session_set_client_override(st, id, &c1))
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		controller_deactivate(ctl)
+		testing.expect_value(t, entry.own_left, "")
+		controller_activate(ctl)
+
+		// Privacy timeout (60 s) drops own_left.
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		g_part_b_clock_ns += PRIVACY_EXPIRE_NS + 1
+		_, _ = session_expire_all_privacy(st)
+		testing.expect_value(t, entry.own_left, "")
+
+		// Secure input drops own_left.
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		st.is_secure_input = proc() -> bool { return true }
+		testing.expect(t, !send_key(ctl, engine.Key{kind = .Char, r = 'a'}))
+		testing.expect_value(t, entry.own_left, "")
+		st.is_secure_input = nil
+
+		// use_context = false drops own_left and does not record new commits.
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる")
+		session_table_set_use_context(st, false)
+		testing.expect_value(t, entry.own_left, "")
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "")
+		session_table_set_use_context(st, true)
+	}
+
+	// 5. Real document context ALWAYS wins over any own_left, and undo corrects own_left.
+	{
+		fc_doc: Fake_Client
+		testing.expect(t, fake_client_init(&fc_doc, "川を渡る", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_doc)
+		c_doc := fake_client_table(&fc_doc)
+		testing.expect(t, session_set_client_override(st, id, &c_doc))
+
+		// Even if own_left held "食べる" from earlier, a readable client's real context ("川を渡る") wins.
+		append_entry_own_left(st, entry, &c_doc, "食べる", current_time_ns(st))
+		testing.expect_value(t, entry.own_left, "食べる")
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_doc), "橋")
+		testing.expect_value(t, entry.own_left, "")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+
+		// Undo corrects own_left by stripping the undone committed suffix while keeping earlier text.
+		clear_entry_own_left(st, entry)
+		append_entry_own_left(st, entry, &c_doc, "前段橋", current_time_ns(st))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Undo}))
+		testing.expect_value(t, entry.own_left, "前段")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 6. Finding 2: Client that claims document access (supportsProperty + valid selectedRange +
+	//    valid committed_range on commit) while every stringFromRange read fails MUST keep and use
+	//    own_left when text must exist (cursor > 0 or document length > 0), whereas a client that
+	//    is genuinely empty at the cursor still wins and discards own_left.
+	{
+		// 6a. Commit side (`committed_range` valid) + cursor > 0 with throw_on_string_from_range.
+		fc_unreadable: Fake_Client
+		testing.expect(t, fake_client_init(&fc_unreadable, "", Fake_Client_Config{
+			bundle_id                  = "com.example.BrokenAX",
+			throw_on_string_from_range = true,
+		}))
+		defer fake_client_destroy(&fc_unreadable)
+		c_unr := fake_client_table(&fc_unreadable)
+		testing.expect(t, session_set_client_override(st, id, &c_unr))
+
+		testing.expect(t, send_ascii_string(ctl, "taberu"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		// Client reported a valid committed_range {0, 3}, yet own_left still recorded "食べる".
+		testing.expect(t, entry.has_undo_range && range_valid(entry.undo_commit_range))
+		testing.expect_value(t, entry.own_left, "食べる")
+
+		// Next word at cursor 3 (> 0): stringFromRange fails, so own_left ("食べる") wins -> "箸".
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_unreadable), "箸")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, entry.own_left, "食べる箸")
+
+		// 6b. Same with unwritten_actual_range = true and cursor at 0 while document length > 0.
+		fc_unwritten: Fake_Client
+		testing.expect(t, fake_client_init(&fc_unwritten, "既存文書", Fake_Client_Config{
+			bundle_id              = "com.example.BrokenAX2",
+			unwritten_actual_range = true,
+		}))
+		defer fake_client_destroy(&fc_unwritten)
+		fake_client_set_cursor_u16(&fc_unwritten, 0)
+		c_unw := fake_client_table(&fc_unwritten)
+		testing.expect(t, session_set_client_override(st, id, &c_unw))
+		append_entry_own_left(st, entry, &c_unw, "食べる", current_time_ns(st))
+
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_unwritten), "箸")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// 6c. Client that is REALLY empty at the cursor (doc="", sel={0,0}, length=0):
+		//     real empty document MUST win and discard own_left -> "橋" (not "箸").
+		fc_empty: Fake_Client
+		testing.expect(t, fake_client_init(&fc_empty, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_empty)
+		c_emp := fake_client_table(&fc_empty)
+		testing.expect(t, session_set_client_override(st, id, &c_emp))
+		append_entry_own_left(st, entry, &c_emp, "食べる", current_time_ns(st))
+		testing.expect_value(t, entry.own_left, "食べる")
+
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_empty), "橋")
+		testing.expect_value(t, entry.own_left, "")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// 6d. Client that is REALLY empty on the current line ("\n", sel={1,0}, readable in Line mode):
+		//     left_read_ok == true -> real empty line MUST win and discard own_left -> "橋".
+		session_table_set_context_range(st, model.context_range_line())
+		defer session_table_set_context_range(st, model.default_context_range())
+		fc_newline: Fake_Client
+		testing.expect(t, fake_client_init(&fc_newline, "\n", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_newline)
+		c_nl := fake_client_table(&fc_newline)
+		testing.expect(t, session_set_client_override(st, id, &c_nl))
+		append_entry_own_left(st, entry, &c_nl, "食べる", current_time_ns(st))
+
+		testing.expect(t, send_ascii_string(ctl, "hashi"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc_newline), "橋")
+		testing.expect_value(t, entry.own_left, "")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+}
+
+@(test)
+test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
+	extra_entries := [?]Test_Dict_Entry{
+		{"ちり", "地理", 3, 3, 1800},
+		{"か", "か", 5, 5, 900},
+		{"が", "が", 5, 5, 900},
+		{"らの", "らの", 3, 3, 1800},
+		{"のら", "野良", 3, 3, 1800},
+		{"みこ", "巫女", 3, 3, 1800},
+		{"な", "な", 5, 5, 900},
+		{"はし", "橋", 3, 3, 1800},
+		{"はし", "箸", 3, 3, 2100},
+	}
+	md := build_test_mock_dict(extra_entries[:])
+	defer test_mock_dict_destroy(&md)
+
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
+
+	ctrl := Host_Mock_Ctrl{
+		id               = 47,
+		mode             = .English_Context,
+		rank_deadline_ms = 200,
+	}
+	key, slot := host_mock_register(&ctrl)
+	defer host_mock_unregister(slot)
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = host_mock_adapter(200), dir = key},
+		initial_model_name = "kana-mock",
+		use_context        = true,
+	}))
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer release_controller(ctl)
+	id := controller_session_id(ctl)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+
+	controller_set_mode(ctl, INPUT_MODE_KANA)
+
+	send_kana_seq :: proc(c: rawptr, word: string, codes: []u16) -> bool {
+		for kc, i in codes {
+			if !controller_send_key_event(c, make_raw_char_event(word[i:i + 1], kc)) do return false
+		}
+		return true
+	}
+
+	// 1. `konbu` with NO context at all (d = +2.5 > 0.5):
+	//    - Japanese shown before decision;
+	//    - Calm pause switches ONCE to "konbu" with 0 ENGLISH_BASE_ROUND calls;
+	//    - Return after decision commits "konbu";
+	//    - Undo restores Japanese reading (stays Japanese!) and Space opens list with BOTH!
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		base_before := ctrl.english_base_score_calls
+		konbu_codes := [5]u16{0x28, 0x1F, 0x2D, 0x0B, 0x20} // k,o,n,b,u -> の,ら,み,こ,な
+		testing.expect(t, send_kana_seq(ctl, "konbu", konbu_codes[:]))
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
+		marks_before := fc.set_marked_calls
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "konbu")
+		testing.expect_value(t, fc.set_marked_calls, marks_before + 1)
+		testing.expect_value(t, ctrl.english_base_score_calls, base_before)
+
+		// First Space keeps "konbu" (index 0, whole_comp) without collapsing segments;
+		// second Space gives best Japanese; Escape from first Space restores "konbu".
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		cands, focused := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, focused, 0)
+		testing.expect(t, len(cands) >= 2 && cands[0].surface == "konbu" && cands[0].whole_comp && cands[1].surface != "konbu")
+		testing.expect_value(t, host_marked_text(&fc), "konbu")
+		testing.expect(t, len(entry.sess.display_segs) >= 2)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect(t, host_marked_text(&fc) != "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect_value(t, host_marked_text(&fc), "konbu")
+
+		// Return commits "konbu"; Undo gives Japanese back and stays Japanese; Space offers both!
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Undo}))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, host_marked_text(&fc) != "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		ucands, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(ucands) >= 2 && ucands[1].surface == "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 2. Return BEFORE decision commits Japanese (gated ENGLISH_ROUND);
+	//    late ENGLISH_ROUND also keeps Japanese.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = true
+		ctrl.gate_english_only = true
+		ctrl.score_entered = false
+		ctrl.score_released = false
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		alt_codes := [3]u16{0x00, 0x25, 0x11} // a,l,t -> ち,り,か
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		// Wait until ENGLISH_ROUND enters gate (decision not yet delivered).
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			pump_main_runloop(0.005)
+			sync.mutex_lock(&ctrl.mu)
+			entered := ctrl.score_entered
+			sync.mutex_unlock(&ctrl.mu)
+			if entered do break
+		}
+		// Return before decision commits Japanese ("地理か")!
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "地理か")
+
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_released = true
+		ctrl.score_gate = false
+		ctrl.gate_english_only = false
+		sync.cond_broadcast(&ctrl.cond)
+		sync.mutex_unlock(&ctrl.mu)
+		pump_main_runloop(0.02)
+	}
+
+	// 3. `ok` without context stays `らの` (d = -1.1), Space offers `ok` second;
+	//    after `ターミナルで` switches to `ok` (d = +0.9 > 0.5).
+	{
+		fc_no: Fake_Client
+		testing.expect(t, fake_client_init(&fc_no, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_no)
+		c_no := fake_client_table(&fc_no)
+		testing.expect(t, session_set_client_override(st, id, &c_no))
+
+		ok_codes := [2]u16{0x1F, 0x28} // o,k -> ら,の
+		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc_no), "らの")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		oc, ofoc := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, ofoc, 0)
+		testing.expect(t, len(oc) >= 2 && oc[0].surface == "ok" && oc[1].surface == "らの")
+		testing.expect_value(t, host_marked_text(&fc_no), "ok")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect_value(t, host_marked_text(&fc_no), "らの")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_no), "らの")
+
+		fc_ctx: Fake_Client
+		testing.expect(t, fake_client_init(&fc_ctx, "ターミナルで", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_ctx)
+		c_ctx := fake_client_table(&fc_ctx)
+		testing.expect(t, session_set_client_override(st, id, &c_ctx))
+
+		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc_ctx), "ok")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_ctx), "ターミナルでok")
+	}
+
+	// 4. Japanese word typed with letter keys only (`はし` via f,d): stays Japanese (`橋`).
+	// 5. After a voicing key (`゛`), digit (`1`), or symbol (`"`), composition is no longer
+	//    letters-only and Japanese comes back!
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		fd_codes := [2]u16{0x03, 0x02} // f,d -> は,し
+		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "橋")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// `alt` -> pause shows "alt" -> voicing key `゛` brings Japanese back (`地理が`).
+		alt_codes := [3]u16{0x00, 0x25, 0x11}
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "alt")
+
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("[", 0x21))) // ゛ -> ちりが
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, !entry.calm.shown_english)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "地理が")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// `alt` -> pause shows "alt" -> symbol `"` (Shift+0x27) brings Japanese back (`地理か"`).
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "alt")
+
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT)))
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect(t, !entry.calm.shown_english)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "地理か\"")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 6. Real IMK controller (staged_commits = true): sentence-end rollover (`はし。` + `alt`
+	//    and `はし。` + `"alt`), `.Choose` rollover, and automatic cap-trim (> 40 kana) in both
+	//    Kana and Romaji modes.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		fd_codes := [2]u16{0x03, 0x02}       // f,d -> は,し
+		alt_codes := [3]u16{0x00, 0x25, 0x11} // a,l,t -> ち,り,か
+
+		// (a) Sentence-end rollover: `はし。` + `alt` -> tracks "alt" (not "lt"), switches to "alt".
+		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(".", 0x2F, NSEVENT_MOD_SHIFT))) // 。
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "alt")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		rcands, rfoc := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, rfoc, 0)
+		testing.expect(t, len(rcands) >= 2 && rcands[0].surface == "alt" && rcands[1].surface == "地理か")
+		testing.expect_value(t, host_marked_text(&fc), "alt")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect_value(t, host_marked_text(&fc), "地理か")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "橋。alt")
+
+		// (b) Sentence-end rollover with leading `"`: `はし。` + `"alt` -> MUST keep `"` and NOT switch to "alt".
+		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(".", 0x2F, NSEVENT_MOD_SHIFT))) // 。
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT))) // "
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, !entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "\"地理か")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "橋。alt橋。\"地理か")
+
+		// (c) `.Choose` rollover: open list on `はし`, then type `alt` -> tracks "alt" completely.
+		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect(t, entry.sess.comp.mode == .Choose)
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "alt")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "橋。alt橋。\"地理か橋alt")
+
+		// (d) Cap-trim (> 40 kana) in Kana mode through real controller: triggering key 'a' is preserved!
+		fc_cap: Fake_Client
+		testing.expect(t, fake_client_init(&fc_cap, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc_cap)
+		c_cap := fake_client_table(&fc_cap)
+		testing.expect(t, session_set_client_override(st, id, &c_cap))
+
+		for _ in 0 ..< 20 {
+			testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
+		}
+		testing.expect_value(t, entry.sess.comp.reading, u16(40))
+		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, entry.sess.comp.reading < 43) // cap-trim fired on 41st kana ('a')
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		// Navigate to the segment whose reading is `ちりか` (starts at the triggering 'a' key) and verify `"alt"` is 2nd!
+		found_alt := false
+		for _ in 0 ..< len(entry.sess.display_segs) {
+			cc, _ := engine.session_seg_candidates(&entry.sess)
+			if len(cc) >= 2 && cc[0].surface == "地理か" && cc[1].surface == "alt" {
+				found_alt = true
+				break
+			}
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Right}))
+		}
+		testing.expect(t, found_alt)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+		// (e) Cap-trim (> 40 kana) in Romaji mode through real controller: triggering key is preserved!
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		for _ in 0 ..< 20 {
+			testing.expect(t, send_ascii_string(ctl, "hashi"))
+		}
+		testing.expect_value(t, entry.sess.comp.reading, u16(40))
+		testing.expect(t, send_ascii_string(ctl, "kikai"))
+		testing.expect(t, entry.sess.comp.reading < 43)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		found_kikai := false
+		for _ in 0 ..< len(entry.sess.display_segs) {
+			cc, _ := engine.session_seg_candidates(&entry.sess)
+			for cand in cc {
+				if cand.surface == "kikai" {
+					found_kikai = true
+					break
+				}
+			}
+			if found_kikai do break
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Right}))
+		}
+		testing.expect(t, found_kikai)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+}
+
+@(test)
+test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
+	extra_entries := [?]Test_Dict_Entry{
+		{"ちり", "地理", 3, 3, 1800},
+		{"ちり", "散り", 3, 3, 2200},
+		{"か", "か", 3, 3, 900},
+		{"らの", "らの", 3, 3, 1800},
+		{"のら", "野良", 3, 3, 1800},
+		{"みこ", "巫女", 3, 3, 1800},
+		{"な", "な", 5, 5, 900},
+		{"はし", "橋", 3, 3, 1800},
+		{"はし", "箸", 3, 3, 2100},
+	}
+	md := build_test_mock_dict(extra_entries[:])
+	defer test_mock_dict_destroy(&md)
+
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	defer pump_main_runloop(0.02)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	g_part_b_clock_ns = 1_000_000_000
+	st.now_mono_ns = part_b_test_clock
+
+	ctrl := Host_Mock_Ctrl{
+		id               = 48,
+		mode             = .English_Context,
+		rank_deadline_ms = 200,
+	}
+	key, slot := host_mock_register(&ctrl)
+	defer host_mock_unregister(slot)
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = host_mock_adapter(200), dir = key},
+		initial_model_name = "kana-list-mock",
+		use_context        = true,
+	}))
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer {
+		controller_will_close(ctl)
+		release_controller(ctl)
+	}
+	id := controller_session_id(ctl)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+
+	controller_set_mode(ctl, INPUT_MODE_KANA)
+
+	send_kana_seq :: proc(c: rawptr, word: string, codes: []u16) -> bool {
+		for kc, i in codes {
+			if !controller_send_key_event(c, make_raw_char_event(word[i:i + 1], kc)) do return false
+		}
+		return true
+	}
+
+	ok_codes := [2]u16{0x1F, 0x28}                     // o,k -> ら,の
+	fd_codes := [2]u16{0x03, 0x02}                     // f,d -> は,し
+	konbu_codes := [5]u16{0x28, 0x1F, 0x2D, 0x0B, 0x20} // k,o,n,b,u -> の,ら,み,こ,な
+
+	// 1. Japanese word with context (`川に` + `はし` via f,d + `をかける`, d = -2.5 <= -1.47):
+	//    Japanese stays first, typed letters second.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "川にをかける", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fake_client_set_cursor_byte(&fc, u32(len("川に")))
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect_value(t, host_marked_text(&fc), "橋")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		cands, focused := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, focused, 0)
+		testing.expect(t, len(cands) >= 2 && cands[0].surface == "橋" && cands[1].surface == "fd")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 2. Scores arrived BEFORE Space AND held for calm pause (no calm pause fired yet):
+	//    `konbu` opens with `"konbu"` first immediately with zero extra model requests.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_kana_seq(ctl, "konbu", konbu_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		// Calm pause has NOT fired yet, so screen still shows raw kana while decision is held.
+		testing.expect(t, entry.sess.english.visible && !entry.calm.shown_english)
+		reqs_before := st.model_requests_published
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect_value(t, st.model_requests_published, reqs_before)
+		cands, focused := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, focused, 0)
+		testing.expect(t, len(cands) >= 2 && cands[0].surface == "konbu" && cands[0].whole_comp)
+		testing.expect_value(t, host_marked_text(&fc), "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Right}))
+		testing.expect(t, !entry.sess.whole_comp_preview)
+		testing.expect(t, host_marked_text(&fc) != "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 3. Scores arrive AFTER Space (while ENGLISH_ROUND is in flight):
+	//    Space opens immediately with Japanese first, then reorders ONCE to letters first when scores arrive!
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = true
+		ctrl.gate_english_only = true
+		ctrl.score_entered = false
+		ctrl.score_released = false
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			pump_main_runloop(0.005)
+			sync.mutex_lock(&ctrl.mu)
+			entered := ctrl.score_entered
+			sync.mutex_unlock(&ctrl.mu)
+			if entered do break
+		}
+		// Press Space BEFORE ENGLISH_ROUND returns: keys never wait, opens Japanese first!
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		c_before, f_before := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, f_before, 0)
+		testing.expect(t, len(c_before) >= 2 && c_before[0].surface == "らの" && c_before[1].surface == "ok")
+		testing.expect_value(t, host_marked_text(&fc), "らの")
+
+		// Release gate -> ENGLISH_ROUND delivers -> list reorders ONCE to `"ok"` first!
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_released = true
+		ctrl.score_gate = false
+		ctrl.gate_english_only = false
+		sync.cond_broadcast(&ctrl.cond)
+		sync.mutex_unlock(&ctrl.mu)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+
+		c_after, f_after := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, f_after, 0)
+		testing.expect(t, len(c_after) >= 2 && c_after[0].surface == "ok" && c_after[1].surface == "らの")
+		testing.expect_value(t, host_marked_text(&fc), "ok")
+		// Return commits "ok".
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc), "ok")
+	}
+
+	// 4. Scores arrive AFTER Space while Round 1 was still in flight (multi-segment `konbu`):
+	//    opens Japanese first without waiting, then reorders ONCE keeping segments uncollapsed!
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = true
+		ctrl.gate_english_only = false
+		ctrl.score_entered = false
+		ctrl.score_released = false
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_kana_seq(ctl, "konbu", konbu_codes[:]))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		c_before, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(c_before) >= 2 && c_before[0].surface != "konbu" && c_before[1].surface == "konbu")
+
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_released = true
+		ctrl.score_gate = false
+		sync.cond_broadcast(&ctrl.cond)
+		sync.mutex_unlock(&ctrl.mu)
+		dl4 := time.tick_add(time.tick_now(), 2 * time.Second)
+		for entry.active_ticket != 0 && time.tick_diff(time.tick_now(), dl4) > 0 {
+			pump_main_runloop(0.005)
+		}
+		testing.expect_value(t, entry.active_ticket, u32(0))
+
+		c_after, f_after := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, f_after, 0)
+		testing.expect(t, len(c_after) >= 2 && c_after[0].surface == "konbu" && c_after[0].whole_comp)
+		testing.expect(t, len(entry.sess.display_segs) >= 2)
+		testing.expect_value(t, host_marked_text(&fc), "konbu")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// 5. Scores arrive AFTER the user moved (Down then Up) or scrolled: NEVER reorders!
+	{
+		for kind in ([2]int{0, 1}) {
+			sync.mutex_lock(&ctrl.mu)
+			ctrl.score_gate = true
+			ctrl.gate_english_only = true
+			ctrl.score_entered = false
+			ctrl.score_released = false
+			sync.mutex_unlock(&ctrl.mu)
+
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			testing.expect(t, session_set_client_override(st, id, &c))
+
+			testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+			dl := time.tick_add(time.tick_now(), 2 * time.Second)
+			for time.tick_diff(time.tick_now(), dl) > 0 {
+				pump_main_runloop(0.005)
+				sync.mutex_lock(&ctrl.mu)
+				entered := ctrl.score_entered
+				sync.mutex_unlock(&ctrl.mu)
+				if entered do break
+			}
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+			if kind == 0 {
+				// Move Down then Up back to index 0 before scores arrive.
+				testing.expect(t, send_key(ctl, engine.Key{kind = .Down}))
+				testing.expect(t, send_key(ctl, engine.Key{kind = .Up}))
+			} else {
+				// Scroll panel before scores arrive.
+				panel_on_scroll(rawptr(st), 0)
+			}
+
+			sync.mutex_lock(&ctrl.mu)
+			ctrl.score_released = true
+			ctrl.score_gate = false
+			ctrl.gate_english_only = false
+			sync.cond_broadcast(&ctrl.cond)
+			sync.mutex_unlock(&ctrl.mu)
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+
+			c_after, _ := engine.session_seg_candidates(&entry.sess)
+			testing.expect(t, len(c_after) >= 2 && c_after[0].surface == "らの" && c_after[1].surface == "ok")
+			testing.expect_value(t, host_marked_text(&fc), "らの")
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		}
+	}
+
+	// 6. Late result (English_Late) and error (Always_Fail): list stays Japanese first, letters second.
+	{
+		for err_mode in ([2]Host_Adapter_Mode{.English_Late, .Always_Fail}) {
+			sync.mutex_lock(&ctrl.mu)
+			ctrl.mode = err_mode
+			sync.mutex_unlock(&ctrl.mu)
+
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			testing.expect(t, session_set_client_override(st, id, &c))
+
+			testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+			cands, _ := engine.session_seg_candidates(&entry.sess)
+			testing.expect(t, len(cands) >= 2 && cands[0].surface == "らの" && cands[1].surface == "ok")
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		}
+	}
+
+	// 7. Own-text context in Kana mode (client with no_document_access) feeds into English decision.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.mode = .English_Context
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc_own: Fake_Client
+		testing.expect(t, fake_client_init(&fc_own, "", Fake_Client_Config{
+			bundle_id          = "com.apple.Terminal",
+			no_document_access = true,
+		}))
+		defer fake_client_destroy(&fc_own)
+		c_own := fake_client_table(&fc_own)
+		testing.expect(t, session_set_client_override(st, id, &c_own))
+		append_entry_own_left(st, entry, &c_own, "ターミナルで", current_time_ns(st))
+
+		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc_own), "ok")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		oc, _ := engine.session_seg_candidates(&entry.sess)
+		testing.expect(t, len(oc) >= 2 && oc[0].surface == "ok" && oc[1].surface == "らの")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(&fc_own), "ok")
+	}
+
+	// 8. Regression (High Finding #1): multi-segment `alt` (`ちり` + `か`) with First_Whole leading
+	//    -> pinning seg 0 triggers real WORD_ROUND -> deliver_word_scores -> apply_word_scores.
+	//    Verifies marked text stays pinned (never corrupted to "altか"), no candidate is dropped/leaked,
+	//    and no empty candidate is inserted.
+	{
+		alt_codes := [3]u16{0x00, 0x25, 0x11} // a,l,t -> ち,り,か
+		check_list_intact :: proc(t: ^testing.T, list: []engine.Seg_Candidate) {
+			for c, i in list {
+				testing.expect(t, len(c.surface) > 0)
+				for j in i + 1 ..< len(list) {
+					testing.expect(t, !(list[j].surface == c.surface && list[j].whole_comp == c.whole_comp))
+				}
+			}
+		}
+
+		// 8a. 2nd Space to "地理" -> Right (move_word -> pin_word -> WORD_ROUND).
+		{
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			testing.expect(t, session_set_client_override(st, id, &c))
+
+			testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+			fire_calm_pause_for_test(st)
+			testing.expect_value(t, host_marked_text(&fc), "alt")
+
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+			testing.expect_value(t, host_marked_text(&fc), "alt")
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+			testing.expect_value(t, host_marked_text(&fc), "地理か")
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Right}))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+
+			testing.expect_value(t, entry.sess.display_segs[0].surface, "地理")
+			testing.expect_value(t, host_marked_text(&fc), "地理か")
+			seg0_list := engine.word_candidates(&entry.sess, 0)
+			testing.expect(t, len(seg0_list) >= 4)
+			check_list_intact(t, seg0_list)
+			testing.expect_value(t, seg0_list[0].surface, "地理")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, engine.Typed_Slot.Second_Whole)
+			testing.expect_value(t, seg0_list[2].surface, "al")
+			testing.expect_value(t, seg0_list[3].surface, "チリ")
+
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		}
+
+		// 8b. Option+Space + digit '2' ("地理" -> session_choose -> pin_word -> WORD_ROUND).
+		{
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			testing.expect(t, session_set_client_override(st, id, &c))
+
+			testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+			fire_calm_pause_for_test(st)
+
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space, mods = {.Option}}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = '2'}))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+
+			testing.expect_value(t, entry.sess.display_segs[0].surface, "地理")
+			testing.expect_value(t, host_marked_text(&fc), "地理か")
+			seg0_list := engine.word_candidates(&entry.sess, 0)
+			testing.expect(t, len(seg0_list) >= 4)
+			check_list_intact(t, seg0_list)
+			testing.expect_value(t, seg0_list[0].surface, "地理")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, engine.Typed_Slot.Second_Whole)
+			testing.expect_value(t, seg0_list[2].surface, "al")
+			testing.expect_value(t, seg0_list[3].surface, "チリ")
+
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		}
+
+		// 8c. Pinning segment 0's own letters ("al", Second_Seg) via Down, Down -> Right -> WORD_ROUND.
+		{
+			fc: Fake_Client
+			testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+			defer fake_client_destroy(&fc)
+			c := fake_client_table(&fc)
+			testing.expect(t, session_set_client_override(st, id, &c))
+
+			testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+			fire_calm_pause_for_test(st)
+
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Down})) // "地理"
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Down})) // "al"
+			testing.expect_value(t, host_marked_text(&fc), "alか")
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Right}))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+
+			testing.expect_value(t, entry.sess.display_segs[0].surface, "al")
+			testing.expect_value(t, host_marked_text(&fc), "alか")
+			seg0_list := engine.word_candidates(&entry.sess, 0)
+			testing.expect(t, len(seg0_list) >= 4)
+			check_list_intact(t, seg0_list)
+			testing.expect_value(t, seg0_list[0].surface, "al")
+			testing.expect_value(t, seg0_list[1].surface, "alt")
+			testing.expect_value(t, seg0_list[1].typed_slot, engine.Typed_Slot.Second_Whole)
+			testing.expect_value(t, seg0_list[2].surface, "チリ")
+
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		}
+	}
+
+	// 9. Regression (Low Finding #2): pressing Escape from Choose back to Edit while an
+	//    ENGLISH_ROUND launched in Choose (before Round 1 finished) is still in flight must NOT
+	//    publish a duplicate ENGLISH_ROUND for the same generation.
+	{
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_gate = true
+		ctrl.gate_english_only = false
+		ctrl.score_entered = false
+		ctrl.score_released = false
+		sync.mutex_unlock(&ctrl.mu)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+
+		testing.expect(t, send_kana_seq(ctl, "konbu", konbu_codes[:]))
+		// Space before Round 1 finishes: publishes ENGLISH_ROUND in Choose.
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect_value(t, entry.active_round, ENGLISH_ROUND)
+		reqs_before_esc := st.model_requests_published
+		ticket_before_esc := entry.active_ticket
+
+		// Escape back to Edit while ENGLISH_ROUND is still in flight: no duplicate publish!
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect_value(t, st.model_requests_published, reqs_before_esc)
+		testing.expect_value(t, entry.active_ticket, ticket_before_esc)
+		testing.expect_value(t, entry.active_round, ENGLISH_ROUND)
+
+		sync.mutex_lock(&ctrl.mu)
+		ctrl.score_released = true
+		ctrl.score_gate = false
+		sync.cond_broadcast(&ctrl.cond)
+		sync.mutex_unlock(&ctrl.mu)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 }

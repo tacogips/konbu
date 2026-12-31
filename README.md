@@ -49,19 +49,66 @@ See [docs/install.md](docs/install.md) for the owner-run commands to copy `bin/K
 
 Konbu provides three localized input sources in System Settings and the macOS input menu:
 
-- **Konbu Japanese (Romaji)** (`Konbu（ローマ字）`, `dev.tacogips.inputmethod.konbu.Japanese`) — romaji-to-kana typing with live conversion by default (classic Space conversion available)
-- **Konbu Japanese (Kana)** (`Konbu（かな）`, `dev.tacogips.inputmethod.konbu.Kana`) — direct JIS kana typing with dakuten/handakuten voicing (`゛`/`゜`) and ANSI-keyboard fallback keys
-- **Konbu Alphanumeric** (`Konbu（英数）`, `dev.tacogips.inputmethod.konbu.Roman`) — direct Latin typing
+- **Konbu romaji** (`dev.tacogips.inputmethod.konbu.Japanese`) — romaji-to-kana typing with live conversion by default (classic Space conversion available)
+- **Konbu kana** (`dev.tacogips.inputmethod.konbu.Kana`) — direct JIS kana typing with dakuten/handakuten voicing (`゛`/`゜`) and ANSI-keyboard fallback keys
+- **Konbu alphanumeric** (`dev.tacogips.inputmethod.konbu.Roman`) — direct Latin typing
 
-### English preview
+### Calm live conversion & English preview
 
-With live conversion on, start a new composition and type an English word
-such as `Hello` or `keyboard` using the letter keys in either Japanese mode.
-A likely match appears as editable English with the original capitalization.
-Return commits it. Space restores Japanese and another Space uses the usual
-candidate list. The lookup covers one uninterrupted word of 3–48 ASCII
-letters. It uses a built-in list and the local macOS dictionary when available.
-Ambiguous words may stay Japanese. For arbitrary English text, use Roman mode.
+In live conversion mode (Romaji or Kana), typing stays calm without mid-word flicker:
+- Every key keeps the text already shown and appends the new kana (and pending romaji) immediately without waiting.
+- Segments before the unfinished last segment update at most once per key — directly from the language model when it arrives, or from the dictionary when no usable model is ready or after a short limit — without touching unchanged spans.
+- The unfinished last segment converts when a following segment starts or after a short typing pause (`120 ms`), and once shown converted it never falls back to kana when more is typed.
+- Pressing Return, Space, arrows, digits, Escape, function keys, changing focus, or triggering automatic long-text commits immediately takes the real current conversion, so committed text, candidates, and undo always match. Classic Space conversion is unchanged.
+
+For English words and typed Latin letters in Japanese modes:
+- **In Kana mode with an active model**, whenever the whole composition consists
+  of 2 or more Latin letter keys only (such as `alt`, `konbu`, `ok`, or
+  `GitHub`), the language model judges `(best Japanese text, typed letters)`
+  using Self-LM without any word list and switches on the calm typing pause when
+  the letters clearly win (`d > 0.5`). Before the decision, Japanese is shown
+  and Return commits Japanese; after it, Return commits the letters, Undo
+  restores the Japanese reading (with both in the Space list), and typing a
+  digit, symbol, or voicing key returns to Japanese. Without a model, the
+  spelling lookup rule stays active.
+- **In Romaji mode**, live preview before Space is unchanged: unambiguous
+  3–48 letter English words (`Hello`, `keyboard`) appear on pause, while
+  ambiguous words (`make`, `you`, `name`, `data`, `time`) switch only when the
+  language model decides surrounding context calls for English.
+- **In the candidate list (Space)**, the exact typed letters (2+ letters,
+  preserving capitalization) are always offered alongside Japanese candidates and
+  never displaced by model re-ranking:
+  - In **Kana mode** with an active model, the typed spelling leads the
+    candidate list (index 0, with the best Japanese second) unless Japanese is
+    nearly certain against the letters (`P >= 95%`, `d <= -0.5 * ln(19)`), in
+    which case Japanese stays first and the letters second. When letters were
+    already shown before Space (`konbu`, `alt`), the first Space keeps the
+    letters and the second gives the best Japanese. If Space arrives before
+    scores, the list opens Japanese-first and reorders once when scores arrive
+    only while the user has not moved, chosen, or scrolled (never after;
+    without a model or on error/late result, Japanese stays first). For
+    all-letter multi-segment compositions, segment 0 offers the whole typed
+    spelling at index 0 under the same rule without collapsing Japanese
+    segments (Left/Right and Escape return to the Japanese segments without
+    loss), while single-segment letters keep second place.
+  - In **Romaji mode**, spelling-rule matches stay second, and other typed
+    letter spellings appear at the last slot on the first page so Japanese
+    candidates do not move down (with no duplicate against transliterations).
+- On US/ANSI keyboards in Kana mode, `Shift + '` (`0x27`, right of `;`) types
+  `"` when the event produces `"`, while JIS keyboards keep `ヶ` there (`ヶ`
+  remains reachable via conversion of `け` and `か`). When Karabiner presents a
+  US keyboard as JIS, map `Shift + '` to `Option + Shift + '` for Konbu kana:
+  Konbu types `"` in Kana mode when the event produces `Æ` or `"`, while Romaji
+  mode keeps `Æ`. For arbitrary English text, use Roman mode.
+
+When an application does not expose document text to the input method (such as
+many Electron apps and terminals), konbu keeps text it just confirmed-committed
+in the same session as temporary left context (bounded by `context_range`,
+respecting `context: false`, secure input, focus/client changes, pass-through
+keys, undo, and the 60-second privacy timer). Real document context always
+takes precedence. Short compositions (up to 24 kana) remain unsettled until
+longer input arrives so later words can still revise earlier phrases while
+explicit user choices stay fixed.
 
 ### Editing individual words
 
@@ -74,7 +121,10 @@ client supports attributed text. Up to seven columns follow the focus.
 
 Use Up, Down or Space to preview a candidate. Moving to another column pins
 the preview. In word mode a digit or click in the active column pins that
-candidate without closing the multiword panel. Escape cancels the current
+candidate without closing the multiword panel. While composing, Control with H, N, P and G works
+like Backspace, Down, Up and Escape; Down and Control+N also open the candidates like Space.
+Control+J and Control+K go to the word on the left and right, Control+B and Control+F shrink and
+extend the chosen word. Escape cancels the current
 preview. Return commits the composition.
 
 When a model is available, pinning starts background scoring of each column

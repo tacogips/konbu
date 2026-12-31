@@ -258,7 +258,7 @@ project_cand_onto_span :: proc(
 // candidates onto the focused span in descending score order, followed by unscored dictionary
 // and transliteration choices in deterministic order. Snapshots the pre-list segment for Escape.
 @(private = "package")
-open_current_list :: proc(s: ^Session) -> Error {
+open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 	clear_current_list(s)
 	if len(s.display_segs) == 0 {
 		return .None
@@ -398,6 +398,19 @@ open_current_list :: proc(s: ^Session) -> Error {
 		s.focused_cand = focus_idx
 		s.cand_scroll = 0
 		sync_cand_scroll_to_focus(s)
+		if inject_typed {
+			if ierr := inject_typed_candidates(s); ierr != .None {
+				clear_current_list(s)
+				return ierr
+			}
+			if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
+			   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+				if perr := preview_focused_candidate(s); perr != .None {
+					clear_current_list(s)
+					return perr
+				}
+			}
+		}
 		s.seg_cands_gen += 1
 		return .None
 	}
@@ -447,11 +460,24 @@ open_current_list :: proc(s: ^Session) -> Error {
 	s.seg_cands = cands
 	s.focused_cand = 0
 	s.cand_scroll = 0
+	if inject_typed {
+		if ierr := inject_typed_candidates(s); ierr != .None {
+			clear_current_list(s)
+			return ierr
+		}
+		if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
+		   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+			if perr := preview_focused_candidate(s); perr != .None {
+				clear_current_list(s)
+				return perr
+			}
+		}
+	}
 	s.seg_cands_gen += 1
 	return .None
 }
 
-@(private = "file")
+@(private = "package")
 preview_focused_candidate :: proc(s: ^Session) -> Error {
 	if s.comp.mode != .Choose || len(s.seg_cands) == 0 || s.focused_seg < 0 || s.focused_seg >= len(s.display_segs) {
 		return .None
@@ -460,6 +486,13 @@ preview_focused_candidate :: proc(s: ^Session) -> Error {
 		s.focused_cand = 0
 	}
 	cand := s.seg_cands[s.focused_cand]
+	if cand.whole_comp {
+		marked_bytes := len(cand.surface) + int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+		if rerr := reserve(&s.out_marked.buf, marked_bytes); rerr != .None do return .Out_Of_Memory
+		s.whole_comp_preview = true
+		return .None
+	}
+	s.whole_comp_preview = false
 	marked_bytes := display_segs_surface_bytes(s.display_segs[:]) - len(s.display_segs[s.focused_seg].surface) + len(cand.surface) + int(min(s.kana_state.pending_len, kana.MAX_PENDING))
 	if rerr := reserve(&s.out_marked.buf, marked_bytes); rerr != .None do return .Out_Of_Memory
 	sc, serr := strings.clone(cand.surface, s.allocator)
@@ -520,8 +553,16 @@ feed_kana_to_compose :: proc(
 			free_session_seg(&raw_seg, s.allocator)
 		}
 
-		if _, _, serr := stage_prefix_text(s, eff.insert, false, true, false); serr != .None {
-			return .Out_Of_Memory
+		if s.comp.mode == .Choose && s.whole_comp_preview &&
+		   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+			wc := s.seg_cands[s.focused_cand]
+			if _, _, serr := stage_prefix_text(s, 0, false, true, false, wc.surface, active_reading(s)); serr != .None {
+				return .Out_Of_Memory
+			}
+		} else {
+			if _, _, serr := stage_prefix_text(s, eff.insert, false, true, false); serr != .None {
+				return .Out_Of_Memory
+			}
 		}
 
 		agg_eff.insert += eff.insert
@@ -541,6 +582,7 @@ feed_kana_to_compose :: proc(
 		if s.comp.undo == 0 && !s.comp.undoing {
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		if !s.staged_commits && s.comp.pending_insert > 0 {
 			_ = session_commit_done(s, .Confirmed)
@@ -607,6 +649,7 @@ feed_kana_to_compose :: proc(
 		if s.comp.undo == 0 && !s.comp.undoing {
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		_ = append_reading_utf8(s, utf8_bytes, prev_reading)
 		install_prepared_raw_seg(s, raw_seg)
@@ -638,6 +681,7 @@ feed_kana_to_compose :: proc(
 		if s.comp.undo == 0 && !s.comp.undoing {
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		_ = append_reading_utf8(s, utf8_bytes, 0)
 		install_prepared_raw_seg(s, raw_seg)
@@ -683,6 +727,7 @@ feed_kana_to_compose :: proc(
 		if s.comp.undo == 0 && !s.comp.undoing {
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		clear_pending_model(s)
 		clear_scored_cands(s)
@@ -724,8 +769,14 @@ flush_pending_into_compose :: proc(s: ^Session, agg_eff: ^compose.Effect, run_ca
 		if peff.pass || probe_comp.gen == s.comp.gen {
 			return .None
 		}
-		if ferr := feed_kana_to_compose(s, buf[:out_len], n_runes, agg_eff, run_cap_trim, &probe_kana); ferr != .None {
+		if ferr := feed_kana_to_compose(s, buf[:out_len], n_runes, agg_eff, false, &probe_kana); ferr != .None {
 			return ferr
+		}
+		if !s.step_started_new_comp {
+			typed_keys_on_flush(s)
+		}
+		if run_cap_trim {
+			if terr := try_cap_trim(s, agg_eff); terr != .None do return terr
 		}
 		return .None
 	}
@@ -742,7 +793,9 @@ build_step_output :: proc(
 	erased_pending: u8 = 0,
 	restored_kana: u16 = 0,
 ) -> (Step_Output, Error) {
-	marked_bytes := display_segs_surface_bytes(s.display_segs[:])
+	use_whole_preview := s.comp.mode == .Choose && s.whole_comp_preview &&
+		s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands)
+	marked_bytes := len(s.seg_cands[s.focused_cand].surface) if use_whole_preview else display_segs_surface_bytes(s.display_segs[:])
 	pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
 	marked_bytes += pend_n
 
@@ -758,10 +811,17 @@ build_step_output :: proc(
 	}
 
 	strings.builder_reset(&s.out_marked)
-	for sg in s.display_segs {
-		if !append_builder_exact(&s.out_marked, sg.surface) {
+	if use_whole_preview {
+		if !append_builder_exact(&s.out_marked, s.seg_cands[s.focused_cand].surface) {
 			strings.builder_reset(&s.out_marked)
 			return Step_Output{}, .Out_Of_Memory
+		}
+	} else {
+		for sg in s.display_segs {
+			if !append_builder_exact(&s.out_marked, sg.surface) {
+				strings.builder_reset(&s.out_marked)
+				return Step_Output{}, .Out_Of_Memory
+			}
 		}
 	}
 	strings.builder_reset(&s.out_pending)
@@ -799,6 +859,7 @@ begin_step :: proc(s: ^Session) {
 	s.last_path_ok_fails = 0
 	s.step_started_new_comp = false
 	s.step_prefix_committed = false
+	s.step_trim_cut = 0
 }
 
 // Move candidate focus to `cand_idx` while remaining in `.Choose` and update marked-text preview
@@ -814,6 +875,7 @@ session_focus_candidate :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Err
 	if cand_idx < 0 || cand_idx >= len(s.seg_cands) {
 		return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 	}
+	s.choose_touched = true
 	s.focused_cand = cand_idx
 	sync_cand_scroll_to_focus(s)
 	if err := preview_focused_candidate(s); err != .None {
@@ -833,6 +895,8 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 		eff := compose.choose(&s.comp)
 		return build_step_output(s, eff, false)
 	}
+	s.choose_touched = true
+	session_clear_kana_list_decision(s)
 	if len(s.seg_cands) > 0 && s.focused_seg >= 0 && s.focused_seg < len(s.display_segs) {
 		idx := cand_idx
 		if idx < 0 || idx >= len(s.seg_cands) {
@@ -842,6 +906,21 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 			idx = 0
 		}
 		s.focused_cand = idx
+		chosen_cand := s.seg_cands[idx]
+		if chosen_cand.whole_comp {
+			if err := apply_whole_comp_choice(s, chosen_cand); err != .None {
+				return Step_Output{}, err
+			}
+			eff := compose.choose(&s.comp)
+			clear_seg_cands(s)
+			s.english = {}
+			if s.comp.live && s.comp.mode == .Edit {
+				if err := sync_prev_segs_from_display(s); err != .None {
+					return Step_Output{}, .Out_Of_Memory
+				}
+			}
+			return build_step_output(s, eff, eff.pass)
+		}
 		if err := preview_focused_candidate(s); err != .None {
 			return Step_Output{}, err
 		}
@@ -856,6 +935,7 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 	}
 	eff := compose.choose(&s.comp)
 	clear_seg_cands(s)
+	s.english = {}
 	if s.comp.live && s.comp.mode == .Edit {
 		if err := sync_prev_segs_from_display(s); err != .None {
 			return Step_Output{}, .Out_Of_Memory
@@ -971,8 +1051,16 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 						if rerr := reserve(&s.out_marked.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 						if rerr := reserve(&s.out_pending.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 					}
-					if _, _, serr := stage_prefix_text(s, feff.insert, false, true, false); serr != .None {
-						return Step_Output{}, .Out_Of_Memory
+					if s.comp.mode == .Choose && s.whole_comp_preview &&
+					   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+						wc := s.seg_cands[s.focused_cand]
+						if _, _, serr := stage_prefix_text(s, 0, false, true, false, wc.surface, active_reading(s)); serr != .None {
+							return Step_Output{}, .Out_Of_Memory
+						}
+					} else {
+						if _, _, serr := stage_prefix_text(s, feff.insert, false, true, false); serr != .None {
+							return Step_Output{}, .Out_Of_Memory
+						}
 					}
 					s.comp = next_comp
 					s.kana_state = probe_state
@@ -1039,6 +1127,7 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				_ = compose.cancel_undo(&s.comp)
 				strings.builder_reset(&s.last_commit_reading)
 				strings.builder_reset(&s.last_commit_surface)
+				s.last_commit_keys = {}
 			}
 			peff := compose.pending_edit(&s.comp)
 			clear_pending_model(s)
@@ -1107,6 +1196,7 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 		if s.comp.undo == 0 && !s.comp.undoing {
 			strings.builder_reset(&s.last_commit_reading)
 			strings.builder_reset(&s.last_commit_surface)
+			s.last_commit_keys = {}
 		}
 		return build_step_output(s, peff, peff.pass, 0, 1)
 	}
@@ -1218,8 +1308,16 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 @(private = "file")
 handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) {
 	agg := compose.Effect{}
+	was_english_visible := s.english.visible
+	if s.english.visible {
+		s.english.visible = false
+	}
 	if s.kana_state.pending_len > 0 {
 		if ferr := flush_pending_into_compose(s, &agg); ferr != .None do return Step_Output{}, ferr
+		if s.english.count > 0 {
+			s.english.reading[s.english.count - 1] = s.comp.reading
+			s.english.pending[s.english.count - 1] = s.kana_state.pending_len
+		}
 	}
 	if s.comp.mode == .Empty {
 		// If flushing pending romaji triggered a hard-cap commit that consumed the whole composition,
@@ -1256,6 +1354,9 @@ handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) 
 				if !already_committed do return Step_Output{}, cerr
 			}
 		}
+		s.english.restore_visible = was_english_visible
+		s.choose_touched = false
+		s.kana_list_reordered = false
 		resolve_focused_seg(s, fpos, has_fpos)
 		if oerr := open_seg_candidate_list(s, by_word); oerr != .None {
 			if !already_committed do return Step_Output{}, oerr
@@ -1287,12 +1388,15 @@ handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) 
 				}
 			}
 		}
+		s.choose_touched = false
+		s.kana_list_reordered = false
 		resolve_focused_seg(s, fpos, has_fpos)
 		if oerr := open_seg_candidate_list(s, by_word); oerr != .None {
 			if !already_committed do return Step_Output{}, oerr
 		}
 	} else if prev_mode == .Choose {
 		if len(s.seg_cands) > 0 {
+			s.choose_touched = true
 			s.words.preview = true
 			s.focused_cand = (s.focused_cand + 1) % len(s.seg_cands)
 			sync_cand_scroll_to_focus(s)
@@ -1310,14 +1414,19 @@ handle_escape_key :: proc(s: ^Session) -> (Step_Output, Error) {
 	s.kana_state = kana.State{}
 	if s.comp.mode == .Empty {
 		if erased_pend > 0 {
+			s.typed = {}
 			return build_step_output(s, compose.Effect{}, false, 0, erased_pend)
 		}
 		eff := compose.escape(&s.comp)
 		return build_step_output(s, eff, eff.pass)
 	}
+	if erased_pend > 0 {
+		typed_keys_drop_pending(s)
+	}
 	prev_mode := s.comp.mode
 	prev_reading := s.comp.reading
 	if prev_mode == .Choose {
+		s.whole_comp_preview = false
 		if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
 	}
 	eff := compose.escape(&s.comp)
@@ -1325,8 +1434,18 @@ handle_escape_key :: proc(s: ^Session) -> (Step_Output, Error) {
 		clear_seg_cands(s)
 	}
 	if prev_mode == .Choose {
-		return build_step_output(s, eff, false, 0, erased_pend)
+		s.choose_touched = false
+		restore_en := (s.english.matched || s.english.kana_decide) && s.english.restore_visible
+		s.english.restore_visible = false
+		s.english.visible = restore_en
+		out, oerr := build_step_output(s, eff, false, 0, erased_pend)
+		if oerr == .None && s.english.visible {
+			out.marked = english_word(s)
+		}
+		return out, oerr
 	}
+	s.english = {}
+	session_clear_kana_list_decision(s)
 	if s.comp.mode == .Empty {
 		clear_active_composition_buffers(s)
 		return build_step_output(s, eff, false, prev_reading, erased_pend)
@@ -1349,6 +1468,9 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		return build_step_output(s, compose.Effect{pass = true}, true)
 	}
 	agg := compose.Effect{keep = s.comp.reading}
+	if s.comp.mode == .Choose {
+		s.choose_touched = true
+	}
 	if .Shift in key.mods {
 		// Disallow resize in raw-kana Edit (classic Edit or escaped live Edit) and when no composition exists.
 		if s.comp.mode == .Empty || (s.comp.mode == .Edit && (!s.comp.live || s.comp.escaped)) {
@@ -1389,6 +1511,7 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			clear_pending_model(s)
 			clear_scored_cands(s)
 			clear_pre_list_snapshot(s)
+			session_clear_kana_list_decision(s)
 			s.scores_invalid_gen = s.comp.gen
 			agg.cancel = true
 			agg.request = false
@@ -1421,6 +1544,7 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				}
 			}
 			if s.comp.mode == .Choose {
+				s.whole_comp_preview = false
 				if oerr := open_seg_candidate_list(s); oerr != .None {
 					if !already_committed do return Step_Output{}, oerr
 				}
@@ -1434,7 +1558,11 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	}
 	if len(s.display_segs) > 0 {
 		if s.word_navigation && s.comp.mode == .Choose && .Option in key.mods && !s.words.by_word {
-			if s.words.preview {
+			if s.whole_comp_preview {
+				s.whole_comp_preview = false
+				s.words.preview = false
+				if err := restore_pre_list_snapshot(s); err != .None do return Step_Output{}, err
+			} else if s.words.preview {
 				if err := pin_word(s); err != .None do return Step_Output{}, err
 			} else if err := restore_pre_list_snapshot(s); err != .None do return Step_Output{}, err
 			if err := open_seg_candidate_list(s, true); err != .None do return Step_Output{}, err
@@ -1451,12 +1579,28 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				return build_step_output(s, agg, false)
 			}
 			if s.comp.mode == .Choose {
+				s.whole_comp_preview = false
 				if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
 			}
 			s.focused_seg = new_seg
 			if s.comp.mode == .Choose {
 				if oerr := open_seg_candidate_list(s); oerr != .None do return Step_Output{}, oerr
 			}
+		} else if s.comp.mode == .Choose && s.whole_comp_preview {
+			// Pressing Left at segment 0 while a whole-composition preview hides the Japanese
+			// segments returns to the Japanese segments without loss, focusing segment 0's
+			// best Japanese candidate.
+			s.whole_comp_preview = false
+			s.words.preview = false
+			if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
+			if serr := capture_pre_list_snapshot(s, s.focused_seg); serr != .None do return Step_Output{}, serr
+			for c, ci in s.seg_cands {
+				if !c.whole_comp {
+					s.focused_cand = ci
+					break
+				}
+			}
+			sync_cand_scroll_to_focus(s)
 		}
 	}
 	return build_step_output(s, agg, false)
@@ -1482,19 +1626,19 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		eff_kind = .Undo
 	}
 
-	// The first Space dismisses English without flushing pending romaji or
-	// advancing Japanese candidates. A subsequent Space works as usual.
-	if eff_kind == .Space && s.english.visible {
-		out, err := build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
-		if err == .None do s.english = {}
-		return out, err
-	}
-	if eff_kind != .Char && eff_kind != .Backspace && eff_kind != .Enter && eff_kind != .Commit {
+	if eff_kind != .Char && eff_kind != .Backspace && eff_kind != .Enter && eff_kind != .Commit &&
+	   eff_kind != .Space && eff_kind != .Escape &&
+	   !(s.comp.mode == .Choose && (eff_kind == .Up || eff_kind == .Down || eff_kind == .Page_Up || eff_kind == .Page_Down)) {
 		s.english = {}
 	}
 	switch eff_kind {
 	case .Char, .Backspace:
 		fresh := s.comp.mode == .Empty && s.kana_state.pending_len == 0
+		pre_mode := s.comp.mode
+		pre_reading := s.comp.reading
+		pre_pending := s.kana_state.pending_len
+		pre_gen := s.comp.gen
+		pre_pending_insert := s.comp.pending_insert
 		out: Step_Output
 		err: Error
 		if eff_kind == .Char {
@@ -1502,7 +1646,15 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		} else {
 			out, err = handle_backspace_key(s)
 		}
-		if err == .None && s.english_lookup != nil {
+		if err == .None && !(eff_kind == .Char && pre_mode == .Choose && !out.started_new_composition) {
+			if s.comp.gen != pre_gen {
+				session_clear_kana_list_decision(s)
+			}
+			if eff_kind == .Char {
+				typed_keys_record_char(s, key, fresh, pre_reading, pre_pending, pre_gen, pre_pending_insert, &out)
+			} else {
+				typed_keys_on_backspace(s)
+			}
 			english_after_edit(s, key, fresh, &out)
 		}
 		return out, err
@@ -1553,6 +1705,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				}
 			case .Char, .Backspace, .Enter, .Space, .Escape, .Left, .Right, .Commit, .Undo, .Pass_Mod:
 			}
+			s.choose_touched = true
 			s.words.preview = true
 			if perr := preview_focused_candidate(s); perr != .None do return Step_Output{}, perr
 		}
@@ -1611,18 +1764,24 @@ session_undo_done :: proc(s: ^Session, ok: bool) -> (Step_Output, Error) {
 	if !ok || !eff.accepted {
 		strings.builder_reset(&s.last_commit_reading)
 		strings.builder_reset(&s.last_commit_surface)
+		s.last_commit_keys = {}
 		return build_step_output(s, eff, false)
 	}
 
 	rd := strings.to_string(s.last_commit_reading)
+	restored_keys := s.last_commit_keys
 	clear_active_composition_buffers(s)
 	if len(rd) <= len(s.reading_buf) {
 		copy(s.reading_buf[:len(rd)], transmute([]u8)rd)
 		s.reading_bytes = len(rd)
 		_ = rebuild_rune_offs(s)
 	}
+	s.typed = restored_keys
+	s.english.suppress_auto = true
+	session_clear_kana_list_decision(s)
 	strings.builder_reset(&s.last_commit_reading)
 	strings.builder_reset(&s.last_commit_surface)
+	s.last_commit_keys = {}
 
 	if eff.convert {
 		if cerr := run_conversion(s, false); cerr != .None do return Step_Output{}, cerr
@@ -2149,6 +2308,7 @@ session_scores :: proc(
 session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
 	s.english = {}
+	session_clear_kana_list_decision(s)
 	eff := compose.set_live(&s.comp, on)
 	if eff.pass {
 		return build_step_output(s, eff, true)
