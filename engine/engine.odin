@@ -124,6 +124,9 @@ Seg_Candidate :: struct {
 	whole_comp:      bool,
 	typed_slot:      Typed_Slot,
 	pair_form:       u8, // 0 = non-pair; k >= 1 = enclosing-mark candidate with form_idx = int(k - 1)
+	span_start:      u16, // span_end > span_start: replaces reading [span_start, span_end)
+	span_end:        u16,
+	span_split:      u16, // span_start < span_split < span_end: [start, split) typed + [split, end) jp
 }
 
 Engine :: struct {
@@ -294,7 +297,7 @@ destroy :: proc(e: ^Engine) {
 	e^ = Engine{}
 }
 
-@(private = "file")
+@(private = "package")
 reset_local_pos :: proc(e: ^Engine) {
 	for i in u32(0) ..< e.local_pos_count {
 		e.pos_to_local[e.local_to_pos[i]] = INVALID_LOCAL_POS
@@ -303,7 +306,7 @@ reset_local_pos :: proc(e: ^Engine) {
 	e.local_bos_rid = 0
 }
 
-@(private = "file")
+@(private = "package")
 intern_local_pos :: proc(e: ^Engine, real_pos: u16) -> u16 {
 	if !e.dict.compact_conns {
 		return real_pos
@@ -405,7 +408,7 @@ sync_local_conns :: proc(e: ^Engine, old_count: u32, full_rebuild: bool) -> bool
 	return true
 }
 
-@(private = "file")
+@(private = "package")
 active_lattice_tables :: proc(e: ^Engine) -> (conns: []i16, penalties: []u16, pos_count: u32, bos_rid: u16) {
 	if !e.dict.compact_conns {
 		return e.dict.connections, e.dict.penalties, e.dict.pos_count, e.prev_bos_rid
@@ -538,7 +541,7 @@ node_surface_preserves_protected :: proc(reading_slice: string, val_str: string,
 	return verify_protected_spans(reading_slice, val_str)
 }
 
-@(private = "file")
+@(private = "package")
 prepare_reading :: proc(e: ^Engine, reading: string) -> (u16, Error) {
 	n_runes, ok := split_runes(reading, e.rune_offs[:], int(lattice.MAX_READING))
 	if !ok {
@@ -579,7 +582,7 @@ prepare_reading :: proc(e: ^Engine, reading: string) -> (u16, Error) {
 	return u16(n_runes), .None
 }
 
-@(private = "file")
+@(private = "package")
 validate_constraints :: proc(constraints: []Constraint, reading_len: u16) -> Error {
 	for i in 0 ..< len(constraints) {
 		c := constraints[i]
@@ -596,7 +599,7 @@ validate_constraints :: proc(constraints: []Constraint, reading_len: u16) -> Err
 	return .None
 }
 
-@(private = "file")
+@(private = "package")
 span_allowed_by_constraints :: proc(s: u16, end: u16, constraints: []Constraint) -> (allowed: bool, fixed_val: string, is_fixed: bool) {
 	for c in constraints {
 		// Crossing either constraint boundary is forbidden.
@@ -639,7 +642,7 @@ push_lattice_node :: proc(e: ^Engine, node: lattice.Node, surface: string, is_fa
 	return true
 }
 
-@(private = "file")
+@(private = "package")
 add_column_nodes :: proc(e: ^Engine, reading: string, end: u16, constraints: []Constraint) {
 	v := e.dict
 	e.end_offsets[end] = e.node_count
@@ -870,7 +873,7 @@ add_column_nodes :: proc(e: ^Engine, reading: string, end: u16, constraints: []C
 	e.end_offsets[end + 1] = e.node_count
 }
 
-@(private = "file")
+@(private = "package")
 seed_astar_heap :: proc(e: ^Engine, reading_len: u16, eos_lid: u16) {
 	conns, pens, pos_cnt, _ := active_lattice_tables(e)
 	e.last_heap_size = 0
@@ -1629,7 +1632,7 @@ convert_with_prefix :: proc(
 	}, .None
 }
 
-@(private = "file")
+@(private = "package")
 is_all_digits_surface :: proc(s: string) -> bool {
 	if len(s) == 0 {
 		return false

@@ -245,43 +245,16 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 
 	// 2. Build KKC prompt and check if precomputed KKC log-probabilities from `generate`
 	//    match the exact cached KKC prompt tokens (guaranteeing identical prompt & score scale).
+	//    When `r.self_lm_only` is set, skip the KKC pass entirely without touching `kkc_cache`.
 	total_cap := effective_total_tokens(max_seq)
-	kkc_prompt_buf: [MAX_ACTIVE_PROMPT]u32
-	n_kkc, p_ok := build_kkc_prompt(
-		&eng.w.tok, r.left, r.reading, max_cand_tokens, eng.kkc_cache.cap, total_cap, kkc_prompt_buf[:],
-		r.right, r.context_range, r.context_reserve_tokens,
-	)
-	if !p_ok || n_kkc == 0 {
-		return .Failed
-	}
-
-	use_known_kkc := len(r.known_kkc_log_probs) == n_cands && eng.kkc_cache.last_logits_valid && eng.kkc_cache.len == n_kkc
-	if use_known_kkc {
-		for pi in 0 ..< n_kkc {
-			if eng.kkc_cache.tokens[pi] != kkc_prompt_buf[pi] {
-				use_known_kkc = false
-				break
-			}
-		}
-	}
-	if use_known_kkc {
-		for i in 0 ..< n_cands {
-			lp := r.known_kkc_log_probs[i]
-			if math.is_nan(lp) || math.is_inf(lp, 0) || lp > 0 {
-				use_known_kkc = false
-				break
-			}
-		}
-	}
-
 	cand_trie_nodes := 0
-	if use_known_kkc {
+	use_known_kkc := false
+	if r.self_lm_only {
 		for i in 0 ..< n_cands {
-			lp := r.known_kkc_log_probs[i]
 			out[i] = model.Score{
-				log_prob         = lp,
-				kkc_log_prob     = lp,
-				diverge_at       = 0, // unset under known_kkc reuse (not guaranteed exact greedy argmax)
+				log_prob         = 0,
+				kkc_log_prob     = 0,
+				diverge_at       = 0,
 				has_kkc_log_prob = true,
 			}
 		}
@@ -292,27 +265,73 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 			cand_trie_nodes = len(eng.trie_nodes)
 		}
 	} else {
-		if _, trie_ok := build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
-			return .Failed
-		}
-		cand_trie_nodes = len(eng.trie_nodes)
-		if !build_trie_ancestors(eng) {
+		kkc_prompt_buf: [MAX_ACTIVE_PROMPT]u32
+		n_kkc, p_ok := build_kkc_prompt(
+			&eng.w.tok, r.left, r.reading, max_cand_tokens, eng.kkc_cache.cap, total_cap, kkc_prompt_buf[:],
+			r.right, r.context_range, r.context_reserve_tokens,
+		)
+		if !p_ok || n_kkc == 0 {
 			return .Failed
 		}
 
-		// 3. Score KKC pass.
-		st1 := score_trie_pass(
-			eng, &eng.kkc_cache, kkc_prompt_buf[:n_kkc],
-			cands[:n_cands], r.candidates, true, true,
-			cancel, r.deadline, out[:n_cands],
-			trace = r.trace, pass_kind = .GPT2_KKC, t_start = t_kkc,
-		)
-		if st1 != .Done {
-			return st1
+		use_known_kkc = len(r.known_kkc_log_probs) == n_cands && eng.kkc_cache.last_logits_valid && eng.kkc_cache.len == n_kkc
+		if use_known_kkc {
+			for pi in 0 ..< n_kkc {
+				if eng.kkc_cache.tokens[pi] != kkc_prompt_buf[pi] {
+					use_known_kkc = false
+					break
+				}
+			}
 		}
-		for i in 0 ..< n_cands {
-			out[i].kkc_log_prob = out[i].log_prob
-			out[i].has_kkc_log_prob = true
+		if use_known_kkc {
+			for i in 0 ..< n_cands {
+				lp := r.known_kkc_log_probs[i]
+				if math.is_nan(lp) || math.is_inf(lp, 0) || lp > 0 {
+					use_known_kkc = false
+					break
+				}
+			}
+		}
+
+		if use_known_kkc {
+			for i in 0 ..< n_cands {
+				lp := r.known_kkc_log_probs[i]
+				out[i] = model.Score{
+					log_prob         = lp,
+					kkc_log_prob     = lp,
+					diverge_at       = 0, // unset under known_kkc reuse (not guaranteed exact greedy argmax)
+					has_kkc_log_prob = true,
+				}
+			}
+			if eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0 {
+				if _, trie_ok := build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
+					return .Failed
+				}
+				cand_trie_nodes = len(eng.trie_nodes)
+			}
+		} else {
+			if _, trie_ok := build_candidate_trie(cands[:n_cands], &eng.trie_nodes, true); !trie_ok {
+				return .Failed
+			}
+			cand_trie_nodes = len(eng.trie_nodes)
+			if !build_trie_ancestors(eng) {
+				return .Failed
+			}
+
+			// 3. Score KKC pass.
+			st1 := score_trie_pass(
+				eng, &eng.kkc_cache, kkc_prompt_buf[:n_kkc],
+				cands[:n_cands], r.candidates, true, true,
+				cancel, r.deadline, out[:n_cands],
+				trace = r.trace, pass_kind = .GPT2_KKC, t_start = t_kkc,
+			)
+			if st1 != .Done {
+				return st1
+			}
+			for i in 0 ..< n_cands {
+				out[i].kkc_log_prob = out[i].log_prob
+				out[i].has_kkc_log_prob = true
+			}
 		}
 	}
 
@@ -321,12 +340,22 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 	has_lex_right := eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0
 	if eng.self_lm_weight > 0 || has_lex_right {
 		kept_indices: [model.MAX_CANDIDATES]int
-		n_kept, skip_lm := select_self_lm_candidates(
-			out[:n_cands],
-			has_lex_right,
-			kept_indices[:n_cands],
-			allow_skip = r.allow_self_lm_skip && !use_known_kkc,
-		)
+		n_kept: int
+		skip_lm: bool
+		if r.self_lm_only {
+			for i in 0 ..< n_cands {
+				kept_indices[i] = i
+			}
+			n_kept = n_cands
+			skip_lm = false
+		} else {
+			n_kept, skip_lm = select_self_lm_candidates(
+				out[:n_cands],
+				has_lex_right,
+				kept_indices[:n_cands],
+				allow_skip = r.allow_self_lm_skip && !use_known_kkc,
+			)
+		}
 		if !skip_lm && n_kept > 0 {
 			t_lm := time.tick_now() if r.trace != nil else time.Tick{}
 			if st := check_stop(cancel, r.deadline); st != .Done {

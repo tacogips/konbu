@@ -103,6 +103,11 @@ Step_Output :: struct {
 Session :: struct {
 	english:             English_Word,
 	typed:               Typed_Keys,
+	decided_mixed:       [MAX_DECIDED_MIXED]Mixed_Span,
+	decided_mixed_count: int,
+	mixed_span_preview:  bool,
+	mixed_preview_buf:   [MAX_MIXED_SURF_BYTES]u8,
+	mixed_preview_len:   int,
 	english_lookup:      proc(word: string) -> bool,
 	kana_mode:           bool,
 	eng:                 ^Engine,
@@ -285,6 +290,8 @@ clear_current_list :: proc(s: ^Session) {
 	s.focused_cand = 0
 	s.cand_scroll = 0
 	s.whole_comp_preview = false
+	s.mixed_span_preview = false
+	s.mixed_preview_len = 0
 	clear_pre_list_snapshot(s)
 }
 
@@ -477,7 +484,7 @@ MAX_KANA_EMIT_BYTES :: dictfile.MAX_KANA_EMIT_BYTES
 
 // Unpack one `kana.Emit` into UTF-8 bytes in `out_buf[pos..]`.
 // Returns `(new_pos, false)` without truncation if the emit is out of bounds or does not fit.
-@(private = "file")
+@(private = "package")
 append_kana_emit :: proc(em: kana.Emit, rules: []kana.Rule, pool: []u8, out_buf: []u8, pos: int) -> (int, bool) {
 	p := pos
 	switch em.kind {
@@ -652,6 +659,7 @@ session_destroy :: proc(s: ^Session) {
 session_reset :: proc(s: ^Session) {
 	s.english = {}
 	s.typed = {}
+	decided_mixed_clear(s)
 	s.pending_commit_keys = {}
 	s.pending_commit_auto_space = false
 	s.pending_commit_left_brackets = {}
@@ -727,6 +735,7 @@ session_scrub_buffers :: proc(s: ^Session) {
 		strings.builder_reset(&s.out_pending)
 		s.english = {}
 		s.typed = {}
+		decided_mixed_clear(s)
 		s.whole_comp_preview = false
 		s.reading_buf = {}
 		s.reading_bytes = 0
@@ -1061,7 +1070,9 @@ free_prepared_conversion :: proc(p: ^Prepared_Conversion, allocator: runtime.All
 @(private = "package")
 prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversion, Error) {
 	rd := active_reading(s)
-	res, cerr := convert(s.eng, rd, s.constraints[:], s.bos_rid, MAX_CANDIDATES, false, s.allocator)
+	cs_buf: [segs.MAX_SEGMENTS]Constraint
+	eff_cs := effective_session_constraints(s, cs_buf[:])
+	res, cerr := convert(s.eng, rd, eff_cs, s.bos_rid, MAX_CANDIDATES, false, s.allocator)
 	if cerr != .None {
 		return {}, cerr
 	}
@@ -1404,6 +1415,7 @@ try_settle :: proc(s: ^Session) -> Error {
 			}
 		}
 		s.settled_end = new_settled
+		decided_mixed_on_settle(s, new_settled)
 		_ = compose.settle(&s.comp, new_settled)
 		clear_session_segs(&s.settled_segs, s.allocator)
 		delete(s.settled_segs)
@@ -1463,6 +1475,7 @@ populate_classic_cands :: proc(s: ^Session) {
 clear_active_composition_buffers :: proc(s: ^Session) {
 	s.english = {}
 	s.typed = {}
+	decided_mixed_clear(s)
 	s.whole_comp_preview = false
 	s.kana_list_decided = false
 	s.kana_list_lead = false

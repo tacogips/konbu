@@ -332,16 +332,39 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 	if ceff.insert > 0 {
 		stage_pending := trigger != .Secure
 		reserve_undo := trigger == .Enter
-		// Stage exactly the visible word (or previewed whole-composition choice), retaining its
-		// Japanese reading for undo. A zero boundary keeps Japanese segments out of the surface.
+		// Stage exactly the visible word (or previewed whole-composition / mixed-span choice),
+		// retaining its Japanese reading for undo. A zero boundary keeps Japanese segments out of the surface.
 		boundary := s.comp.reading
 		surface, reading := flushed_str, flushed_str
 		is_whole_typed := false
+		// The typed word that ends the composition in the bytes still pending (`このopen`).
+		mixed_tail_buf: [int(MAX_TYPED_KEYS) + int(kana.MAX_PENDING)]u8
+		mixed_tail_len := 0
+		raw_pend_buf: [kana.MAX_PENDING]u8
+		if has_trailing_pending_mixed_span(s) && s.kana_state.pending_len > 0 {
+			pn := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+			copy(raw_pend_buf[:pn], s.kana_state.pending[:pn])
+			surface = string(raw_pend_buf[:pn])
+			if len(s.display_segs) > 0 {
+				last := s.display_segs[len(s.display_segs) - 1].surface
+				if len(last) <= MAX_TYPED_KEYS {
+					mixed_tail_len = copy(mixed_tail_buf[:], last)
+					mixed_tail_len += copy(mixed_tail_buf[mixed_tail_len:], surface)
+				}
+			}
+		}
 		word_reading: [int(compose.MAX_READING) * 4 + MAX_KANA_EMIT_BYTES]u8
 		if s.english.visible {
 			boundary = 0
 			surface = english_word(s)
 			is_whole_typed = !s.english.pair_visible
+			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
+			copy(word_reading[s.reading_bytes:], buf[:out_len])
+			reading = string(word_reading[:s.reading_bytes + out_len])
+		} else if s.comp.mode == .Choose && s.mixed_span_preview && s.mixed_preview_len > 0 {
+			boundary = 0
+			surface = string(s.mixed_preview_buf[:s.mixed_preview_len])
+			is_whole_typed = true
 			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
 			copy(word_reading[s.reading_bytes:], buf[:out_len])
 			reading = string(word_reading[:s.reading_bytes + out_len])
@@ -357,6 +380,9 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		}
 		allow_space := trigger == .Enter && !line_break_same_key
 		append_space := commit_should_append_space(s, boundary, surface, is_whole_typed, allow_space)
+		if boundary > 0 && mixed_tail_len > 0 {
+			append_space = commit_should_append_space(s, 0, string(mixed_tail_buf[:mixed_tail_len]), true, allow_space)
+		}
 		saved_keys: Typed_Keys
 		if stage_pending && trigger == .Enter {
 			saved_keys = s.typed
@@ -515,6 +541,7 @@ commit_prefix_boundary :: proc(s: ^Session, boundary: u16, reset_bos: bool) -> (
 	s.comp = next_comp
 	s.pending_commit_keys = {}
 	typed_keys_on_prefix_trim(s, cut_n)
+	decided_mixed_on_trim(s, cut_n)
 	s.step_trim_cut += cut_n
 	if !s.staged_commits && s.comp.pending_insert > 0 {
 		_ = session_commit_done(s, .Confirmed)

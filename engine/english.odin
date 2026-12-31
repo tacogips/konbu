@@ -1203,6 +1203,7 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 			s.seg_cands[j] = s.seg_cands[j - 1]
 		}
 		s.seg_cands[0] = item
+		_ = inject_mixed_run_candidates(s, 1)
 		s.focused_cand = 0
 		s.cand_scroll = 0
 		if perr := preview_focused_candidate(s); perr != .None {
@@ -1240,6 +1241,7 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	}
 	list[0] = item
 	if s.focused_seg == 0 {
+		_ = inject_mixed_run_candidates(s, 1)
 		s.focused_cand = 0
 		s.cand_scroll = 0
 		if perr := preview_focused_candidate(s); perr != .None {
@@ -1484,10 +1486,12 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 			}
 			if is_digits_or_digit_symbols(seg_word) {
 				if fw, ok := ascii_run_to_fullwidth_into(seg_word, fw_buf[:]); ok && fw != seg_word {
-					return place_typed_candidate(s, fw, 2, .None, false, 0, .Fullwidth_Ascii)
+					if err := place_typed_candidate(s, fw, 2, .None, false, 0, .Fullwidth_Ascii); err != .None {
+						return err
+					}
 				}
 			}
-			return .None
+			return inject_mixed_run_candidates(s, 1)
 		}
 		target := next_after_pair if (has_pair_inserted && lead_pair) else (bracket_reading_lead + 1 if bracket_reading_lead > 0 else 1)
 		if err := place_typed_candidate(s, seg_word, target, .Second_Seg, false); err != .None {
@@ -1495,10 +1499,12 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 		}
 		if is_digits_or_digit_symbols(seg_word) {
 			if fw, ok := ascii_run_to_fullwidth_into(seg_word, fw_buf[:]); ok && fw != seg_word {
-				return place_typed_candidate(s, fw, target + 1, .None, false, 0, .Fullwidth_Ascii)
+				if err := place_typed_candidate(s, fw, target + 1, .None, false, 0, .Fullwidth_Ascii); err != .None {
+					return err
+				}
 			}
 		}
-		return .None
+		return inject_mixed_run_candidates(s, target)
 	}
 
 	seg_target := bracket_reading_lead + 1 if bracket_reading_lead > 0 else 1
@@ -1527,11 +1533,13 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 		}
 		if is_digits_or_digit_symbols(seg_word) {
 			if fw, ok := ascii_run_to_fullwidth_into(seg_word, fw_buf[:]); ok && fw != seg_word {
-				return place_typed_candidate(s, fw, seg_target + 1, .None, false, 0, .Fullwidth_Ascii)
+				if err := place_typed_candidate(s, fw, seg_target + 1, .None, false, 0, .Fullwidth_Ascii); err != .None {
+					return err
+				}
 			}
 		}
 	}
-	return .None
+	return inject_mixed_run_candidates(s, seg_target)
 }
 
 // ---- Automatic half-width space after typed English (TASK.md Part B) ------------------

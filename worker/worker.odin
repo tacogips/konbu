@@ -808,6 +808,7 @@ handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
 				candidates             = run_job.candidates,
 				deadline               = run_job.deadline,
 				allow_self_lm_skip     = run_job.allow_self_lm_skip,
+				self_lm_only           = run_job.self_lm_only,
 				context_range          = run_job.context_range,
 				context_reserve_tokens = run_job.context_reserve_tokens,
 			}

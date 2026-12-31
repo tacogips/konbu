@@ -17,6 +17,7 @@ All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design
 | `long.tsv` | 40 | Written for konbu | Long Japanese readings (> 64 characters; punctuated and unpunctuated) for chunked long-text conversion and key-by-key vs at-once equivalence |
 | `english.tsv` | 50 | Written for konbu | Ambiguous words (`make`, `you`, `name`, `mouse`, `data`, `time`, etc.) evaluated through the app path with both-sides, left-only, and no context |
 | `kana_letters.tsv` | 100 | Written for konbu | Kana-mode letters-only evaluation (50 Japanese words typed with letter keys only + 50 English words, names, commands, abbreviations; half with context, half without) evaluated through the real controller in Kana mode |
+| `mixed_typing.tsv` | 565 | Written for konbu | English-inside-Japanese evaluation in both Kana and Romaji modes: 130 mixed sentences (`M`), 150 pure Japanese sentences (`J`, including rare literary kanji), 245 word+particle rows (`P`, 35 each of `に/の/と/も/は/を/で` including multi-morpheme compounds), and 40 words ending in `i/k/s/m/f` (`W`), split 50/50 by FNV-1a hash into tune/test. (`mixed.tsv` remains the canonical 24-row protected-span set for `cmd/konbu-eval`.) |
 
 ## `context.tsv` Format and Split Rules
 
@@ -55,3 +56,10 @@ pair_id	context_side	left	reading	right	expected
 
 - `kana_letters.tsv` uses the same 6 tab-separated columns (`want<TAB>left<TAB>right<TAB>reading<TAB>japanese<TAB>typed`), with 50 `J` rows (Japanese words whose JIS kana are all on Latin letter keys) and 50 `E` rows (English words, names, commands, and abbreviations), split evenly between with-context and no-context rows.
 - Evaluated through the real `Konbu.app` controller + worker + `genmai-90M` path in Kana mode by `konbu --self-test --eval-kana-letters`, which also drives letters-only Japanese rows of `mozc.tsv`, `context.tsv`, `long.tsv`, and `typing.tsv` (plus `english.tsv`) in Kana mode, verifies `>= 97%` pre-Space Japanese retention on letters-only Japanese rows, and reports how often letters vs Japanese lead the Space candidate list on `kana_letters.tsv` (with and without context, gating `>= 95%` Japanese-first on Japanese rows with context).
+
+## `mixed_typing.tsv` Format and Split Rules
+
+- `mixed_typing.tsv` has 5 tab-separated columns: `id<TAB>kind<TAB>input<TAB>expected<TAB>alt_expected`, where `kind` is `M` (130 mixed sentences with 1–2 ASCII spans at start/middle/end, including digits, symbols, capitals, and spans up to 14+ keys), `J` (150 pure Japanese sentences including rare literary kanji), `P` (245 word + trailing particle rows, 35 each of `に`, `の`, `と`, `も`, `は`, `を`, `で`, including multi-morpheme/compound words), or `W` (40 English words ending in Kana particle keys `i`, `k`, `s`, `m`, `f`).
+- **Tune / Test split**: Assigned deterministically by `core/dict.key_hash(id) & 1` (`0` = `tune`, `1` = `test`). Thresholds were tuned on the `tune` half only and confirmed on the untouched `test` half.
+- **Authoring discipline**: All rows were written for konbu before running evaluation on them. `eval/mixed.tsv` is kept unchanged as the canonical 24-row protected-span corpus asserted by `cmd/konbu-eval`.
+- Evaluated through the real `Konbu.app` controller + worker + `genmai-90M` path in both Kana and Romaji modes by `konbu --self-test --eval-mixed [--split tune|test|all] [--mixed-file <path>]`, reporting candidate recall separately from exact model accuracy, pure-Japanese change and skip-gate sparing rates, keep-whole A/B with and without the trailing-particle guard, place-2 alternate verification on all `P` and `W` rows, and pause (overall and `M`-only) / key latencies.

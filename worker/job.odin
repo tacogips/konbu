@@ -57,6 +57,7 @@ Job :: struct {
 	candidates:             []string,
 	deadline:               time.Tick,
 	allow_self_lm_skip:     bool,
+	self_lm_only:           bool,
 	context_range:          model.Context_Range,
 	context_reserve_tokens: u16,
 	_result:                ^Result,
@@ -160,6 +161,7 @@ make_job :: proc(
 	building.meta = meta
 	building.deadline = req.deadline
 	building.allow_self_lm_skip = req.allow_self_lm_skip
+	building.self_lm_only = req.self_lm_only
 	building.context_range = req.context_range
 	building.context_reserve_tokens = req.context_reserve_tokens
 

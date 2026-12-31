@@ -120,3 +120,16 @@ Language models are never bundled in `Konbu.app` and are downloaded explicitly b
 - **`genmai-310M`** (opt-in for higher accuracy, higher memory) — `subdiox/genmai-310M` (`gpt2` Metal engine; published 8-bit `Q8_G64` weights, ~336 MB on disk; CC BY-SA 4.0)
 - **`none`** — dictionary-only conversion (Mozc v3 packed dictionary, ~22.15 MB)
 
+- **English inside Japanese (mixed spans, both modes)**: you can type one or
+  more ASCII spans (words, digits, symbols, up to 24 keys) at the start, middle,
+  or end of one live Japanese composition without committing or switching modes.
+  At calm pause, cheap evidence (Japanese dictionary path cost, incomplete
+  romaji, capitals, digits/symbols, and a compact 19 KB character trigram model)
+  spares pure Japanese sentences and selects at most 6 whole-sentence mixed
+  candidates for a single Self-LM pass, reconverting the surrounding Japanese
+  with proper connections on both sides and keeping decided spans calm as you
+  keep typing. Each typed span becomes its own segment in the candidate list
+  (with Japanese readings and place-2 particle alternates for ambiguous trailing
+  keys `に/の/と/も/は/を/で`), and pressing Space on any segment inside a
+  misconverted ASCII run offers the longest unbroken typed run (even with the
+  model off or for unknown/misspelt words) to merge and reconvert around it.

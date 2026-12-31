@@ -182,6 +182,19 @@ Session_Entry :: struct {
 	english_req_pair_buf:        [288]u8,
 	english_req_pair_len:        u16,
 
+	// Active MIXED_ROUND candidate set (at most 6 mixed whole-sentence candidates per pause).
+	mixed_pending_set:     engine.Mixed_Candidate_Set,
+	has_mixed_pending:     bool,
+	mixed_attempt_gen:     u32,
+	mixed_skipped_count:   u64,
+	mixed_requested_count: u64,
+	// Eval-only keep-whole A/B surfaces (populated only when `st.mixed_ab_capture` is true).
+	mixed_ab_valid:        bool,
+	mixed_ab_no_kw_buf:    [256]u8,
+	mixed_ab_no_kw_len:    u16,
+	mixed_ab_no_guard_buf: [256]u8,
+	mixed_ab_no_guard_len: u16,
+
 	// Pending left-only English decision awaiting empty-context baseline `b` (ENGLISH_BASE_ROUND).
 	english_pending_valid:    bool,
 	english_pending_gen:      u32,
@@ -279,6 +292,7 @@ Session_Table :: struct {
 	model_results_received:      u64,
 	model_results_applied:       u64,
 	model_results_ignored:       u64,
+	mixed_ab_capture:            bool,
 
 	// Bounded cache of empty-context Self-LM baseline diffs `b` for left-only English choice.
 	// Cleared on model change, secure input, context=false, and 60 s privacy expiry.
@@ -1131,6 +1145,12 @@ destroy_session_entry :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	unregister_controller_weak(st, entry)
 	clear_entry_round2_cands(st, entry)
 	clear_entry_english_pending(entry)
+	clear_entry_mixed_pending(entry)
+	entry.mixed_ab_valid = false
+	entry.mixed_ab_no_kw_buf = {}
+	entry.mixed_ab_no_kw_len = 0
+	entry.mixed_ab_no_guard_buf = {}
+	entry.mixed_ab_no_guard_len = 0
 	clear_entry_context(st, entry)
 	clear_entry_own_left(st, entry)
 	clear_entry_indeterminate_undo(st, entry)
@@ -2568,13 +2588,15 @@ sync_panel_for_session :: proc(
 
 @(private = "file")
 Calm_Pre_Key :: struct {
-	enabled:       bool,
-	key_kind:      engine.Key_Kind,
-	key_latin:     u8,
-	reading:       u16,
-	pending:       u8,
-	gen:           u32,
-	shown_english: bool,
+	enabled:                 bool,
+	key_kind:                engine.Key_Kind,
+	key_latin:               u8,
+	reading:                 u16,
+	pending:                 u8,
+	gen:                     u32,
+	shown_english:           bool,
+	decided_mixed_count:     int,
+	had_trailing_pend_mixed: bool,
 }
 
 @(private = "file")
@@ -2686,9 +2708,14 @@ apply_step_to_client :: proc(
 						if pre_calm.shown_english {
 							if entry.sess.english.visible && pre_calm.key_latin != 0 {
 								entry.calm.shown_english = true
+							} else if entry.sess.decided_mixed_count > 0 {
+								entry.calm.shown_english = false
+								_ = calm_on_append_kana(st, entry, pre_calm.reading)
 							} else {
 								_ = calm_init_raw_from_session(st, entry)
 							}
+						} else if pre_calm.had_trailing_pend_mixed {
+							_ = calm_sync_from_real(st, entry)
 						} else {
 							_ = calm_on_append_kana(st, entry, pre_calm.reading)
 						}
@@ -2713,6 +2740,8 @@ apply_step_to_client :: proc(
 							} else {
 								_ = calm_init_raw_from_session(st, entry)
 							}
+						} else if entry.sess.decided_mixed_count < pre_calm.decided_mixed_count {
+							_ = calm_sync_from_real(st, entry)
 						}
 					} else if out.erased_kana > 0 {
 						_ = calm_on_backspace_kana(st, entry, pre_calm.shown_english)
@@ -3277,13 +3306,15 @@ session_handle_key :: proc(
 	}
 
 	pre_calm := Calm_Pre_Key{
-		enabled       = (key.kind == .Char || key.kind == .Backspace) && entry.sess.comp.mode != .Choose && !(.Command in key.mods) && !(.Control in key.mods),
-		key_kind      = key.kind,
-		key_latin     = key.latin,
-		reading       = entry.sess.comp.reading,
-		pending       = entry.sess.kana_state.pending_len,
-		gen           = entry.sess.comp.gen,
-		shown_english = entry.calm.shown_english,
+		enabled                 = (key.kind == .Char || key.kind == .Backspace) && entry.sess.comp.mode != .Choose && !(.Command in key.mods) && !(.Control in key.mods),
+		key_kind                = key.kind,
+		key_latin               = key.latin,
+		reading                 = entry.sess.comp.reading,
+		pending                 = entry.sess.kana_state.pending_len,
+		gen                     = entry.sess.comp.gen,
+		shown_english           = entry.calm.shown_english,
+		decided_mixed_count     = entry.sess.decided_mixed_count,
+		had_trailing_pend_mixed = engine.session_has_trailing_pending_mixed(&entry.sess),
 	}
 	calm_cancel_timers(entry)
 

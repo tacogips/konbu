@@ -360,12 +360,24 @@ english_base_cache_store :: proc(st: ^Session_Table, jp: string, en: string, dif
 }
 
 @(private = "package")
+clear_entry_mixed_pending :: proc(entry: ^Session_Entry) {
+	if entry == nil {
+		return
+	}
+	if entry.has_mixed_pending {
+		engine.free_mixed_candidate_set(&entry.mixed_pending_set)
+		entry.has_mixed_pending = false
+	}
+}
+
+@(private = "package")
 invalidate_entry_request :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if entry == nil {
 		return
 	}
 	clear_entry_round2_cands(st, entry)
 	clear_entry_english_pending(entry)
+	clear_entry_mixed_pending(entry)
 	if st != nil && st.model_worker != nil && entry.active_ticket != 0 {
 		_ = worker.invalidate(st.model_worker, entry.active_ticket)
 	}
@@ -770,6 +782,8 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 ENGLISH_ROUND      :: u8(4)
 @(private = "package")
 ENGLISH_BASE_ROUND :: u8(5)
+@(private = "package")
+MIXED_ROUND        :: u8(6)
 
 @(private = "file")
 capture_reading_with_pending :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) {
@@ -794,7 +808,7 @@ capture_reading_with_pending :: proc(entry: ^Session_Entry, buf: []u8) -> (strin
 	return string(buf[:rlen + plen]), true
 }
 
-// True iff `entry` will want a pause-time English/symbol/pair judgement once typing pauses.
+// True iff `entry` will want a pause-time English/symbol/pair/mixed judgement once typing pauses.
 @(private = "package")
 entry_needs_pause_english :: proc(st: ^Session_Table, entry: ^Session_Entry) -> bool {
 	if st == nil || st.model_worker == nil || entry == nil || entry.closed || !entry.has_sess {
@@ -802,6 +816,9 @@ entry_needs_pause_english :: proc(st: ^Session_Table, entry: ^Session_Entry) -> 
 	}
 	if st.dict_error || !model_is_active(st) || entry.sess.english.visible || entry.sess.comp.secure {
 		return false
+	}
+	if entry.mixed_attempt_gen != entry.sess.comp.gen && engine.session_may_need_mixed(&entry.sess) {
+		return true
 	}
 	if entry.kana_english_attempt_gen == entry.sess.comp.gen {
 		return false
@@ -900,6 +917,107 @@ publish_pause_english_decision :: proc(
 		}
 	}
 
+	if !has_ascii && !has_pair && (for_choose || entry.mixed_attempt_gen == gen || !engine.session_may_need_mixed(&entry.sess)) {
+		return false
+	}
+
+	// True iff `has_pair` comes from a genuine non-natural enclosing pair (not a natural
+	// Japanese yoon `ょ` + particle `を` like `きょうの...を...` accidentally matching `(...)`).
+	pair_is_yoon_wo := false
+	if has_pair && entry.sess.kana_mode {
+		if plan, pok := engine.analyze_enclosing_pairs(&entry.sess); pok && plan.matched_pairs == 1 && plan.primary_kind == .Paren {
+			m0 := plan.marks[0]
+			if m0.ascii == '(' && m0.rune_pos > 0 && int(m0.rune_pos) < int(entry.sess.comp.reading) {
+				b0 := int(entry.sess.rune_offs[m0.rune_pos - 1])
+				b1 := int(entry.sess.rune_offs[m0.rune_pos])
+				if b0 >= 0 && b1 > b0 && b1 <= entry.sess.reading_bytes {
+					pr := string(entry.sess.reading_buf[b0:b1])
+					if pr == "き" || pr == "し" || pr == "ち" || pr == "に" || pr == "ひ" ||
+					   pr == "み" || pr == "り" || pr == "ぎ" || pr == "じ" || pr == "び" || pr == "ぴ" {
+						pair_is_yoon_wo = true
+					}
+				}
+			}
+		}
+	}
+
+	// For live calm pause (`!for_choose`): run mixed-span lattice + cheap-evidence selection
+	// unless this is a genuine enclosing pair or a Romaji complete-kana single word with context
+	// (which uses the existing ENGLISH_ROUND + ENGLISH_BASE_ROUND path).
+	use_mixed := !for_choose &&
+		(!has_pair || pair_is_yoon_wo) &&
+		!(has_ascii && romaji_complete && (has_left || has_right)) &&
+		entry.mixed_attempt_gen != gen &&
+		engine.session_may_need_mixed(&entry.sess)
+
+	if use_mixed {
+		entry.mixed_attempt_gen = gen
+		set, merr := engine.build_mixed_candidates(&entry.sess, st.allocator)
+		if merr == .None && !set.skipped && set.count > 0 {
+			if !engine.mixed_set_is_simple_whole_word(&entry.sess, &set) {
+				score_cands: [engine.MAX_MIXED_CANDS + 1]string
+				arena_buf: [(engine.MAX_MIXED_CANDS + 1) * (engine.MAX_MIXED_SURF_BYTES + 8)]u8
+				n_sc, _ := engine.prepare_mixed_scoring_candidates(&set, right, ctx_range, score_cands[:], arena_buf[:])
+				if n_sc >= 2 {
+					deadline_ms := worker.rank_deadline_ms(st.model_worker)
+					deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
+
+					clear_entry_round2_cands(st, entry)
+					clear_entry_english_pending(entry)
+					clear_entry_mixed_pending(entry)
+
+					req := model.Request{
+						left                   = left,
+						right                  = right,
+						reading                = rd,
+						candidates             = score_cands[:n_sc],
+						deadline               = deadline,
+						allow_self_lm_skip     = false,
+						self_lm_only           = true,
+						context_range          = ctx_range,
+						context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
+					}
+					meta := worker.Job_Meta{
+						session_id      = u64(entry.id),
+						gen             = gen,
+						round           = MIXED_ROUND,
+						allow_generate  = false,
+						live            = true,
+						has_constraints = len(entry.sess.constraints) > 0 || entry.sess.decided_mixed_count > 0,
+					}
+					ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
+					if pok {
+						entry.mixed_pending_set = set
+						entry.has_mixed_pending = true
+						entry.active_ticket = ticket
+						entry.active_round = MIXED_ROUND
+						entry.rank_gen = gen
+						entry.rank_deadline = deadline
+						entry.mixed_requested_count += 1
+						st.model_requests_published += 1
+						return true
+					}
+				}
+				engine.free_mixed_candidate_set(&set)
+				return false
+			}
+			// Simple single whole-composition word (`konbu`, `alt`, `ok`, `Hello`): fall through
+			// to 2-cand ENGLISH_ROUND below.
+			engine.free_mixed_candidate_set(&set)
+		} else {
+			if merr == .None {
+				engine.free_mixed_candidate_set(&set)
+				entry.mixed_skipped_count += 1
+			}
+			// Skip gate fired (Japanese is good everywhere): only fall through to ENGLISH_ROUND
+			// for whole-composition symbol tokens (`a==b`, `(ok)`, `a[0]`, `~/tmp`, `*.txt`) or
+			// short <= 3-key Kana words (for Space/live parity on 2-3 char tokens).
+			if !(has_ascii && (engine.has_whole_ascii_symbol_token(ascii_word) || (entry.sess.kana_mode && len(ascii_word) <= 3))) {
+				return false
+			}
+		}
+	}
+
 	if !has_ascii && !has_pair {
 		return false
 	}
@@ -921,6 +1039,7 @@ publish_pause_english_decision :: proc(
 
 	clear_entry_round2_cands(st, entry)
 	clear_entry_english_pending(entry)
+	clear_entry_mixed_pending(entry)
 
 	req := model.Request{
 		left                   = left,
@@ -929,6 +1048,7 @@ publish_pause_english_decision :: proc(
 		candidates             = cands[:n_cands],
 		deadline               = deadline,
 		allow_self_lm_skip     = false,
+		self_lm_only           = true,
 		context_range          = ctx_range,
 		context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
 	}
@@ -938,7 +1058,7 @@ publish_pause_english_decision :: proc(
 		round           = ENGLISH_ROUND,
 		allow_generate  = false,
 		live            = true,
-		has_constraints = len(entry.sess.constraints) > 0,
+		has_constraints = len(entry.sess.constraints) > 0 || entry.sess.decided_mixed_count > 0,
 	}
 	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
 	if !pok {
@@ -993,6 +1113,7 @@ publish_english_request :: proc(
 		candidates             = cands[:],
 		deadline               = deadline,
 		allow_self_lm_skip     = false,
+		self_lm_only           = true,
 		context_range          = ctx_range,
 		context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
 	}
@@ -1002,7 +1123,7 @@ publish_english_request :: proc(
 		round           = round,
 		allow_generate  = false,
 		live            = true,
-		has_constraints = len(entry.sess.constraints) > 0,
+		has_constraints = len(entry.sess.constraints) > 0 || entry.sess.decided_mixed_count > 0,
 	}
 	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
 	if !pok {
@@ -1088,6 +1209,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 			if entry.active_ticket != 0 && entry.active_round == ENGLISH_ROUND && entry.rank_gen == entry.sess.comp.gen {
 				clear_entry_round2_cands(st, entry)
 				clear_entry_english_pending(entry)
+				clear_entry_mixed_pending(entry)
 				return
 			}
 			if entry.active_ticket != 0 && entry.active_round == ENGLISH_BASE_ROUND && entry.rank_gen == entry.sess.comp.gen {
@@ -1117,6 +1239,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	if out.effect.cancel || entry.sess.comp.mode == .Empty || entry.sess.comp.secure {
 		clear_entry_round2_cands(st, entry)
 		clear_entry_english_pending(entry)
+		clear_entry_mixed_pending(entry)
 		if !out.effect.request && entry.active_ticket != 0 {
 			_ = worker.invalidate(st.model_worker, entry.active_ticket)
 			entry.active_ticket = 0
@@ -1147,6 +1270,8 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 			entry.active_round = 0
 		}
 		clear_entry_round2_cands(st, entry)
+		clear_entry_english_pending(entry)
+		clear_entry_mixed_pending(entry)
 		return
 	}
 
@@ -1159,6 +1284,8 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 			entry.active_round = 0
 		}
 		clear_entry_round2_cands(st, entry)
+		clear_entry_english_pending(entry)
+		clear_entry_mixed_pending(entry)
 		return
 	}
 
@@ -1178,6 +1305,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 
 	clear_entry_round2_cands(st, entry)
 	clear_entry_english_pending(entry)
+	clear_entry_mixed_pending(entry)
 	is_live := entry.sess.comp.live && entry.sess.comp.mode == .Edit
 	meta := worker.Job_Meta{
 		session_id      = u64(entry.id),
@@ -1185,7 +1313,7 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 		round           = 1,
 		allow_generate  = true,
 		live            = is_live,
-		has_constraints = len(entry.sess.constraints) > 0,
+		has_constraints = len(entry.sess.constraints) > 0 || entry.sess.decided_mixed_count > 0,
 	}
 	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
 	if pok {
@@ -1203,6 +1331,11 @@ model_host_after_step :: proc(st: ^Session_Table, entry: ^Session_Entry, out: en
 	}
 }
 
+// Public test/eval wrapper for capturing the session's current real marked text into `buf`.
+capture_real_marked_eval :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) {
+	return capture_real_marked(entry, buf)
+}
+
 // Capture the current real conversion marked string into `buf` (from `entry.sess.display_segs`
 // or `english_word` when `english.visible`), independent of any calm presentation deferral.
 @(private = "package")
@@ -1212,6 +1345,14 @@ capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) 
 	}
 	if entry.sess.english.visible {
 		w := engine.english_word(&entry.sess)
+		if len(w) > len(buf) {
+			return "", false
+		}
+		copy(buf[:len(w)], transmute([]u8)w)
+		return string(buf[:len(w)]), true
+	}
+	if entry.sess.comp.mode == .Choose && entry.sess.mixed_span_preview && entry.sess.mixed_preview_len > 0 {
+		w := string(entry.sess.mixed_preview_buf[:entry.sess.mixed_preview_len])
 		if len(w) > len(buf) {
 			return "", false
 		}
@@ -1463,6 +1604,90 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		} else {
 			st.model_results_ignored += 1
 		}
+		return
+	}
+	if res.meta.round == MIXED_ROUND {
+		if entry.active_ticket == 0 || res.ticket != entry.active_ticket ||
+		   entry.active_round != MIXED_ROUND || !entry.has_mixed_pending ||
+		   entry.mixed_attempt_gen != res.meta.gen {
+			st.model_results_ignored += 1
+			return
+		}
+		entry.active_ticket = 0
+		entry.active_round = 0
+		set := entry.mixed_pending_set
+		entry.mixed_pending_set = {}
+		entry.has_mixed_pending = false
+		defer engine.free_mixed_candidate_set(&set)
+
+		req_left := res.job.left if res.job != nil else (entry.ctx_left if (st.use_context && entry.has_context) else "")
+		req_right := res.job.right if res.job != nil else (entry.ctx_right if (st.use_context && entry.has_context) else "")
+		req_ctx_range := res.job.context_range if res.job != nil else (entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range))
+
+		if res.delivery == .Scores && res.status == .Scores &&
+		   entry_in_calm_live_edit(entry) && entry.sess.comp.gen == res.meta.gen {
+			sc := worker.result_scores(res)
+			if len(sc) == set.count + 1 {
+				dec := engine.decide_mixed_candidate(&entry.sess, &set, sc, req_left, req_right, req_ctx_range)
+				if st.mixed_ab_capture {
+					dec_no_kw := engine.decide_mixed_candidate(&entry.sess, &set, sc, req_left, req_right, req_ctx_range, use_keep_whole = false)
+					dec_no_gd := engine.decide_mixed_candidate(&entry.sess, &set, sc, req_left, req_right, req_ctx_range, use_keep_whole = true, use_particle_guard = false)
+					s_no_kw := set.cands[dec_no_kw.winner_idx].surface if (dec_no_kw.accept && dec_no_kw.winner_idx >= 0 && dec_no_kw.winner_idx < set.count) else set.jp_surface
+					s_no_gd := set.cands[dec_no_gd.winner_idx].surface if (dec_no_gd.accept && dec_no_gd.winner_idx >= 0 && dec_no_gd.winner_idx < set.count) else set.jp_surface
+					entry.mixed_ab_no_kw_len = u16(min(len(s_no_kw), len(entry.mixed_ab_no_kw_buf)))
+					copy(entry.mixed_ab_no_kw_buf[:entry.mixed_ab_no_kw_len], transmute([]u8)s_no_kw[:entry.mixed_ab_no_kw_len])
+					entry.mixed_ab_no_guard_len = u16(min(len(s_no_gd), len(entry.mixed_ab_no_guard_buf)))
+					copy(entry.mixed_ab_no_guard_buf[:entry.mixed_ab_no_guard_len], transmute([]u8)s_no_gd[:entry.mixed_ab_no_guard_len])
+					entry.mixed_ab_valid = true
+				}
+				// Record list-lead decision ONLY when a sub-span mixed candidate did NOT win
+				// (otherwise setting whole-comp lead would displace the winning mixed segment at Space!).
+				if !entry.sess.typed.prefix_trimmed && entry.sess.english.count >= 2 {
+					tw := engine.typed_ascii_word(&entry.sess)
+					sub_span_won := dec.accept && dec.winner_idx >= 0 && dec.winner_idx < set.count &&
+						set.cands[dec.winner_idx].surface != tw
+					if sub_span_won {
+						engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, false, false)
+						entry.kana_english_attempt_gen = res.meta.gen
+					} else {
+						for ci in 0 ..< set.count {
+							if set.cands[ci].surface == tw {
+								lead := engine.should_lead_kana_letters_list(sc[0], sc[ci + 1])
+								engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, lead, false)
+								entry.kana_english_attempt_gen = res.meta.gen
+								break
+							}
+						}
+					}
+				}
+				changed, aerr := engine.session_apply_mixed_decision(&entry.sess, &set, dec)
+				if aerr == .None && changed {
+					entry.calm.fallback_deadline_ns = 0
+					entry.calm.fallback_gen = 0
+					entry.calm.nonfinal_updated_gen = res.meta.gen
+					if entry.calm.pause_applied_gen == res.meta.gen {
+						aok, drew := calm_apply_post_pause_to_client(st, entry, gc, res.meta.gen)
+						if entry.closed || !aok {
+							return
+						}
+						if drew {
+							entry.model_revisions += 1
+							st.model_results_applied += 1
+						}
+					} else {
+						calm_sync_entry_pause(st, entry)
+					}
+					entry.last_applied_gen = res.meta.gen
+					engine.session_scrub_buffers(&entry.sess)
+					return
+				}
+			}
+		} else {
+			st.model_results_ignored += 1
+		}
+		entry.calm.fallback_deadline_ns = 0
+		entry.calm.fallback_gen = 0
+		calm_sync_entry_pause(st, entry)
 		return
 	}
 	if res.meta.round == ENGLISH_ROUND || res.meta.round == ENGLISH_BASE_ROUND {

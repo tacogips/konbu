@@ -146,6 +146,7 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 pin_word :: proc(s: ^Session) -> Error {
 	sg := &s.display_segs[s.focused_seg]
 	if err := fix_display_word(s, sg); err != .None do return err
+	decided_mixed_remove_overlapping(s, sg.start, sg.end)
 	sg.fixed = true
 	promote_word(s.seg_cands, s.focused_cand)
 	for &c in s.seg_cands {
@@ -167,8 +168,9 @@ pin_word :: proc(s: ^Session) -> Error {
 
 @(private = "package")
 move_word :: proc(s: ^Session, target: int) -> Error {
-	if s.whole_comp_preview {
+	if s.whole_comp_preview || s.mixed_span_preview {
 		s.whole_comp_preview = false
+		s.mixed_span_preview = false
 		s.words.preview = false
 		if err := restore_pre_list_snapshot(s); err != .None do return err
 	} else if s.words.preview {
@@ -203,15 +205,58 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 	if s.comp.mode != .Choose || index < 0 || index >= s.words.count || index >= len(s.display_segs) do return false
 	if index == s.focused_seg && (s.words.preview || s.focused_cand != 0 || s.cand_scroll != 0) do return false
 	list := word_candidates(s, index)
-	n := len(scores)
-	if n < 2 || n > len(list) || n != len(surfaces) || n > int(MAX_CANDIDATES) do return false
+	m := len(scores)
+	if m < 2 || m > len(list) || m != len(surfaces) || m > int(MAX_CANDIDATES) do return false
 	sg := &s.display_segs[index]
 	has_leading_typed := list[0].typed_slot == .First_Whole || list[0].typed_slot == .First_Seg
 	jp_slot := 1 if has_leading_typed else 0
-	if jp_slot >= n || list[jp_slot].surface != sg.surface do return false
-	for i in 0 ..< n {
-		if list[i].surface != surfaces[i] do return false
+	if jp_slot >= len(list) || list[jp_slot].surface != sg.surface do return false
+
+	// Match `surfaces[:m]` against non-span (`span_end <= span_start`) items in `list`
+	// (sent by `request_word_scores` so multi-segment span candidates are never scored inside
+	// a single-segment prompt), or fall back to direct 1-to-1 matching while still pinning any
+	// `span_end > span_start` slots in place.
+	n := 0
+	item_scores: [MAX_CANDIDATES]i32
+	pinned_span: [MAX_CANDIDATES]bool
+	matched_skip := false
+	{
+		si := 0
+		for i := 0; i < len(list) && i < int(MAX_CANDIDATES) && si < m; i += 1 {
+			if list[i].span_end > list[i].span_start {
+				pinned_span[i] = true
+				n = i + 1
+				continue
+			}
+			if list[i].whole_comp {
+				if list[i].typed_slot == .None {
+					pinned_span[i] = true
+				}
+				n = i + 1
+				continue
+			}
+			if list[i].surface != surfaces[si] {
+				break
+			}
+			item_scores[i] = scores[si]
+			si += 1
+			n = i + 1
+		}
+		matched_skip = (si == m)
 	}
+	if !matched_skip {
+		pinned_span = {}
+		item_scores = {}
+		for i in 0 ..< m {
+			if list[i].surface != surfaces[i] do return false
+			if list[i].span_end > list[i].span_start {
+				pinned_span[i] = true
+			}
+			item_scores[i] = scores[i]
+		}
+		n = m
+	}
+	if jp_slot >= n || pinned_span[jp_slot] do return false
 
 	sorted: [MAX_CANDIDATES]Seg_Candidate
 	keys: [MAX_CANDIDATES]i32
@@ -227,11 +272,14 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 	page1_item: Seg_Candidate
 
 	for i in 0 ..< n {
+		if pinned_span[i] {
+			continue
+		}
 		if sg.fixed && i == jp_slot {
 			continue
 		}
 		item := list[i]
-		score := scores[i]
+		score := item_scores[i]
 		switch item.typed_slot {
 		case .First_Whole:
 			if has_leading_typed && i == 0 && !has_first {
@@ -288,6 +336,12 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 
 	order: [MAX_CANDIDATES]Seg_Candidate
 	used: [MAX_CANDIDATES]bool
+	for i in 0 ..< n {
+		if pinned_span[i] {
+			order[i] = list[i]
+			used[i] = true
+		}
+	}
 	if sg.fixed {
 		order[jp_slot] = list[jp_slot]
 		used[jp_slot] = true
@@ -302,9 +356,13 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 		}
 	}
 	if has_whole {
-		if 1 < n && !used[1] {
-			order[1] = whole_item
-			used[1] = true
+		p := 1
+		for p < n && pinned_span[p] {
+			p += 1
+		}
+		if p < n && !used[p] {
+			order[p] = whole_item
+			used[p] = true
 		} else {
 			sorted[sorted_n] = whole_item
 			sorted_n += 1
@@ -312,6 +370,9 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 	}
 	if has_seg {
 		p := 2 if (has_first || has_whole) else 1
+		for p < n && pinned_span[p] {
+			p += 1
+		}
 		if p < n && !used[p] {
 			order[p] = seg_item
 			used[p] = true

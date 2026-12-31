@@ -57,6 +57,7 @@ main :: proc() {
 	eval_english_mode := false
 	eval_kana_letters_mode := false
 	eval_kana_symbols_mode := false
+	eval_mixed_mode := false
 	eval_calm_mode := false
 	calm_pace_ms := i64(90)
 	calm_pause_ms := i64(200)
@@ -67,6 +68,8 @@ main :: proc() {
 	typing_arg := "eval/typing.tsv"
 	eval_dir_arg := "eval"
 	english_file_arg := ""
+	mixed_file_arg := ""
+	split_arg := "all"
 	model_dir_arg := ".raven/models/genmai-90M"
 	out_arg := ".raven/eval/keys.json"
 
@@ -97,6 +100,15 @@ main :: proc() {
 		} else if a == "--eval-kana-symbols" {
 			eval_kana_symbols_mode = true
 			i += 1
+		} else if a == "--eval-mixed" {
+			eval_mixed_mode = true
+			i += 1
+		} else if a == "--mixed-file" && i + 1 < len(args) {
+			mixed_file_arg = args[i + 1]
+			i += 2
+		} else if a == "--split" && i + 1 < len(args) {
+			split_arg = args[i + 1]
+			i += 2
 		} else if a == "--eval-calm" {
 			eval_calm_mode = true
 			i += 1
@@ -172,6 +184,12 @@ main :: proc() {
 				ks_out = ".raven/eval/kana_symbols.json"
 			}
 			ok = run_kana_symbols_eval(dict_path, eval_dir_arg, model_dir_arg, ks_out)
+		} else if eval_mixed_mode {
+			mx_out := out_arg
+			if mx_out == ".raven/eval/keys.json" {
+				mx_out = ".raven/eval/mixed.json"
+			}
+			ok = run_mixed_eval(dict_path, eval_dir_arg, model_dir_arg, mx_out, mixed_file_arg, split_arg)
 		} else if eval_calm_mode {
 			ok = run_calm_eval(dict_path, eval_dir_arg, model_dir_arg, calm_pace_ms, calm_pause_ms, calm_full)
 		} else if soak_mode {

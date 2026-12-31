@@ -11,7 +11,7 @@ import "konbu:panel"
 word_selection :: proc(s: ^engine.Session, total: u64) -> UTF16_Range {
 	caret := UTF16_Range{location = total}
 	if s.comp.mode != .Choose do return caret
-	if s.whole_comp_preview do return UTF16_Range{0, total}
+	if s.whole_comp_preview || s.mixed_span_preview do return UTF16_Range{0, total}
 	start: u64
 	for sg, i in s.display_segs {
 		n, ok := utf16_len_of_utf8(sg.surface)
@@ -51,10 +51,15 @@ request_word_scores :: proc(st: ^Session_Table, entry: ^Session_Entry, first: in
 	   s.comp.pending_insert != 0 || s.comp.mode != .Choose || s.words.count != len(s.display_segs) { return }
 	for index := first; index < s.words.count; index += 1 {
 		list := engine.word_candidates(s,index)
-		n := min(len(list), model.MAX_CANDIDATES)
-		if n < 2 do continue
+		limit := min(len(list), model.MAX_CANDIDATES)
 		surfaces: [model.MAX_CANDIDATES]string
-		for c,i in list[:n] { surfaces[i] = c.surface }
+		n := 0
+		for c in list[:limit] {
+			if c.span_end > c.span_start || c.whole_comp do continue
+			surfaces[n] = c.surface
+			n += 1
+		}
+		if n < 2 do continue
 		parts: [66]string
 		end := s.words.count+1
 		if st.use_context && entry.has_context {

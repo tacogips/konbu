@@ -160,6 +160,10 @@ Request :: struct {
 	// when no cross-call score comparison (e.g., Round 2 or beam rescoring) can follow.
 	// Defaults to false so Adapter.score keeps one consistent scale across calls.
 	allow_self_lm_skip:     bool,
+	// Caller opt-in: run ONLY the Self-LM pass (skipping KKC scoring and KKC pruning)
+	// and report `kkc_log_prob = 0, has_kkc_log_prob = true` so `log_prob - kkc_log_prob`
+	// yields exact unpruned Self-LM scores for every candidate in a single pass.
+	self_lm_only:           bool,
 	// Optional precomputed KKC log-probabilities from a preceding `generate` call for the
 	// exact same prompt (len == len(candidates), finite <= 0). When present and the cached
 	// KKC prompt tokens match exactly, adapters may skip the redundant KKC forward pass and

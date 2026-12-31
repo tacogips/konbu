@@ -226,6 +226,7 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 		// Point of no return (zero allocations).
 		s.comp = next_comp
 		copy(s.reading_buf[off:off + n], buf[:n])
+		decided_mixed_remove_overlapping(s, s.comp.reading - 1, s.comp.reading)
 		if !has_classic {
 			reset(s.eng)
 		}
@@ -256,15 +257,20 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 	old_comp := s.comp
 	old_bytes: [4]u8
 	copy(old_bytes[:n], s.reading_buf[off:off + n])
+	old_decided := s.decided_mixed
+	old_decided_n := s.decided_mixed_count
 
 	s.comp = next_comp
 	copy(s.reading_buf[off:off + n], buf[:n])
+	decided_mixed_remove_overlapping(s, s.comp.reading - 1, s.comp.reading)
 	reset(s.eng)
 
 	prep, cerr := prepare_conversion(s, true)
 	if cerr != .None {
 		s.comp = old_comp
 		copy(s.reading_buf[off:off + n], old_bytes[:n])
+		s.decided_mixed = old_decided
+		s.decided_mixed_count = old_decided_n
 		reset(s.eng)
 		return {}, true, cerr
 	}
@@ -277,6 +283,8 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 	if serr != .None {
 		s.comp = old_comp
 		copy(s.reading_buf[off:off + n], old_bytes[:n])
+		s.decided_mixed = old_decided
+		s.decided_mixed_count = old_decided_n
 		reset(s.eng)
 		return {}, true, serr
 	}
@@ -297,6 +305,8 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 	if perr != .None {
 		s.comp = old_comp
 		copy(s.reading_buf[off:off + n], old_bytes[:n])
+		s.decided_mixed = old_decided
+		s.decided_mixed_count = old_decided_n
 		reset(s.eng)
 		return {}, true, .Out_Of_Memory
 	}
@@ -305,6 +315,7 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 	commit_prepared_conversion(s, &prep)
 	if prep_settle.changed {
 		s.settled_end = prep_settle.new_settled
+		decided_mixed_on_settle(s, prep_settle.new_settled)
 		_ = compose.settle(&s.comp, prep_settle.new_settled)
 		clear_session_segs(&s.settled_segs, s.allocator)
 		delete(s.settled_segs)

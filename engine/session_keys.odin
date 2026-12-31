@@ -505,6 +505,11 @@ preview_focused_candidate :: proc(s: ^Session) -> Error {
 		s.focused_cand = 0
 	}
 	cand := s.seg_cands[s.focused_cand]
+	if cand.span_end > cand.span_start {
+		s.whole_comp_preview = false
+		return preview_typed_span_candidate(s, cand)
+	}
+	s.mixed_span_preview = false
 	if cand.whole_comp {
 		marked_bytes := len(cand.surface) + int(min(s.kana_state.pending_len, kana.MAX_PENDING))
 		if rerr := reserve(&s.out_marked.buf, marked_bytes); rerr != .None do return .Out_Of_Memory
@@ -574,7 +579,13 @@ feed_kana_to_compose :: proc(
 			free_session_seg(&raw_seg, s.allocator)
 		}
 
-		if s.comp.mode == .Choose && s.whole_comp_preview &&
+		if s.comp.mode == .Choose && s.mixed_span_preview && s.mixed_preview_len > 0 {
+			mixed := string(s.mixed_preview_buf[:s.mixed_preview_len])
+			append_sp := commit_should_append_space(s, 0, mixed, true, !next_is_closing_punct)
+			if _, _, serr := stage_prefix_text(s, 0, false, true, false, mixed, active_reading(s), append_sp); serr != .None {
+				return .Out_Of_Memory
+			}
+		} else if s.comp.mode == .Choose && s.whole_comp_preview &&
 		   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
 			wc := s.seg_cands[s.focused_cand]
 			is_wt := wc.pair_form == 0 && (wc.kind == .Halfwidth_Ascii || wc.typed_slot != .None)
@@ -779,6 +790,11 @@ flush_pending_into_compose :: proc(s: ^Session, agg_eff: ^compose.Effect, run_ca
 	if s.kana_state.pending_len == 0 {
 		return .None
 	}
+	old_reading := s.comp.reading
+	pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+	pend_bytes: [kana.MAX_PENDING]u8
+	copy(pend_bytes[:pend_n], s.kana_state.pending[:pend_n])
+
 	probe_kana := s.kana_state
 	buf: [MAX_KANA_EMIT_BYTES]u8
 	out_len, n_runes, kana_ok := kana_flush_state(s.kana_rules, s.kana_pool, &probe_kana, buf[:])
@@ -794,7 +810,12 @@ flush_pending_into_compose :: proc(s: ^Session, agg_eff: ^compose.Effect, run_ca
 		if peff.pass || probe_comp.gen == s.comp.gen {
 			return .None
 		}
+		old_decided := s.decided_mixed
+		old_decided_n := s.decided_mixed_count
+		decided_mixed_on_flush_pending(s, old_reading, probe_comp.reading, pend_bytes[:pend_n])
 		if ferr := feed_kana_to_compose(s, buf[:out_len], n_runes, agg_eff, false, &probe_kana); ferr != .None {
+			s.decided_mixed = old_decided
+			s.decided_mixed_count = old_decided_n
 			return ferr
 		}
 		if !s.step_started_new_comp {
@@ -805,6 +826,7 @@ flush_pending_into_compose :: proc(s: ^Session, agg_eff: ^compose.Effect, run_ca
 		}
 		return .None
 	}
+	decided_mixed_on_flush_pending(s, old_reading, old_reading, nil)
 	s.kana_state = probe_kana
 	return .None
 }
@@ -818,9 +840,10 @@ build_step_output :: proc(
 	erased_pending: u8 = 0,
 	restored_kana: u16 = 0,
 ) -> (Step_Output, Error) {
-	use_whole_preview := s.comp.mode == .Choose && s.whole_comp_preview &&
+	use_mixed_preview := s.comp.mode == .Choose && s.mixed_span_preview && s.mixed_preview_len > 0
+	use_whole_preview := !use_mixed_preview && s.comp.mode == .Choose && s.whole_comp_preview &&
 		s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands)
-	marked_bytes := len(s.seg_cands[s.focused_cand].surface) if use_whole_preview else display_segs_surface_bytes(s.display_segs[:])
+	marked_bytes := s.mixed_preview_len if use_mixed_preview else (len(s.seg_cands[s.focused_cand].surface) if use_whole_preview else display_segs_surface_bytes(s.display_segs[:]))
 	pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
 	marked_bytes += pend_n
 
@@ -836,7 +859,12 @@ build_step_output :: proc(
 	}
 
 	strings.builder_reset(&s.out_marked)
-	if use_whole_preview {
+	if use_mixed_preview {
+		if !append_builder_exact(&s.out_marked, string(s.mixed_preview_buf[:s.mixed_preview_len])) {
+			strings.builder_reset(&s.out_marked)
+			return Step_Output{}, .Out_Of_Memory
+		}
+	} else if use_whole_preview {
 		if !append_builder_exact(&s.out_marked, s.seg_cands[s.focused_cand].surface) {
 			strings.builder_reset(&s.out_marked)
 			return Step_Output{}, .Out_Of_Memory
@@ -948,6 +976,20 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 			}
 			return build_step_output(s, eff, eff.pass)
 		}
+		if chosen_cand.span_end > chosen_cand.span_start {
+			if err := apply_typed_span_choice(s, chosen_cand); err != .None {
+				return Step_Output{}, err
+			}
+			eff := compose.choose(&s.comp)
+			clear_seg_cands(s)
+			s.english = {}
+			if s.comp.live && s.comp.mode == .Edit {
+				if err := sync_prev_segs_from_display(s); err != .None {
+					return Step_Output{}, .Out_Of_Memory
+				}
+			}
+			return build_step_output(s, eff, eff.pass)
+		}
 		if chosen_cand.whole_comp {
 			if err := apply_whole_comp_choice(s, chosen_cand); err != .None {
 				return Step_Output{}, err
@@ -971,6 +1013,7 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 			return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 		}
 		sg := &s.display_segs[s.focused_seg]
+		decided_mixed_remove_overlapping(s, sg.start, sg.end)
 		if err := fix_display_word(s, sg); err != .None do return Step_Output{}, err
 		sg.fixed = true
 	}
@@ -1154,7 +1197,13 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 						if rerr := reserve(&s.out_pending.buf, pend_n); rerr != .None do return Step_Output{}, .Out_Of_Memory
 					}
 					next_closing := is_closing_punct_rune(key.r)
-					if s.comp.mode == .Choose && s.whole_comp_preview &&
+					if s.comp.mode == .Choose && s.mixed_span_preview && s.mixed_preview_len > 0 {
+						mixed := string(s.mixed_preview_buf[:s.mixed_preview_len])
+						append_sp := commit_should_append_space(s, 0, mixed, true, !next_closing)
+						if _, _, serr := stage_prefix_text(s, 0, false, true, false, mixed, active_reading(s), append_sp); serr != .None {
+							return Step_Output{}, .Out_Of_Memory
+						}
+					} else if s.comp.mode == .Choose && s.whole_comp_preview &&
 					   s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
 						wc := s.seg_cands[s.focused_cand]
 						is_wt := wc.pair_form == 0 && (wc.kind == .Halfwidth_Ascii || wc.typed_slot != .None)
@@ -1208,8 +1257,29 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			probe_comp := s.comp
 			peff := compose.type_kana(&probe_comp, u16(n_runes))
 			if !peff.pass && probe_comp.gen != s.comp.gen {
+				had_trail_mixed := !did_sentence_commit && has_trailing_pending_mixed_span(s)
+				old_decided := s.decided_mixed
+				old_decided_n := s.decided_mixed_count
+				if had_trail_mixed {
+					old_reading := s.comp.reading
+					pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+					pend_bytes: [kana.MAX_PENDING]u8
+					copy(pend_bytes[:pend_n], s.kana_state.pending[:pend_n])
+					if flushed_r, indep := trailing_pending_flushed_runes(s, b); indep && flushed_r > 0 {
+						decided_mixed_on_flush_pending(s, old_reading, old_reading + flushed_r, pend_bytes[:pend_n])
+					} else {
+						_ = decided_mixed_drop_trailing_pending(s)
+					}
+					clear_last_cands(s)
+					reset(s.eng)
+				}
 				prep_ptr: ^Session_Segment = &pre_raw_seg if (did_sentence_commit && has_pre_raw) else nil
 				if ferr := feed_kana_to_compose(s, out_buf[:out_len], n_runes, &agg, true, &probe_state, prep_ptr, !did_sentence_commit); ferr != .None {
+					if had_trail_mixed {
+						s.decided_mixed = old_decided
+						s.decided_mixed_count = old_decided_n
+						reset(s.eng)
+					}
 					return Step_Output{}, ferr
 				}
 				if prep_ptr != nil && pre_raw_seg.reading == "" && pre_raw_seg.surface == "" {
@@ -1268,6 +1338,12 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	}
 	rlen = apply_fitting_closing_bracket_to_emit(direct_open, key, s.kana_mode, rbuf[:], rlen)
 	if s.kana_state.pending_len > 0 {
+		had_trail_mixed := has_trailing_pending_mixed_span(s)
+		old_reading := s.comp.reading
+		pend_n := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+		pend_bytes: [kana.MAX_PENDING]u8
+		copy(pend_bytes[:pend_n], s.kana_state.pending[:pend_n])
+
 		probe_kana := s.kana_state
 		fbuf: [MAX_KANA_EMIT_BYTES]u8
 		flen, f_runes, kana_ok := kana_flush_state(s.kana_rules, s.kana_pool, &probe_kana, fbuf[:])
@@ -1284,10 +1360,29 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			comb_runes += 1
 		}
 		if comb_runes > 0 {
+			old_decided := s.decided_mixed
+			old_decided_n := s.decided_mixed_count
+			if had_trail_mixed {
+				if f_runes > 0 {
+					decided_mixed_on_flush_pending(s, old_reading, old_reading + u16(f_runes), pend_bytes[:pend_n])
+				} else {
+					_ = decided_mixed_drop_trailing_pending(s)
+				}
+				clear_last_cands(s)
+				reset(s.eng)
+			}
 			if ferr := feed_kana_to_compose(s, comb_buf[:comb_len], comb_runes, &agg, true, &probe_kana); ferr != .None {
+				if had_trail_mixed {
+					s.decided_mixed = old_decided
+					s.decided_mixed_count = old_decided_n
+					reset(s.eng)
+				}
 				return Step_Output{}, ferr
 			}
 		} else {
+			if had_trail_mixed {
+				_ = decided_mixed_drop_trailing_pending(s)
+			}
 			s.kana_state = probe_kana
 		}
 	} else if rlen > 0 {
@@ -1301,9 +1396,40 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 @(private = "file")
 handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 	if s.kana_state.pending_len > 0 {
+		old_kana := s.kana_state
+		old_comp := s.comp
+		old_decided := s.decided_mixed
+		old_decided_n := s.decided_mixed_count
+
 		er := kana.erase(s.kana_state)
 		s.kana_state = er.next
 		peff := compose.pending_edit(&s.comp)
+		if decided_mixed_drop_trailing_pending(s) {
+			clear_last_cands(s)
+			reset(s.eng)
+			s.scores_invalid_gen = 0
+			if s.comp.reading > 0 {
+				if !s.comp.live {
+					if rerr := set_raw_kana_display(s); rerr != .None {
+						s.kana_state = old_kana
+						s.comp = old_comp
+						s.decided_mixed = old_decided
+						s.decided_mixed_count = old_decided_n
+						return Step_Output{}, .Out_Of_Memory
+					}
+					clear_session_segs(&s.prev_segs, s.allocator)
+				} else {
+					if cerr := run_conversion(s, false); cerr != .None {
+						s.kana_state = old_kana
+						s.comp = old_comp
+						s.decided_mixed = old_decided
+						s.decided_mixed_count = old_decided_n
+						return Step_Output{}, cerr
+					}
+					_ = sync_prev_segs_from_display(s)
+				}
+			}
+		}
 		clear_pending_model(s)
 		clear_scored_cands(s)
 		if s.comp.undo == 0 && !s.comp.undoing {
@@ -1328,6 +1454,7 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 
 	new_len := s.comp.reading
 	s.reading_bytes = int(s.rune_offs[new_len])
+	decided_mixed_on_backspace(s, new_len)
 	reset(s.eng)
 
 	if s.comp.mode == .Empty {
@@ -1543,6 +1670,7 @@ handle_escape_key :: proc(s: ^Session) -> (Step_Output, Error) {
 	prev_reading := s.comp.reading
 	if prev_mode == .Choose {
 		s.whole_comp_preview = false
+		s.mixed_span_preview = false
 		if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
 	}
 	eff := compose.escape(&s.comp)
@@ -1570,6 +1698,7 @@ handle_escape_key :: proc(s: ^Session) -> (Step_Output, Error) {
 		return build_step_output(s, eff, false, prev_reading, erased_pend)
 	}
 	clear_constraints(&s.constraints, s.allocator)
+	decided_mixed_clear(s)
 	clear_pending_model(s)
 	clear_scored_cands(s)
 	clear_session_segs(&s.prev_segs, s.allocator)
@@ -1637,6 +1766,7 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			// Remove only constraints invalidated by [rr.start, max(old_end, rr.new_end)),
 			// preserving disjoint fixed surfaces and metadata to both the left and right (LT6).
 			touch_end := max(old_end, rr.new_end)
+			decided_mixed_remove_overlapping(s, rr.start, touch_end)
 			ci := 0
 			for ci < len(s.constraints) {
 				c := s.constraints[ci]
@@ -1664,6 +1794,7 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			}
 			if s.comp.mode == .Choose {
 				s.whole_comp_preview = false
+				s.mixed_span_preview = false
 				if oerr := open_seg_candidate_list(s); oerr != .None {
 					if !already_committed do return Step_Output{}, oerr
 				}
@@ -1677,8 +1808,9 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	}
 	if len(s.display_segs) > 0 {
 		if s.word_navigation && s.comp.mode == .Choose && .Option in key.mods && !s.words.by_word {
-			if s.whole_comp_preview {
+			if s.whole_comp_preview || s.mixed_span_preview {
 				s.whole_comp_preview = false
+				s.mixed_span_preview = false
 				s.words.preview = false
 				if err := restore_pre_list_snapshot(s); err != .None do return Step_Output{}, err
 			} else if s.words.preview {
@@ -1699,22 +1831,24 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			}
 			if s.comp.mode == .Choose {
 				s.whole_comp_preview = false
+				s.mixed_span_preview = false
 				if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
 			}
 			s.focused_seg = new_seg
 			if s.comp.mode == .Choose {
 				if oerr := open_seg_candidate_list(s); oerr != .None do return Step_Output{}, oerr
 			}
-		} else if s.comp.mode == .Choose && s.whole_comp_preview {
-			// Pressing Left at segment 0 while a whole-composition preview hides the Japanese
+		} else if s.comp.mode == .Choose && (s.whole_comp_preview || s.mixed_span_preview) {
+			// Pressing Left at segment 0 while a whole-composition or span preview hides the Japanese
 			// segments returns to the Japanese segments without loss, focusing segment 0's
 			// best Japanese candidate.
 			s.whole_comp_preview = false
+			s.mixed_span_preview = false
 			s.words.preview = false
 			if rerr := restore_pre_list_snapshot(s); rerr != .None do return Step_Output{}, rerr
 			if serr := capture_pre_list_snapshot(s, s.focused_seg); serr != .None do return Step_Output{}, serr
 			for c, ci in s.seg_cands {
-				if !c.whole_comp {
+				if !c.whole_comp && c.span_end == c.span_start {
 					s.focused_cand = ci
 					break
 				}
@@ -2299,12 +2433,14 @@ session_add_generated :: proc(
 
 	eff_params := effective_rank_params(params, left, right, context_range)
 	base: ^Candidate_Output = &s.last_cands[0] if len(s.last_cands) > 0 else nil
+	cs_buf: [segs.MAX_SEGMENTS]Constraint
+	eff_cs := effective_session_constraints(s, cs_buf[:])
 	ch := rerank_extra_candidates(
 		aligned[:aligned_n],
 		lp500s[:aligned_n],
 		active_reading(s),
 		base,
-		s.constraints[:],
+		eff_cs,
 		eff_params.lm_weight,
 		eff_params.dict_weight,
 		eff_params.name_margin,
@@ -2365,6 +2501,8 @@ session_scores :: proc(
 
 	eff_params := effective_rank_params(params, left, right, context_range)
 	if ok && len(lp500s) > 0 {
+		cs_buf: [segs.MAX_SEGMENTS]Constraint
+		eff_cs := effective_session_constraints(s, cs_buf[:])
 		if len(extra_cands) > 0 {
 			base: ^Candidate_Output = &s.last_cands[0] if len(s.last_cands) > 0 else nil
 			ch := rerank_extra_candidates(
@@ -2372,7 +2510,7 @@ session_scores :: proc(
 				lp500s,
 				active_reading(s),
 				base,
-				s.constraints[:],
+				eff_cs,
 				eff_params.lm_weight,
 				eff_params.dict_weight,
 				eff_params.name_margin,
@@ -2396,7 +2534,7 @@ session_scores :: proc(
 				s.last_cands,
 				lp500s,
 				active_reading(s),
-				s.constraints[:],
+				eff_cs,
 				eff_params.lm_weight,
 				eff_params.dict_weight,
 				eff_params.name_margin,
