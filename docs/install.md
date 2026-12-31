@@ -8,8 +8,9 @@ brew upgrade --cask konbu
 brew uninstall --cask konbu
 ```
 
-The cask puts `Konbu.app` into `~/Library/Input Methods` and runs `konbu --register`, so that macOS lists the input sources
-without a new login. The [README](../README.md) describes the first setup. Remove Konbu from the input sources before you uninstall it.
+The cask puts `Konbu.app` into `~/Library/Input Methods`. If macOS does not list the input sources, run
+`"$HOME/Library/Input Methods/Konbu.app/Contents/MacOS/konbu" --register`, or log out and in once. Homebrew runs its own
+steps in a sandbox that cannot reach the input source service, so the cask cannot do this itself. The [README](../README.md) describes the first setup. Remove Konbu from the input sources before you uninstall it.
 
 The rest of this page is for a build of your own. Uninstall the cask first: both use the same place. No `mise` task or automated test
 copies files into `~/Library` or registers an input source.

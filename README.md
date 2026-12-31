@@ -26,7 +26,12 @@ brew install --cask tacogips/tap/konbu
    - **Konbu kana**: かな入力（JIS 配列のかな）
    - **Konbu alphanumeric**: 英数字
 
-   一覧に出ないときは、一度ログアウトしてログインし直してください。
+   一覧に出ないときは次を実行するか、一度ログアウトしてログインし直してください。
+
+   ```sh
+   "$HOME/Library/Input Methods/Konbu.app/Contents/MacOS/konbu" --register
+   ```
+
 2. メニューバーの入力メニューから Konbu に切り替えます。
 3. 入力メニューの **設定… → モデル** で **genmai-90M** をダウンロードします（通信量は約 360 MB）。モデルがなくても、辞書だけで変換できます。
 
@@ -84,4 +89,6 @@ Karabiner-Elements で US 配列を JIS 配列に見せているときは、設�
 - [design-docs/measurements.md](design-docs/measurements.md): 精度、速さ、メモリの測定結果
 - [docs/requirements-status.md](docs/requirements-status.md): 要件ごとの検証状況
 
-辞書データとモデルのライセンスは [licenses/](licenses/README.md) にあります。
+## ライセンス
+
+Konbu のソースコードは [MIT License](LICENSE) です。辞書データとモデルには、それぞれのライセンスがあります。[licenses/](licenses/README.md) を見てください。
