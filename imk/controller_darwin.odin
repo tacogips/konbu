@@ -558,6 +558,15 @@ imp_handle_event :: proc "c" (
 	if !current_found {
 		return false
 	}
+	// If a prediction window is open, verify the client has not changed selection or marked range
+	// (nor timed out unanswered) before translating Tab as Take_Prediction.
+	if current.predict_display == .Panel {
+		_ = session_verify_predict_client(&g_session_table, id, client)
+		current, current_found = session_table_lookup(&g_session_table, id)
+		if !current_found || !current.active {
+			return false
+		}
+	}
 	// Preserve candidate number shortcuts in Choose and A/Z commands while Showing findings or a notice.
 	use_kana := current.input_mode == .Kana
 	us_latin := g_session_table.latin_keys == .US
@@ -573,16 +582,20 @@ imp_handle_event :: proc "c" (
 	fix_keys := current.fix_state.sm.phase == .Showing ||
 		(current.fix_state.sm.phase == .Idle && current.fix_state.notice_open)
 	prediction_visible := current.has_sess && current.sess.predict.visible &&
-		current.predict_display != .None && current.sess.comp.mode == .Edit &&
+		current.predict_display == .Panel && current.sess.comp.mode == .Edit &&
 		!current.sess.comp.secure && !fix_is_open(current)
 	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin, &current.active_keys, composing, list_open, prediction_visible)
 	if !key_ok {
-		// Unhandled keyDown events (Tab, ForwardDelete, Home, End, JIS mode keys, function or
-		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3),
-		// flush any calm-deferred display to the real current conversion, strip any ghost text,
-		// and drop fallback own-text context.
+		// Unhandled keyDown events (Tab without visible prediction, Shift+Tab, ForwardDelete,
+		// Home, End, JIS mode keys, function or multi-scalar keys) commit any open composition
+		// first (exactly as a Command chord does) before passing on so the client never replaces
+		// marked text. Without a composition, nothing changes except closing open range checks
+		// and dropping fallback own-text context.
 		if is_nsevent_key_down(event) {
-			session_flush_calm_for_passthrough(&g_session_table, id, client)
+			has_open_comp := composing || (current.has_sess && current.sess.comp.pending_insert > 0)
+			if has_open_comp {
+				return session_handle_key(&g_session_table, id, client, engine.Key{kind = .Pass_Mod}, nil, from_event = true)
+			}
 			session_note_passthrough_key(&g_session_table, id)
 			if e2, ok2 := session_table_lookup(&g_session_table, id); ok2 && e2.in_flight == 0 && fix_is_open(e2) {
 				fix_end_session(&g_session_table, e2)

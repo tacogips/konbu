@@ -736,22 +736,24 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 
 	saw_visible_pred := false
 	saw_accepted_pred := false
-	saw_fallback_pred := false
+	saw_click_outside := false
+	saw_click_inside := false
+	saw_timeout_dismiss := false
+	saw_passed_tab := false
 
 	for trial in 0 ..< 80 {
 		pred_race_secure = false
 		is_kana := (trial % 3) == 0
-		unsafe_client := (trial % 5) == 0
+		no_doc_client := (trial % 5) == 0
 		no_rect_client := (trial % 13) == 0
 		classic_start := (trial % 7) == 0
 		g_race_prefer_mixed = (trial % 2) == 0
 
 		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
-			bundle_id                        = "com.apple.Terminal" if no_rect_client else "com.apple.TextEdit",
-			force_selection_to_end_on_marked = unsafe_client,
-			no_document_access               = no_rect_client,
-			throw_on_first_rect              = no_rect_client,
+		testing.expect(t, fake_client_init(&fc, "前置。", Fake_Client_Config{
+			bundle_id           = "com.apple.Terminal" if (no_doc_client || no_rect_client) else "com.apple.TextEdit",
+			no_document_access  = no_doc_client || no_rect_client,
+			throw_on_first_rect = no_rect_client,
 		}))
 		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
 		c := fake_client_table(&fc)
@@ -806,9 +808,9 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 				}
 				if entry.sess.predict.visible {
 					saw_visible_pred = true
-					if entry.predict_display == .Panel_Fallback {
-						saw_fallback_pred = true
-					}
+					testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+					// Marked text must NEVER contain the unaccepted prediction!
+					testing.expect(t, !strings.contains(host_marked_text(&fc), "予測語テスト"))
 				}
 			case 3:
 				// Late/stale delivery after extra key or drop.
@@ -839,11 +841,87 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 				_ = send_key(ctl, engine.Key{kind = .Backspace, mods = {.Control}})
 				testing.expect(t, !entry.sess.predict.visible)
 				testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+			case 11:
+				// Pause so prediction window opens, then click inside marked text -> watch timer dismisses it!
+				if !no_doc_client && !no_rect_client {
+					race_wait_worker_idle(st, 50)
+					for race_hq_len() > 0 {
+						it, _ := race_hq_pop(0)
+						it.cb(it.res, it.sink_ctx)
+					}
+					g_race_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+					session_calm_timer_poll(st)
+					for _ in 0 ..< 4 {
+						dl_q := time.tick_add(time.tick_now(), 100 * time.Millisecond)
+						for entry.active_ticket != 0 && race_hq_len() == 0 && time.tick_diff(time.tick_now(), dl_q) > 0 {
+							time.sleep(200 * time.Microsecond)
+						}
+						race_wait_worker_idle(st, 100)
+						if race_hq_len() == 0 do break
+						for race_hq_len() > 0 {
+							it, _ := race_hq_pop(0)
+							it.cb(it.res, it.sink_ctx)
+						}
+					}
+					if fc.has_marked && entry.sess.predict.visible {
+						saw_visible_pred = true
+						fake_client_click_inside(&fc, fc.marked_start_u16)
+						g_race_clock_ns += (PREDICT_WATCH_INTERVAL_MS + 10) * 1_000_000
+						session_calm_timer_poll(st)
+						testing.expect(t, !entry.sess.predict.visible)
+						testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+						testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+						saw_click_inside = true
+					}
+				}
+			case 12, 13:
+				// Pause on a no_document_access client -> prediction opens, then vanishes after bounded timeout!
+				if no_doc_client && !no_rect_client {
+					race_wait_worker_idle(st, 50)
+					for race_hq_len() > 0 {
+						it, _ := race_hq_pop(0)
+						it.cb(it.res, it.sink_ctx)
+					}
+					g_race_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+					session_calm_timer_poll(st)
+					for _ in 0 ..< 4 {
+						dl_q := time.tick_add(time.tick_now(), 100 * time.Millisecond)
+						for entry.active_ticket != 0 && race_hq_len() == 0 && time.tick_diff(time.tick_now(), dl_q) > 0 {
+							time.sleep(200 * time.Microsecond)
+						}
+						race_wait_worker_idle(st, 100)
+						if race_hq_len() == 0 do break
+						for race_hq_len() > 0 {
+							it, _ := race_hq_pop(0)
+							it.cb(it.res, it.sink_ctx)
+						}
+					}
+					if entry.sess.predict.visible {
+						saw_visible_pred = true
+						g_race_clock_ns += (PREDICT_UNANSWERED_TIMEOUT_MS + 100) * 1_000_000
+						session_calm_timer_poll(st)
+						testing.expect(t, !entry.sess.predict.visible)
+						testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+						testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+						saw_timeout_dismiss = true
+					}
+				}
 			case 7, 10:
 				if (trial % 3) == 0 && op == 7 {
-					// Tab while no prediction is visible MUST pass through unchanged (`handled == false`).
+					// Tab while no prediction is visible commits open composition first, then passes Tab
+					// to the real fake client (so typed text is preserved before "\t", NEVER replaced!).
 					testing.expect(t, !entry.sess.predict.visible)
+					unmarked_len := len(fake_client_text(&fc)) - len(host_marked_text(&fc))
+					had_mark_before := fc.has_marked && len(host_marked_text(&fc)) > 0
 					testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+					testing.expect(t, !fc.has_marked)
+					testing.expect(t, fake_client_apply_passed_key(&fc, "\t"))
+					if had_mark_before {
+						// Committed text (non-empty) + "\t" must follow the pre-existing unmarked prefix!
+						testing.expect(t, len(fake_client_text(&fc)) > unmarked_len + 1)
+						testing.expect(t, strings.has_suffix(fake_client_text(&fc), "\t"))
+						saw_passed_tab = true
+					}
 					break
 				}
 				// Drain any in-flight Round 1 before calm pause, then advance past calm pause
@@ -869,13 +947,13 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 				}
 				if entry.sess.predict.visible {
 					saw_visible_pred = true
-					if entry.predict_display == .Panel_Fallback {
-						saw_fallback_pred = true
-					}
+					testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+					testing.expect(t, !strings.contains(host_marked_text(&fc), "予測語テスト"))
 					if (trial % 4) == 0 {
-						// Shift+Tab must NEVER accept predictions and must dismiss any visible ghost text.
+						// Shift+Tab must NEVER accept predictions; commits open composition and passes through.
 						testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, NSEVENT_MOD_SHIFT)))
 						testing.expect(t, !entry.sess.predict.visible)
+						testing.expect(t, !fc.has_marked)
 					} else {
 						handled := controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0))
 						testing.expect(t, handled)
@@ -892,7 +970,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 			testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
 		}
 
-		// Trigger pause right before termination event so ghost text is frequently active at termination!
+		// Trigger pause right before termination event so prediction window is frequently open at termination!
 		race_wait_worker_idle(st, 50)
 		for race_hq_len() > 0 {
 			it, _ := race_hq_pop(0)
@@ -910,14 +988,14 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 		}
 		if entry.sess.predict.visible {
 			saw_visible_pred = true
-			if entry.predict_display == .Panel_Fallback {
-				saw_fallback_pred = true
-			}
+			testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+			testing.expect(t, !strings.contains(host_marked_text(&fc), "予測語テスト"))
 		}
 
-		// Terminate composition via one of 5 non-acceptance events (Return, focus loss, mode switch,
-		// secure input, or abrupt session close): NEVER may unaccepted "予測語テスト" be committed!
-		end_mode := trial % 5
+		// Terminate composition via one of 6 non-acceptance events (Return, focus loss, mode switch,
+		// secure input, abrupt session close, or real click-outside keeping marked text + commitComposition):
+		// NEVER may unaccepted "予測語テスト" be committed or left in the document!
+		end_mode := trial % 6
 		switch end_mode {
 		case 0: // Return
 			_ = send_key(ctl, engine.Key{kind = .Enter})
@@ -930,6 +1008,14 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 			_ = controller_send_key_event(ctl, make_raw_char_event("a", settings.VK_A, 0))
 		case 4: // Abrupt session close (inputControllerWillClose)
 			controller_will_close(ctl)
+		case 5: // Click outside: keeps marked text as plain document text, moves cursor to 1, calls commitComposition:
+			pre_doc := strings.clone(fake_client_text(&fc))
+			race_click_commit :: proc(ctx: rawptr) { controller_commit(ctx) }
+			fake_client_click_outside(&fc, 1, race_click_commit, ctl)
+			// Document must remain exact (no unaccepted prediction, no duplicate text at cursor 1)!
+			testing.expect_value(t, fake_client_text(&fc), pre_doc)
+			delete(pre_doc)
+			saw_click_outside = true
 		}
 
 		if !took_prediction {
@@ -959,5 +1045,8 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 
 	testing.expect(t, saw_visible_pred)
 	testing.expect(t, saw_accepted_pred)
-	testing.expect(t, saw_fallback_pred)
+	testing.expect(t, saw_click_outside)
+	testing.expect(t, saw_click_inside)
+	testing.expect(t, saw_timeout_dismiss)
+	testing.expect(t, saw_passed_tab)
 }

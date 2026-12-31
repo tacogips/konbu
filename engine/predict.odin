@@ -21,7 +21,7 @@ MAX_PREDICT_CANDIDATES     :: model.MAX_PREDICT_CANDIDATES // 24
 PREDICT_LEARN_WORD_SLOTS   :: 6
 PREDICT_LEARN_ENG_SLOTS    :: 4
 PREDICT_ENDING_MAX_RUNES   :: 3
-PREDICT_MIN_COMPLETE_KANA  :: 2 // Round 2 fixed gate: never show ghost text for 1 complete kana
+PREDICT_MIN_COMPLETE_KANA  :: 2 // Round 2 fixed gate: never show a prediction for 1 complete kana
 
 Predict_Mode :: enum u8 {
 	Dict_Only,         // dictionary cost alone

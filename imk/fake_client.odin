@@ -34,9 +34,8 @@ Fake_Client_Config :: struct {
 	throw_on_insert_count:    int,  // if > 0, insertText fails before mutating and decrements this count
 	throw_after_insert:       bool, // insertText mutates document first, then returns false (post-mutation exception)
 	throw_after_insert_count: int,  // if > 0, insertText mutates first, decrements count, then returns false
-	throw_on_set_marked:              bool,
-	force_selection_to_end_on_marked: bool, // simulate a client that clamps selection to marked end (unsafe for inline ghost)
-	throw_on_select_input_mode:       bool,
+	throw_on_set_marked:        bool,
+	throw_on_select_input_mode: bool,
 	on_select_input_mode:       proc(fc: ^Fake_Client, mode_id: string),
 	throw_on_bundle_id:         bool,
 	throw_on_marked_range:    bool,
@@ -77,10 +76,6 @@ Fake_Client :: struct {
 	string_from_calls:    int,
 	insert_text_calls:         int,
 	set_marked_calls:          int,
-	set_marked_ghost_calls:    int,
-	last_marked_has_ghost:     bool,
-	last_ghost_start_u16:      u64,
-	last_ghost_len_u16:        u64,
 	select_input_mode_calls:   int,
 	last_selected_mode_buf:    [128]u8,
 	last_selected_mode_len:    int,
@@ -143,10 +138,9 @@ fake_client_table :: proc(fc: ^Fake_Client) -> Client {
 		marked_range      = fake_marked_range,
 		length            = fake_length,
 		string_from_range = fake_string_from_range,
-		insert_text           = fake_insert_text,
-		set_marked_text       = fake_set_marked_text,
-		set_marked_text_ghost = fake_set_marked_text_ghost,
-		select_input_mode     = fake_select_input_mode,
+		insert_text       = fake_insert_text,
+		set_marked_text   = fake_set_marked_text,
+		select_input_mode = fake_select_input_mode,
 		window_level      = fake_window_level,
 		first_rect        = fake_first_rect,
 	}
@@ -204,6 +198,71 @@ fake_client_set_selection_u16 :: proc(fc: ^Fake_Client, start_u16: u32, len_u16:
 	l := min(len_u16, doc_u16 - s)
 	fc.sel_start_u16 = s
 	fc.sel_len_u16 = l
+}
+
+// Simulate a real NSTextView receiving a passed-on key that inserts `text_utf8` (e.g. "\t" or
+// multi-scalar text): if marked text is active, the inserted text replaces the entire marked
+// range; otherwise it replaces the current selection.
+fake_client_apply_passed_key :: proc(fc: ^Fake_Client, text_utf8: string) -> bool {
+	if fc == nil {
+		return false
+	}
+	if len(text_utf8) == 0 {
+		return true
+	}
+	new_u16, len_ok := utf16_len_of_utf8(text_utf8)
+	if !len_ok {
+		return false
+	}
+	target_start, target_end := fake_resolve_edit_range(fc, NOT_FOUND_RANGE)
+	b0 := text.byte_of_utf16(fc.buf[:], target_start)
+	b1 := text.byte_of_utf16(fc.buf[:], target_end)
+	if !fake_splice_bytes(fc, int(b0), int(b1), text_utf8) {
+		return false
+	}
+	fc.has_marked = false
+	fc.marked_start_u16 = 0
+	fc.marked_len_u16 = 0
+	fc.imk_marked_offset = 0
+	fc.sel_start_u16 = target_start + new_u16
+	fc.sel_len_u16 = 0
+	return true
+}
+
+// Simulate clicking outside the marked range in a real NSTextView (h14.log/h15.log case 4):
+// the client keeps whatever was in its marked text as plain document text, clears the marked
+// range, moves the cursor to `u16_off`, and then invokes `commitComposition:` via `on_commit`.
+fake_client_click_outside :: proc(
+	fc: ^Fake_Client,
+	u16_off: u32,
+	on_commit: proc(ctx: rawptr) = nil,
+	ctx: rawptr = nil,
+) {
+	if fc == nil {
+		return
+	}
+	doc_u16 := text.unit_count(fc.buf[:])
+	fc.has_marked = false
+	fc.marked_start_u16 = 0
+	fc.marked_len_u16 = 0
+	fc.imk_marked_offset = 0
+	fc.sel_start_u16 = min(u16_off, doc_u16)
+	fc.sel_len_u16 = 0
+	if on_commit != nil {
+		on_commit(ctx)
+	}
+}
+
+// Simulate clicking inside an active marked range in a real NSTextView (h14.log case 5):
+// keeps the marked range intact and moves the collapsed selection inside it.
+fake_client_click_inside :: proc(fc: ^Fake_Client, u16_off: u32) {
+	if fc == nil || !fc.has_marked {
+		return
+	}
+	lo := fc.marked_start_u16
+	hi := fc.marked_start_u16 + fc.marked_len_u16
+	fc.sel_start_u16 = clamp(u16_off, lo, hi)
+	fc.sel_len_u16 = 0
 }
 
 // Simulate an external app mutation replacing UTF-8 byte span [start_byte, start_byte + len_byte)
@@ -506,9 +565,6 @@ fake_insert_text :: proc(data: rawptr, s: string, replacement: UTF16_Range) -> (
 	fc.marked_start_u16 = 0
 	fc.marked_len_u16 = 0
 	fc.imk_marked_offset = 0
-	fc.last_marked_has_ghost = false
-	fc.last_ghost_start_u16 = 0
-	fc.last_ghost_len_u16 = 0
 	fc.sel_start_u16 = target_start + new_u16
 	fc.sel_len_u16 = 0
 	if fc.config.throw_after_insert {
@@ -521,6 +577,8 @@ fake_insert_text :: proc(data: rawptr, s: string, replacement: UTF16_Range) -> (
 	return true
 }
 
+// Set marked text in the fake client. Like real NSTextView, attributes on marked text are
+// ignored: only the plain UTF-8 bytes and UTF-16 marked/selection ranges exist in the buffer.
 @(private = "file")
 fake_set_marked_text :: proc(
 	data: rawptr,
@@ -538,9 +596,6 @@ fake_set_marked_text :: proc(
 	if fc.config.throw_on_set_marked {
 		return false
 	}
-	fc.last_marked_has_ghost = false
-	fc.last_ghost_start_u16 = 0
-	fc.last_ghost_len_u16 = 0
 	new_u16, len_ok := utf16_len_of_utf8(s)
 	if !len_ok {
 		return false
@@ -591,41 +646,11 @@ fake_set_marked_text :: proc(
 			}
 		} else {
 			fc.imk_marked_offset = 0
-			if fc.config.force_selection_to_end_on_marked {
-				fc.sel_start_u16 = target_start + new_u16
-				fc.sel_len_u16 = 0
-			} else {
-				sel_loc := min(selection.location, u64(new_u16))
-				sel_len := min(selection.length, u64(new_u16) - sel_loc)
-				fc.sel_start_u16 = target_start + u32(sel_loc)
-				fc.sel_len_u16 = u32(sel_len)
-			}
+			sel_loc := min(selection.location, u64(new_u16))
+			sel_len := min(selection.length, u64(new_u16) - sel_loc)
+			fc.sel_start_u16 = target_start + u32(sel_loc)
+			fc.sel_len_u16 = u32(sel_len)
 		}
-	}
-	return true
-}
-
-@(private = "file")
-fake_set_marked_text_ghost :: proc(
-	data: rawptr,
-	s: string,
-	selection: UTF16_Range,
-	replacement: UTF16_Range,
-	ghost_start_u16: u64,
-	ghost_len_u16: u64,
-) -> (ok: bool) {
-	fc := (^Fake_Client)(data)
-	if fc == nil {
-		return false
-	}
-	fc.set_marked_ghost_calls += 1
-	if !fake_set_marked_text(data, s, selection, replacement) {
-		return false
-	}
-	if ghost_len_u16 > 0 {
-		fc.last_marked_has_ghost = true
-		fc.last_ghost_start_u16 = ghost_start_u16
-		fc.last_ghost_len_u16 = ghost_len_u16
 	}
 	return true
 }

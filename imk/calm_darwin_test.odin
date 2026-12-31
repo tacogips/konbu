@@ -410,31 +410,33 @@ test_calm_backspace_commit_space_undo_and_cancellation :: proc(t: ^testing.T) {
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 	testing.expect_value(t, fake_client_text(&fc), "前橋")
 
-	// 4. Function key (Tab) BEFORE pause ends flushes real conversion and cancels pause timer.
+	// 4. Unhandled passed key (Tab) BEFORE pause ends commits real conversion, cancels pause timer,
+	//    and then goes to the client (so real client inserts "\t" after "橋" instead of replacing it).
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	testing.expect_value(t, host_marked_text(&fc), "はし")
 	testing.expect(t, st.calm_timer_armed)
 	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", KEYCODE_TAB)))
 	testing.expect(t, !st.calm_timer_armed)
-	testing.expect_value(t, host_marked_text(&fc), "橋")
+	testing.expect(t, !fc.has_marked)
+	testing.expect_value(t, fake_client_text(&fc), "前橋橋")
+	testing.expect(t, fake_client_apply_passed_key(&fc, "\t"))
+	testing.expect_value(t, fake_client_text(&fc), "前橋橋\t")
 
 	// 5. Commit by client (commitComposition:) and focus change (deactivateServer:) cancel timer
 	//    and commit real conversion.
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	testing.expect_value(t, host_marked_text(&fc), "はし")
 	testing.expect(t, st.calm_timer_armed)
 	controller_commit(ctl)
 	testing.expect(t, !st.calm_timer_armed)
-	testing.expect_value(t, fake_client_text(&fc), "前橋橋")
+	testing.expect_value(t, fake_client_text(&fc), "前橋橋\t橋")
 
 	testing.expect(t, send_ascii_string(ctl, "hashi"))
 	testing.expect_value(t, host_marked_text(&fc), "はし")
 	testing.expect(t, st.calm_timer_armed)
 	controller_deactivate(ctl)
 	testing.expect(t, !st.calm_timer_armed)
-	testing.expect_value(t, fake_client_text(&fc), "前橋橋橋")
+	testing.expect_value(t, fake_client_text(&fc), "前橋橋\t橋橋")
 }
 
 // ---------------------------------------------------------------------------

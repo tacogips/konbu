@@ -55,7 +55,7 @@ TEXT_SETTINGS_SPACE_EN_TITLE :: "英語のあとに空白を入れる"
 TEXT_SETTINGS_SPACE_EN_SUB   :: "英単語を確定した直後に半角空白を1つ入れます（既定: オン）。記号のみ・日本語・URL・パス・メールアドレスのあとには入れません。"
 
 TEXT_SETTINGS_PREDICT_TITLE  :: "入力予測"
-TEXT_SETTINGS_PREDICT_SUB    :: "2文字以上の入力で手を止めたとき、確度の高い単語予測をカーソル後に薄く表示します（Tab で確定、既定: オン）。選んだ単語の回数のみ記録し、入力文は保存しません。"
+TEXT_SETTINGS_PREDICT_SUB    :: "2文字以上の入力で手を止めたとき、確度の高い単語予測を1行の候補ウィンドウに表示します（Tab で確定、既定: オン）。選んだ単語の回数のみ記録し、入力文は保存しません。"
 
 TEXT_SETTINGS_LATIN_TITLE    :: "かな入力の英数キー"
 TEXT_SETTINGS_LATIN_SUB      :: "かな入力で記録する英数字・記号の文字（既定: イベントの文字／US 配列はキーコードと Shift から取得）"

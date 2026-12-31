@@ -381,17 +381,23 @@ test_part_a_key_configuration_imk :: proc(t: ^testing.T) {
 	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("h", settings.VK_H, NSEVENT_MOD_CONTROL)))
 	reset_fake_client_doc(&fc, "")
 
-	// 4. Word navigation & resize: removed Shift+Left does NOT shrink; custom Opt+Shift+Left shrinks;
-	//    basic Space still opens candidates and Return still commits.
+	// 4. Word navigation & resize: removed Shift+Left passes through (committing composition instead of
+	//    resizing); custom Opt+Shift+Left shrinks; basic Space still opens candidates and Return commits.
 	testing.expect(t, send_ascii_string(ctl, "kyouhaii"))
 	// Plain Space still opens candidates even though "space" was omitted from open_candidates.
 	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(" ", settings.VK_SPACE, 0)))
 	testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Choose)
 	testing.expect(t, len(entry.sess.display_segs) >= 2)
-	// Old Shift+Left is unbound -> does not resize.
+	// Old Shift+Left is unbound -> passes through (and commits open composition first).
+	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("", settings.VK_LEFT, NSEVENT_MOD_SHIFT)))
+	testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Empty)
+	reset_fake_client_doc(&fc, "")
+
+	testing.expect(t, send_ascii_string(ctl, "kyouhaii"))
+	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(" ", settings.VK_SPACE, 0)))
+	testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Choose)
+	testing.expect(t, len(entry.sess.display_segs) >= 2)
 	seg0_len_before := len(entry.sess.display_segs[0].reading)
-	_ = controller_send_key_event(ctl, make_raw_char_event("", settings.VK_LEFT, NSEVENT_MOD_SHIFT))
-	testing.expect_value(t, len(entry.sess.display_segs[0].reading), seg0_len_before)
 	// Custom Opt+Shift+Left shrinks segment 0.
 	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("", settings.VK_LEFT, NSEVENT_MOD_OPTION | NSEVENT_MOD_SHIFT)))
 	testing.expect(t, len(entry.sess.display_segs[0].reading) < seg0_len_before)
@@ -403,14 +409,14 @@ test_part_a_key_configuration_imk :: proc(t: ^testing.T) {
 	testing.expect_value(t, entry.sess.focused_seg, 1)
 	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("", settings.VK_LEFT, NSEVENT_MOD_OPTION)))
 	testing.expect_value(t, entry.sess.focused_seg, 0)
-	// take_prediction (Ctrl+Tab) does nothing when no predictions exist.
-	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, NSEVENT_MOD_CONTROL)))
 	// Plain Return commits.
 	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\r", settings.VK_RETURN, 0)))
 	committed := strings.clone(fake_client_text(&fc), context.allocator)
 	defer delete(committed)
 	testing.expect(t, len(committed) > 0)
 	testing.expect_value(t, host_marked_text(&fc), "")
+	// take_prediction (Ctrl+Tab) passes through when idle (no predictions exist).
+	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, NSEVENT_MOD_CONTROL)))
 
 	// 5. Custom Undo (Opt+Backspace) restores composition when nothing is composed.
 	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\x7f", settings.VK_BACKSPACE, NSEVENT_MOD_OPTION)))

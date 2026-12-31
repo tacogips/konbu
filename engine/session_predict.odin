@@ -5,7 +5,7 @@ import "core:unicode/utf8"
 import "konbu:core/compose"
 import "konbu:core/kana"
 
-// Session-level word prediction state, span extraction, ghost-text computation,
+// Session-level word prediction state, span extraction, candidate-window display helpers,
 // Tab acceptance (`Key_Kind.Take_Prediction`), Space candidate-list injection (up to 5 marked
 // predictions after typed conversions), and confirmed chosen-word batching for own learning.
 
@@ -364,49 +364,6 @@ session_predict_extract_span :: proc(
 		return 0, "", "", "", "", 0, false
 	}
 	return replace_start, reading_prefix, pending_romaji, typed_letters, seg_left, complete_kana, true
-}
-
-@(private = "file")
-has_ascii_prefix_ci :: proc "contextless" (s: string, pref: string) -> bool {
-	if len(pref) == 0 || len(s) < len(pref) {
-		return false
-	}
-	for i in 0 ..< len(pref) {
-		a := s[i]
-		b := pref[i]
-		if a >= 'A' && a <= 'Z' { a += 'a' - 'A' }
-		if b >= 'A' && b <= 'Z' { b += 'a' - 'A' }
-		if a != b {
-			return false
-		}
-	}
-	return true
-}
-
-// Compute the ghost-text string to display after the cursor inside marked text for `s.predict.candidates[0]`.
-// `word_display` is the currently visible text of the predicted word (`[replace_start, reading) + pending`).
-// Returns `ok = false` when the predicted surface already equals `word_display` (nothing to suggest).
-session_predict_ghost_text :: proc(s: ^Session, word_display: string, out_buf: []u8) -> (ghost: string, ok: bool) {
-	if s == nil || !s.predict.show_top1 || len(s.predict.candidates) == 0 {
-		return "", false
-	}
-	pred_surf := s.predict.candidates[0].surface
-	if len(pred_surf) == 0 || pred_surf == word_display {
-		return "", false
-	}
-	src := pred_surf
-	if len(word_display) > 0 {
-		if strings.has_prefix(pred_surf, word_display) {
-			src = pred_surf[len(word_display):]
-		} else if s.predict.candidates[0].source == .Learned_English && has_ascii_prefix_ci(pred_surf, word_display) {
-			src = pred_surf[len(word_display):]
-		}
-	}
-	if len(src) == 0 || len(src) > len(out_buf) {
-		return "", false
-	}
-	copy(out_buf[:len(src)], transmute([]u8)src)
-	return string(out_buf[:len(src)]), true
 }
 
 // Compute the currently displayed text for the predicted word span `[replace_start, comp.reading) + pending`

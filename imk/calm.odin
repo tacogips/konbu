@@ -725,7 +725,7 @@ calm_arm_fallback :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	sync_calm_timer(st)
 }
 
-// Scan all live sessions for the earliest pending calm deadline (fallback or pause) and
+// Scan all live sessions for the earliest pending calm or prediction-watch deadline and
 // arm or disarm the single main-queue calm timer. No timer is left armed when nothing waits.
 @(private = "package")
 sync_calm_timer :: proc(st: ^Session_Table) {
@@ -749,6 +749,14 @@ sync_calm_timer :: proc(st: ^Session_Table) {
 		}
 		if entry.calm.pause_deadline_ns > 0 {
 			rem := entry.calm.pause_deadline_ns - now
+			if rem < 0 do rem = 0
+			if !has_pending || rem < min_rem {
+				min_rem = rem
+				has_pending = true
+			}
+		}
+		if entry.predict_watch_deadline_ns > 0 {
+			rem := entry.predict_watch_deadline_ns - now
 			if rem < 0 do rem = 0
 			if !has_pending || rem < min_rem {
 				min_rem = rem
@@ -1017,19 +1025,25 @@ session_fire_pause_now :: proc(st: ^Session_Table, id: Session_ID) {
 	sync_calm_timer(st)
 }
 
-// Poll and fire all due calm timers (dictionary fallback and typing pause) across live sessions.
+// Poll and fire all due calm timers (dictionary fallback, typing pause, and prediction-window
+// client watch / unanswered timeout) across live sessions.
 // Safe to call from both the main-queue dispatch timer and synthetic-clock tests.
 // Never fires on a closed, removed, inactive, or secure session.
 session_calm_timer_poll :: proc(st: ^Session_Table) {
 	if st == nil || !st.initialized {
 		return
 	}
-	Due_Item :: struct {
-		id:       Session_ID,
-		gen:      u32,
-		is_pause: bool,
+	Due_Kind :: enum u8 {
+		Fallback,
+		Pause,
+		Predict_Watch,
 	}
-	due: [16]Due_Item
+	Due_Item :: struct {
+		id:   Session_ID,
+		gen:  u32,
+		kind: Due_Kind,
+	}
+	due: [32]Due_Item
 	due_n := 0
 	now := current_time_ns(st)
 	for id, entry in st.entries {
@@ -1038,14 +1052,18 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 		}
 		if entry.calm.pause_deadline_ns > 0 && now >= entry.calm.pause_deadline_ns {
 			if due_n < len(due) {
-				due[due_n] = Due_Item{id = id, gen = entry.calm.pause_gen, is_pause = true}
+				due[due_n] = Due_Item{id = id, gen = entry.calm.pause_gen, kind = .Pause}
 				due_n += 1
 			}
-			continue
-		}
-		if entry.calm.fallback_deadline_ns > 0 && now >= entry.calm.fallback_deadline_ns {
+		} else if entry.calm.fallback_deadline_ns > 0 && now >= entry.calm.fallback_deadline_ns {
 			if due_n < len(due) {
-				due[due_n] = Due_Item{id = id, gen = entry.calm.fallback_gen, is_pause = false}
+				due[due_n] = Due_Item{id = id, gen = entry.calm.fallback_gen, kind = .Fallback}
+				due_n += 1
+			}
+		}
+		if entry.predict_watch_deadline_ns > 0 && now >= entry.predict_watch_deadline_ns {
+			if due_n < len(due) {
+				due[due_n] = Due_Item{id = id, gen = entry.sess.comp.gen, kind = .Predict_Watch}
 				due_n += 1
 			}
 		}
@@ -1059,7 +1077,7 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 		}
 		c_val: Client
 		client := resolve_session_client(st, entry, &c_val)
-		if client == nil {
+		if client == nil && item.kind != .Predict_Watch {
 			calm_cancel_timers(entry)
 			continue
 		}
@@ -1067,13 +1085,20 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 		gc_buf: Client
 		gc := guarded_client(entry, client, &gc_buf)
 		if !enter_secure_if_needed_entry(st, entry, gc) && !entry.closed {
-			if item.is_pause {
+			switch item.kind {
+			case .Pause:
 				if entry.calm.pause_deadline_ns > 0 && entry.calm.pause_gen == item.gen && entry.sess.comp.gen == item.gen {
 					calm_fire_pause_entry(st, entry, gc, item.gen)
 				}
-			} else {
+			case .Fallback:
 				if entry.calm.fallback_deadline_ns > 0 && entry.calm.fallback_gen == item.gen && entry.sess.comp.gen == item.gen {
 					_, _ = calm_apply_nonfinal_to_client(st, entry, gc, item.gen, is_fallback = true)
+				}
+			case .Predict_Watch:
+				if entry.predict_display == .Panel && entry.sess.predict.visible {
+					_ = predict_poll_or_verify_client(st, entry, gc)
+				} else {
+					clear_entry_predict_watch(entry)
 				}
 			}
 		}
@@ -1082,59 +1107,12 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 	sync_calm_timer(st)
 }
 
-// Flush any calm-deferred display to the real conversion before an unhandled function/passthrough
-// keyDown reaches the client application (design 7.2, point 4).
-@(private = "package")
-session_flush_calm_for_passthrough :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) {
-	entry, ok := session_table_lookup(st, id)
-	if !ok || !entry.active || !entry.has_sess || entry.in_flight > 0 {
-		return
-	}
-	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.reading == 0 {
-		if entry.predict_display != .None || entry.sess.predict.visible {
-			begin_entry_callback(entry)
-			gc_buf: Client
-			gc := guarded_client(entry, client, &gc_buf)
-			strip_ghost_text_from_client(st, entry, gc)
-			finish_entry_callback(st, entry, gc)
-		}
-		calm_cancel_timers(entry)
-		sync_calm_timer(st)
-		return
-	}
-	begin_entry_callback(entry)
-	gc_buf: Client
-	gc := guarded_client(entry, client, &gc_buf)
-	defer finish_entry_callback(st, entry, gc)
-	if enter_secure_if_needed_entry(st, entry, gc) || entry.closed {
-		return
-	}
-	strip_ghost_text_from_client(st, entry, gc)
-	if entry.closed {
-		return
-	}
-	calm_cancel_timers(entry)
-	if calm_differs_from_real(entry) {
-		real_buf: [2048]u8
-		if real_txt, rok := capture_real_marked(entry, real_buf[:]); rok && len(real_txt) > 0 {
-			mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, real_txt)
-			if !entry.closed && accepted && mstat != .Refused {
-				_ = calm_sync_from_real(st, entry)
-			}
-		}
-	}
-	if !entry.closed {
-		sync_calm_timer(st)
-	}
-}
-
 Session_Host_Invariant_Kind :: enum u8 {
 	None = 0,
 	Engine_Invariant,
 	Calm_Tiling_Mismatch,
 	Calm_Seg_Empty,
 	Calm_English_Missing,
-	Predict_Ghost_Invalid,
 	Predict_Panel_Invalid,
 }
 
@@ -1143,8 +1121,8 @@ Session_Host_Invariant_Error :: struct {
 	engine_err: engine.Session_Invariant_Error,
 }
 
-// Check both the engine-level session invariant, the host calm-display tiling invariant,
-// and the word-prediction ghost/panel display invariant.
+// Check the engine-level session invariant, the host calm-display tiling invariant,
+// and the word-prediction candidate-window invariant.
 session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: Session_Host_Invariant_Error) {
 	if entry == nil || !entry.has_sess {
 		return true, {}
@@ -1157,28 +1135,18 @@ session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: 
 		}
 	}
 	if entry.closed || !entry.active || entry.sess.comp.mode != .Edit || entry.sess.comp.secure {
-		if entry.predict_display != .None || entry.predict_ghost_len_u16 != 0 || entry.sess.predict.visible {
-			return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
+		if entry.predict_display != .None || entry.sess.predict.visible || entry.predict_watch_deadline_ns != 0 {
+			return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 		}
 	} else {
 		switch entry.predict_display {
 		case .None:
-			if entry.predict_ghost_len_u16 != 0 || entry.sess.predict.visible {
-				return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
+			if entry.sess.predict.visible || entry.predict_watch_deadline_ns != 0 {
+				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 			}
-		case .Inline_Ghost:
+		case .Panel:
 			if !entry.sess.predict.visible || entry.sess.predict.gen != entry.sess.comp.gen ||
-			   entry.mark_state != .Active || entry.predict_ghost_len_u16 == 0 || !entry.has_last_marked {
-				return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
-			}
-			last_u16, u_ok := utf16_len_of_utf8(strings.to_string(entry.last_marked_text))
-			if !u_ok || entry.last_marked_sel.length != 0 ||
-			   entry.last_marked_sel.location + entry.predict_ghost_len_u16 != u64(last_u16) {
-				return false, Session_Host_Invariant_Error{kind = .Predict_Ghost_Invalid}
-			}
-		case .Panel_Fallback:
-			if !entry.sess.predict.visible || entry.sess.predict.gen != entry.sess.comp.gen ||
-			   entry.predict_ghost_len_u16 != 0 {
+			   entry.mark_state != .Active || entry.predict_watch_deadline_ns <= 0 {
 				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 			}
 		}
