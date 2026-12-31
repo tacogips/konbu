@@ -1,94 +1,112 @@
-<p align="center"><img src="app/icon/konbu.svg" width="180" alt="Konbu のアイコン（昆布のマスコット）"></p>
+<p align="center"><img src="app/icon/konbu.svg" width="160" alt="Konbu のアイコン（笑う昆布のマスコット）"></p>
 
 # Konbu
 
-Mac 用の日本語 IME（日本語入力ソフト）です。打つだけで、変換キーを押さなくても文脈に合った漢字に変わります。
+Mac 用の日本語 IME（日本語入力ソフト）です。変換キーを押さずにそのまま打つだけで、カーソル前後の文章から合う漢字を選びます。打った文字は Mac の外に一切送りません。
 
-- **打つだけで変換**: 前後の文を小さな言語モデルが読み、文脈に合う候補を選びます。従来の Space 変換にも切り替えられます。
-- **かな入力とローマ字入力**: どちらでも、打ったままの英数字と記号（`konbu`、`mp3`、`+`、`(ok)`）を候補から選べます。
-- **かっこを打ちやすく**: 開いているかっこに合う閉じかっこが先頭に出ます。
-- **変換ミスの見直し**: 文章を選んで「選択範囲をチェック」を選ぶと、怪しい箇所と候補を一覧にします。
-- **この Mac の中だけで動作**: 打った文字を外部に送りません。通信するのは、モデルをダウンロードするときだけです。
+- **前後の文脈を見て自動で変換** — 「手紙をかく」なら「書く」、「油絵をかく」なら「描く」のように、小さな言語モデルが文脈に合う候補を選びます。従来の Space 変換にも切り替えられます。
+- **英単語や記号もモードを切り替えずに候補へ** — ローマ字入力でもかな入力でも、`git`、`mp3`、`README.md`、`(ok)` のような英単語や記号をそのまま打って候補から選べます。英単語を確定すると後ろに半角空白が1つ入ります（設定でオフにできます）。
+- **開いたかっこに合わせて閉じる** — `「` や `（` を開いたあと閉じかっこを打つと、対応する閉じかっこが先頭に出ます。`かっこ`、`かぎかっこ`、`とじかっこ` と読みで打って選ぶこともできます。
+- **書いた文章の誤変換をまとめて見直す** — 文章を選んで `Control+Shift+R`（またはメニューの **選択範囲をチェック**）を押すと、怪しい箇所と修正候補を一覧で表示し、直したあと元に戻すこともできます。
+- **この Mac の中だけで完結** — 入力した文章や周囲のテキストを外部サーバーへ送信しません。ネットワークを使うのは、設定画面からモデルをダウンロードするときだけです。
 
-## 必要なもの
+## インストールと初期設定
 
-- Apple シリコンの Mac
-- macOS 27 以降
+- **動作環境**: Apple シリコン搭載 Mac / macOS 27 以降
 
-## インストール
+まず Homebrew でインストールします。
 
 ```sh
 brew install --cask tacogips/tap/konbu
 ```
 
-1. **システム設定 → キーボード → テキスト入力 → 入力ソース → 編集… → ＋ → 日本語** を開き、使うものを追加します。
-   - **Konbu romaji**: ローマ字入力
-   - **Konbu kana**: かな入力（JIS 配列のかな）
-   - **Konbu alphanumeric**: 英数字
+インストールが終わったら、次の3ステップで使い始められます。
 
-   一覧に出ないときは次を実行するか、一度ログアウトしてログインし直してください。
+### 1. 入力ソースを追加する
 
-   ```sh
-   "$HOME/Library/Input Methods/Konbu.app/Contents/MacOS/konbu" --register
-   ```
+**システム設定 → キーボード → テキスト入力 → 入力ソース → 編集… → ＋ → 日本語** を開き、使う入力ソースを追加します。
 
-2. メニューバーの入力メニューから Konbu に切り替えます。
-3. 入力メニューの **設定… → モデル** で **genmai-90M** をダウンロードします（通信量は約 360 MB）。モデルがなくても、辞書だけで変換できます。
+- **Konbu romaji** — ローマ字入力
+- **Konbu kana** — かな入力（JIS 配列のかな）
+- **Konbu alphanumeric** — 英数字
 
-更新は `brew upgrade --cask konbu` です。
-
-削除するときは、先に入力ソースの一覧から Konbu を外します。
+一覧に Konbu が表示されないときは、ターミナルで次を実行するか、一度ログアウトしてログインし直してください。
 
 ```sh
-brew uninstall --cask konbu         # 設定とモデルは残る
-brew uninstall --zap --cask konbu   # 設定とモデルも消す
+"$HOME/Library/Input Methods/Konbu.app/Contents/MacOS/konbu" --register
 ```
 
-## 使い方
+### 2. 入力メニューから切り替える
+
+メニューバーの入力メニューから Konbu を選びます。この時点でも、内蔵の辞書だけで変換できます。
+
+### 3. 言語モデルをダウンロードする
+
+文脈に合わせた変換と選択範囲のチェックを使うには、入力メニューから **設定… → モデル** を開き、初期設定の **genmai-90M** をダウンロードします（通信量は約 362 MB、手元の Mac で変換したあとは約 76 MB）。モデルを入れず、辞書だけで使い続けることもできます。
+
+## 基本のキー操作
 
 | キー | 動作 |
 |---|---|
-| そのまま打つ | 少し手を止めると変換される |
-| Return | 確定 |
-| Space、↓、Control+N | 候補を開く、次の候補 |
-| ↑、Control+P | 前の候補 |
-| 数字 | その番号の候補を選ぶ |
-| ←、→、Control+J、Control+K | 変換する語を移る |
-| Control+F、Control+B | 変換する範囲を伸ばす、縮める |
-| Control+H | 1文字消す |
-| Escape、Control+G | 取り消す |
-| Control+Backspace | 直前の確定を元に戻す |
+| そのまま打つ | 少し手を止めると自動で変換される（ライブ変換） |
+| `Return` | 変換を確定する（候補一覧を開いていても1回で確定） |
+| `Space`、`↓`、`Control+N` | 候補一覧を開く・次の候補へ |
+| `↑`、`Control+P` | 前の候補へ |
+| `1`〜`9` | 候補一覧からその番号の候補を選ぶ |
+| `←`、`→`、`Control+J`、`Control+K` | 文節を左右に移る |
+| `Shift+←`、`Shift+→`、`Control+B`、`Control+F` | 変換する文節を縮める・伸ばす |
+| `Backspace`、`Control+H` | 1文字消す |
+| `Escape`、`Control+G` | 候補一覧を閉じる・かなに戻す・取り消す |
+| `Control+Backspace` | 直前の確定を元に戻す |
+| `Control+Shift+R` | 選択範囲の変換ミスをチェックする（モデル導入時） |
 
-- 1つのキーだけを打って Space を押すと、その英数字が先頭に出ます（かな入力の `か` なら `t`）。
-- 英単語を確定すると、後ろに空白が1つ入ります。
-- `かっこ`、`かぎかっこ`、`とじかっこ` と読みで打っても、かっこを選べます。
+### 使い方のヒント
 
-キーの割り当て、英語のあとの空白、句読点の種類、文脈として読む文字数などは **設定…** で変えられます。設定ファイルは `~/Library/Application Support/konbu/settings.json` です。すべての項目は [docs/settings.md](docs/settings.md) にあります。
+- **かな入力で1文字だけ英数字を打つ**: 1キーだけ打って `Space` を押すと、そのキーの英字や数字が先頭に出ます（例: `か` のキーなら `t`）。
+- **US キーボード＋Karabiner-Elements でかな入力する**: US 配列を JIS 配列として使っているときは、**設定…** の **かな入力の英数キー** を **US 配列** にしてください。記号の候補がキーの刻印と合います。
+- **設定のカスタマイズ**: ライブ変換の切り替え、キー割り当て（**設定… → キー**）、句読点、英語のあとの空白、文脈として読む文字数などは **設定…** から変えられます（保存先: `~/Library/Application Support/konbu/settings.json`）。細かな動作は [docs/typing.md](docs/typing.md)、全設定項目は [docs/settings.md](docs/settings.md) を参照してください。
 
-### US キーボードでかな入力をする場合
+## 言語モデル
 
-Karabiner-Elements で US 配列を JIS 配列に見せているときは、設定の **かな入力の英数キー** を US にしてください。記号の候補が、キーに書かれた文字と合うようになります。
+アプリ本体にモデルは含まれません。必要なモデルだけを設定画面の **モデル** タブから Hugging Face より取得し、手元の Mac 上で専用形式に変換して使います。
 
-## モデル
-
-| モデル | 特徴 | 変換後の大きさ | ライセンス |
+| モデル | 特徴 | ダウンロード / 変換後 | ライセンス |
 |---|---|---|---|
-| [genmai-90M](https://huggingface.co/subdiox/genmai-90M)（初期設定） | 軽くて速い | 約 76 MB | CC BY-SA 4.0 |
-| [genmai-310M](https://huggingface.co/subdiox/genmai-310M) | 精度は少し高いが、メモリを多く使う | 約 336 MB | CC BY-SA 4.0 |
+| [genmai-90M](https://huggingface.co/subdiox/genmai-90M)（初期設定） | 標準モデル | 約 362 MB / 約 76 MB | CC BY-SA 4.0（ベース: Apache-2.0） |
+| [genmai-310M](https://huggingface.co/subdiox/genmai-310M)（任意） | メモリを多く使うが、精度を優先するモデル | 約 336 MB / 約 336 MB | CC BY-SA 4.0 |
 
-アプリにモデルは含まれません。別のモデルに対応させる方法は [docs/adapters.md](docs/adapters.md) を見てください。
+変換後に不要になった元ファイルは、**設定… → モデル → 未使用ファイルを整理…** から対象を確認したうえで削除できます。モデルの出典や変換内容の詳細は [licenses/MODELS.md](licenses/MODELS.md)、別のモデルに対応させる方法は [docs/adapters.md](docs/adapters.md) にあります。
 
-## 仕組みと開発
+## 更新とアンインストール
 
-変換エンジン、モデルの推論（Metal と CPU）、入力メソッド本体は [Odin](https://odin-lang.org/) で書かれています。画面には [gekko](https://github.com/tacogips/gekko) を使い、辞書は [Mozc](https://github.com/google/mozc) のデータから作っています。中心の処理は Lean 4 と Quint で検証しています。
+更新は次のコマンドで行います。
 
-- [docs/development.md](docs/development.md): ビルド、テスト、検証
-- [docs/typing.md](docs/typing.md): 変換と候補の細かな動き
-- [docs/install.md](docs/install.md): 手元でビルドしたアプリの入れ方と配布の手順
-- [design-docs/design.md](design-docs/design.md): 設計
-- [design-docs/measurements.md](design-docs/measurements.md): 精度、速さ、メモリの測定結果
-- [docs/requirements-status.md](docs/requirements-status.md): 要件ごとの検証状況
+```sh
+brew upgrade --cask konbu
+```
+
+アンインストールする前に、**システム設定 → キーボード → テキスト入力 → 入力ソース → 編集…** から Konbu を外してください。
+
+```sh
+brew uninstall --cask konbu         # アプリ本体のみ削除（設定とモデルは残る）
+brew uninstall --zap --cask konbu   # 設定とダウンロード済みモデルも削除
+```
+
+## 開発とドキュメント
+
+変換エンジン、Metal / CPU 推論、InputMethodKit 連携は [Odin](https://odin-lang.org/) で書かれています。画面には [gekko](https://github.com/tacogips/gekko)（`vendor/gekko`）を使い、辞書は [Mozc](https://github.com/google/mozc) の公開データから生成しています。中核のアルゴリズムと状態遷移は Lean 4 と Quint で形式検証しています。
+
+- [docs/development.md](docs/development.md) — ビルド、テスト、形式検証の手順
+- [docs/install.md](docs/install.md) — 手元でビルドしたアプリの入れ方とリリース手順
+- [docs/typing.md](docs/typing.md) — ライブ変換、英数字・記号、かっこ、文節編集の仕様
+- [docs/settings.md](docs/settings.md) — `settings.json` とキー割り当ての全項目
+- [docs/adapters.md](docs/adapters.md) — モデルアダプターの契約と追加方法
+- [docs/requirements-status.md](docs/requirements-status.md) — 要件ごとの自動検証・手動確認の状況
+- [docs/manual-check.md](docs/manual-check.md) — 実機での手動確認チェックリスト
+- [design-docs/requirements.md](design-docs/requirements.md) — 要件定義
+- [design-docs/design.md](design-docs/design.md) — 詳細設計
+- [design-docs/measurements.md](design-docs/measurements.md) — 変換精度、応答時間、メモリの測定結果
 
 ## ライセンス
 
-Konbu のソースコードは [MIT License](LICENSE) です。辞書データとモデルには、それぞれのライセンスがあります。[licenses/](licenses/README.md) を見てください。
+Konbu のソースコードは [MIT License](LICENSE) です。同梱する辞書データ（Mozc 由来: BSD-3-Clause、IPAdic、ICOT、沖縄辞書）および利用者がダウンロードする言語モデル（CC BY-SA 4.0）には、それぞれ別のライセンスが適用されます。詳細は [licenses/README.md](licenses/README.md) と [licenses/MODELS.md](licenses/MODELS.md) をご覧ください。
