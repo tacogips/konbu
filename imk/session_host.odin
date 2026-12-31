@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
+import kq "konbu:core/keyqueue"
 import "konbu:engine"
 import "konbu:model"
 import "konbu:panel"
@@ -105,6 +106,8 @@ Session_Entry :: struct {
 	closing:               bool,
 	pending_active:        bool,
 	closed:                bool,
+	draining:              bool,
+	drain_ops:             u16,
 	deferred:              Deferred_Queue,
 	cb_cache:              Client_Callback_Cache,
 	cb_cache_client_data:  rawptr,
@@ -985,18 +988,113 @@ entry_has_open_composition :: proc(entry: ^Session_Entry) -> bool {
 		entry.sess.comp.pending_insert > 0
 }
 
+@(private = "package")
+entry_kq_state :: proc(entry: ^Session_Entry) -> kq.State {
+	return kq.State{
+		key_cap        = kq.DEFAULT_KEY_CAP,
+		total_cap      = kq.DEFAULT_TOTAL_CAP,
+		drain_limit    = kq.DEFAULT_DRAIN_LIMIT,
+		len            = u16(entry.deferred.len),
+		key_count      = u16(entry.deferred.key_count),
+		active         = entry.active,
+		pending_active = entry.pending_active,
+		activating     = entry.activating,
+		closing        = entry.closing,
+		closed         = entry.closed,
+		call_open      = entry.in_flight > 0,
+		can_compose    = entry.in_flight_can_compose,
+		draining       = entry.draining,
+		drain_ops      = entry.drain_ops,
+	}
+}
+
+@(private = "package")
+entry_apply_kq_state :: proc(entry: ^Session_Entry, s: kq.State) {
+	entry.active = s.active
+	entry.pending_active = s.pending_active
+	entry.activating = s.activating
+	entry.closing = s.closing
+	entry.closed = s.closed
+	entry.in_flight = 1 if s.call_open else 0
+	entry.in_flight_can_compose = s.can_compose
+	entry.draining = s.draining
+	entry.drain_ops = s.drain_ops
+}
+
+@(private = "package")
+entry_reset_callback_cache :: proc(entry: ^Session_Entry) {
+	entry.cb_cache = Client_Callback_Cache{
+		mark_observe_ctx  = rawptr(entry),
+		on_observe_marked = entry_observe_marked_range,
+	}
+	entry.cb_cache_client_data = nil
+}
+
+@(private = "package")
+clear_entry_queue_for_close :: proc(st: ^Session_Table, entry: ^Session_Entry, mark_closed: bool) {
+	if entry == nil {
+		return
+	}
+	s := entry_kq_state(entry)
+	dropped := kq.clear_for_close(&s, mark_closed)
+	deferred_queue_store_clear(&entry.deferred)
+	entry_apply_kq_state(entry, s)
+	if dropped > 0 {
+		entry.queued_keys_dropped_close += u64(dropped)
+		if st != nil {
+			st.queued_keys_dropped_close += u64(dropped)
+		}
+	}
+}
+
 @(private = "file")
 drop_queued_keys_for_secure :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if entry == nil {
 		return
 	}
-	dropped := deferred_queue_drop_keys(&entry.deferred)
+	s := entry_kq_state(entry)
+	dropped := kq.drop_keys_secure(&s)
 	if dropped > 0 {
+		_ = deferred_queue_store_drop_keys(&entry.deferred)
+		entry_apply_kq_state(entry, s)
 		entry.queued_keys_dropped_secure += u64(dropped)
 		if st != nil {
 			st.queued_keys_dropped_secure += u64(dropped)
 		}
 	}
+}
+
+@(private = "package")
+entry_decide_event :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	client: ^Client,
+	ev: Deferred_Event,
+) -> (work_now: bool, accepted: bool) {
+	s := entry_kq_state(entry)
+	res := kq.event_arrive(&s, deferred_event_kq_kind(ev.kind))
+	switch res.decision {
+	case .Ignore:
+		return false, false
+	case .Work_Now:
+		entry_reset_callback_cache(entry)
+		entry_apply_kq_state(entry, s)
+		return true, true
+	case .Enqueue:
+		deferred_queue_store_push(&entry.deferred, ev)
+		entry_apply_kq_state(entry, s)
+		if res.resume_drain {
+			resume_deferred_drain(st, entry, client)
+		}
+		return false, true
+	case .Full:
+		entry_apply_kq_state(entry, s)
+		if res.resume_drain {
+			resume_deferred_drain(st, entry, client)
+		}
+		return false, false
+	}
+	return false, false
 }
 
 @(private = "package")
@@ -1030,18 +1128,13 @@ guarded_client :: proc(entry: ^Session_Entry, client: ^Client, storage: ^Client)
 
 @(private = "package")
 begin_entry_callback :: proc(entry: ^Session_Entry, can_compose := false) {
-	if entry != nil {
-		if entry.in_flight == 0 {
-			entry.cb_cache = Client_Callback_Cache{
-				mark_observe_ctx  = rawptr(entry),
-				on_observe_marked = entry_observe_marked_range,
-			}
-			entry.cb_cache_client_data = nil
-			entry.in_flight_can_compose = can_compose
-		} else if can_compose {
-			entry.in_flight_can_compose = true
-		}
-		entry.in_flight += 1
+	if entry == nil {
+		return
+	}
+	s := entry_kq_state(entry)
+	if kq.begin_callback(&s, can_compose) {
+		entry_reset_callback_cache(entry)
+		entry_apply_kq_state(entry, s)
 	}
 }
 
@@ -1050,13 +1143,15 @@ finish_entry_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, client:
 	if entry == nil {
 		return
 	}
-	if entry.in_flight == 1 && !entry.closed {
+	s := entry_kq_state(entry)
+	if kq.begin_drain(&s) {
+		entry_apply_kq_state(entry, s)
 		drain_deferred_callbacks(st, entry, client)
 	}
-	entry.in_flight -= 1
-	dropped_to_zero := (entry.in_flight == 0)
+	s = entry_kq_state(entry)
+	dropped_to_zero := kq.end_callback(&s)
+	entry_apply_kq_state(entry, s)
 	if dropped_to_zero {
-		entry.in_flight_can_compose = false
 		entry.cb_cache = {}
 		entry.cb_cache_client_data = nil
 	}
@@ -1071,17 +1166,23 @@ finish_entry_callback :: proc(st: ^Session_Table, entry: ^Session_Entry, client:
 
 @(private = "package")
 resume_deferred_drain :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client) {
-	if st == nil || entry == nil || entry.closed || entry.in_flight > 0 || entry.activating || entry.deferred.len == 0 {
+	if st == nil || entry == nil {
 		return
 	}
+	s := entry_kq_state(entry)
+	if !kq.resume(&s) {
+		return
+	}
+	entry_reset_callback_cache(entry)
+	entry_apply_kq_state(entry, s)
 	c_val: Client
 	use_client := client
 	if use_client == nil {
 		use_client = resolve_session_client(st, entry, &c_val)
 	}
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, use_client, &gc_buf)
+	drain_deferred_callbacks(st, entry, gc)
 	finish_entry_callback(st, entry, gc)
 }
 
@@ -1124,8 +1225,9 @@ session_deactivate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 	dismiss_entry_prediction(st, entry, hide_panel = true)
 	invalidate_entry_request(st, entry)
 	calm_clear(st, entry)
-	entry.active = false
-	entry.pending_active = deferred_queue_final_active(&entry.deferred, false)
+	s := entry_kq_state(entry)
+	kq.set_active(&s, false, deferred_queue_final_active(&entry.deferred, false))
+	entry_apply_kq_state(entry, s)
 	clear_entry_marked_offset(entry)
 	clear_entry_privacy(st, entry)
 	if entry.has_sess {
@@ -1141,11 +1243,21 @@ drain_deferred_callbacks :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 	if st == nil || entry == nil || entry.closed {
 		return
 	}
-	for _ in 0 ..< MAX_DEFERRED_DRAIN_OPS {
-		if entry.closed {
+	for {
+		head_kind, has_head := deferred_queue_peek_kind(&entry.deferred)
+		s := entry_kq_state(entry)
+		pop_act := kq.pop(&s, head_kind if has_head else .Commit)
+		entry_apply_kq_state(entry, s)
+		switch pop_act {
+		case .Empty:
 			return
+		case .Limit_Hit:
+			entry.key_queue_drain_limit_hits += 1
+			st.key_queue_drain_limit_hits += 1
+			return
+		case .Pop:
 		}
-		ev, ok := deferred_queue_pop(&entry.deferred)
+		ev, ok := deferred_queue_store_pop(&entry.deferred)
 		if !ok {
 			return
 		}
@@ -1156,27 +1268,20 @@ drain_deferred_callbacks :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 				drop_queued_keys_for_secure(st, entry)
 			}
 		case .Commit:
-			entry.in_flight_can_compose = false
 			session_commit_inner(st, entry, client)
 		case .Deactivate:
-			entry.in_flight_can_compose = false
 			session_deactivate_inner(st, entry, client)
 		case .Activate:
-			entry.in_flight_can_compose = false
 			session_activate_inner(st, entry, client)
 		case .Set_Mode:
-			entry.in_flight_can_compose = false
 			apply_input_mode(st, entry, ev.mode, client, notify_client = ev.mode_notify_client)
 		case .Toggle_Live:
-			entry.in_flight_can_compose = false
 			session_toggle_live_inner(st, entry, client)
 		case .Start_Check:
-			entry.in_flight_can_compose = true
 			if !enter_secure_if_needed_entry(st, entry, client) && !entry.closed && entry.active {
 				_ = start_check_inside_callback(st, entry, client)
 			}
 		case .Key:
-			entry.in_flight_can_compose = true
 			if enter_secure_if_needed_entry(st, entry, client) {
 				entry.queued_keys_dropped_secure += 1
 				st.queued_keys_dropped_secure += 1
@@ -1208,10 +1313,6 @@ drain_deferred_callbacks :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 				}
 			}
 		}
-	}
-	if entry.deferred.len > 0 && !entry.closed {
-		entry.key_queue_drain_limit_hits += 1
-		st.key_queue_drain_limit_hits += 1
 	}
 }
 
@@ -1485,16 +1586,7 @@ session_table_remove :: proc(st: ^Session_Table, id: Session_ID) -> bool {
 		return false
 	}
 	delete_key(&st.entries, id)
-	entry.closed = true
-	entry.active = false
-	entry.activating = false
-	entry.closing = true
-	entry.pending_active = false
-	dropped_close := deferred_queue_clear(&entry.deferred)
-	if dropped_close > 0 {
-		entry.queued_keys_dropped_close += u64(dropped_close)
-		st.queued_keys_dropped_close += u64(dropped_close)
-	}
+	clear_entry_queue_for_close(st, entry, mark_closed = true)
 	if entry.in_flight > 0 {
 		// Defer freeing fx heap buffers to destroy_session_entry once in_flight drops to 0 (H1).
 		fix_stop_active(st, entry)
@@ -1712,25 +1804,27 @@ enter_secure_if_needed :: proc(st: ^Session_Table, id: Session_ID, client: ^Clie
 		}
 		return secure_now
 	}
-	if entry.in_flight > 0 || entry.activating {
+	if entry.in_flight > 0 || entry.activating || entry.deferred.len > 0 {
 		// Never reentrantly call client or mutate entry.sess while an outer callback is in flight (LP6).
 		secure_now := st != nil && st.is_secure_input != nil && st.is_secure_input()
 		if secure_now {
 			drop_queued_keys_for_secure(st, entry)
-			_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
+			work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{kind = .Secure_Check})
+			if work_now {
+				gc_buf: Client
+				gc := guarded_client(entry, client, &gc_buf)
+				defer finish_entry_callback(st, entry, gc)
+				return enter_secure_if_needed_entry(st, entry, gc)
+			}
+		} else {
+			resume_deferred_drain(st, entry, client)
 		}
 		return secure_now
 	}
-	if entry.deferred.len > 0 {
-		secure_now := st != nil && st.is_secure_input != nil && st.is_secure_input()
-		if secure_now {
-			drop_queued_keys_for_secure(st, entry)
-			_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
-		}
-		resume_deferred_drain(st, entry, client)
-		return secure_now
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{kind = .Secure_Check})
+	if !work_now {
+		return false
 	}
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
@@ -1758,9 +1852,10 @@ session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client
 		}
 		sync_calm_timer(st)
 		sync_privacy_timer_after_clear(st)
-		entry.active = true
 	}
-	entry.pending_active = deferred_queue_final_active(&entry.deferred, true)
+	s := entry_kq_state(entry)
+	kq.set_active(&s, true, deferred_queue_final_active(&entry.deferred, true))
+	entry_apply_kq_state(entry, s)
 	st.pending_model_activate = true
 }
 
@@ -1768,27 +1863,16 @@ session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client
 // undo/context and cross-field linguistic state on focus entry (design 12, 13; LP7, LL4).
 session_activate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client = nil) {
 	entry, ok := session_table_lookup(st, id)
-	if !ok || entry.closing {
+	if !ok {
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		entry.pending_active = true
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{kind = .Activate})
+	if !work_now {
 		return
 	}
-	if entry.deferred.len > 0 {
-		entry.pending_active = true
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
-		resume_deferred_drain(st, entry, client)
-		return
-	}
-	entry.activating = true
-	entry.pending_active = true
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	session_activate_inner(st, entry, gc)
-	entry.activating = false
 	finish_entry_callback(st, entry, gc)
 }
 
@@ -1799,19 +1883,10 @@ session_deactivate :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) 
 	if !ok {
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		entry.pending_active = false
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Deactivate})
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{kind = .Deactivate})
+	if !work_now {
 		return
 	}
-	if entry.deferred.len > 0 {
-		entry.pending_active = false
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Deactivate})
-		resume_deferred_drain(st, entry, client)
-		return
-	}
-	entry.pending_active = false
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
@@ -2290,16 +2365,10 @@ session_commit :: proc(st: ^Session_Table, id: Session_ID, client: ^Client) {
 		session_hide_panel(st, id)
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Commit})
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{kind = .Commit})
+	if !work_now {
 		return
 	}
-	if entry.deferred.len > 0 {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Commit})
-		resume_deferred_drain(st, entry, client)
-		return
-	}
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
@@ -2378,24 +2447,14 @@ session_set_mode :: proc(st: ^Session_Table, id: Session_ID, mode_id: string, cl
 	if !valid {
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
-			kind               = .Set_Mode,
-			mode               = mode,
-			mode_notify_client = false,
-		})
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{
+		kind               = .Set_Mode,
+		mode               = mode,
+		mode_notify_client = false,
+	})
+	if !work_now {
 		return
 	}
-	if entry.deferred.len > 0 {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
-			kind               = .Set_Mode,
-			mode               = mode,
-			mode_notify_client = false,
-		})
-		resume_deferred_drain(st, entry, client)
-		return
-	}
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
@@ -2415,24 +2474,14 @@ session_select_mode :: proc(st: ^Session_Table, id: Session_ID, mode_id: string,
 	if !valid {
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
-			kind               = .Set_Mode,
-			mode               = mode,
-			mode_notify_client = true,
-		})
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{
+		kind               = .Set_Mode,
+		mode               = mode,
+		mode_notify_client = true,
+	})
+	if !work_now {
 		return
 	}
-	if entry.deferred.len > 0 {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{
-			kind               = .Set_Mode,
-			mode               = mode,
-			mode_notify_client = true,
-		})
-		resume_deferred_drain(st, entry, client)
-		return
-	}
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
@@ -2528,16 +2577,10 @@ session_toggle_live :: proc(st: ^Session_Table, id: Session_ID, client: ^Client)
 	if !ok || !entry.has_sess || st.dict_error {
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Toggle_Live})
+	work_now, _ := entry_decide_event(st, entry, client, Deferred_Event{kind = .Toggle_Live})
+	if !work_now {
 		return
 	}
-	if entry.deferred.len > 0 {
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Toggle_Live})
-		resume_deferred_drain(st, entry, client)
-		return
-	}
-	begin_entry_callback(entry)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)
@@ -3367,71 +3410,77 @@ handle_session_undo :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^
 	return true
 }
 
-// Enqueue a raw key arriving while a callback/activation is in flight or the queue is non-empty.
-// Returns `consumed = true` when queued (or rejected on overflow without reordering), or `false`
-// when the key may be passed directly to the client (inactive, closing, secure input, or idle
-// non-composing pass-through when the outer call cannot start a composition).
+// Delegate key arrival (work now, enqueue, overflow, close drop, secure wipe, or pass through)
+// to `konbu:core/keyqueue` and synchronize the ring buffer and observability counters.
 @(private = "file")
-enqueue_or_passthrough_raw_key :: proc(
+entry_decide_key :: proc(
 	st: ^Session_Table,
 	entry: ^Session_Entry,
+	client: ^Client,
 	raw: ^Raw_Key_Event,
-) -> bool {
-	if entry == nil || entry.closed {
-		return false
+) -> (work_now: bool, handled: bool) {
+	secure_now := st != nil && st.is_secure_input != nil && st.is_secure_input()
+	has_comp := entry_has_open_composition(entry) || entry.undo_indeterminate || fix_is_open(entry)
+	idle_pt := false
+	if entry.in_flight > 0 && entry.active && !entry.activating && !entry.in_flight_can_compose &&
+	   entry.deferred.len == 0 && !has_comp && !secure_now && !entry.closing && !entry.closed {
+		idle_pt = raw_key_is_idle_passthrough(raw, entry.input_mode, st.latin_keys == .US, &entry.active_keys)
 	}
-	if entry.closing {
-		if entry.in_flight > 0 && (entry_has_open_composition(entry) || entry.undo_indeterminate) &&
-		   !(st != nil && st.is_secure_input != nil && st.is_secure_input()) {
-			entry.queued_keys_dropped_close += 1
-			if st != nil {
-				st.queued_keys_dropped_close += 1
-			}
-			return true
-		}
-		return false
+	s := entry_kq_state(entry)
+	res := kq.key_arrive(&s, secure_now, has_comp, idle_pt)
+	if res.drop_keys {
+		_ = deferred_queue_store_drop_keys(&entry.deferred)
 	}
-	if st != nil && st.is_secure_input != nil && st.is_secure_input() {
-		drop_queued_keys_for_secure(st, entry)
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
-		return false
-	}
-	// Never bypass Konbu while an open composition, unresolved undo mark, open fix flow,
-	// queued event, composing outer call, or activation is still pending: only allow inactive
-	// direct pass-through once nothing can be overwritten or reordered.
-	if !entry.pending_active &&
-	   !entry_has_open_composition(entry) &&
-	   !entry.undo_indeterminate &&
-	   !fix_is_open(entry) &&
-	   entry.deferred.len == 0 &&
-	   !entry.in_flight_can_compose &&
-	   !entry.activating {
-		return false
-	}
-	// Fast pass-through rule (design 12): when nothing is composed, the queue is empty, and the
-	// outer call cannot start a composition (nor is activation in progress), a key that Konbu
-	// would not consume in idle state may pass directly to the client.
-	if entry.active && !entry.activating && !entry.in_flight_can_compose &&
-	   entry.deferred.len == 0 && !entry_has_open_composition(entry) &&
-	   !fix_is_open(entry) && !entry.undo_indeterminate {
-		if raw_key_is_idle_passthrough(raw, entry.input_mode, st.latin_keys == .US, &entry.active_keys) {
-			return false
+	if res.dropped_keys > 0 {
+		entry.queued_keys_dropped_secure += u64(res.dropped_keys)
+		if st != nil {
+			st.queued_keys_dropped_secure += u64(res.dropped_keys)
 		}
 	}
-	if !deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Key, raw_key = raw^}) {
+	if res.push_secure {
+		deferred_queue_store_push(&entry.deferred, Deferred_Event{kind = .Secure_Check})
+	}
+	switch res.decision {
+	case .Pass_Through:
+		entry_apply_kq_state(entry, s)
+		if res.resume_drain {
+			resume_deferred_drain(st, entry, client)
+		}
+		return false, false
+	case .Drop_Close:
+		entry_apply_kq_state(entry, s)
+		entry.queued_keys_dropped_close += 1
+		if st != nil {
+			st.queued_keys_dropped_close += 1
+		}
+		return false, true
+	case .Work_Now:
+		entry_reset_callback_cache(entry)
+		entry_apply_kq_state(entry, s)
+		return true, false
+	case .Enqueue:
+		deferred_queue_store_push(&entry.deferred, Deferred_Event{kind = .Key, raw_key = raw^})
+		entry_apply_kq_state(entry, s)
+		entry.queued_keys_enqueued += 1
+		if st != nil {
+			st.queued_keys_enqueued += 1
+		}
+		if res.resume_drain {
+			resume_deferred_drain(st, entry, client)
+		}
+		return false, true
+	case .Overflow:
+		entry_apply_kq_state(entry, s)
 		entry.key_queue_overflows += 1
 		if st != nil {
 			st.key_queue_overflows += 1
 		}
-		// Never return false on overflow: passing an overflowing key ahead of queued keys
-		// would reorder text and overwrite active marked text.
-		return true
+		if res.resume_drain {
+			resume_deferred_drain(st, entry, client)
+		}
+		return false, true
 	}
-	entry.queued_keys_enqueued += 1
-	if st != nil {
-		st.queued_keys_enqueued += 1
-	}
-	return true
+	return false, false
 }
 
 // Entry point for captured NSEvent keyDown events (`imp_handle_event`).
@@ -3450,34 +3499,17 @@ session_handle_raw_key :: proc(
 	if !ok || !entry.has_sess {
 		return false
 	}
-	if entry.closing {
-		if entry.in_flight > 0 && (entry_has_open_composition(entry) || entry.undo_indeterminate) &&
-		   !(st.is_secure_input != nil && st.is_secure_input()) {
-			entry.queued_keys_dropped_close += 1
-			st.queued_keys_dropped_close += 1
-			return true
-		}
-		return false
-	}
-	if entry.in_flight > 0 || entry.activating {
-		return enqueue_or_passthrough_raw_key(st, entry, raw)
-	}
-	if entry.deferred.len > 0 {
-		ret := enqueue_or_passthrough_raw_key(st, entry, raw)
-		resume_deferred_drain(st, entry, client)
-		return ret
-	}
-	if !entry.active {
-		return false
+	work_now, handled := entry_decide_key(st, entry, client, raw)
+	if !work_now {
+		return handled
 	}
 
-	begin_entry_callback(entry, can_compose = true)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 
 	consumed := session_process_raw_key_inner(st, entry, gc, raw)
-	if !consumed && entry.deferred.len > 0 && !entry.closed && !entry.closing &&
-	   entry.has_sess && !entry.sess.comp.secure {
+	s_post := entry_kq_state(entry)
+	if kq.deliver_unconsumed(&s_post, consumed, !entry.has_sess || entry.sess.comp.secure) {
 		if enter_secure_if_needed_entry(st, entry, gc) {
 			drop_queued_keys_for_secure(st, entry)
 		} else if !entry.closed && !entry.closing {
@@ -3615,42 +3647,21 @@ session_handle_key :: proc(
 	if !ok || !entry.has_sess {
 		return false
 	}
-	if entry.closing {
-		if entry.in_flight > 0 && (entry_has_open_composition(entry) || entry.undo_indeterminate) &&
-		   !(st != nil && st.is_secure_input != nil && st.is_secure_input()) {
-			entry.queued_keys_dropped_close += 1
-			if st != nil {
-				st.queued_keys_dropped_close += 1
-			}
-			return true
-		}
-		return false
-	}
-	if entry.in_flight > 0 || entry.activating {
-		raw := Raw_Key_Event{is_direct = true, direct_key = key}
-		return enqueue_or_passthrough_raw_key(st, entry, &raw)
-	}
-	if entry.deferred.len > 0 {
-		raw := Raw_Key_Event{is_direct = true, direct_key = key}
-		ret := enqueue_or_passthrough_raw_key(st, entry, &raw)
-		resume_deferred_drain(st, entry, client)
-		return ret
-	}
-	if !entry.active {
-		return false
+	raw := Raw_Key_Event{is_direct = true, direct_key = key}
+	work_now, handled := entry_decide_key(st, entry, client, &raw)
+	if !work_now {
+		return handled
 	}
 
-	begin_entry_callback(entry, can_compose = true)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 
 	consumed := session_handle_key_inner(st, entry, gc, key, fix_fallthrough_key, from_event, predict_verified = false)
-	if !consumed && entry.deferred.len > 0 && !entry.closed && !entry.closing &&
-	   entry.has_sess && !entry.sess.comp.secure {
+	s_post := entry_kq_state(entry)
+	if kq.deliver_unconsumed(&s_post, consumed, !entry.has_sess || entry.sess.comp.secure) {
 		if enter_secure_if_needed_entry(st, entry, gc) {
 			drop_queued_keys_for_secure(st, entry)
 		} else if !entry.closed && !entry.closing {
-			raw := Raw_Key_Event{is_direct = true, direct_key = key}
 			deliver_unconsumed_key(st, entry, gc, &raw)
 			consumed = true
 		}

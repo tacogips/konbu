@@ -7,6 +7,7 @@ import "core:c"
 import NS "core:sys/darwin/Foundation"
 import ObjC "core:sys/darwin/ObjectiveC"
 import native_menu "gekko:native_menu"
+import kq "konbu:core/keyqueue"
 import "konbu:engine"
 import "konbu:panel"
 import "konbu:worker"
@@ -625,25 +626,44 @@ imp_activate_server :: proc "c" (
 	}
 
 	entry, found := session_table_lookup(&g_session_table, id)
-	if !found || entry.closing {
+	if !found {
 		send(&sup, _cmd, sender)
 		return
 	}
-	if entry.in_flight > 0 || entry.activating {
-		// Enqueue activation BEFORE calling super so any key arriving during super or the outer
-		// call is queued strictly after this activation and never runs before activation finishes.
-		entry.pending_active = true
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
+	s := entry_kq_state(entry)
+	res := kq.event_arrive(&s, .Activate)
+	switch res.decision {
+	case .Ignore:
 		send(&sup, _cmd, sender)
 		return
-	}
-	if entry.deferred.len > 0 {
-		// Earlier drain stopped at MAX_DEFERRED_DRAIN_OPS: enqueue Activate at tail to preserve
-		// FIFO order, guard `[super activateServer:]`, and resume draining when super returns.
-		entry.activating = true
-		entry.pending_active = true
-		_ = deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Activate})
-		begin_entry_callback(entry)
+	case .Enqueue, .Full:
+		if res.decision == .Enqueue {
+			deferred_queue_store_push(&entry.deferred, Deferred_Event{kind = .Activate})
+		}
+		entry_apply_kq_state(entry, s)
+		if res.resume_drain {
+			// Earlier drain stopped at MAX_DEFERRED_DRAIN_OPS: guard `[super activateServer:]`
+			// and resume draining (including Activate at tail) when super returns.
+			begin_entry_callback(entry)
+			send(&sup, _cmd, sender)
+
+			objc_c: Client
+			client: ^Client = nil
+			if !entry.closed {
+				client = resolve_callback_client(entry, sender, &objc_c)
+			}
+			gc_buf: Client
+			gc := guarded_client(entry, client, &gc_buf)
+			finish_entry_callback(&g_session_table, entry, gc)
+			return
+		}
+		send(&sup, _cmd, sender)
+		return
+	case .Work_Now:
+		// Guard `[super activateServer:]` as well as `session_activate_inner` so a key arriving
+		// re-entrantly inside `super` is queued and processed strictly after activation completes.
+		entry_reset_callback_cache(entry)
+		entry_apply_kq_state(entry, s)
 		send(&sup, _cmd, sender)
 
 		objc_c: Client
@@ -653,30 +673,11 @@ imp_activate_server :: proc "c" (
 		}
 		gc_buf: Client
 		gc := guarded_client(entry, client, &gc_buf)
-		entry.activating = false
+		if !entry.closed {
+			session_activate_inner(&g_session_table, entry, gc)
+		}
 		finish_entry_callback(&g_session_table, entry, gc)
-		return
 	}
-
-	// Guard `[super activateServer:]` as well as `session_activate_inner` so a key arriving
-	// re-entrantly inside `super` is queued and processed strictly after activation completes.
-	entry.activating = true
-	entry.pending_active = true
-	begin_entry_callback(entry)
-	send(&sup, _cmd, sender)
-
-	objc_c: Client
-	client: ^Client = nil
-	if !entry.closed {
-		client = resolve_callback_client(entry, sender, &objc_c)
-	}
-	gc_buf: Client
-	gc := guarded_client(entry, client, &gc_buf)
-	if !entry.closed {
-		session_activate_inner(&g_session_table, entry, gc)
-	}
-	entry.activating = false
-	finish_entry_callback(&g_session_table, entry, gc)
 }
 
 @(private = "file")
@@ -1066,16 +1067,10 @@ imp_will_close :: proc "c" (self: rawptr, _cmd: NS.SEL) {
 		if entry, ok := session_table_lookup(&g_session_table, id); ok && !entry.closed {
 			// Mark closing before committing so any key arriving during willClose's commit
 			// cannot replace active marked text or enqueue new work into a closing controller.
-			entry.closing = true
-			entry.pending_active = false
 			if entry.in_flight == 0 && entry.has_sess && !entry.sess.comp.secure &&
 			   (entry.sess.comp.mode != .Empty || entry.sess.kana_state.pending_len > 0 ||
 			    entry.sess.comp.pending_insert > 0 || entry.undo_indeterminate) {
-				dropped_close := deferred_queue_clear(&entry.deferred)
-				if dropped_close > 0 {
-					entry.queued_keys_dropped_close += u64(dropped_close)
-					g_session_table.queued_keys_dropped_close += u64(dropped_close)
-				}
+				clear_entry_queue_for_close(&g_session_table, entry, mark_closed = false)
 				client_obj := intrinsics.objc_send(rawptr, Id(self), "client")
 				objc_c: Client
 				client := resolve_callback_client(entry, client_obj, &objc_c)

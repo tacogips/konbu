@@ -1,0 +1,7 @@
+{
+  "spec": "specs/keyqueue_spec.qnt",
+  "module": "keyqueue_spec",
+  "package": "main",
+  "prefix": "keyqueue",
+  "action": { "var": "last" }
+}

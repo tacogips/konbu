@@ -875,25 +875,13 @@ session_start_check :: proc(st: ^Session_Table, id: Session_ID, client: ^Client)
 		return false
 	}
 	entry, ok := session_table_lookup(st, id)
-	if !ok || !entry.has_sess || entry.closed || entry.closing {
+	if !ok || !entry.has_sess || entry.closed {
 		return false
 	}
-	if !entry.active && !entry.activating && !entry.pending_active {
-		return false
+	work_now, accepted := entry_decide_event(st, entry, client, Deferred_Event{kind = .Start_Check})
+	if !work_now {
+		return accepted
 	}
-	if entry.in_flight > 0 || entry.activating {
-		return deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Start_Check})
-	}
-	if entry.deferred.len > 0 {
-		pushed := deferred_queue_push(&entry.deferred, Deferred_Event{kind = .Start_Check})
-		resume_deferred_drain(st, entry, client)
-		return pushed
-	}
-	if !entry.active {
-		return false
-	}
-
-	begin_entry_callback(entry, can_compose = true)
 	gc_buf: Client
 	gc := guarded_client(entry, client, &gc_buf)
 	defer finish_entry_callback(st, entry, gc)

@@ -186,6 +186,47 @@
         "steps": 50,
         "seed": 42
       }
+    },
+    "keyqueue": {
+      "kind": "quint",
+      "extracted": "specs/extracted/keyqueue.qnt",
+      "spec": "specs/keyqueue_spec.qnt",
+      "module": "keyqueue_spec",
+      "verify_modules": [
+        {"module": "keyqueue_check_spec"}
+      ],
+      "depth": 8,
+      "witnesses": [
+        "full_queue_witness",
+        "reserved_slot_used_witness",
+        "resume_after_drain_limit_witness",
+        "secure_wipe_witness",
+        "close_during_drain_witness",
+        "unconsumed_before_queued_witness",
+        "commit_mode_between_keys_witness",
+        "activate_queues_key_witness",
+        "close_drop_in_comp_witness"
+      ],
+      "action_tags": {
+        "do_key_arrive": "KeyArrive",
+        "do_event_arrive": "EventArrive",
+        "do_begin_callback": "BeginCallback",
+        "do_deliver_unconsumed": "DeliverUnconsumed",
+        "do_begin_drain": "BeginDrain",
+        "do_pop": "Pop",
+        "do_end_callback": "EndCallback",
+        "do_resume": "Resume",
+        "do_drop_keys_secure": "DropKeysSecure",
+        "do_clear_for_close": "ClearForClose",
+        "do_set_active": "SetActive"
+      },
+      "replay": {
+        "dir": "replay/keyqueue",
+        "manifest": "replay/keyqueue/raven.model.json",
+        "traces": 250,
+        "steps": 45,
+        "seed": 42
+      }
     }
   },
   "procedures": {
@@ -1016,6 +1057,50 @@
     "fix.end": {
       "quint": ["do_end"],
       "spec": "specs/fix_spec.qnt"
+    },
+    "keyqueue.key_arrive": {
+      "quint": ["do_key_arrive"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.event_arrive": {
+      "quint": ["do_event_arrive"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.begin_callback": {
+      "quint": ["do_begin_callback"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.deliver_unconsumed": {
+      "quint": ["do_deliver_unconsumed"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.begin_drain": {
+      "quint": ["do_begin_drain"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.pop": {
+      "quint": ["do_pop"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.end_callback": {
+      "quint": ["do_end_callback"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.resume": {
+      "quint": ["do_resume"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.drop_keys_secure": {
+      "quint": ["do_drop_keys_secure"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.clear_for_close": {
+      "quint": ["do_clear_for_close"],
+      "spec": "specs/keyqueue_spec.qnt"
+    },
+    "keyqueue.set_active": {
+      "quint": ["do_set_active"],
+      "spec": "specs/keyqueue_spec.qnt"
     }
   },
   "equivalent_mutants": [

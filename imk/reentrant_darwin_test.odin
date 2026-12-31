@@ -2194,3 +2194,68 @@ test_review_r2_undo_indeterminate_deactivate_and_start_check_activation :: proc(
 		fix_end_session(st, entry)
 	}
 }
+
+// Regression tests for core/keyqueue integration edge cases:
+// 1. Secure input turning on while paused with only queued keys wipes keys, runs
+//    enter_secure_if_needed_entry, and leaves entry.in_flight == 0.
+// 2. Full lifecycle queue (DEFERRED_EVENT_CAP) does not mutate pending_active on rejected Deactivate.
+@(test)
+test_keyqueue_secure_after_pause_and_full_lifecycle_pending_active :: proc(t: ^testing.T) {
+	md := build_reent_mock_dict()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	g_reent_clock_ns = 10_000_000_000
+	g_reent_secure = false
+	st.now_mono_ns = reent_clock_hook
+	st.is_secure_input = reent_secure_hook
+	defer { g_reent_secure = false }
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	controller_activate(ctl)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+
+	// Case 1: Paused queue containing only keys (in_flight == 0, len == 2) + secure input.
+	deferred_queue_store_push(&entry.deferred, Deferred_Event{kind = .Key, raw_key = Raw_Key_Event{is_direct = true, direct_key = engine.Key{kind = .Char, r = 'a'}}})
+	deferred_queue_store_push(&entry.deferred, Deferred_Event{kind = .Key, raw_key = Raw_Key_Event{is_direct = true, direct_key = engine.Key{kind = .Char, r = 'i'}}})
+	g_reent_secure = true
+	testing.expect(t, enter_secure_if_needed(st, id, &c))
+	testing.expect_value(t, entry.in_flight, 0)
+	testing.expect_value(t, entry.deferred.len, 0)
+	testing.expect_value(t, entry.deferred.key_count, 0)
+	testing.expect_value(t, entry.queued_keys_dropped_secure, u64(2))
+	testing.expect(t, entry.sess.comp.secure)
+	g_reent_secure = false
+	testing.expect(t, !enter_secure_if_needed(st, id, &c))
+
+	// Case 2: Total queue completely full (DEFERRED_EVENT_CAP) -> rejected Deactivate keeps pending_active == true.
+	begin_entry_callback(entry)
+	for _ in 0 ..< DEFERRED_EVENT_CAP {
+		deferred_queue_store_push(&entry.deferred, Deferred_Event{kind = .Commit})
+	}
+	testing.expect_value(t, entry.deferred.len, DEFERRED_EVENT_CAP)
+	testing.expect(t, entry.pending_active)
+	session_deactivate(st, id, &c)
+	testing.expect(t, entry.pending_active)
+	_ = deferred_queue_clear(&entry.deferred)
+	gc_buf: Client
+	gc := guarded_client(entry, &c, &gc_buf)
+	finish_entry_callback(st, entry, gc)
+	testing.expect_value(t, entry.in_flight, 0)
+}

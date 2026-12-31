@@ -146,6 +146,45 @@
         "steps": 20,
         "seed": 42
       }
+    ],
+    "specs/keyqueue_spec.qnt": [
+      {
+        "main": "keyqueue_spec",
+        "invariant": "safe",
+        "samples": 5000,
+        "traces": 250,
+        "steps": 45,
+        "seed": 42,
+        "refute": [
+          "full_queue_witness",
+          "reserved_slot_used_witness",
+          "resume_after_drain_limit_witness",
+          "secure_wipe_witness",
+          "close_during_drain_witness",
+          "unconsumed_before_queued_witness",
+          "commit_mode_between_keys_witness",
+          "activate_queues_key_witness",
+          "close_drop_in_comp_witness"
+        ]
+      },
+      {
+        "main": "keyqueue_check_spec",
+        "verify": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      },
+      {
+        "main": "keyqueue_old_spec",
+        "refute": [
+          "safe"
+        ],
+        "samples": 100,
+        "steps": 20,
+        "seed": 42
+      }
     ]
   },
   "replays": {
@@ -164,6 +203,12 @@
     "replay/fix": {
       "models": [
         "specs/fix_spec.qnt"
+      ],
+      "inputs": []
+    },
+    "replay/keyqueue": {
+      "models": [
+        "specs/keyqueue_spec.qnt"
       ],
       "inputs": []
     }

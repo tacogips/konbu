@@ -43,6 +43,11 @@
       "all_packages": false,
       "mode": "pool"
     },
+    "keyqueue": {
+      "entry": "core/keyqueue",
+      "all_packages": false,
+      "mode": "pool"
+    },
     "verify": {
       "entry": "core/verify",
       "all_packages": false,
@@ -143,6 +148,12 @@
       "test_group": "fix"
     },
     {
+      "path": "core/keyqueue",
+      "kind": "core",
+      "portable": true,
+      "test_group": "keyqueue"
+    },
+    {
       "path": "core/verify",
       "kind": "core",
       "portable": true,
@@ -178,6 +189,7 @@
       "forbid": [
         "core/request",
         "core/fix",
+        "core/keyqueue",
         "model/bpe",
         "model/gpt2",
         "model/gpt2/metal",
@@ -203,6 +215,7 @@
         "core/request",
         "core/compose",
         "core/kana",
+        "core/keyqueue",
         "imk",
         "worker",
         "panel",
@@ -242,6 +255,7 @@
       "forbid": [
         "core/request",
         "core/fix",
+        "core/keyqueue",
         "imk",
         "vendor/raven/cli",
         "quint-odin",
@@ -273,6 +287,7 @@
       "forbid": [
         "core/request",
         "core/fix",
+        "core/keyqueue",
         "imk",
         "vendor/raven/cli",
         "quint-odin",
@@ -311,6 +326,15 @@
       "kind": "replay",
       "require": ["core/fix", "quint-odin"],
       "allow_core": ["core/fix"],
+      "forbid_other_core": true,
+      "forbid": ["vendor/raven/cli", "vendor/gekko"],
+      "forbid_tests_under": ["core"]
+    },
+    {
+      "path": "replay/keyqueue",
+      "kind": "replay",
+      "require": ["core/keyqueue", "quint-odin"],
+      "allow_core": ["core/keyqueue"],
       "forbid_other_core": true,
       "forbid": ["vendor/raven/cli", "vendor/gekko"],
       "forbid_tests_under": ["core"]
@@ -447,6 +471,7 @@
         "core/text",
         "core/kana",
         "core/fix",
+        "core/keyqueue",
         "engine",
         "correct",
         "model",

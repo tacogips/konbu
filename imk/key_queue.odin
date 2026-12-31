@@ -2,6 +2,7 @@ package imk
 
 import "core:unicode/utf8"
 import "konbu:core/kana"
+import kq "konbu:core/keyqueue"
 import "konbu:engine"
 import "konbu:settings"
 
@@ -42,9 +43,9 @@ KEYCODE_UP            :: u16(0x7E)
 // Bounded per-session FIFO queue capacity for keys arriving during an open client call.
 // Extra slots beyond KEY_QUEUE_CAP keep lifecycle callbacks (commit, deactivate, activate,
 // mode switch, secure check) queueable even when the key queue is full.
-KEY_QUEUE_CAP          :: 256
-DEFERRED_EVENT_CAP     :: 272
-MAX_DEFERRED_DRAIN_OPS :: 512
+KEY_QUEUE_CAP          :: int(kq.DEFAULT_KEY_CAP)
+DEFERRED_EVENT_CAP     :: int(kq.DEFAULT_TOTAL_CAP)
+MAX_DEFERRED_DRAIN_OPS :: int(kq.DEFAULT_DRAIN_LIMIT)
 
 // Pure value copy of an AppKit NSEvent keyDown (no retained NSEvent, zero heap allocations).
 // Captured once on arrival so translation uses the exact session state valid when dequeued.
@@ -90,12 +91,33 @@ Deferred_Queue :: struct {
 }
 
 @(private = "package")
-deferred_queue_push :: proc(q: ^Deferred_Queue, ev: Deferred_Event) -> bool {
-	if q == nil || q.len >= DEFERRED_EVENT_CAP {
-		return false
+deferred_event_kq_kind :: proc(kind: Deferred_Event_Kind) -> kq.Event_Kind {
+	switch kind {
+	case .Key:          return .Key
+	case .Commit:       return .Commit
+	case .Activate:     return .Activate
+	case .Deactivate:   return .Deactivate
+	case .Set_Mode:     return .Mode
+	case .Toggle_Live:  return .Mode
+	case .Secure_Check: return .Secure_Check
+	case .Start_Check:  return .Start_Check
 	}
-	if ev.kind == .Key && q.key_count >= KEY_QUEUE_CAP {
-		return false
+	return .Commit
+}
+
+@(private = "package")
+deferred_queue_peek_kind :: proc(q: ^Deferred_Queue) -> (kq.Event_Kind, bool) {
+	if q == nil || q.len <= 0 {
+		return .Commit, false
+	}
+	return deferred_event_kq_kind(q.items[q.head].kind), true
+}
+
+// Ring-buffer storage primitives synchronized with decisions made by `konbu:core/keyqueue`.
+@(private = "package")
+deferred_queue_store_push :: proc(q: ^Deferred_Queue, ev: Deferred_Event) {
+	if q == nil || q.len >= DEFERRED_EVENT_CAP {
+		return
 	}
 	tail := (q.head + q.len) % DEFERRED_EVENT_CAP
 	q.items[tail] = ev
@@ -103,11 +125,10 @@ deferred_queue_push :: proc(q: ^Deferred_Queue, ev: Deferred_Event) -> bool {
 	if ev.kind == .Key {
 		q.key_count += 1
 	}
-	return true
 }
 
 @(private = "package")
-deferred_queue_pop :: proc(q: ^Deferred_Queue) -> (ev: Deferred_Event, ok: bool) {
+deferred_queue_store_pop :: proc(q: ^Deferred_Queue) -> (ev: Deferred_Event, ok: bool) {
 	if q == nil || q.len <= 0 {
 		return {}, false
 	}
@@ -126,21 +147,19 @@ deferred_queue_pop :: proc(q: ^Deferred_Queue) -> (ev: Deferred_Event, ok: bool)
 }
 
 @(private = "package")
-deferred_queue_clear :: proc(q: ^Deferred_Queue) -> (dropped_keys: int) {
+deferred_queue_store_clear :: proc(q: ^Deferred_Queue) {
 	if q == nil {
-		return 0
+		return
 	}
-	dropped_keys = q.key_count
 	q.head = 0
 	q.len = 0
 	q.key_count = 0
-	return dropped_keys
 }
 
-// Remove all queued `.Key` events while preserving queued lifecycle events in order
-// (used when secure input turns on so mode/live updates still drain cleanly without typing keys).
+// Remove all queued `.Key` events from the ring buffer while preserving queued lifecycle events
+// in FIFO order (called when `core/keyqueue` wipes queued keys for secure input).
 @(private = "package")
-deferred_queue_drop_keys :: proc(q: ^Deferred_Queue) -> (dropped_keys: int) {
+deferred_queue_store_drop_keys :: proc(q: ^Deferred_Queue) -> (dropped_keys: int) {
 	if q == nil || q.len == 0 || q.key_count == 0 {
 		return 0
 	}
@@ -163,6 +182,23 @@ deferred_queue_drop_keys :: proc(q: ^Deferred_Queue) -> (dropped_keys: int) {
 		q.items[i] = kept[i]
 	}
 	return dropped_keys
+}
+
+@(private = "package")
+deferred_queue_clear :: proc(q: ^Deferred_Queue) -> (dropped_keys: int) {
+	if q == nil {
+		return 0
+	}
+	s := kq.State{
+		key_cap     = kq.DEFAULT_KEY_CAP,
+		total_cap   = kq.DEFAULT_TOTAL_CAP,
+		drain_limit = kq.DEFAULT_DRAIN_LIMIT,
+		len         = u16(q.len),
+		key_count   = u16(q.key_count),
+	}
+	dropped := kq.clear_for_close(&s, false)
+	deferred_queue_store_clear(q)
+	return int(dropped)
 }
 
 // True iff a deferred stop (commit, deactivate, or secure check) sits ahead of any
