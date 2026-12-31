@@ -596,33 +596,36 @@ test_calm_ambiguous_english_model_decision_no_flash :: proc(t: ^testing.T) {
 			saw_en_flash = true
 		}
 	}
-	testing.expect(t, ctrl_en.english_score_calls >= 1, "model ENGLISH_ROUND must have run for ambiguous 'make'")
+	// Point 6: while typing "makeru" at 90ms intervals (< CALM_PAUSE_MS), no pause fires so
+	// zero ENGLISH_ROUND calls are wasted on intermediate prefixes and nothing flashes!
+	testing.expect_value(t, ctrl_en.english_score_calls, 0)
 	testing.expect(t, !saw_en_flash, "ambiguous 'make' or 'maker' must not flash while typing 'makeru'")
 	testing.expect_value(t, host_marked_text(&fc_en), "まける")
 	testing.expect(t, send_key(ctl_en, engine.Key{kind = .Escape}))
 	testing.expect(t, send_key(ctl_en, engine.Key{kind = .Escape}))
 
-	// Typing "make" + worker decision + pause shows "make" once; before pause, Return commits "make".
+	// Typing "make" + calm pause launches ENGLISH_ROUND once and shows "make" once; Enter commits "make".
 	for ch in "make" {
 		testing.expect(t, send_key(ctl_en, engine.Key{kind = .Char, r = ch, latin = u8(ch)}))
 	}
 	testing.expect(t, pump_entry_idle(entry_en, 2 * time.Second))
 	testing.expect_value(t, host_marked_text(&fc_en), "まけ")
-	marks_pre_en_pause := fc_en.set_marked_calls
 	g_calm_clock_ns += CALM_PAUSE_MS * 1_000_000
 	session_calm_timer_poll(st)
+	testing.expect(t, pump_entry_idle(entry_en, 2 * time.Second))
+	testing.expect(t, ctrl_en.english_score_calls >= 1, "model ENGLISH_ROUND must run at calm pause for 'make'")
 	testing.expect_value(t, host_marked_text(&fc_en), "make")
-	testing.expect_value(t, fc_en.set_marked_calls, marks_pre_en_pause + 1)
 	testing.expect(t, send_key(ctl_en, engine.Key{kind = .Enter}))
 	testing.expect_value(t, fake_client_text(&fc_en), "I want to make")
 
+	// Before calm pause, Return commits Japanese without waiting for an English decision.
 	for ch in "make" {
 		testing.expect(t, send_key(ctl_en, engine.Key{kind = .Char, r = ch, latin = u8(ch)}))
 	}
 	testing.expect(t, pump_entry_idle(entry_en, 2 * time.Second))
 	testing.expect_value(t, host_marked_text(&fc_en), "まけ")
 	testing.expect(t, send_key(ctl_en, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc_en), "I want to makemake")
+	testing.expect_value(t, fake_client_text(&fc_en), "I want to make負け")
 }
 
 // ---------------------------------------------------------------------------

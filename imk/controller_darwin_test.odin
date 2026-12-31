@@ -4890,7 +4890,7 @@ test_kana_event_boundaries :: proc(t: ^testing.T) {
 	question_forms := [?]string{"¿", "?", "？"}
 	for text in question_forms {
 		key, matched := translate_nsevent(make_raw_char_event(text, 0x2C, question_flags), true)
-		testing.expect(t, matched && key.r == '？' && key.jis_kana)
+		testing.expect(t, matched && key.r == '?' && key.jis_kana && key.latin == '?')
 	}
 	latin, latin_ok := translate_nsevent(make_raw_char_event("¿", 0x2C, question_flags), false)
 	testing.expect(t, latin_ok && latin.r == '¿' && !latin.jis_kana)
@@ -5526,7 +5526,8 @@ test_u4_undo_in_imk_range_mode_all_scenarios :: proc(t: ^testing.T) {
 
 			testing.expect(t, send_ascii_string(ctrl, "kikai"))
 			testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
-			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // 機械
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // kikai (index 1 under Point 5)
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // 機械 (index 2)
 			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter})) // one-Return commit of 機械
 			testing.expect_value(t, fake_client_text(&fc), "abcde機械")
 			testing.expect(t, !fc.has_marked)
@@ -5537,6 +5538,7 @@ test_u4_undo_in_imk_range_mode_all_scenarios :: proc(t: ^testing.T) {
 			fc.last_first_rect_req = NOT_FOUND_RANGE
 			testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
 			testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{5, 2})
+			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // kikai
 			testing.expect(t, send_key(ctrl, engine.Key{kind = .Down}))  // 機械
 			testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 			testing.expect_value(t, fake_client_text(&fc), "abcde機械")
@@ -6066,10 +6068,10 @@ test_kana_shift_quote_and_review_fixes :: proc(t: ^testing.T) {
 	//    keeps 'ヶ' when event char is '*' (JIS keyboard), and does not disturb JIS Shift+2,
 	//    unshifted 0x27 ('け'), Romaji mode, choose_digits, or fix_showing.
 	us_quote, us_ok := translate_nsevent(make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT), true)
-	testing.expect(t, us_ok && us_quote.r == '"' && !us_quote.jis_kana && us_quote.latin == 0)
+	testing.expect(t, us_ok && us_quote.r == '"' && !us_quote.jis_kana && us_quote.latin == '"')
 
 	jis_ke, jis_ok := translate_nsevent(make_raw_char_event("*", 0x27, NSEVENT_MOD_SHIFT), true)
-	testing.expect(t, jis_ok && jis_ke.r == 'ヶ' && jis_ke.jis_kana && jis_ke.latin == 0)
+	testing.expect(t, jis_ok && jis_ke.r == 'ヶ' && jis_ke.jis_kana && jis_ke.latin == '*')
 
 	jis_shift2, s2_ok := translate_nsevent(make_raw_char_event("\"", 0x13, NSEVENT_MOD_SHIFT), true)
 	testing.expect(t, s2_ok && jis_shift2.r == 'ふ' && jis_shift2.jis_kana)
@@ -6244,7 +6246,8 @@ test_kana_shift_quote_and_review_fixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"")
 
 		// Typing an English word ("hello") then Option+Shift+0x27 clears whole-composition English
-		// auto-switch while preserving "hello" at slot 2 in the segment candidate list.
+		// auto-switch (model_off = true) while offering whole-composition `hello"` at slot 2 and
+		// segment 0's `hello` at slot 3.
 		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("h", 0x04))) // く
 		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("e", 0x0E))) // い
 		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("l", 0x25))) // り
@@ -6255,8 +6258,8 @@ test_kana_shift_quote_and_review_fixes :: proc(t: ^testing.T) {
 		testing.expect(t, entry.sess.english == engine.English_Word{})
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
 		hello_cands, _ := engine.session_seg_candidates(&entry.sess)
-		testing.expect(t, len(hello_cands) >= 2 && hello_cands[1].surface == "hello")
-		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("2", u16(0x13))))
+		testing.expect(t, len(hello_cands) >= 3 && hello_cands[1].surface == "hello\"" && hello_cands[2].surface == "hello")
+		testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("3", u16(0x14))))
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 		testing.expect_value(t, fake_client_text(&fc_k), "\"橋\"橋\"\"al\"hello\"")
 

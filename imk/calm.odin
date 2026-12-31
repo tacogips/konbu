@@ -678,8 +678,10 @@ calm_sync_entry_pause :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 		return
 	}
 	gen := entry.sess.comp.gen
+	empty_pair_buf: [16]u8
+	_, want_empty_pair := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:])
 	need_pause := (entry.calm.pause_applied_gen != gen) &&
-		(entry.active_ticket != 0 || calm_differs_from_real(entry))
+		(entry.active_ticket != 0 || calm_differs_from_real(entry) || entry_needs_pause_english(st, entry) || (want_empty_pair && !entry.sess.english.visible))
 	if need_pause {
 		base_ns := entry.calm.last_key_ns
 		if base_ns == 0 {
@@ -920,6 +922,15 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 	entry.calm.pause_applied_gen = gen
 	entry.calm.nonfinal_updated_gen = gen
 
+	// General empty-pair rule: when a matched empty pair (`ょを` -> `()`, `゛゜` -> `[]`, etc.)
+	// leaves no valid Japanese reading of the whole, switch to the pair on calm pause.
+	if !entry.sess.english.visible {
+		empty_pair_buf: [16]u8
+		if pair_surf, pok := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:]); pok {
+			_ = engine.session_set_pair_preview(&entry.sess, pair_surf)
+		}
+	}
+
 	real_buf: [2048]u8
 	real_txt, rok := capture_real_marked(entry, real_buf[:])
 	if !rok || len(real_txt) == 0 {
@@ -929,23 +940,60 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 	prev_txt, has_prev := calm_render_current(entry, prev_buf[:])
 	if has_prev && real_txt == prev_txt {
 		_ = calm_sync_from_real(st, entry)
-		return
+	} else {
+		entry.calm.in_pause_update = true
+		mstat, accepted, called := set_client_marked_combined_ex(st, entry, gc, real_txt)
+		if entry.closed {
+			return
+		}
+		entry.calm.in_pause_update = false
+		if accepted && mstat != .Refused {
+			_ = calm_sync_from_real(st, entry)
+			if called {
+				entry.calm.pause_updates_drawn += 1
+			}
+			engine.session_scrub_buffers(&entry.sess)
+		}
 	}
 
-	entry.calm.in_pause_update = true
-	mstat, accepted, called := set_client_marked_combined_ex(st, entry, gc, real_txt)
-	if entry.closed {
+	// Point 6: launch the additional English/symbol/pair judgement at most once per pause
+	// (when Round 1 has already finished; if Round 1 is still in flight, its result handler
+	// will launch it once because `pause_applied_gen == gen`).
+	if !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
+		_ = publish_pause_english_decision(st, entry, gen, for_choose = false)
+	}
+}
+
+// Immediately trigger any armed calm pause for `id` without waiting wall-clock CALM_PAUSE_MS
+// (used by deterministic evaluations and unit tests).
+session_fire_pause_now :: proc(st: ^Session_Table, id: Session_ID) {
+	if st == nil || !st.initialized {
 		return
 	}
-	entry.calm.in_pause_update = false
-	if !accepted || mstat == .Refused {
+	entry, found := session_table_lookup(st, id)
+	if !found || !entry.active || !entry.has_sess || entry.closed || entry.in_flight > 0 {
 		return
 	}
-	_ = calm_sync_from_real(st, entry)
-	if called {
-		entry.calm.pause_updates_drawn += 1
+	gen := entry.sess.comp.gen
+	if !entry_in_calm_live_edit(entry) || entry.mark_state == .None || entry.sess.comp.reading == 0 {
+		return
 	}
-	engine.session_scrub_buffers(&entry.sess)
+	if entry.calm.pause_applied_gen == gen {
+		return
+	}
+	c_val: Client
+	client := resolve_session_client(st, entry, &c_val)
+	if client == nil {
+		return
+	}
+	begin_entry_callback(entry)
+	gc_buf: Client
+	gc := guarded_client(entry, client, &gc_buf)
+	if !enter_secure_if_needed_entry(st, entry, gc) && !entry.closed {
+		calm_fire_pause_entry(st, entry, gc, gen)
+	}
+	finish_entry_callback(st, entry, gc)
+	sync_calm_timer(st)
 }
 
 // Poll and fire all due calm timers (dictionary fallback and typing pause) across live sessions.

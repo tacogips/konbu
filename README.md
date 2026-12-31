@@ -61,45 +61,58 @@ In live conversion mode (Romaji or Kana), typing stays calm without mid-word fli
 - The unfinished last segment converts when a following segment starts or after a short typing pause (`120 ms`), and once shown converted it never falls back to kana when more is typed.
 - Pressing Return, Space, arrows, digits, Escape, function keys, changing focus, or triggering automatic long-text commits immediately takes the real current conversion, so committed text, candidates, and undo always match. Classic Space conversion is unchanged.
 
-For English words and typed Latin letters in Japanese modes:
-- **In Kana mode with an active model**, whenever the whole composition consists
-  of 2 or more Latin letter keys only (such as `alt`, `konbu`, `ok`, or
-  `GitHub`), the language model judges `(best Japanese text, typed letters)`
-  using Self-LM without any word list and switches on the calm typing pause when
-  the letters clearly win (`d > 0.5`). Before the decision, Japanese is shown
-  and Return commits Japanese; after it, Return commits the letters, Undo
-  restores the Japanese reading (with both in the Space list), and typing a
-  digit, symbol, or voicing key returns to Japanese. Without a model, the
-  spelling lookup rule stays active.
-- **In Romaji mode**, live preview before Space is unchanged: unambiguous
-  3–48 letter English words (`Hello`, `keyboard`) appear on pause, while
-  ambiguous words (`make`, `you`, `name`, `data`, `time`) switch only when the
-  language model decides surrounding context calls for English.
-- **In the candidate list (Space)**, the exact typed letters (2+ letters,
-  preserving capitalization) are always offered alongside Japanese candidates and
-  never displaced by model re-ranking:
-  - In **Kana mode** with an active model, the typed spelling leads the
-    candidate list (index 0, with the best Japanese second) unless Japanese is
-    nearly certain against the letters (`P >= 95%`, `d <= -0.5 * ln(19)`), in
-    which case Japanese stays first and the letters second. When letters were
-    already shown before Space (`konbu`, `alt`), the first Space keeps the
-    letters and the second gives the best Japanese. If Space arrives before
-    scores, the list opens Japanese-first and reorders once when scores arrive
-    only while the user has not moved, chosen, or scrolled (never after;
-    without a model or on error/late result, Japanese stays first). For
-    all-letter multi-segment compositions, segment 0 offers the whole typed
-    spelling at index 0 under the same rule without collapsing Japanese
-    segments (Left/Right and Escape return to the Japanese segments without
-    loss), while single-segment letters keep second place.
-  - In **Romaji mode**, spelling-rule matches stay second, and other typed
-    letter spellings appear at the last slot on the first page so Japanese
-    candidates do not move down (with no duplicate against transliterations).
-- On US/ANSI keyboards in Kana mode, `Shift + '` (`0x27`, right of `;`) types
-  `"` when the event produces `"`, while JIS keyboards keep `ヶ` there (`ヶ`
-  remains reachable via conversion of `け` and `か`). When Karabiner presents a
-  US keyboard as JIS, map `Shift + '` to `Option + Shift + '` for Konbu kana:
-  Konbu types `"` in Kana mode when the event produces `Æ` or `"`, while Romaji
-  mode keeps `Æ`. For arbitrary English text, use Roman mode.
+For English words, digits, symbols, and enclosing marks in both Japanese modes (Kana and Romaji):
+- **All 94 printable ASCII keys (`0x21`–`0x7E`) belong to the typed-key log**,
+  including all 32 symbols, digits `0`–`9`, voicing keys (`゛`/`゜` logged as
+  `[`/`]` on US or `@`/`[` on JIS), small kana (`ょ`=`(`, `ゃ`=`&`, `ゅ`=`*`,
+  `ぁ`=`#`, `ぅ`=`$`, `ぇ`=`%`, `ぉ`=`^`), `を` (`)`), `、` (`<`), and `。` (`>`).
+  Examples such as `mp3`, `foo-bar`, `node.js`, `README.md`, `c++`, `a/b`,
+  `user@host`, `v1.2`, `~/tmp`, `--help`, `(ok)`, and `100` are judged and
+  offered just like letter words.
+- **Half-width first**: full-width ASCII (`U+FF01`–`U+FF5E`, `￥`) is never
+  shown or committed by itself and never precedes its half-width form in either
+  mode (for example `Option+Shift+/` shows `?`, not `？`, and dictionary/model
+  outputs use half-width ASCII such as `本当?`). Full-width forms remain in the
+  candidate list after their half-width counterparts, and an explicit user
+  choice of a full-width form is respected only where chosen. Real Japanese
+  marks (`、 。 「 」 『 』 ・ ー 〜` and small kana) stay as they are and first.
+- **Single symbols, digits, voicing keys, and bidirectional counterparts**:
+  typing one symbol, digit, or standalone/unapplicable voicing key keeps the
+  kana or mark first (or the symbol itself when shown, such as `"` or `?`) and
+  offers the typed half-width character second (first when already shown),
+  followed by its full-width form and related Japanese/typographic forms from
+  one bidirectional table (for example `「` offers `[` and `"`, `。` offers `.`,
+  `、` offers `,`, `・` offers `/`, and `"` / `'` puts `」` before `「` when an
+  unclosed `「` precedes the cursor on the same line). No automatic switch
+  happens for a single key.
+- **Enclosing marks around Japanese**: matched pairs from one 7-pair table
+  (`( )`, `[ ]`, `{ }`, `< >`, `" "`, `' '`, `` ` ` ``) — including nested/multiple
+  pairs and prefix/suffix text such as `これは(仮)です` — convert the Japanese
+  between them and offer both marks together (with alternative pair forms
+  changed on both sides together, half-width first). Choosing a paired
+  candidate turns each mark into its own fixed segment so inner Japanese words
+  remain selectable. Unmatched opening-only (`(今`) and closing-only (`今)`)
+  forms are offered after Japanese.
+- **Active-model judgement at calm pause (both modes)**: with a model active,
+  every 2+ ASCII composition is judged via Self-LM at most once per calm pause
+  (keys never wait, and unfinished romaji like `k`, `ky`, `sh` never flashes):
+  - In **Kana mode** and for **Romaji incomplete-kana** (`git`, `tmux`, `mp3`,
+    `foo-bar`), raw Self-LM margin `d > 0.5` applies (also without context).
+  - In **Romaji complete-kana** (`make`, `konbu`, `you`, `name`), context
+    margins stay: `d > 0.0` with lexical right context, `d - b > 0.5` with
+    left context only, and Japanese without context. `-`, `,`, and `.` stay
+    `ー`, `、`, and `。` while Japanese and become `-`, `,`, `.` when shown as
+    typed. Without a model, the existing spelling lookup rule stays.
+- **Candidate list (Space, unified across Kana and Romaji)**: typed ASCII is
+  offered at index 0 unless Japanese is at least 95% certain (`d <= -0.5 * ln(19)`),
+  in which case Japanese stays first and typed ASCII is second (replacing the
+  older Romaji last-of-page-1 slot).
+- **Setting `latin_keys`**: `"event"` (default) or `"us"` in `settings.json`
+  and Settings (`かな入力の英数キー`). With `"us"`, Karabiner US-as-JIS chords
+  stay kana while logging the physical US character (`0x5E` ろ → `` ` ``,
+  `0x5D` ー → `_`, `Shift+0x2A` 」 → `+`, `Option+Shift+0x21` 「 → `|`,
+  `Shift+0x21` → `{`, `Shift+0x27` ヶ → `~`, `Option+Shift+0x2C` → `?`,
+  `Option+Shift+0x27` → `"`). For arbitrary English text, use Roman mode.
 
 When an application does not expose document text to the input method (such as
 many Electron apps and terminals), konbu keeps text it just confirmed-committed

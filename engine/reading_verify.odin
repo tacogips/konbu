@@ -360,6 +360,28 @@ verify_reading :: proc(v: dictfile.View, reading: string, surface: string) -> bo
 			)
 		}
 
+		// Half-width ASCII surface rune matching its full-width counterpart in `reading`
+		// (supports Half-width first conversion of readings containing full-width ASCII like `！` -> `!`).
+		if sj >= 0x21 && sj <= 0x7E {
+			fw_u := sj + 0xFEE0
+			fw_arr := [1]u32{fw_u}
+			for ri in 0 ..< M {
+				if r_u32[ri] == fw_u {
+					collect_add_entry(&buf, u16(j), u16(j + 1), fw_arr[:], 0)
+					break
+				}
+			}
+			if sj == '\\' {
+				yen_arr := [1]u32{0xFFE5}
+				for ri in 0 ..< M {
+					if r_u32[ri] == 0xFFE5 {
+						collect_add_entry(&buf, u16(j), u16(j + 1), yen_arr[:], 0)
+						break
+					}
+				}
+			}
+		}
+
 		// Symbol extras (v.symbols) for non-kana, non-kanji, non-alphanumeric runes.
 		is_hira := sj >= 0x3041 && sj <= 0x3096
 		is_kata := sj >= 0x30A1 && sj <= 0x30F6

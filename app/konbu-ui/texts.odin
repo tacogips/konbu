@@ -45,6 +45,11 @@ TEXT_SETTINGS_CTX_RNG_FMT    :: "%d文字/側"
 
 TEXT_SETTINGS_PUNCT_TITLE    :: "句読点"
 
+TEXT_SETTINGS_LATIN_TITLE    :: "かな入力の英数キー"
+TEXT_SETTINGS_LATIN_SUB      :: "かな入力で記録する英数字・記号の文字（既定: イベントの文字／US 配列はキーコードと Shift から取得）"
+TEXT_SETTINGS_LATIN_EVENT    :: "イベントの文字"
+TEXT_SETTINGS_LATIN_US       :: "US 配列"
+
 TEXT_STATUS_LOADED           :: "設定を読み込みました"
 TEXT_STATUS_LEGACY_AND_BAD   :: "旧モデルを genmai-90M に置き換え、無効な context_range を 40 に戻しました（未保存）"
 TEXT_STATUS_LEGACY           :: "旧モデルを genmai-90M に置き換えました（未保存）"

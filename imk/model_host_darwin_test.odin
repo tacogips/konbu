@@ -2674,21 +2674,24 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		marks_before := fc.set_marked_calls
 
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
-		testing.expect(t, entry.sess.english.visible)
-		// Single unfinished word stays calm until pause, then switches ONCE to "make".
+		// Point 6: ENGLISH_ROUND is not requested until calm pause; screen stays calm until pause.
 		testing.expect_value(t, host_marked_text(&fc), "まけ")
 		testing.expect_value(t, fc.set_marked_calls, marks_before)
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "make")
-		testing.expect_value(t, fc.set_marked_calls, marks_before + 1) // at most one change per result!
 		testing.expect(t, !ctrl.saw_english_skip_true)
 
-		// Space on shown English opens list with Japanese first and "make" second; Escape restores "make".
+		// Point 5: Space on shown English keeps "make" first (d > 0 > -1.47) and "負け" second;
+		// second Space moves to "負け"; Escape restores "make".
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 		testing.expect_value(t, entry.sess.comp.mode, engine.Session{}.comp.mode == .Empty ? .Choose : .Choose)
-		testing.expect_value(t, host_marked_text(&fc), "負け")
+		testing.expect_value(t, host_marked_text(&fc), "make")
 		cands, _ := engine.session_seg_candidates(&entry.sess)
-		testing.expect(t, len(cands) >= 2 && cands[0].surface == "負け" && cands[1].surface == "make")
+		testing.expect(t, len(cands) >= 2 && cands[0].surface == "make" && cands[1].surface == "負け")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect_value(t, host_marked_text(&fc), "負け")
 
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 		testing.expect_value(t, host_marked_text(&fc), "make")
@@ -2717,6 +2720,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "負け")
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -2734,6 +2738,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc_small_left), "負け")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
@@ -2746,6 +2751,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc_small_both), "make")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 
@@ -2758,6 +2764,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc_no_ctx), "負け")
 		testing.expect_value(t, ctrl.english_score_calls, en_calls_before)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -2773,8 +2780,8 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 
 		testing.expect(t, send_latin_word(ctl, "makex"))
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Backspace}))
-		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
 
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Backspace}))
@@ -2800,7 +2807,9 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 
 		en_before := ctrl.english_score_calls
 		testing.expect(t, send_latin_word(ctl, "make"))
-		// Pump Round 1 completion so ENGLISH_ROUND gets published and enters score_gate.
+		// Finish Round 1, then fire calm pause so ENGLISH_ROUND gets published and enters score_gate.
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
 		dl := time.tick_add(time.tick_now(), 2 * time.Second)
 		for time.tick_diff(time.tick_now(), dl) > 0 {
 			pump_main_runloop(0.005)
@@ -2838,6 +2847,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
 		controller_set_mode(ctl, INPUT_MODE_ROMAN)
 		testing.expect_value(t, fake_client_text(&fc), "ビルドするにはmake")
@@ -2846,6 +2856,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
 		session_toggle_live(st, id, &c)
 		testing.expect(t, !entry.sess.english.visible)
@@ -2858,6 +2869,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
 		fc.config.throw_on_insert_count = 1
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -2882,14 +2894,15 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		for kc, i in hello_codes {
 			testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(hello_word[i:i+1], kc)))
 		}
-		// Before model decides, Japanese is shown (replaces immediate likely_english preview).
+		// Before calm pause, Japanese is shown (replaces immediate likely_english preview).
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "くいりりら")
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
-		testing.expect(t, entry.sess.english.visible)
 		// Stays calm until pause, then switches once to "Hello" without baseline round.
 		testing.expect_value(t, host_marked_text(&fc), "くいりりら")
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "Hello")
 		testing.expect_value(t, ctrl.english_base_score_calls, base_calls_before)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -2904,6 +2917,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect_value(t, host_marked_text(&fc), "んらな")
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "you")
 		testing.expect_value(t, ctrl.english_base_score_calls, base_calls_before)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -2953,15 +2967,14 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		c := fake_client_table(&fc)
 		testing.expect(t, session_set_client_override(st, id, &c))
 
-		// First left-only "make": misses baseline cache -> sends ENGLISH_BASE_ROUND once, switches ONCE to "make" on pause.
+		// First left-only "make": misses baseline cache -> sends ENGLISH_BASE_ROUND once, switches to "make" on pause.
 		base_before := ctrl.english_base_score_calls
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect_value(t, host_marked_text(&fc), "まけ")
-		marks_before := fc.set_marked_calls
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
-		testing.expect_value(t, fc.set_marked_calls, marks_before + 1)
 		testing.expect_value(t, ctrl.english_base_score_calls, base_before + 1)
 		testing.expect_value(t, st.english_base_count, 1)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -2972,6 +2985,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
 		testing.expect_value(t, ctrl.english_base_score_calls, base_before)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -2987,6 +3001,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc_ws), "負け")
 		testing.expect_value(t, ctrl.english_score_calls, en_before_ws)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -3003,6 +3018,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "make")
 		testing.expect_value(t, st.english_base_count, 1)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -3020,6 +3036,7 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		testing.expect(t, send_latin_word(ctl, "make"))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "負け")
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect_value(t, st.english_base_count, 0)
@@ -3035,6 +3052,8 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 		sync.mutex_unlock(&ctrl.mu)
 		base_before = ctrl.english_base_score_calls
 		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
 		dl := time.tick_add(time.tick_now(), 2 * time.Second)
 		for time.tick_diff(time.tick_now(), dl) > 0 {
 			pump_main_runloop(0.005)
@@ -3059,6 +3078,8 @@ test_part_a_ambiguous_english_controller_and_worker :: proc(t: ^testing.T) {
 
 		// Repopulate cache and confirm secure input clears it immediately.
 		testing.expect(t, send_latin_word(ctl, "make"))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, st.english_base_count, 1)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -3552,11 +3573,10 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "konbu", konbu_codes[:]))
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
-		testing.expect(t, entry.sess.english.visible)
-		marks_before := fc.set_marked_calls
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "konbu")
-		testing.expect_value(t, fc.set_marked_calls, marks_before + 1)
 		testing.expect_value(t, ctrl.english_base_score_calls, base_before)
 
 		// First Space keeps "konbu" (index 0, whole_comp) without collapsing segments;
@@ -3606,6 +3626,8 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 
 		alt_codes := [3]u16{0x00, 0x25, 0x11} // a,l,t -> ち,り,か
 		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		fire_calm_pause_for_test(st)
 		// Wait until ENGLISH_ROUND enters gate (decision not yet delivered).
 		dl := time.tick_add(time.tick_now(), 2 * time.Second)
 		for time.tick_diff(time.tick_now(), dl) > 0 {
@@ -3628,7 +3650,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		pump_main_runloop(0.02)
 	}
 
-	// 3. `ok` without context stays `らの` (d = -1.1), Space offers `ok` second;
+	// 3. `ok` without context stays `らの` (d = -1.1), Space offers `ok` first (d > -1.47);
 	//    after `ターミナルで` switches to `ok` (d = +0.9 > 0.5).
 	{
 		fc_no: Fake_Client
@@ -3641,6 +3663,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc_no), "らの")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
@@ -3663,6 +3686,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc_ctx), "ok")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -3670,8 +3694,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 	}
 
 	// 4. Japanese word typed with letter keys only (`はし` via f,d): stays Japanese (`橋`).
-	// 5. After a voicing key (`゛`), digit (`1`), or symbol (`"`), composition is no longer
-	//    letters-only and Japanese comes back!
+	// 5. After a voicing key (`゛`) or symbol (`"`), composition reverts to Japanese immediately!
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
@@ -3683,6 +3706,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "橋")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -3693,6 +3717,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "alt")
 
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("[", 0x21))) // ゛ -> ちりが
@@ -3700,6 +3725,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, !entry.calm.shown_english)
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "地理が")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -3708,6 +3734,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "alt")
 
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\"", 0x27, NSEVENT_MOD_SHIFT)))
@@ -3715,6 +3742,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, !entry.calm.shown_english)
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "地理か\"")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
@@ -3739,6 +3767,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "alt")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
@@ -3759,6 +3788,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, !entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "\"地理か")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -3771,6 +3801,7 @@ test_kana_mode_self_lm_letters_decision :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc), "alt")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
@@ -3916,6 +3947,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "fd", fd_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect_value(t, host_marked_text(&fc), "橋")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 		cands, focused := engine.session_seg_candidates(&entry.sess)
@@ -3926,7 +3958,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 	}
 
-	// 2. Scores arrived BEFORE Space AND held for calm pause (no calm pause fired yet):
+	// 2. Scores arrived BEFORE Space (after calm pause settled):
 	//    `konbu` opens with `"konbu"` first immediately with zero extra model requests.
 	{
 		fc: Fake_Client
@@ -3937,8 +3969,9 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 
 		testing.expect(t, send_kana_seq(ctl, "konbu", konbu_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
-		// Calm pause has NOT fired yet, so screen still shows raw kana while decision is held.
-		testing.expect(t, entry.sess.english.visible && !entry.calm.shown_english)
+		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible && entry.calm.shown_english)
 		reqs_before := st.model_requests_published
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 		testing.expect_value(t, st.model_requests_published, reqs_before)
@@ -3971,6 +4004,13 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 		testing.expect(t, session_set_client_override(st, id, &c))
 
 		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+		// Press Space BEFORE pause/ENGLISH_ROUND: keys never wait, opens Japanese first and launches ENGLISH_ROUND!
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		c_before, f_before := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, f_before, 0)
+		testing.expect(t, len(c_before) >= 2 && c_before[0].surface == "らの" && c_before[1].surface == "ok")
+		testing.expect_value(t, host_marked_text(&fc), "らの")
 		dl := time.tick_add(time.tick_now(), 2 * time.Second)
 		for time.tick_diff(time.tick_now(), dl) > 0 {
 			pump_main_runloop(0.005)
@@ -3979,12 +4019,6 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 			sync.mutex_unlock(&ctrl.mu)
 			if entered do break
 		}
-		// Press Space BEFORE ENGLISH_ROUND returns: keys never wait, opens Japanese first!
-		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
-		c_before, f_before := engine.session_seg_candidates(&entry.sess)
-		testing.expect_value(t, f_before, 0)
-		testing.expect(t, len(c_before) >= 2 && c_before[0].surface == "らの" && c_before[1].surface == "ok")
-		testing.expect_value(t, host_marked_text(&fc), "らの")
 
 		// Release gate -> ENGLISH_ROUND delivers -> list reorders ONCE to `"ok"` first!
 		sync.mutex_lock(&ctrl.mu)
@@ -4063,6 +4097,8 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 			testing.expect(t, session_set_client_override(st, id, &c))
 
 			testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 			dl := time.tick_add(time.tick_now(), 2 * time.Second)
 			for time.tick_diff(time.tick_now(), dl) > 0 {
 				pump_main_runloop(0.005)
@@ -4071,7 +4107,6 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 				sync.mutex_unlock(&ctrl.mu)
 				if entered do break
 			}
-			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 			if kind == 0 {
 				// Move Down then Up back to index 0 before scores arrive.
 				testing.expect(t, send_key(ctl, engine.Key{kind = .Down}))
@@ -4142,6 +4177,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 		testing.expect(t, send_kana_seq(ctl, "ok", ok_codes[:]))
 		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		fire_calm_pause_for_test(st)
+		testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 		testing.expect(t, entry.sess.english.visible)
 		testing.expect_value(t, host_marked_text(&fc_own), "ok")
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
@@ -4177,6 +4213,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 			testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 			fire_calm_pause_for_test(st)
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 			testing.expect_value(t, host_marked_text(&fc), "alt")
 
 			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
@@ -4213,6 +4250,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 			testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 			fire_calm_pause_for_test(st)
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 
 			testing.expect(t, send_key(ctl, engine.Key{kind = .Space, mods = {.Option}}))
 			testing.expect(t, send_key(ctl, engine.Key{kind = .Char, r = '2'}))
@@ -4245,6 +4283,7 @@ test_part_b_kana_letters_list_timing_and_guard :: proc(t: ^testing.T) {
 			testing.expect(t, send_kana_seq(ctl, "alt", alt_codes[:]))
 			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 			fire_calm_pause_for_test(st)
+			testing.expect(t, pump_entry_idle(entry, 2 * time.Second))
 
 			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 			testing.expect(t, send_key(ctl, engine.Key{kind = .Down})) // "地理"

@@ -66,6 +66,8 @@ ID_PUNCT_KUTEN_TOUTEN   :: ui.ID(40)
 ID_PUNCT_COMMA_PERIOD   :: ui.ID(41)
 ID_PUNCT_KUTEN_PERIOD   :: ui.ID(42)
 ID_PUNCT_COMMA_TOUTEN   :: ui.ID(43)
+ID_LATIN_KEYS_EVENT     :: ui.ID(44)
+ID_LATIN_KEYS_US        :: ui.ID(45)
 ID_MODEL_ACTION_BASE    :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
 ID_MODEL_CLEAN_SCAN     :: ui.ID(260) // Scan & show unused model files (deletes nothing)
@@ -802,6 +804,16 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want := app.cfg
 		want.punctuation = .Comma_Touten
 		save_settings(app, want, {.Punctuation})
+		app.dirty = true
+	case ID_LATIN_KEYS_EVENT:
+		want := app.cfg
+		want.latin_keys = .Event
+		save_settings(app, want, {.Latin_Keys})
+		app.dirty = true
+	case ID_LATIN_KEYS_US:
+		want := app.cfg
+		want.latin_keys = .US
+		save_settings(app, want, {.Latin_Keys})
 		app.dirty = true
 	case ID_MODEL_CLEAN_SCAN:
 		start_clean_preview(app)

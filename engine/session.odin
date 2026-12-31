@@ -145,9 +145,11 @@ Session :: struct {
 	whole_comp_preview:       bool,
 	kana_list_decided:        bool,
 	kana_list_lead:           bool,
+	pair_list_lead:           bool,
 	kana_list_gen:            u32,
 	kana_list_reordered:      bool,
 	choose_touched:           bool,
+	left_kagi_depth:          u8, // unclosed '「' depth on the current line before composition (zero text stored)
 	pre_list_valid:           bool,
 	pre_list_seg_idx:         int,
 	pre_list_surface:         string,
@@ -639,9 +641,11 @@ session_reset :: proc(s: ^Session) {
 	s.whole_comp_preview = false
 	s.kana_list_decided = false
 	s.kana_list_lead = false
+	s.pair_list_lead = false
 	s.kana_list_gen = 0
 	s.kana_list_reordered = false
 	s.choose_touched = false
+	s.left_kagi_depth = 0
 	live := s.comp.live
 	secure := s.comp.secure
 	next_g := s.comp.gen
@@ -684,6 +688,7 @@ session_reset :: proc(s: ^Session) {
 session_clear_field_context :: proc(s: ^Session) {
 	if s == nil do return
 	s.bos_rid = 0
+	s.left_kagi_depth = 0
 	if s.comp.mode == .Empty && s.kana_state.pending_len == 0 {
 		reset(s.eng)
 	}
@@ -1416,6 +1421,7 @@ clear_active_composition_buffers :: proc(s: ^Session) {
 	s.whole_comp_preview = false
 	s.kana_list_decided = false
 	s.kana_list_lead = false
+	s.pair_list_lead = false
 	s.kana_list_gen = 0
 	s.kana_list_reordered = false
 	s.choose_touched = false

@@ -123,6 +123,7 @@ Seg_Candidate :: struct {
 	has_proper_noun: bool,
 	whole_comp:      bool,
 	typed_slot:      Typed_Slot,
+	pair_form:       u8, // 0 = non-pair; k >= 1 = enclosing-mark candidate with form_idx = int(k - 1)
 }
 
 Engine :: struct {
@@ -746,6 +747,14 @@ add_column_nodes :: proc(e: ^Engine, reading: string, end: u16, constraints: []C
 			if !val_ok || len(val_str) == 0 {
 				continue
 			}
+			// Half-width first: never emit a full-width ASCII dictionary form in unconstrained conversion
+			// (full-width forms remain available in segment_candidates after half-width).
+			norm_buf: [dictfile.MAX_COMPACT_STR_BYTES]u8
+			if contains_disallowed_fullwidth_ascii(reading_slice, val_str) {
+				if n_str, _, n_ok := normalize_ascii_width_into(val_str, norm_buf[:], reading_slice); n_ok && len(n_str) > 0 {
+					val_str = n_str
+				}
+			}
 			if has_prot && !node_surface_preserves_protected(reading_slice, val_str, all_prot) {
 				continue
 			}
@@ -839,6 +848,12 @@ add_column_nodes :: proc(e: ^Engine, reading: string, end: u16, constraints: []C
 	}
 	if fb_allowed {
 		fb_str := reading[e.rune_offs[end - 1]:e.rune_offs[end]]
+		fb_norm_buf: [8]u8
+		if contains_disallowed_fullwidth_ascii(fb_str, fb_str) {
+			if n_str, _, n_ok := normalize_ascii_width_into(fb_str, fb_norm_buf[:], fb_str); n_ok && len(n_str) > 0 {
+				fb_str = n_str
+			}
+		}
 		fb_pos := e.number_pos if cls == .Digit else e.unknown_pos
 		fb_cost := u16(3000) if cls == .Digit else (u16(4000) if is_protected_rune(last_r) else lattice.MAX_WORD_COST)
 		fb_flags := lattice.NODE_FLAG_FALLBACK | (lattice.NODE_FLAG_PROTECTED if is_protected_rune(last_r) else u8(0))
@@ -1823,17 +1838,17 @@ segment_candidates :: proc(
 	} else {
 		return nil, .Out_Of_Memory
 	}
-	if fw, err := to_fullwidth_ascii(seg_reading, allocator); err == .None {
-		p := translit_pos_id(e, fw, .Fullwidth_Ascii)
-		if aerr := append_unique_seg_cand(&out, fw, .Fullwidth_Ascii, true, allocator, p, p, false); aerr != .None {
+	if hw, err := to_halfwidth_ascii(seg_reading, allocator); err == .None {
+		p := translit_pos_id(e, hw, .Halfwidth_Ascii)
+		if aerr := append_unique_seg_cand(&out, hw, .Halfwidth_Ascii, true, allocator, p, p, false); aerr != .None {
 			return nil, .Out_Of_Memory
 		}
 	} else {
 		return nil, .Out_Of_Memory
 	}
-	if hw, err := to_halfwidth_ascii(seg_reading, allocator); err == .None {
-		p := translit_pos_id(e, hw, .Halfwidth_Ascii)
-		if aerr := append_unique_seg_cand(&out, hw, .Halfwidth_Ascii, true, allocator, p, p, false); aerr != .None {
+	if fw, err := to_fullwidth_ascii(seg_reading, allocator); err == .None {
+		p := translit_pos_id(e, fw, .Fullwidth_Ascii)
+		if aerr := append_unique_seg_cand(&out, fw, .Fullwidth_Ascii, true, allocator, p, p, false); aerr != .None {
 			return nil, .Out_Of_Memory
 		}
 	} else {
@@ -1885,6 +1900,9 @@ segment_candidates :: proc(
 		delete(out)
 		ok = true
 		return nil, .None
+	}
+	if herr := ensure_halfwidth_before_fullwidth_dynamic(&out, seg_reading, allocator); herr != .None {
+		return nil, herr
 	}
 	out_slice, serr := make([]Seg_Candidate, len(out), allocator)
 	if serr != .None {

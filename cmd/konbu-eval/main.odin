@@ -208,7 +208,7 @@ evaluate_set :: proc(
 		}
 		if len(res.candidates) > 0 {
 			top1 := res.candidates[0]
-			if top1.surface == row.expected {
+			if engine.eval_surfaces_width_equal(top1.surface, row.expected) {
 				st.top1_hits += 1
 				if row.is_test {
 					st.test_top1_hits += 1
@@ -217,7 +217,7 @@ evaluate_set :: proc(
 				}
 			}
 			for cand in res.candidates {
-				if cand.surface == row.expected {
+				if engine.eval_surfaces_width_equal(cand.surface, row.expected) {
 					st.top16_hits += 1
 					break
 				}

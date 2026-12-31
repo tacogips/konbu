@@ -274,6 +274,10 @@ filter_verified_generated :: proc(
 		if len(surf) == 0 {
 			continue
 		}
+		// Half-width first: never allow a beam-generated candidate containing disallowed full-width ASCII.
+		if contains_disallowed_fullwidth_ascii(reading, surf) {
+			continue
+		}
 		dup := false
 		for ex in existing_surfaces {
 			if ex == surf {

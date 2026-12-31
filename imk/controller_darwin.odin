@@ -558,10 +558,11 @@ imp_handle_event :: proc "c" (
 	}
 	// Preserve candidate number shortcuts in Choose and A/Z commands while Showing findings or a notice.
 	use_kana := current.input_mode == .Kana
+	us_latin := g_session_table.latin_keys == .US
 	choose_digits := current.has_sess && current.sess.comp.mode == .Choose && !fix_is_open(current)
 	fix_keys := current.fix_state.sm.phase == .Showing ||
 		(current.fix_state.sm.phase == .Idle && current.fix_state.notice_open)
-	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys)
+	key, key_ok := translate_nsevent(event, use_kana, choose_digits, fix_keys, us_latin)
 	if !key_ok {
 		// Unhandled keyDown events (Tab, ForwardDelete, Home, End, JIS mode keys, function or
 		// multi-scalar keys) pass through to the client and must end any open check/findings flow (M3),
@@ -578,7 +579,7 @@ imp_handle_event :: proc "c" (
 	fb_key: engine.Key
 	fb_ptr: ^engine.Key = nil
 	if use_kana && fix_keys {
-		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false); fk_ok {
+		if fk, fk_ok := translate_nsevent(event, use_kana, choose_digits, false, us_latin); fk_ok {
 			fb_key = fk
 			fb_ptr = &fb_key
 		}

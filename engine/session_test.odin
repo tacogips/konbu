@@ -18,7 +18,7 @@ import "konbu:model"
 // Synthetic dictionary + romaji builder for offline session tests (no downloads)
 // ---------------------------------------------------------------------------
 
-@(private = "file")
+@(private = "package")
 Sess_Mock_Entry :: struct {
 	key:   string,
 	value: string,
@@ -27,14 +27,14 @@ Sess_Mock_Entry :: struct {
 	cost:  u16,
 }
 
-@(private = "file")
+@(private = "package")
 Sess_Mock_Romaji :: struct {
 	inp:   string,
 	out:   string,
 	carry: string,
 }
 
-@(private = "file")
+@(private = "package")
 Sess_Mock_Dict :: struct {
 	view:              dictfile.View,
 	key_bytes:         [dynamic]u8,
@@ -57,7 +57,7 @@ Sess_Mock_Dict :: struct {
 	rom_str_bytes:     [dynamic]u8,
 }
 
-@(private = "file")
+@(private = "package")
 sess_mock_destroy :: proc(m: ^Sess_Mock_Dict) {
 	delete(m.key_bytes)
 	delete(m.key_offsets)
@@ -79,7 +79,7 @@ sess_mock_destroy :: proc(m: ^Sess_Mock_Dict) {
 	delete(m.rom_str_bytes)
 }
 
-@(private = "file")
+@(private = "package")
 STANDARD_TEST_ROMAJI :: [?]Sess_Mock_Romaji{
 	{"-", "ー", ""},
 	{"~", "〜", ""},
@@ -190,7 +190,7 @@ STANDARD_TEST_ROMAJI :: [?]Sess_Mock_Romaji{
 	{"wo", "を", ""},
 }
 
-@(private = "file")
+@(private = "package")
 build_sess_mock_dict :: proc(entries: []Sess_Mock_Entry, romaji: []Sess_Mock_Romaji) -> Sess_Mock_Dict {
 	pos_count :: u32(8)
 	m := Sess_Mock_Dict{}
@@ -5887,6 +5887,8 @@ test_english_ambiguity_and_candidate_list :: proc(t: ^testing.T) {
 	}
 
 	// 1. Ambiguous word ("make" -> "まけ", single dict word): shows Japanese at once, not English.
+	//    With an active model (model_off = false), Point 5 uses `kana_decide` with `romaji_complete`
+	//    instead of `likely_english`/`matched`.
 	{
 		s, _ := session_init(&eng, live = true, model_off = false)
 		defer session_destroy(&s)
@@ -5894,8 +5896,8 @@ test_english_ambiguity_and_candidate_list :: proc(t: ^testing.T) {
 
 		out, err := type_latin(&s, "make")
 		testing.expect_value(t, err, Error.None)
-		testing.expect(t, s.english.matched)
-		testing.expect(t, s.english.ambiguous)
+		testing.expect(t, s.english.kana_decide)
+		testing.expect(t, s.english.romaji_complete)
 		testing.expect(t, !s.english.visible)
 		testing.expect_value(t, out.marked, "負け")
 
@@ -5968,18 +5970,18 @@ test_english_ambiguity_and_candidate_list :: proc(t: ^testing.T) {
 
 		_, err := type_latin(&s, "makex")
 		testing.expect_value(t, err, Error.None)
-		testing.expect(t, !s.english.matched && !s.english.ambiguous && !s.english.visible)
+		testing.expect(t, s.english.kana_decide && !s.english.romaji_complete && !s.english.visible)
 
 		out, berr := session_key(&s, Key{kind = .Backspace})
 		testing.expect_value(t, berr, Error.None)
-		testing.expect(t, s.english.matched && s.english.ambiguous && !s.english.visible)
+		testing.expect(t, s.english.kana_decide && s.english.romaji_complete && !s.english.visible)
 		testing.expect_value(t, english_word(&s), "make")
 		testing.expect_value(t, out.marked, "負け")
 
-		// Backspace out of the word clears matched/ambiguous.
+		// Backspace out of the word drops to 1 kana / 2 keys ("ma" -> "ま").
 		out, berr = session_key(&s, Key{kind = .Backspace})
 		testing.expect_value(t, berr, Error.None)
-		testing.expect(t, !s.english.matched && !s.english.ambiguous && !s.english.visible)
+		testing.expect(t, !s.english.visible)
 		testing.expect_value(t, out.marked, "ま")
 	}
 
@@ -6382,15 +6384,16 @@ test_typed_letters_kana_and_romaji_all_points :: proc(t: ^testing.T) {
 		testing.expect(t, len(tc) >= 2 && tc[1].surface == "al")
 	}
 
-	// 3 & 6. Romaji mode: matched -> index 1; unmatched -> last place on page 1 (Japanese 0..7 unchanged);
-	//        no duplicate with transliteration; 1 letter -> nothing; multi-seg `alt` offers `alt` on page 1.
+	// 3 & 6. Romaji mode (Point 5 unified with Kana mode): typed ASCII offered at index 1 when
+	//        Japanese is nearly certain (or model_off); no duplicate with transliteration; 1 letter -> nothing;
+	//        multi-seg `alt` offers `alt` (whole_comp) at index 1.
 	{
 		s, _ := session_init(&eng, live = true, model_off = true)
 		defer session_destroy(&s)
 		s.english_lookup = lookup
 		s.word_navigation = true
 
-		// Unmatched with >= 9 candidates ("kikai"): Japanese 0..7 stay put, "kikai" at index 8 (last on page 1).
+		// Unmatched with >= 9 candidates ("kikai"): Japanese stays first, "kikai" at index 1 (Second_Whole).
 		out, _ := type_romaji(&s, "kikai")
 		testing.expect_value(t, out.marked, "機会")
 		testing.expect(t, !s.english.visible)
@@ -6398,34 +6401,33 @@ test_typed_letters_kana_and_romaji_all_points :: proc(t: ^testing.T) {
 		kc, _ := session_seg_candidates(&s)
 		testing.expect(t, len(kc) >= CAND_PAGE_SIZE)
 		testing.expect_value(t, kc[0].surface, "機会")
-		testing.expect_value(t, kc[1].surface, "機械")
-		testing.expect_value(t, kc[7].surface, "鬼海")
-		testing.expect_value(t, kc[CAND_PAGE_SIZE - 1].surface, "kikai")
-		testing.expect_value(t, kc[CAND_PAGE_SIZE - 1].typed_slot, Typed_Slot.Page1_Last)
+		testing.expect_value(t, kc[1].surface, "kikai")
+		testing.expect_value(t, kc[1].typed_slot, Typed_Slot.Second_Seg)
+		testing.expect_value(t, kc[2].surface, "機械")
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 
-		// Unmatched with < 9 candidates ("konbu"): appended at last place on page 1 without moving 昆布/こんぶ/コンブ/ｺﾝﾌﾞ.
+		// Unmatched with < 9 candidates ("konbu"): Japanese first, "konbu" second.
 		_, _ = type_romaji(&s, "konbu")
 		_, _ = session_key(&s, Key{kind = .Space})
 		kbc, _ := session_seg_candidates(&s)
 		testing.expect(t, len(kbc) >= 2 && len(kbc) <= CAND_PAGE_SIZE)
 		testing.expect_value(t, kbc[0].surface, "昆布")
-		testing.expect_value(t, kbc[len(kbc) - 1].surface, "konbu")
+		testing.expect_value(t, kbc[1].surface, "konbu")
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
 
-		// Unmatched multi-segment Romaji ("alt" -> あ|lt): seg 0 offers "alt" (whole_comp) at last place on page 1.
+		// Unmatched multi-segment Romaji ("alt" -> あ|lt): seg 0 offers "alt" (whole_comp) at index 1.
 		_, _ = type_romaji(&s, "alt")
 		_, _ = session_key(&s, Key{kind = .Space})
 		ac, _ := session_seg_candidates(&s)
-		testing.expect(t, len(ac) >= CAND_PAGE_SIZE)
+		testing.expect(t, len(ac) >= 2)
 		testing.expect_value(t, ac[0].surface, "あ")
-		testing.expect_value(t, ac[CAND_PAGE_SIZE - 1].surface, "alt")
-		testing.expect(t, ac[CAND_PAGE_SIZE - 1].whole_comp)
-		out, _ = session_key(&s, Key{kind = .Char, r = '9'})
+		testing.expect_value(t, ac[1].surface, "alt")
+		testing.expect(t, ac[1].whole_comp)
+		out, _ = session_key(&s, Key{kind = .Char, r = '2'})
 		testing.expect_value(t, out.marked, "alt")
 		_, _ = session_key(&s, Key{kind = .Escape})
 		_, _ = session_key(&s, Key{kind = .Escape})
@@ -6631,7 +6633,7 @@ test_staged_commits_typed_keys_rollover_and_cap_trim :: proc(t: ^testing.T) {
 		rw, rkana, rok := typed_keys_whole_live(&s, buf[:])
 		testing.expect(t, rok && !rkana)
 		testing.expect_value(t, rw, "make")
-		testing.expect(t, s.english.matched)
+		testing.expect(t, s.english.kana_decide && s.english.romaji_complete)
 	}
 
 	// 3. `.Choose` and `.Convert` rollover with staged_commits = true (Kana and Romaji).
@@ -6682,7 +6684,7 @@ test_staged_commits_typed_keys_rollover_and_cap_trim :: proc(t: ^testing.T) {
 		rw, _, rok := typed_keys_whole_live(&s, buf[:])
 		testing.expect(t, rok)
 		testing.expect_value(t, rw, "make")
-		testing.expect(t, s.english.matched)
+		testing.expect(t, s.english.kana_decide && s.english.romaji_complete)
 
 		// Classic `.Convert` rollover -> Kana `alt`
 		sc, _ := session_init(&eng, live = false, model_off = false, staged_commits = true)

@@ -559,3 +559,57 @@ test_file_stamp_detects_create_grow_replace_and_remove :: proc(t: ^testing.T) {
 	testing.expect(t, !s4.exists)
 	testing.expect(t, s4 != s3)
 }
+
+@(test)
+test_latin_keys_setting_roundtrip_merge_and_validation :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "konbu-settings-latin-*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	sf, _ := filepath.join({dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// Default is .Event ("event").
+	testing.expect_value(t, defaults().latin_keys, Latin_Keys.Event)
+	testing.expect_value(t, latin_keys_name(.Event), "event")
+	testing.expect_value(t, latin_keys_name(.US), "us")
+
+	// Missing latin_keys in existing JSON falls back to .Event.
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)string(`{"live": true, "extra_key": 7}`)) == nil)
+	lr0 := load(sf, context.allocator)
+	testing.expect_value(t, lr0.status, Load_Status.Ok)
+	testing.expect_value(t, lr0.settings.latin_keys, Latin_Keys.Event)
+
+	// Save .US via save_fields preserves unknown keys and reloads cleanly.
+	cfg := defaults()
+	cfg.latin_keys = .US
+	merged, serr := save_fields(sf, cfg, {.Latin_Keys}, context.allocator)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, merged.latin_keys, Latin_Keys.US)
+
+	lr1 := load(sf, context.allocator)
+	testing.expect_value(t, lr1.status, Load_Status.Ok)
+	testing.expect_value(t, lr1.settings.latin_keys, Latin_Keys.US)
+	raw1, _ := os.read_entire_file_from_path(sf, context.allocator)
+	defer delete(raw1)
+	testing.expect(t, strings.contains(string(raw1), `"latin_keys": "us"`))
+	testing.expect(t, strings.contains(string(raw1), `"extra_key": 7`))
+
+	// Save .Event round-trips cleanly.
+	cfg.latin_keys = .Event
+	_, serr2 := save_fields(sf, cfg, {.Latin_Keys}, context.allocator)
+	testing.expect_value(t, serr2, Error.None)
+	lr2 := load(sf, context.allocator)
+	testing.expect_value(t, lr2.status, Load_Status.Ok)
+	testing.expect_value(t, lr2.settings.latin_keys, Latin_Keys.Event)
+
+	// Invalid values produce Broken without overwriting the file.
+	for bad in ([?]string{`{"latin_keys": "jis"}`, `{"latin_keys": 1}`, `{"latin_keys": true}`}) {
+		testing.expect(t, os.write_entire_file(sf, transmute([]u8)bad) == nil)
+		br := load(sf, context.allocator)
+		testing.expect_value(t, br.status, Load_Status.Broken)
+		testing.expect_value(t, br.settings.latin_keys, Latin_Keys.Event)
+	}
+}

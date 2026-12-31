@@ -193,6 +193,22 @@ pump_until_settled :: proc(st: ^imk.Session_Table, entry: ^imk.Session_Entry, ti
 	_ = st
 }
 
+// Wait for Round 1 to settle, fire calm pause (so any pause-gated ENGLISH_ROUND / pair decision
+// launches once), and wait for any follow-up ENGLISH_ROUND / ENGLISH_BASE_ROUND to settle.
+@(private = "package")
+pump_until_pause_settled :: proc(st: ^imk.Session_Table, entry: ^imk.Session_Entry, id: imk.Session_ID, timeout: time.Duration) {
+	pump_until_settled(st, entry, timeout)
+	imk.session_fire_pause_now(st, id)
+	dl := time.tick_add(time.tick_now(), timeout)
+	for time.tick_diff(time.tick_now(), dl) > 0 {
+		done := entry.active_ticket == 0 && !entry.english_pending_valid && !entry.sess.comp.held
+		if done {
+			break
+		}
+		imk.pump_main_runloop(0.001)
+	}
+}
+
 // Drive one reading through the real app path (`KonbuInputController` + `Fake_Client` + `worker.Worker`).
 @(private = "package")
 drive_app_row :: proc(
@@ -614,7 +630,7 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		}
 		defer engine.free_convert_result(&cres)
 
-		if cres.candidates[0].surface == row.expected { mozc_dict_hits += 1 }
+		if engine.eval_surfaces_width_equal(cres.candidates[0].surface, row.expected) { mozc_dict_hits += 1 }
 
 		tr_p, _ := engine.rank_two_round(eng, adp, handle, "", "", row.reading, cres.candidates, nil, params, dl_ms, context.allocator, false, ctx_range)
 		defer engine.free_two_round_result(&tr_p)
@@ -629,10 +645,10 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		if !ap.reading_ok || !al.reading_ok { reading_errors += 1 }
 		if !ap.prot_ok || !al.prot_ok { prot_errors += 1 }
 
-		if eng_p == row.expected { mozc_eng_pause_hits += 1 }
-		if eng_l == row.expected { mozc_eng_live_hits += 1 }
-		if ap.surface == row.expected { mozc_app_pause_hits += 1 }
-		if al.surface == row.expected { mozc_app_live_hits += 1 }
+		if engine.eval_surfaces_width_equal(eng_p, row.expected) { mozc_eng_pause_hits += 1 }
+		if engine.eval_surfaces_width_equal(eng_l, row.expected) { mozc_eng_live_hits += 1 }
+		if engine.eval_surfaces_width_equal(ap.surface, row.expected) { mozc_app_pause_hits += 1 }
+		if engine.eval_surfaces_width_equal(al.surface, row.expected) { mozc_app_live_hits += 1 }
 
 		if ap.surface == eng_p {
 			mozc_pause_match += 1
@@ -647,8 +663,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 				expected       = row.expected,
 				app_surface    = as_c,
 				engine_surface = es_c,
-				app_hit        = ap.surface == row.expected,
-				engine_hit     = eng_p == row.expected,
+				app_hit        = engine.eval_surfaces_width_equal(ap.surface, row.expected),
+				engine_hit     = engine.eval_surfaces_width_equal(eng_p, row.expected),
 				reason         = classify_diff_reason(false, false, false, ap, tr_p.used_model, tr_p.round2_changed, tr_p.beam_changed),
 			})
 		}
@@ -665,8 +681,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 				expected       = row.expected,
 				app_surface    = as_c,
 				engine_surface = es_c,
-				app_hit        = al.surface == row.expected,
-				engine_hit     = eng_p == row.expected,
+				app_hit        = engine.eval_surfaces_width_equal(al.surface, row.expected),
+				engine_hit     = engine.eval_surfaces_width_equal(eng_p, row.expected),
 				reason         = classify_diff_reason(false, true, false, al, tr_p.used_model, tr_p.round2_changed, tr_p.beam_changed),
 			})
 		}
@@ -684,7 +700,7 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		}
 		defer engine.free_convert_result(&cres)
 
-		if cres.candidates[0].surface == row.expected {
+		if engine.eval_surfaces_width_equal(cres.candidates[0].surface, row.expected) {
 			ctx_dict_all += 1
 			if row.is_test { ctx_dict_test += 1 }
 		}
@@ -702,10 +718,10 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		if !ap.reading_ok || !al.reading_ok { reading_errors += 1 }
 		if !ap.prot_ok || !al.prot_ok { prot_errors += 1 }
 
-		if eng_p == row.expected { ctx_eng_pause_all += 1; if row.is_test { ctx_eng_pause_test += 1 } }
-		if eng_l == row.expected { ctx_eng_live_all += 1; if row.is_test { ctx_eng_live_test += 1 } }
-		if ap.surface == row.expected { ctx_app_pause_all += 1; if row.is_test { ctx_app_pause_test += 1 } }
-		if al.surface == row.expected { ctx_app_live_all += 1; if row.is_test { ctx_app_live_test += 1 } }
+		if engine.eval_surfaces_width_equal(eng_p, row.expected) { ctx_eng_pause_all += 1; if row.is_test { ctx_eng_pause_test += 1 } }
+		if engine.eval_surfaces_width_equal(eng_l, row.expected) { ctx_eng_live_all += 1; if row.is_test { ctx_eng_live_test += 1 } }
+		if engine.eval_surfaces_width_equal(ap.surface, row.expected) { ctx_app_pause_all += 1; if row.is_test { ctx_app_pause_test += 1 } }
+		if engine.eval_surfaces_width_equal(al.surface, row.expected) { ctx_app_live_all += 1; if row.is_test { ctx_app_live_test += 1 } }
 
 		if ap.surface == eng_p {
 			ctx_pause_match += 1
@@ -720,8 +736,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 				expected       = row.expected,
 				app_surface    = as_c,
 				engine_surface = es_c,
-				app_hit        = ap.surface == row.expected,
-				engine_hit     = eng_p == row.expected,
+				app_hit        = engine.eval_surfaces_width_equal(ap.surface, row.expected),
+				engine_hit     = engine.eval_surfaces_width_equal(eng_p, row.expected),
 				reason         = classify_diff_reason(false, false, false, ap, tr_p.used_model, tr_p.round2_changed, tr_p.beam_changed),
 			})
 		}
@@ -738,8 +754,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 				expected       = row.expected,
 				app_surface    = as_c,
 				engine_surface = es_c,
-				app_hit        = al.surface == row.expected,
-				engine_hit     = eng_p == row.expected,
+				app_hit        = engine.eval_surfaces_width_equal(al.surface, row.expected),
+				engine_hit     = engine.eval_surfaces_width_equal(eng_p, row.expected),
 				reason         = classify_diff_reason(false, true, false, al, tr_p.used_model, tr_p.round2_changed, tr_p.beam_changed),
 			})
 		}
@@ -762,9 +778,9 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 		if !al.reading_ok { reading_errors += 1 }
 		if !al.prot_ok { prot_errors += 1 }
 
-		if eng_p == row.expected { long_eng_pause_hits += 1 }
-		if eng_l == row.expected { long_eng_live_hits += 1 }
-		if al.surface == row.expected { long_app_live_hits += 1 }
+		if engine.eval_surfaces_width_equal(eng_p, row.expected) { long_eng_pause_hits += 1 }
+		if engine.eval_surfaces_width_equal(eng_l, row.expected) { long_eng_live_hits += 1 }
+		if engine.eval_surfaces_width_equal(al.surface, row.expected) { long_app_live_hits += 1 }
 
 		if al.surface == eng_p {
 			long_live_vs_pause_match += 1
@@ -779,8 +795,8 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 				expected       = row.expected,
 				app_surface    = as_c,
 				engine_surface = es_c,
-				app_hit        = al.surface == row.expected,
-				engine_hit     = eng_p == row.expected,
+				app_hit        = engine.eval_surfaces_width_equal(al.surface, row.expected),
+				engine_hit     = engine.eval_surfaces_width_equal(eng_p, row.expected),
 				reason         = classify_diff_reason(true, true, false, al, true, false, false),
 			})
 		}

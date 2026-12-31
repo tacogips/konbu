@@ -50,6 +50,7 @@ main :: proc() {
 	eval_app_mode := false
 	eval_english_mode := false
 	eval_kana_letters_mode := false
+	eval_kana_symbols_mode := false
 	eval_calm_mode := false
 	calm_pace_ms := i64(90)
 	calm_pause_ms := i64(200)
@@ -86,6 +87,9 @@ main :: proc() {
 			i += 1
 		} else if a == "--eval-kana-letters" {
 			eval_kana_letters_mode = true
+			i += 1
+		} else if a == "--eval-kana-symbols" {
+			eval_kana_symbols_mode = true
 			i += 1
 		} else if a == "--eval-calm" {
 			eval_calm_mode = true
@@ -156,6 +160,12 @@ main :: proc() {
 				kl_out = ".raven/eval/kana_letters.json"
 			}
 			ok = run_kana_letters_eval(dict_path, eval_dir_arg, model_dir_arg, kl_out)
+		} else if eval_kana_symbols_mode {
+			ks_out := out_arg
+			if ks_out == ".raven/eval/keys.json" {
+				ks_out = ".raven/eval/kana_symbols.json"
+			}
+			ok = run_kana_symbols_eval(dict_path, eval_dir_arg, model_dir_arg, ks_out)
 		} else if eval_calm_mode {
 			ok = run_calm_eval(dict_path, eval_dir_arg, model_dir_arg, calm_pace_ms, calm_pause_ms, calm_full)
 		} else if soak_mode {

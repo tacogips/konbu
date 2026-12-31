@@ -119,7 +119,7 @@ load_english_rows :: proc(path: string, require_canonical: bool = true) -> ([dyn
 // path, setting `key.latin` identically to `imk.translate_nsevent`, awaiting final model settlement.
 // `final_en` is the settled `entry.sess.english.visible` state after `pump_until_settled`;
 // `passing_en` reports whether an intermediate keystroke showed English before returning to Japanese.
-@(private = "file")
+@(private = "package")
 drive_romaji_app_row :: proc(
 	st: ^imk.Session_Table,
 	ctrl: rawptr,
@@ -128,6 +128,7 @@ drive_romaji_app_row :: proc(
 	left: string,
 	right: string,
 	keys_ascii: string,
+	strip_latin: bool = false,
 ) -> (surface: string, final_en: bool, passing_en: bool, settle_ns: i64) {
 	init_doc := strings.concatenate({left, right})
 	defer delete(init_doc)
@@ -143,6 +144,7 @@ drive_romaji_app_row :: proc(
 	_ = imk.session_set_client_override(st, id, &c)
 	imk.controller_deactivate(ctrl)
 	imk.controller_activate(ctrl)
+	imk.controller_set_mode(ctrl, imk.INPUT_MODE_JAPANESE)
 	entry.sess.comp.live = true
 
 	was_en := false
@@ -152,7 +154,7 @@ drive_romaji_app_row :: proc(
 		if w <= 0 do break
 		pos += w
 		latin: u8 = 0
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+		if !strip_latin && r >= 0x21 && r <= 0x7E {
 			latin = u8(r)
 		}
 		_ = imk.session_handle_key(st, id, &c, engine.Key{kind = .Char, r = r, latin = latin})
@@ -164,7 +166,7 @@ drive_romaji_app_row :: proc(
 	}
 
 	t0 := time.tick_now()
-	pump_until_settled(st, entry, 3 * time.Second)
+	pump_until_pause_settled(st, entry, id, 3 * time.Second)
 	settle_ns = time.duration_nanoseconds(time.tick_since(t0))
 	final_en = entry.sess.english.visible
 	if was_en && !final_en {
@@ -182,7 +184,7 @@ drive_romaji_app_row :: proc(
 
 // Convert a hiragana reading prefix to standard ASCII romaji so we can also verify whether
 // typing Japanese rows from mozc/context/long via Romaji keys ever triggers an English switch.
-@(private = "file")
+@(private = "package")
 hiragana_to_romaji :: proc(reading: string, sb: ^strings.Builder) {
 	strings.builder_reset(sb)
 	runes: [128]rune
@@ -434,11 +436,11 @@ evaluate_english_on_live_controller :: proc(
 		}
 		for row in typing_rows {
 			entry.sess.english_lookup = orig_lookup
-			s_on, sw_on, pass_on, _ := drive_romaji_app_row(st, ctrl, entry, id, "", "", row.keys)
+			s_on, sw_on, pass_on, _ := drive_romaji_app_row(st, ctrl, entry, id, "", "", row.keys, strip_latin = false)
 			defer delete(s_on)
 			summary.typing_commit_hash = fnv1a_feed(summary.typing_commit_hash, s_on)
 			entry.sess.english_lookup = nil
-			s_off, _, _, _ := drive_romaji_app_row(st, ctrl, entry, id, "", "", row.keys)
+			s_off, _, _, _ := drive_romaji_app_row(st, ctrl, entry, id, "", "", row.keys, strip_latin = true)
 			defer delete(s_off)
 			if s_on != s_off {
 				summary.typing_changed += 1
@@ -472,10 +474,10 @@ evaluate_english_on_live_controller :: proc(
 			return
 		}
 		entry.sess.english_lookup = orig_lookup
-		s_on, sw_on, pass_on, _ := drive_romaji_app_row(st, ctrl, entry, id, left, right, keys)
+		s_on, sw_on, pass_on, _ := drive_romaji_app_row(st, ctrl, entry, id, left, right, keys, strip_latin = false)
 		defer delete(s_on)
 		entry.sess.english_lookup = nil
-		s_off, _, _, _ := drive_romaji_app_row(st, ctrl, entry, id, left, right, keys)
+		s_off, _, _, _ := drive_romaji_app_row(st, ctrl, entry, id, left, right, keys, strip_latin = true)
 		defer delete(s_off)
 		if s_on != s_off {
 			changed^ += 1

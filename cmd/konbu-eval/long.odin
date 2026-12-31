@@ -469,11 +469,11 @@ run_long_eval :: proc(args: []string) {
 			engine.free_convert_and_rank_result(&r_step)
 		}
 
-		if surf_full == row.expected {
+		if engine.eval_surfaces_width_equal(surf_full, row.expected) {
 			if row.is_test do test_full_hits += 1
 			else do tune_full_hits += 1
 		}
-		if surf_live == row.expected {
+		if engine.eval_surfaces_width_equal(surf_live, row.expected) {
 			if row.is_test do test_live_hits += 1
 			else do tune_live_hits += 1
 		}

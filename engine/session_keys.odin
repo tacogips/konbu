@@ -397,12 +397,21 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 		s.seg_cands = final_slice
 		s.focused_cand = focus_idx
 		s.cand_scroll = 0
+		pinned_surf := sg.surface if sg.fixed else ""
+		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading)
+		for c, ci in s.seg_cands {
+			if c.surface == sg.surface {
+				s.focused_cand = ci
+				break
+			}
+		}
 		sync_cand_scroll_to_focus(s)
 		if inject_typed {
 			if ierr := inject_typed_candidates(s); ierr != .None {
 				clear_current_list(s)
 				return ierr
 			}
+			enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading)
 			if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
 			   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
 				if perr := preview_focused_candidate(s); perr != .None {
@@ -460,11 +469,14 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 	s.seg_cands = cands
 	s.focused_cand = 0
 	s.cand_scroll = 0
+	pinned_surf2 := sg.surface if sg.fixed else ""
+	enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading)
 	if inject_typed {
 		if ierr := inject_typed_candidates(s); ierr != .None {
 			clear_current_list(s)
 			return ierr
 		}
+		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading)
 		if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
 		   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
 			if perr := preview_focused_candidate(s); perr != .None {
@@ -907,6 +919,20 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 		}
 		s.focused_cand = idx
 		chosen_cand := s.seg_cands[idx]
+		if chosen_cand.pair_form > 0 {
+			if err := apply_paired_choice(s, int(chosen_cand.pair_form - 1)); err != .None {
+				return Step_Output{}, err
+			}
+			eff := compose.choose(&s.comp)
+			clear_seg_cands(s)
+			s.english = {}
+			if s.comp.live && s.comp.mode == .Edit {
+				if err := sync_prev_segs_from_display(s); err != .None {
+					return Step_Output{}, .Out_Of_Memory
+				}
+			}
+			return build_step_output(s, eff, eff.pass)
+		}
 		if chosen_cand.whole_comp {
 			if err := apply_whole_comp_choice(s, chosen_cand); err != .None {
 				return Step_Output{}, err
@@ -975,7 +1001,51 @@ handle_char_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	pre_non_ascii_buf: [4]u8
 	pre_non_ascii_len := 0
 
-	if s.comp.live && s.comp.mode == .Edit && !s.comp.escaped && s.kana_state.pending_len == 0 && ends_with_sentence_end(s) {
+	should_sentence_rollover :: proc(s: ^Session, key: Key) -> bool {
+		if !s.comp.live || s.comp.mode != .Edit || s.comp.escaped || s.kana_state.pending_len != 0 || !ends_with_sentence_end(s) {
+			return false
+		}
+		if !s.kana_mode && key.latin != 0 {
+			// Keep ASCII tokens containing `.` / `!` / `?` (e.g. `v1.2`, `3.14`, `127.0.0.1`,
+			// `README.md`, `./run`, `../out`, `*.txt`, `a!=b`, `user@example.com`, `node.js`,
+			// `main.odin`) inside one composition instead of splitting at punctuation.
+			if key.r >= 0x21 && key.r <= 0x7E && !(key.r >= 'a' && key.r <= 'z') {
+				return false
+			}
+			if s.comp.reading >= 2 {
+				prefix_bytes := int(s.rune_offs[s.comp.reading - 1])
+				for bi in 0 ..< min(prefix_bytes, s.reading_bytes) {
+					if s.reading_buf[bi] < 0x80 {
+						return false
+					}
+				}
+			}
+			// With active model, keep short single-identifier ASCII prefixes followed by `.`
+			// (e.g. `node.js`, `main.odin`, `foo.bar`, `konbu.dict`) in one composition so the
+			// model can judge the whole dotted token; longer Japanese sentences (`kyouhaiitenkidesu.`)
+			// and `!`/`?` still roll over immediately.
+			if !s.model_off && !s.typed.overflowed && !s.typed.prefix_trimmed &&
+			   s.comp.reading >= 2 && s.comp.reading <= 6 &&
+			   s.typed.count >= 2 && s.typed.entries[s.typed.count - 1].latin == '.' {
+				all_ident := true
+				for ti in 0 ..< s.typed.count - 1 {
+					c := s.typed.entries[ti].latin
+					is_id := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+						(c >= '0' && c <= '9') || c == '_' || c == '-'
+					if !is_id {
+						all_ident = false
+						break
+					}
+				}
+				if all_ident {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	if should_sentence_rollover(s, key) {
 		// Prepare the next composition's tail segment and output buffers BEFORE committing
 		// the sentence-ended composition so OOM never discards the committed text (LT2).
 		if key.r >= 0 && key.r < 0x80 {
@@ -1309,8 +1379,10 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) {
 	agg := compose.Effect{}
 	was_english_visible := s.english.visible
+	was_pair_visible := s.english.pair_visible
 	if s.english.visible {
 		s.english.visible = false
+		s.english.pair_visible = false
 	}
 	if s.kana_state.pending_len > 0 {
 		if ferr := flush_pending_into_compose(s, &agg); ferr != .None do return Step_Output{}, ferr
@@ -1355,6 +1427,7 @@ handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) 
 			}
 		}
 		s.english.restore_visible = was_english_visible
+		s.english.restore_pair = was_pair_visible
 		s.choose_touched = false
 		s.kana_list_reordered = false
 		resolve_focused_seg(s, fpos, has_fpos)
@@ -1435,9 +1508,12 @@ handle_escape_key :: proc(s: ^Session) -> (Step_Output, Error) {
 	}
 	if prev_mode == .Choose {
 		s.choose_touched = false
-		restore_en := (s.english.matched || s.english.kana_decide) && s.english.restore_visible
+		restore_en := (s.english.matched || s.english.kana_decide || s.english.restore_pair) && s.english.restore_visible
+		restore_pr := restore_en && s.english.restore_pair
 		s.english.restore_visible = false
+		s.english.restore_pair = false
 		s.english.visible = restore_en
+		s.english.pair_visible = restore_pr
 		out, oerr := build_step_output(s, eff, false, 0, erased_pend)
 		if oerr == .None && s.english.visible {
 			out.marked = english_word(s)
@@ -2340,6 +2416,7 @@ session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 session_set_secure :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
 	if on {
+		s.left_kagi_depth = 0
 		agg := compose.Effect{}
 		if ferr := finalize_whole_commit(s, .Secure, &agg); ferr != .None {
 			return Step_Output{}, ferr

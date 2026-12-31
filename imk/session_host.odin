@@ -34,9 +34,9 @@ ENGLISH_BASE_CACHE_CAP :: 64
 
 English_Base_Entry :: struct {
 	jp:          [128]u8,
-	en:          [48]u8,
+	en:          [256]u8,
 	jp_len:      u8,
-	en_len:      u8,
+	en_len:      u16,
 	diff:        f32,
 	used_ns:     i64,
 	privacy_gen: u64,
@@ -168,11 +168,19 @@ Session_Entry :: struct {
 	active_round:             u8,
 	rank_gen:                 u32,
 	kana_english_attempt_gen: u32,
+	last_failed_gen:          u32,
 	rank_deadline:            time.Tick,
 	round2_cands:       []engine.Candidate_Output,
 	round2_gen:         u32,
 	last_applied_gen:   u32,
 	model_revisions:    u64,
+
+	// Active ENGLISH_ROUND candidate metadata (2 or 3 candidates: [jp, ascii?, pair?]).
+	english_req_has_ascii:       bool,
+	english_req_has_pair:        bool,
+	english_req_romaji_complete: bool,
+	english_req_pair_buf:        [288]u8,
+	english_req_pair_len:        u16,
 
 	// Pending left-only English decision awaiting empty-context baseline `b` (ENGLISH_BASE_ROUND).
 	english_pending_valid:    bool,
@@ -181,8 +189,10 @@ Session_Entry :: struct {
 	english_pending_en_score: model.Score,
 	english_pending_jp_buf:   [128]u8,
 	english_pending_jp_len:   u8,
-	english_pending_en_buf:   [48]u8,
-	english_pending_en_len:   u8,
+	english_pending_en_buf:   [256]u8,
+	english_pending_en_len:   u16,
+	english_pending_has_pair: bool,
+	english_pending_pair_sc:  model.Score,
 
 	// Range correction flow state (design 10.1–10.4, 11.1).
 	fix_state:          Fix_State,
@@ -225,6 +235,7 @@ Session_Table :: struct {
 	use_context:                    bool,
 	context_range:                  model.Context_Range,
 	punctuation_default:            engine.Punctuation,
+	latin_keys:                     settings.Latin_Keys,
 	settings_broken:                bool,
 	settings_invalid_context_range: bool,
 	settings_loaded:                bool,
@@ -414,6 +425,9 @@ clear_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	entry.has_context = false
 	entry.context_read_ns = 0
 	entry.ctx_privacy_gen = 0
+	if entry.has_sess {
+		engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.own_left) if len(entry.own_left) > 0 else 0)
+	}
 }
 
 @(private = "package")
@@ -429,6 +443,9 @@ clear_entry_own_left :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	entry.own_left_privacy_gen = 0
 	entry.own_left_client_data = nil
 	entry.own_left_insert_fn = nil
+	if entry.has_sess && !entry.has_context {
+		engine.session_set_left_kagi_depth(&entry.sess, 0)
+	}
 }
 
 @(private = "file")
@@ -509,6 +526,9 @@ append_entry_own_left :: proc(st: ^Session_Table, entry: ^Session_Entry, client:
 	entry.own_left_insert_fn = client.insert_text
 	entry.own_left_ns = now
 	entry.own_left_privacy_gen = next_privacy_token(st)
+	if entry.has_sess && !entry.has_context {
+		engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.own_left))
+	}
 	schedule_privacy_timer(st, entry.id, entry.own_left_privacy_gen)
 }
 
@@ -958,6 +978,13 @@ set_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry, ctx: Contex
 	entry.ctx_right = ctx.right
 	entry.ctx_range = model.resolve_context_range(st.context_range)
 	entry.has_context = ctx.supported
+	if entry.has_sess {
+		if ctx.supported {
+			engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.ctx_left))
+		} else {
+			engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.own_left) if len(entry.own_left) > 0 else 0)
+		}
+	}
 	if ctx.supported {
 		entry.context_read_ns = now
 		entry.ctx_privacy_gen = next_privacy_token(st)
@@ -1009,6 +1036,9 @@ advance_entry_left_context :: proc(st: ^Session_Table, entry: ^Session_Entry, in
 		delete(entry.ctx_left, st.allocator)
 	}
 	entry.ctx_left = next_left
+	if entry.has_sess {
+		engine.session_set_left_kagi_depth(&entry.sess, engine.kagi_depth_on_line(entry.ctx_left))
+	}
 	entry.context_read_ns = now
 	entry.ctx_privacy_gen = next_privacy_token(st)
 	schedule_privacy_timer(st, entry.id, entry.ctx_privacy_gen)

@@ -543,6 +543,22 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	draw_content_button(app, ID_PUNCT_COMMA_TOUTEN, ui.Rect{pad + 40 + pw * 3, y + 42, pw, 30}, "，。", app.cfg.punctuation == .Comma_Touten, scroll, h)
 	y += r4_h + 12
 
+	// Row 5: Latin keys in Kana mode ("event" or "us")
+	r5_sub_h := push_wrapped_content_text(
+		app,
+		TEXT_SETTINGS_LATIN_SUB,
+		11.0, COLOR_MUTED, f64(pad) + 16, f64(y) + 34, f64(card_w) - 32, 17.0, scroll_f, h_f,
+	)
+	r5_btn_y := y + 36 + r5_sub_h + 6
+	r5_h := (r5_btn_y - y) + 42
+	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r5_h + 2}, COLOR_BORDER, scroll, h)
+	add_content_decoration(app, ui.Rect{pad, y, card_w, r5_h}, COLOR_CARD, scroll, h)
+	push_content_label(app, TEXT_SETTINGS_LATIN_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, f64(card_w) - 32, 22, scroll_f, h_f)
+	lw := (card_w - 40) / 2
+	draw_content_button(app, ID_LATIN_KEYS_EVENT, ui.Rect{pad + 16, r5_btn_y, lw, 30}, TEXT_SETTINGS_LATIN_EVENT, app.cfg.latin_keys == .Event, scroll, h)
+	draw_content_button(app, ID_LATIN_KEYS_US, ui.Rect{pad + 24 + lw, r5_btn_y, lw, 30}, TEXT_SETTINGS_LATIN_US, app.cfg.latin_keys == .US, scroll, h)
+	y += r5_h + 12
+
 	// Footer status
 	if len(app.status_msg) > 0 {
 		tint := COLOR_ERR_TEXT if app.save_error != .None else COLOR_MUTED

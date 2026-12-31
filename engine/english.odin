@@ -12,15 +12,17 @@ import "konbu:model"
 MAX_TYPED_KEYS :: 256
 
 Typed_Key :: struct {
-	latin:        u8,   // ASCII letter 'a'..'z' or 'A'..'Z', or 0 if non-letter/voiced/unknown
-	jis_kana:     bool, // true iff produced by a physical JIS kana key
+	latin:        u8,   // printable ASCII 0x21..0x7E, or 0 if unknown
+	jis_kana:     bool, // true iff produced by a physical JIS kana key (or Kana mode chord)
+	is_voicing:   bool, // true iff in-place JIS voicing key (゛/゜) modifying reading[prev_reading - 1]
+	voicing_r:    rune, // '゛' or '゜' when is_voicing == true
 	pending:      u8,   // kana_state.pending_len after this key
 	prev_reading: u8,   // comp.reading before this key (shifted after prefix trim)
 	reading:      u8,   // comp.reading after this key (<= compose.MAX_READING)
 }
 
-// Per-composition keystroke log tracking exact typed Latin letters for every reading span
-// without heap allocations (survives Backspace, Escape, resize, cap-trim, and undo).
+// Per-composition keystroke log tracking exact typed printable ASCII characters for every
+// reading span without heap allocations (survives Backspace, Escape, resize, cap-trim, voicing, and undo).
 Typed_Keys :: struct {
 	entries:        [MAX_TYPED_KEYS]Typed_Key,
 	count:          int,
@@ -28,26 +30,33 @@ Typed_Keys :: struct {
 	prefix_trimmed: bool,
 }
 
-// Only the current, uninterrupted Latin word can be previewed. Keep the
-// engine's Japanese reading, segmentation and pending romaji intact.
+// Tracks the current composition's exact typed ASCII text (letters, digits, symbols) and
+// optional enclosing-mark paired preview. Keeps the engine's Japanese reading, segmentation,
+// and pending romaji intact.
 English_Word :: struct {
-	letters:         [int(compose.MAX_READING)]u8,
-	reading:         [int(compose.MAX_READING)]u16,
-	pending:         [int(compose.MAX_READING)]u8,
+	letters:         [MAX_TYPED_KEYS]u8,
+	reading:         [MAX_TYPED_KEYS]u16,
+	pending:         [MAX_TYPED_KEYS]u8,
 	count:           int,
-	matched:         bool, // spelling rule says this word can be English
-	ambiguous:       bool, // matched && plausible Japanese reading (complete kana + dictionary word)
-	kana_decide:     bool, // Kana mode with active model: whole composition is >= 2 Latin letter keys
-	visible:         bool, // currently shown as English instead of Japanese
+	matched:         bool, // no-model spelling rule says this word can be English
+	ambiguous:       bool, // no-model matched && plausible Japanese reading
+	kana_decide:     bool, // active-model judgement eligible (Kana mode or Romaji mode, >= 2 ASCII keys)
+	romaji_complete: bool, // Romaji mode: keys form complete Japanese kana (no raw Latin residue)
+	unfinished:      bool, // Romaji mode: unfinished prefix with 0 emitted reading (k, ky, sh)
+	visible:         bool, // currently shown as typed ASCII (or paired surface when pair_visible)
+	pair_visible:    bool, // currently shown as enclosing-mark paired surface instead of Japanese
+	pair_buf:        [int(compose.MAX_READING) * 4 + 32]u8,
+	pair_len:        int,
 	restore_visible: bool, // restore visible=true if Choose is cancelled with Escape
+	restore_pair:    bool, // restore pair_visible=true if Choose is cancelled with Escape
 	suppress_auto:   bool, // suppress auto-switch right after Undo until next key edit
 }
 
-// Principled Self-LM margins for choosing English over Japanese:
-// - With lexical right context (Romaji ambiguous): bidirectional causal Bayes Self-LM; margin 0 (d > 0).
-// - With left context only (Romaji ambiguous): compare how much left context shifts English vs. Japanese
+// Principled Self-LM margins for choosing typed ASCII / paired text over Japanese:
+// - With lexical right context (Romaji complete kana): bidirectional causal Bayes Self-LM; margin 0 (d > 0).
+// - With left context only (Romaji complete kana): compare how much left context shifts English vs. Japanese
 //   relative to empty context: d - b > 0.5 (1.0 nat raw LM lift at self_lm_weight = 0.5).
-// - Kana mode letters-only auto-decision (any or no context): raw d > 0.5 without subtracting empty-context b.
+// - Kana mode & Romaji incomplete-kana auto-decision (any or no context): raw d > 0.5 without subtracting b.
 ENGLISH_WITH_RIGHT_MARGIN  :: f32(0.0)
 ENGLISH_LEFT_ONLY_MARGIN   :: f32(0.5)
 ENGLISH_KANA_MARGIN        :: ENGLISH_LEFT_ONLY_MARGIN
@@ -55,8 +64,8 @@ KANA_JAPANESE_CERTAIN_PROB :: f64(0.95)
 KANA_SELF_LM_WEIGHT        :: f64(0.5)
 
 // Self-LM difference threshold below which Japanese is considered nearly certain against
-// typed letters in Kana mode's candidate list: P(jp | {jp, en}) >= 0.95 iff
-// d = 0.5 * ln(P(en) / P(jp)) <= -0.5 * ln(0.95 / (1 - 0.95)) = -0.5 * ln(19) (~ -1.4722).
+// typed ASCII text in the candidate list: P(jp | {jp, typed}) >= 0.95 iff
+// d = 0.5 * ln(P(typed) / P(jp)) <= -0.5 * ln(0.95 / (1 - 0.95)) = -0.5 * ln(19) (~ -1.4722).
 kana_list_letters_threshold :: proc() -> f32 {
 	return f32(-KANA_SELF_LM_WEIGHT * math.ln(KANA_JAPANESE_CERTAIN_PROB / (1.0 - KANA_JAPANESE_CERTAIN_PROB)))
 }
@@ -66,39 +75,86 @@ is_ascii_letter :: proc "contextless" (c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// Borrowed view of the typed ASCII letters tracked for English preview, preserving case.
+// Borrowed view of the visible English/ASCII or paired preview surface, preserving case.
 english_word :: proc(s: ^Session) -> string {
+	if s == nil {
+		return ""
+	}
+	if s.english.pair_visible && s.english.pair_len > 0 && s.english.pair_len <= len(s.english.pair_buf) {
+		return string(s.english.pair_buf[:s.english.pair_len])
+	}
+	if s.english.count <= 0 || s.english.count > len(s.english.letters) {
+		return ""
+	}
+	return string(s.english.letters[:s.english.count])
+}
+
+// Borrowed view of the raw typed printable ASCII keys for the whole composition.
+typed_ascii_word :: proc(s: ^Session) -> string {
 	if s == nil || s.english.count <= 0 || s.english.count > len(s.english.letters) {
 		return ""
 	}
 	return string(s.english.letters[:s.english.count])
 }
 
-// True iff `s` is a letters-only Kana-mode composition eligible for the Kana candidate-list
-// ordering decision (valid in Edit, Convert, and Choose; respects model_off, secure, constraints,
-// and post-undo suppress_auto).
+// Install an enclosing-mark paired surface as the active preview (`visible = true, pair_visible = true`).
+session_set_pair_preview :: proc(s: ^Session, surface: string) -> bool {
+	if s == nil || len(surface) == 0 || len(surface) > len(s.english.pair_buf) {
+		return false
+	}
+	copy(s.english.pair_buf[:len(surface)], transmute([]u8)surface)
+	s.english.pair_len = len(surface)
+	s.english.pair_visible = true
+	s.english.visible = true
+	return true
+}
+
+// True iff `s` is an all-printable-ASCII composition (in Kana or Romaji mode) eligible for
+// the candidate-list ordering decision (valid in Edit, Convert, and Choose).
 kana_list_english_candidate :: proc(s: ^Session, buf: []u8) -> (word: string, ok: bool) {
-	if s == nil || !s.kana_mode || s.model_off || s.comp.secure || s.english.suppress_auto {
+	if s == nil || s.model_off || s.comp.secure || s.english.suppress_auto {
 		return "", false
 	}
 	if s.comp.mode == .Empty || s.comp.pending_insert > 0 || s.kana_state.pending_len > 0 ||
-	   len(s.constraints) > 0 || s.comp.reading < 2 || s.typed.prefix_trimmed {
+	   len(s.constraints) > 0 || s.comp.reading == 0 || s.typed.prefix_trimmed {
 		return "", false
 	}
-	w, is_kana, wok := typed_keys_span(s, 0, s.comp.reading, buf)
-	if !wok || !is_kana || len(w) < 2 {
+	w, _, wok := typed_keys_span(s, 0, s.comp.reading, buf, min_len = 2)
+	if !wok || len(w) < 2 {
 		return "", false
 	}
 	return w, true
 }
 
-// Record the Kana-mode Self-LM candidate-list decision for generation `gen`.
-session_set_kana_list_decision :: proc(s: ^Session, gen: u32, lead: bool) {
-	if s == nil || gen == 0 || gen != s.comp.gen || !s.kana_mode || s.model_off || s.comp.secure {
+// Build the primary matched enclosing-mark paired candidate surface into `buf`, if any.
+session_paired_candidate :: proc(s: ^Session, buf: []u8) -> (surface: string, ok: bool) {
+	if s == nil || s.comp.mode == .Empty || s.comp.secure || s.comp.pending_insert > 0 ||
+	   s.kana_state.pending_len > 0 || s.english.suppress_auto {
+		return "", false
+	}
+	plan, pok := analyze_enclosing_pairs(s)
+	if !pok || plan.matched_pairs <= 0 {
+		return "", false
+	}
+	bp, berr := build_paired_conversion(s, &plan, 0, s.allocator)
+	if berr != .None || len(bp.surface) == 0 || len(bp.surface) > len(buf) {
+		free_built_pair(&bp, s.allocator)
+		return "", false
+	}
+	copy(buf[:len(bp.surface)], transmute([]u8)bp.surface)
+	n := len(bp.surface)
+	free_built_pair(&bp, s.allocator)
+	return string(buf[:n]), true
+}
+
+// Record the Self-LM candidate-list decision for generation `gen` (both Kana and Romaji modes).
+session_set_kana_list_decision :: proc(s: ^Session, gen: u32, lead: bool, pair_lead: bool = false) {
+	if s == nil || gen == 0 || gen != s.comp.gen || s.model_off || s.comp.secure {
 		return
 	}
 	s.kana_list_decided = true
 	s.kana_list_lead = lead
+	s.pair_list_lead = pair_lead
 	s.kana_list_gen = gen
 }
 
@@ -109,12 +165,13 @@ session_clear_kana_list_decision :: proc(s: ^Session) {
 	}
 	s.kana_list_decided = false
 	s.kana_list_lead = false
+	s.pair_list_lead = false
 	s.kana_list_gen = 0
 	s.kana_list_reordered = false
 }
 
 // Mark the currently open Choose list as touched by the user (e.g. wheel scroll) so a late
-// Kana-mode letters-first result never reorders the list underneath the user.
+// letters-first result never reorders the list underneath the user.
 session_mark_choose_touched :: proc(s: ^Session) {
 	if s != nil && s.comp.mode == .Choose {
 		s.choose_touched = true
@@ -123,28 +180,68 @@ session_mark_choose_touched :: proc(s: ^Session) {
 
 @(private = "package")
 kana_letters_should_lead :: proc(s: ^Session) -> bool {
-	if s == nil || !s.kana_mode || s.model_off || s.comp.secure || s.english.suppress_auto || len(s.constraints) > 0 {
+	if s == nil || s.model_off || s.comp.secure || s.english.suppress_auto || len(s.constraints) > 0 {
 		return false
 	}
 	return s.kana_list_decided && s.kana_list_lead && s.kana_list_gen == s.comp.gen
 }
 
-// True iff `s` is eligible for Kana-mode Self-LM kana-vs-letters decision (Point 7).
+@(private = "package")
+pair_should_lead :: proc(s: ^Session) -> bool {
+	if s == nil || s.comp.secure || s.english.suppress_auto {
+		return false
+	}
+	for c in s.constraints {
+		if c.end > s.settled_end {
+			return false
+		}
+	}
+	if s.english.restore_visible && s.english.restore_pair {
+		return true
+	}
+	empty_buf: [16]u8
+	if _, eok := session_auto_empty_pair(s, empty_buf[:]); eok {
+		return true
+	}
+	if s.model_off {
+		return false
+	}
+	return s.kana_list_decided && s.pair_list_lead && s.kana_list_gen == s.comp.gen
+}
+
+// True iff `s` is eligible for active-model Self-LM auto-decision (both Kana and Romaji modes).
 // Does not use `english_lookup` / `likely_english`.
-kana_english_candidate :: proc(s: ^Session) -> (word: string, ok: bool) {
-	if s == nil || !s.english.kana_decide || s.english.visible || s.english.suppress_auto {
-		return "", false
+// Note: in Romaji mode, returns `romaji_complete = true` when the keys form complete Japanese
+// kana (requiring right/left context margins), or `false` when they leave raw Latin/symbol
+// residue (using the raw margin `d > 0.5`, also without context).
+typed_english_candidate :: proc(s: ^Session) -> (word: string, romaji_complete: bool, ok: bool) {
+	if s == nil || !s.english.kana_decide || s.english.unfinished || s.english.visible || s.english.suppress_auto {
+		return "", false, false
 	}
 	if s.model_off || !s.comp.live || s.comp.secure || s.comp.escaped ||
-	   s.comp.mode != .Edit || s.comp.pending_insert > 0 || s.kana_state.pending_len > 0 ||
-	   len(s.constraints) > 0 || s.comp.reading < 2 {
-		return "", false
+	   s.comp.mode != .Edit || s.comp.pending_insert > 0 || len(s.constraints) > 0 {
+		return "", false, false
 	}
-	w := english_word(s)
+	if s.kana_mode && (s.kana_state.pending_len > 0 || s.comp.reading == 0) {
+		return "", false, false
+	}
+	if !s.kana_mode && s.comp.reading == 0 {
+		return "", false, false
+	}
+	w := typed_ascii_word(s)
 	if len(w) < 2 {
+		return "", false, false
+	}
+	return w, (!s.kana_mode && s.english.romaji_complete), true
+}
+
+// Legacy wrapper kept for callers checking Kana-mode candidate directly.
+kana_english_candidate :: proc(s: ^Session) -> (word: string, ok: bool) {
+	if s == nil || !s.kana_mode {
 		return "", false
 	}
-	return w, true
+	w, _, wok := typed_english_candidate(s)
+	return w, wok
 }
 
 // True iff `rd` is non-empty and every rune is Japanese kana (hiragana, katakana, or prolonged mark).
@@ -161,6 +258,46 @@ is_complete_kana :: proc(rd: string) -> bool {
 		}
 		is_kana := (r >= 0x3041 && r <= 0x3096) || (r >= 0x30A1 && r <= 0x30FA) || r == 0x30FC
 		if !is_kana {
+			return false
+		}
+		pos += w
+	}
+	return true
+}
+
+// True iff in Romaji mode the current composition's keys form complete Japanese kana/punctuation
+// (including trailing pending `'n'` which flushes to `'ん'`). Incomplete romaji (`git` -> `ぎ` + `t`,
+// `tmux`, `mp3`, `node.js`, `foo-bar`, `c++`, `v1.2`) returns `false`.
+@(private = "package")
+romaji_forms_complete_kana :: proc(s: ^Session) -> bool {
+	if s == nil || s.comp.reading == 0 {
+		return false
+	}
+	if s.kana_state.pending_len > 0 {
+		// Only a single pending 'n' flushes to Japanese kana ('ん').
+		if !(s.kana_state.pending_len == 1 && s.kana_state.pending[0] == 'n') {
+			return false
+		}
+	}
+	rd := active_reading(s)
+	if len(rd) == 0 {
+		return false
+	}
+	pos := 0
+	for pos < len(rd) {
+		r, w := utf8.decode_rune_in_string(rd[pos:])
+		if w <= 0 || (r == utf8.RUNE_ERROR && w == 1) {
+			return false
+		}
+		if (r == '。' || r == '．') && pos + w < len(rd) {
+			// A sentence period in the interior of a single composition indicates a dotted
+			// ASCII token (e.g. `main.odin`, `foo.bar`), not a single Japanese word.
+			return false
+		}
+		is_jp := (r >= 0x3041 && r <= 0x3096) || (r >= 0x30A1 && r <= 0x30FA) ||
+			r == 0x30FC || r == '、' || r == '。' || r == '・' || r == '〜' ||
+			r == '「' || r == '」' || r == '，' || r == '．'
+		if !is_jp {
 			return false
 		}
 		pos += w
@@ -241,7 +378,7 @@ english_has_context :: proc(left, right: string, cr: model.Context_Range = {}) -
 	return english_has_left_context(left, cr), model.has_lexical_right_context(right, cr)
 }
 
-// Compute the Self-LM difference English minus Japanese (`log_prob - kkc_log_prob`).
+// Compute the Self-LM difference candidate minus Japanese (`log_prob - kkc_log_prob`).
 // Never uses `kkc_log_prob`, which always favors Japanese.
 english_self_lm_diff :: proc(jp_score: model.Score, en_score: model.Score) -> (diff: f32, ok: bool) {
 	if !jp_score.has_kkc_log_prob || !en_score.has_kkc_log_prob {
@@ -252,6 +389,11 @@ english_self_lm_diff :: proc(jp_score: model.Score, en_score: model.Score) -> (d
 	if math.is_nan(jp_lm) || math.is_inf(jp_lm, 0) || math.is_nan(en_lm) || math.is_inf(en_lm, 0) {
 		return 0, false
 	}
+	// Real language models always produce strictly negative Self-LM log-prob for non-empty
+	// strings; both zero indicates a stub/adapter that did not compute Self-LM.
+	if jp_lm == 0 && en_lm == 0 {
+		return 0, false
+	}
 	d := en_lm - jp_lm
 	if math.is_nan(d) || math.is_inf(d, 0) {
 		return 0, false
@@ -259,13 +401,11 @@ english_self_lm_diff :: proc(jp_score: model.Score, en_score: model.Score) -> (d
 	return d, true
 }
 
-// Decide whether an ambiguous English spelling should replace its Japanese reading using only
-// the Self-LM part (`log_prob - kkc_log_prob`). Never uses `kkc_log_prob`, which always prefers
-// Japanese.
-// - With lexical right context: choose English when `d > 0.0`.
-// - With left context only: choose English when `d - base_diff > 0.5`, where `base_diff` is the
-//   empty-context Self-LM difference for the same two texts (`has_base == true`). If `base_diff`
-//   is unavailable, stays Japanese.
+// Decide whether a complete-kana Romaji composition should switch to its typed ASCII text
+// using only the Self-LM part (`log_prob - kkc_log_prob`):
+// - With lexical right context: `d > 0.0`.
+// - With left context only: `d - base_diff > 0.5`.
+// - Without context: stays Japanese.
 should_prefer_english :: proc(
 	jp_score: model.Score,
 	en_score: model.Score,
@@ -292,9 +432,9 @@ should_prefer_english :: proc(
 	return d - base_diff > ENGLISH_LEFT_ONLY_MARGIN
 }
 
-// Decide in Kana mode whether typed Latin letters should replace the Japanese conversion
-// using raw Self-LM difference `d = self_lm(letters) - self_lm(japanese) > 0.5` in the
-// present context (including with no context at all), without subtracting an empty-context baseline.
+// Decide in Kana mode (or Romaji incomplete-kana, or enclosing pairs) whether typed ASCII /
+// paired text should replace the Japanese conversion using raw Self-LM difference `d > 0.5`
+// in the present context (including with no context at all).
 should_prefer_kana_letters :: proc(jp_score: model.Score, en_score: model.Score) -> bool {
 	d, ok := english_self_lm_diff(jp_score, en_score)
 	if !ok {
@@ -303,9 +443,9 @@ should_prefer_kana_letters :: proc(jp_score: model.Score, en_score: model.Score)
 	return d > ENGLISH_KANA_MARGIN
 }
 
-// Decide in Kana mode whether typed Latin letters should lead the candidate list (index 0)
-// rather than taking second place (index 1). Japanese leads only when it is nearly certain
-// (P >= 0.95 against the letters: d <= -0.5 * ln(19)); otherwise the letters lead.
+// Decide whether typed ASCII text should lead the candidate list (index 0) rather than taking
+// second place (index 1). Japanese leads only when it is nearly certain (P >= 0.95:
+// d <= -0.5 * ln(19)); otherwise the typed text leads.
 should_lead_kana_letters_list :: proc(jp_score: model.Score, en_score: model.Score) -> bool {
 	d, ok := english_self_lm_diff(jp_score, en_score)
 	if !ok {
@@ -368,16 +508,26 @@ typed_keys_record_char :: proc(
 	if fresh || out.started_new_composition {
 		s.typed = {}
 	}
-	// In-place JIS voicing (`゛`/`゜`): the last kana was modified by a voicing key and is
-	// no longer a pure Latin letter key.
+	// In-place JIS voicing (`゛`/`゜`): modifies reading[pre_reading - 1] in place, while still
+	// being one typed character in the key log (`[` / `]` on US, `@` / `[` on JIS).
 	if key.jis_kana && (key.r == rune(kana.KANA_DAKUTEN) || key.r == rune(kana.KANA_HANDAKUTEN)) &&
 	   s.comp.reading == pre_reading && s.kana_state.pending_len == 0 && pre_pending == 0 &&
 	   s.comp.gen != pre_gen {
-		if !s.typed.overflowed && s.typed.count > 0 {
-			last := &s.typed.entries[s.typed.count - 1]
-			if last.reading == u8(s.comp.reading) && last.pending == 0 {
-				last.latin = 0
-				last.jis_kana = true
+		if !s.typed.overflowed {
+			if s.typed.count < MAX_TYPED_KEYS {
+				c := key.latin if is_printable_ascii(key.latin) else u8(0)
+				s.typed.entries[s.typed.count] = Typed_Key{
+					latin        = c,
+					jis_kana     = true,
+					is_voicing   = true,
+					voicing_r    = key.r,
+					pending      = 0,
+					prev_reading = u8(pre_reading),
+					reading      = u8(s.comp.reading),
+				}
+				s.typed.count += 1
+			} else {
+				s.typed.overflowed = true
 			}
 		}
 		return
@@ -407,10 +557,10 @@ typed_keys_record_char :: proc(
 	} else {
 		entry_prev_reading = u8(pre_reading)
 	}
-	c := key.latin if is_ascii_letter(key.latin) else u8(0)
+	c := key.latin if is_printable_ascii(key.latin) else u8(0)
 	s.typed.entries[s.typed.count] = Typed_Key{
 		latin        = c,
-		jis_kana     = key.jis_kana,
+		jis_kana     = key.jis_kana || s.kana_mode,
 		pending      = s.kana_state.pending_len,
 		prev_reading = entry_prev_reading,
 		reading      = u8(s.comp.reading),
@@ -522,11 +672,14 @@ typed_keys_on_prefix_trim :: proc(s: ^Session, cut_n: u16) {
 		return
 	}
 	cut_u8 := u8(cut_n)
+	// Advance past all contiguous entries ending at `cut_u8` with pending == 0 (including any
+	// in-place voicing key that modified rune `cut_u8 - 1`).
 	cut_idx := -1
 	for i in 0 ..< s.typed.count {
 		e := s.typed.entries[i]
 		if e.reading == cut_u8 && e.pending == 0 {
 			cut_idx = i + 1
+		} else if cut_idx >= 0 {
 			break
 		}
 	}
@@ -551,6 +704,12 @@ typed_keys_on_prefix_trim :: proc(s: ^Session, cut_n: u16) {
 		e := s.typed.entries[i]
 		if e.reading > cut_u8 && e.pending == 0 {
 			next_idx = i
+			// Also include any voicing entry immediately modifying that same reading rune.
+			for next_idx + 1 < s.typed.count &&
+			    s.typed.entries[next_idx + 1].is_voicing &&
+			    s.typed.entries[next_idx + 1].reading == e.reading {
+				next_idx += 1
+			}
 			break
 		}
 	}
@@ -581,35 +740,43 @@ typed_keys_on_prefix_trim :: proc(s: ^Session, cut_n: u16) {
 	s.typed.count = 1
 }
 
-// Extract the exact Latin letters typed for reading span `[start, end)` when every key in the
-// span was an ASCII Latin letter key and both span endpoints align to exact `pending == 0`
-// boundaries with continuous reading coverage from `start` to `end` (minimum 2 letters).
+// Extract the exact printable ASCII characters typed for reading span `[start, end)` when every
+// key in the span has a known printable ASCII character (`0x21..0x7E`) and both span endpoints
+// align to exact `pending == 0` boundaries with continuous reading coverage (including voicing keys).
 // Returns `ok = false` whenever the keys are not known exactly.
 @(private = "package")
-typed_keys_span :: proc(s: ^Session, start: u16, end: u16, buf: []u8) -> (word: string, is_kana: bool, ok: bool) {
+typed_keys_span :: proc(
+	s: ^Session,
+	start: u16,
+	end: u16,
+	buf: []u8,
+	min_len := 2,
+) -> (word: string, is_kana: bool, ok: bool) {
 	if s == nil || s.typed.overflowed || s.typed.count == 0 || start >= end || end > s.comp.reading {
 		return "", false, false
 	}
 	k0 := 0
 	if start > 0 {
-		found_start := false
+		last_start := -1
 		for i in 0 ..< s.typed.count {
 			e := s.typed.entries[i]
 			if e.reading == u8(start) && e.pending == 0 {
-				k0 = i + 1
-				found_start = true
+				last_start = i
+			} else if last_start >= 0 {
 				break
 			}
 		}
-		if !found_start {
+		if last_start < 0 {
 			return "", false, false
 		}
+		k0 = last_start + 1
 	}
 	k1 := -1
 	for i in k0 ..< s.typed.count {
 		e := s.typed.entries[i]
 		if e.reading == u8(end) && e.pending == 0 {
 			k1 = i + 1
+		} else if k1 >= 0 {
 			break
 		}
 	}
@@ -617,7 +784,7 @@ typed_keys_span :: proc(s: ^Session, start: u16, end: u16, buf: []u8) -> (word: 
 		return "", false, false
 	}
 	n := k1 - k0
-	if n < 2 || n > len(buf) {
+	if n < min_len || n > len(buf) {
 		return "", false, false
 	}
 	all_jis := true
@@ -625,32 +792,39 @@ typed_keys_span :: proc(s: ^Session, start: u16, end: u16, buf: []u8) -> (word: 
 	cur_r := u8(start)
 	for idx in 0 ..< n {
 		e := s.typed.entries[k0 + idx]
-		if !is_ascii_letter(e.latin) {
+		if !is_printable_ascii(e.latin) {
 			return "", false, false
 		}
-		if e.prev_reading != cur_r || e.reading < cur_r {
-			return "", false, false
-		}
-		if e.jis_kana {
-			any_jis = true
-			if e.pending != 0 || e.reading != cur_r + 1 {
+		if e.is_voicing {
+			if e.pending != 0 || e.prev_reading != cur_r || e.reading != cur_r {
 				return "", false, false
 			}
+			any_jis = true
 		} else {
-			all_jis = false
+			if e.prev_reading != cur_r || e.reading < cur_r {
+				return "", false, false
+			}
+			if e.jis_kana {
+				any_jis = true
+				if e.pending != 0 || e.reading != cur_r + 1 {
+					return "", false, false
+				}
+			} else {
+				all_jis = false
+			}
 		}
 		cur_r = e.reading
 		buf[idx] = e.latin
 	}
-	if cur_r != u8(end) || (any_jis && !all_jis) {
+	if cur_r != u8(end) || (any_jis && !all_jis && !s.kana_mode) {
 		return "", false, false
 	}
-	return string(buf[:n]), all_jis, true
+	return string(buf[:n]), (all_jis || s.kana_mode), true
 }
 
-// Extract the whole live composition's typed Latin letters (including trailing pending romaji)
-// when every key since composition start was an ASCII Latin letter key with continuous reading
-// coverage from 0 to `s.comp.reading`.
+// Extract the whole live composition's typed printable ASCII characters (including trailing
+// pending romaji and in-place voicing keys) when every key since composition start has a known
+// printable ASCII character with continuous reading coverage from 0 to `s.comp.reading`.
 @(private = "package")
 typed_keys_whole_live :: proc(s: ^Session, buf: []u8) -> (word: string, is_kana: bool, ok: bool) {
 	if s == nil || s.typed.overflowed || s.typed.prefix_trimmed || s.typed.count <= 0 || s.typed.count > len(buf) {
@@ -665,30 +839,46 @@ typed_keys_whole_live :: proc(s: ^Session, buf: []u8) -> (word: string, is_kana:
 	cur_r: u8 = 0
 	for i in 0 ..< s.typed.count {
 		e := s.typed.entries[i]
-		if !is_ascii_letter(e.latin) {
+		if !is_printable_ascii(e.latin) {
 			return "", false, false
 		}
-		if e.prev_reading != cur_r || e.reading < cur_r {
-			return "", false, false
-		}
-		if e.jis_kana {
-			any_jis = true
-			if e.pending != 0 || e.reading != cur_r + 1 {
+		if e.is_voicing {
+			if e.pending != 0 || e.prev_reading != cur_r || e.reading != cur_r {
 				return "", false, false
 			}
+			any_jis = true
 		} else {
-			all_jis = false
+			if e.prev_reading != cur_r || e.reading < cur_r {
+				return "", false, false
+			}
+			if e.jis_kana {
+				any_jis = true
+				if e.pending != 0 || e.reading != cur_r + 1 {
+					return "", false, false
+				}
+			} else {
+				all_jis = false
+			}
 		}
 		cur_r = e.reading
 		buf[i] = e.latin
 	}
-	if cur_r != u8(s.comp.reading) || (any_jis && !all_jis) {
+	if cur_r != u8(s.comp.reading) || (any_jis && !all_jis && !s.kana_mode) {
 		return "", false, false
 	}
-	if all_jis && (s.kana_state.pending_len != 0 || s.typed.count != int(s.comp.reading)) {
+	if (all_jis || s.kana_mode) && s.kana_state.pending_len != 0 {
 		return "", false, false
 	}
-	return string(buf[:s.typed.count]), all_jis, true
+	return string(buf[:s.typed.count]), (all_jis || s.kana_mode), true
+}
+
+@(private = "file")
+is_all_ascii_letters :: proc(word: string) -> bool {
+	if len(word) == 0 do return false
+	for i in 0 ..< len(word) {
+		if !is_ascii_letter(word[i]) do return false
+	}
+	return true
 }
 
 @(private = "package")
@@ -697,6 +887,7 @@ english_after_edit :: proc(s: ^Session, key: Key, fresh: bool, out: ^Step_Output
 	_ = fresh
 	w := &s.english
 	w.restore_visible = false
+	w.restore_pair = false
 	w.suppress_auto = false
 	if !s.comp.live || s.comp.secure || s.comp.escaped ||
 	   (s.comp.mode != .Edit && s.comp.mode != .Empty) || out.pass || s.comp.pending_insert > 0 ||
@@ -704,7 +895,7 @@ english_after_edit :: proc(s: ^Session, key: Key, fresh: bool, out: ^Step_Output
 		w^ = {}
 		return
 	}
-	buf: [int(compose.MAX_READING)]u8
+	buf: [MAX_TYPED_KEYS]u8
 	word, is_kana, ok := typed_keys_whole_live(s, buf[:])
 	if !ok || len(word) == 0 {
 		w^ = {}
@@ -718,17 +909,25 @@ english_after_edit :: proc(s: ^Session, key: Key, fresh: bool, out: ^Step_Output
 	}
 	w.count = len(word)
 
-	if is_kana && !s.model_off {
-		// Point 7: in Kana mode with a model active, the model judges (Japanese, letters)
-		// for any 2+ letter composition without `likely_english` or any word list.
-		// Immediate English preview is replaced; Japanese is shown until the model decides.
-		w.kana_decide = w.count >= 2 && s.kana_state.pending_len == 0 && s.comp.reading >= 2
+	if !s.model_off {
+		// Active model: both Kana mode and Romaji mode judge every >= 2 ASCII composition
+		// via Self-LM (at calm pause), without relying on `english_lookup` / `likely_english`.
+		// Never auto-switch for a single key or unfinished pure-pending romaji (`k`, `ky`, `sh`).
+		if is_kana {
+			w.kana_decide = w.count >= 2 && s.kana_state.pending_len == 0 && s.comp.reading >= 1
+			w.romaji_complete = false
+			w.unfinished = false
+		} else {
+			w.unfinished = (s.comp.reading == 0 && s.kana_state.pending_len > 0)
+			w.romaji_complete = !w.unfinished && romaji_forms_complete_kana(s)
+			w.kana_decide = w.count >= 2 && !w.unfinished && s.comp.reading >= 1
+		}
 		w.visible = false
 		return
 	}
 
-	// Romaji mode (unchanged before Space) or Kana mode without a model (present rule stays).
-	if s.english_lookup == nil || w.count > 48 {
+	// No model active (`model_off == true`): present spelling-lookup rule stays for letters.
+	if s.english_lookup == nil || w.count > 48 || !is_all_ascii_letters(word) {
 		w^ = {}
 		return
 	}
@@ -739,7 +938,7 @@ english_after_edit :: proc(s: ^Session, key: Key, fresh: bool, out: ^Step_Output
 }
 
 // Replace the whole composition with one fixed segment carrying `cand`'s surface (used when
-// choosing a `whole_comp == true` candidate from the first segment's list).
+// choosing a `whole_comp == true` non-pair candidate from the first segment's list).
 @(private = "package")
 apply_whole_comp_choice :: proc(s: ^Session, cand: Seg_Candidate) -> Error {
 	if s == nil || s.comp.reading == 0 {
@@ -793,7 +992,7 @@ apply_whole_comp_choice :: proc(s: ^Session, cand: Seg_Candidate) -> Error {
 	return .None
 }
 
-// Insert or promote one typed-letter candidate into `s.seg_cands` without creating duplicates.
+// Insert or promote one typed / symbol / pair candidate into `s.seg_cands` without creating duplicates.
 @(private = "file")
 place_typed_candidate :: proc(
 	s: ^Session,
@@ -801,13 +1000,21 @@ place_typed_candidate :: proc(
 	target_idx: int,
 	slot: Typed_Slot,
 	whole_comp: bool,
+	pair_form: u8 = 0,
+	cand_kind: Seg_Candidate_Kind = .Halfwidth_Ascii,
 ) -> Error {
 	if s == nil || len(word) == 0 {
 		return .None
 	}
-	// Deduplicate against existing candidates of the same replacement scope.
+	// Deduplicate against existing candidates of the same replacement scope
+	// (on a single-segment whole composition, whole_comp=true and whole_comp=false are identical).
+	single_whole := len(s.display_segs) == 1 && s.focused_seg == 0 &&
+		s.display_segs[0].start == 0 && s.display_segs[0].end == s.comp.reading
 	for c, i in s.seg_cands {
-		if c.surface == word && c.whole_comp == whole_comp {
+		if c.surface == word && (c.whole_comp == whole_comp || single_whole) {
+			if pair_form > 0 && s.seg_cands[i].pair_form == 0 {
+				s.seg_cands[i].pair_form = pair_form
+			}
 			if slot == .First_Whole || slot == .First_Seg {
 				item := s.seg_cands[i]
 				item.typed_slot = slot
@@ -845,11 +1052,13 @@ place_typed_candidate :: proc(
 				}
 				return .None
 			}
-			// Second_Whole / Second_Seg: keep at index 0 if already first, else promote to target_idx.
+			// Keep at index 0 if already first, else promote to target_idx.
 			if i == 0 {
 				return .None
 			}
-			s.seg_cands[i].typed_slot = slot
+			if slot != .None {
+				s.seg_cands[i].typed_slot = slot
+			}
 			dst := clamp(target_idx, 1, len(s.seg_cands) - 1)
 			if i > dst && s.focused_cand != i {
 				item := s.seg_cands[i]
@@ -880,14 +1089,15 @@ place_typed_candidate :: proc(
 	if insert_at > 0 {
 		copy(expanded[:insert_at], s.seg_cands[:insert_at])
 	}
-	p := translit_pos_id(s.eng, word, .Halfwidth_Ascii) if s.eng != nil else u16(0)
+	p := translit_pos_id(s.eng, word, cand_kind) if s.eng != nil else u16(0)
 	expanded[insert_at] = Seg_Candidate{
 		surface    = cloned,
-		kind       = .Halfwidth_Ascii,
+		kind       = cand_kind,
 		first_lid  = p,
 		last_rid   = p,
 		whole_comp = whole_comp,
 		typed_slot = slot,
+		pair_form  = pair_form,
 	}
 	if insert_at < n {
 		copy(expanded[insert_at + 1:], s.seg_cands[insert_at:])
@@ -905,17 +1115,58 @@ place_typed_candidate :: proc(
 	return .None
 }
 
-// Reorder an already-open Kana-mode Choose list ONCE when late English scores arrive with
-// `lead == true` while the user has not moved, chosen, or scrolled.
+// Reorder an already-open Choose list ONCE when late English/pair scores arrive with
+// `lead == true` (or `pair_lead == true`) while the user has not moved, chosen, or scrolled.
 session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	if s == nil || s.comp.mode != .Choose || s.choose_touched || s.kana_list_reordered ||
 	   s.words.preview || s.focused_cand != 0 || s.cand_scroll != 0 ||
 	   len(s.display_segs) == 0 || s.focused_seg < 0 || s.focused_seg >= len(s.display_segs) {
 		return false
 	}
-	if !kana_letters_should_lead(s) {
+	want_pair := pair_should_lead(s)
+	want_typed := kana_letters_should_lead(s)
+	if !want_pair && !want_typed {
 		return false
 	}
+
+	if want_pair {
+		list := word_candidates(s, 0)
+		if len(list) == 0 {
+			return false
+		}
+		idx := -1
+		for c, i in list {
+			if c.pair_form == 1 {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return false
+		}
+		if idx == 0 {
+			list[0].typed_slot = .First_Whole
+			s.kana_list_reordered = true
+			return false
+		}
+		item := list[idx]
+		item.typed_slot = .First_Whole
+		for j := idx; j > 0; j -= 1 {
+			list[j] = list[j - 1]
+		}
+		list[0] = item
+		if s.focused_seg == 0 {
+			s.focused_cand = 0
+			s.cand_scroll = 0
+			if perr := preview_focused_candidate(s); perr != .None {
+				return false
+			}
+		}
+		s.seg_cands_gen += 1
+		s.kana_list_reordered = true
+		return true
+	}
+
 	buf: [MAX_TYPED_KEYS]u8
 	word, ok := kana_list_english_candidate(s, buf[:])
 	if !ok {
@@ -924,7 +1175,7 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	if len(s.display_segs) == 1 {
 		idx := -1
 		for c, i in s.seg_cands {
-			if c.surface == word && !c.whole_comp {
+			if c.surface == word {
 				idx = i
 				break
 			}
@@ -960,7 +1211,7 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	}
 	idx := -1
 	for c, i in list {
-		if c.surface == word && c.whole_comp {
+		if c.surface == word && c.whole_comp && c.pair_form == 0 {
 			idx = i
 			break
 		}
@@ -991,16 +1242,58 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	return true
 }
 
-// Ensure typed Latin letters are offered in `s.seg_cands` at the required position for the
-// focused segment:
-// - Kana mode, single segment (>= 2 letters): index 0 (`First_Seg`) when the model decided
-//   Japanese is not nearly certain (`kana_letters_should_lead`), else index 1 (`Second_Seg`).
-// - Kana mode, multi-segment: on segment 0 when the whole composition is letters-only, whole
-//   spelling at index 0 (`First_Whole`) when `kana_letters_should_lead`, else index 1
-//   (`Second_Whole`), before segment 0's own letters at index 2; each segment whose own keys
-//   were all Latin letters (>= 2) gets its letters at index 1 (or 2 on seg 0).
-// - Romaji mode: second candidate when `english_lookup` matches; otherwise last place on page 1
-//   (`min(len, CAND_PAGE_SIZE - 1)`), with no duplicate against existing transliterations.
+@(private = "file")
+current_display_whole_surface :: proc(s: ^Session, buf: []u8) -> (string, bool) {
+	pos := 0
+	for sg in s.display_segs {
+		if pos + len(sg.surface) > len(buf) {
+			return "", false
+		}
+		copy(buf[pos:pos + len(sg.surface)], transmute([]u8)sg.surface)
+		pos += len(sg.surface)
+	}
+	return string(buf[:pos]), true
+}
+
+@(private = "file")
+is_digits_or_digit_symbols :: proc "contextless" (word: string) -> bool {
+	if len(word) < 2 {
+		return false
+	}
+	has_digit := false
+	for i in 0 ..< len(word) {
+		c := word[i]
+		if c >= '0' && c <= '9' {
+			has_digit = true
+		} else if !is_ascii_symbol_or_digit(c) {
+			return false
+		}
+	}
+	return has_digit
+}
+
+@(private = "file")
+ascii_run_to_fullwidth_into :: proc(word: string, buf: []u8) -> (string, bool) {
+	pos := 0
+	for i in 0 ..< len(word) {
+		c := word[i]
+		if c < 0x21 || c > 0x7E {
+			return "", false
+		}
+		fw_r := rune(0xFFE5) if c == '\\' else rune(c) + 0xFEE0
+		enc, w := utf8.encode_rune(fw_r)
+		if w <= 0 || pos + w > len(buf) {
+			return "", false
+		}
+		copy(buf[pos:pos + w], enc[:w])
+		pos += w
+	}
+	return string(buf[:pos]), pos > 0
+}
+
+// Ensure typed ASCII text (letters, digits, symbols), single-key symbol/digit bidirectional
+// counterparts, and enclosing-mark paired candidates are offered in `s.seg_cands` at their
+// required positions in both Kana and Romaji modes, with no duplicates and Half-width first.
 @(private = "package")
 inject_typed_candidates :: proc(s: ^Session) -> Error {
 	if s == nil || len(s.display_segs) == 0 || s.focused_seg < 0 || s.focused_seg >= len(s.display_segs) {
@@ -1009,60 +1302,160 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 	sg := s.display_segs[s.focused_seg]
 	whole_buf: [MAX_TYPED_KEYS]u8
 	seg_buf: [MAX_TYPED_KEYS]u8
+	one_buf: [8]u8
+	fw_buf: [MAX_TYPED_KEYS * 3]u8
+
+	// 1. Single-key symbol/digit or single Japanese mark segment: offer typed character second
+	//    (first when already displayed) followed by full-width and bidirectional counterparts.
+	if sg.end == sg.start + 1 && len(s.seg_cands) > 0 {
+		one_word, _, has_one := typed_keys_span(s, sg.start, sg.end, one_buf[:], min_len = 1)
+		typed_ascii := one_word[0] if (has_one && len(one_word) == 1 && is_ascii_symbol_or_digit(one_word[0])) else u8(0)
+		displayed := s.seg_cands[0].surface
+		kagi_open := session_kagi_open_at_focus(s)
+		syms: [48]string
+		n_syms := collect_single_symbol_counterparts(displayed, typed_ascii, kagi_open, syms[:])
+		if n_syms > 0 {
+			for si in 0 ..< n_syms {
+				cand_s := syms[si]
+				slot := Typed_Slot.Second_Seg if (si == 0 && typed_ascii != 0) else Typed_Slot.None
+				kind := Seg_Candidate_Kind.Halfwidth_Ascii if (len(cand_s) == 1 && is_printable_ascii(cand_s[0])) else Seg_Candidate_Kind.Symbol
+				if err := place_typed_candidate(s, cand_s, 1 + si, slot, false, 0, kind); err != .None {
+					return err
+				}
+			}
+		}
+		if len(s.display_segs) == 1 && sg.start == 0 && sg.end == s.comp.reading && s.comp.reading == 1 && (!has_one || len(one_word) == 1) {
+			return .None
+		}
+	}
 
 	whole_word := ""
-	whole_kana := false
 	has_whole := false
 	if !s.typed.prefix_trimmed && s.comp.reading > 0 {
-		whole_word, whole_kana, has_whole = typed_keys_span(s, 0, s.comp.reading, whole_buf[:])
+		whole_word, _, has_whole = typed_keys_span(s, 0, s.comp.reading, whole_buf[:], min_len = 2)
 	}
-	seg_word, seg_kana, has_seg := typed_keys_span(s, sg.start, sg.end, seg_buf[:])
-	lead_whole := kana_letters_should_lead(s)
+	seg_word, _, has_seg := typed_keys_span(s, sg.start, sg.end, seg_buf[:], min_len = 2)
 
+	lead_pair := pair_should_lead(s)
+	lead_typed := !lead_pair && kana_letters_should_lead(s)
 	single_seg := len(s.display_segs) == 1 && sg.start == 0 && sg.end == s.comp.reading
+
+	// 2. Enclosing marks around Japanese (on segment 0, both Kana and Romaji modes).
+	next_after_pair := 1
+	has_pair_inserted := false
+	if s.focused_seg == 0 {
+		if plan, pok := analyze_enclosing_pairs(s); pok {
+			whole_disp_buf: [int(compose.MAX_READING) * 4 + 32]u8
+			whole_disp, has_wd := current_display_whole_surface(s, whole_disp_buf[:])
+			if plan.matched_pairs > 0 {
+				forms := pair_forms_for_kind(plan.primary_kind)
+				n_forms := len(forms)
+				base_idx := 0 if lead_pair else 1
+				cur_idx := base_idx
+				for fi in 0 ..< n_forms {
+					bp, berr := build_paired_conversion(s, &plan, fi, s.allocator)
+					if berr != .None {
+						return berr
+					}
+					defer free_built_pair(&bp, s.allocator)
+					if len(bp.surface) == 0 {
+						continue
+					}
+					// If form 0 matches the already-displayed Romaji text (e.g. `(今)`), keep
+					// half-width `(今)` at index 0 and place the alternative pair forms right after it.
+					if fi == 0 && has_wd && bp.surface == whole_disp {
+						if err := place_typed_candidate(s, bp.surface, 0, .None, true, u8(fi + 1), .Symbol); err != .None {
+							return err
+						}
+						cur_idx = 1
+						has_pair_inserted = true
+						continue
+					}
+					slot := Typed_Slot.First_Whole if (fi == 0 && lead_pair) else (Typed_Slot.Second_Whole if fi == 0 else Typed_Slot.None)
+					if err := place_typed_candidate(s, bp.surface, cur_idx, slot, true, u8(fi + 1), .Symbol); err != .None {
+						return err
+					}
+					cur_idx += 1
+					has_pair_inserted = true
+				}
+				next_after_pair = cur_idx
+			} else if plan.unmatched {
+				// Only opening or only closing key: offered after the Japanese (and after typed ASCII).
+				bp, berr := build_paired_conversion(s, &plan, 0, s.allocator)
+				if berr != .None {
+					return berr
+				}
+				defer free_built_pair(&bp, s.allocator)
+				if len(bp.surface) > 0 && (!has_wd || bp.surface != whole_disp) {
+					unmatched_idx := 2 if has_whole else 1
+					if err := place_typed_candidate(s, bp.surface, unmatched_idx, .None, true, 1, .Symbol); err != .None {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Multi-key typed ASCII text (both Kana and Romaji modes: index 0 when Japanese is not
+	//    nearly certain by the 95% rule, else index 1 — no longer Page1_Last).
+	//    Digit-only and digit+symbol runs (`80`, `100`, `3.14`, `12:30`, `50%`, `-5`) also offer
+	//    their full-width form after the half-width one.
 	if single_seg {
 		if !has_seg {
 			return .None
 		}
-		if seg_kana {
-			if lead_whole {
-				return place_typed_candidate(s, seg_word, 0, .First_Seg, false)
-			}
-			return place_typed_candidate(s, seg_word, 1, .Second_Seg, false)
-		}
-		matched := s.english.matched || (s.english_lookup != nil && len(seg_word) >= 3 && len(seg_word) <= 48 && s.english_lookup(seg_word))
-		if matched {
-			return place_typed_candidate(s, seg_word, 1, .Second_Seg, false)
-		}
-		return place_typed_candidate(s, seg_word, min(len(s.seg_cands), CAND_PAGE_SIZE - 1), .Page1_Last, false)
-	}
-
-	if whole_kana || seg_kana {
-		seg_target := 1
-		if s.focused_seg == 0 && has_whole && whole_kana {
-			whole_idx := 0 if lead_whole else 1
-			whole_slot := Typed_Slot.First_Whole if lead_whole else Typed_Slot.Second_Whole
-			if err := place_typed_candidate(s, whole_word, whole_idx, whole_slot, true); err != .None {
+		if lead_typed {
+			if err := place_typed_candidate(s, seg_word, 0, .First_Seg, false); err != .None {
 				return err
 			}
-			seg_target = 2
+			if is_digits_or_digit_symbols(seg_word) {
+				if fw, ok := ascii_run_to_fullwidth_into(seg_word, fw_buf[:]); ok && fw != seg_word {
+					return place_typed_candidate(s, fw, 2, .None, false, 0, .Fullwidth_Ascii)
+				}
+			}
+			return .None
 		}
-		if has_seg && seg_kana && (!has_whole || s.focused_seg != 0 || seg_word != whole_word) {
-			return place_typed_candidate(s, seg_word, seg_target, .Second_Seg, false)
+		target := next_after_pair if (has_pair_inserted && lead_pair) else 1
+		if err := place_typed_candidate(s, seg_word, target, .Second_Seg, false); err != .None {
+			return err
+		}
+		if is_digits_or_digit_symbols(seg_word) {
+			if fw, ok := ascii_run_to_fullwidth_into(seg_word, fw_buf[:]); ok && fw != seg_word {
+				return place_typed_candidate(s, fw, target + 1, .None, false, 0, .Fullwidth_Ascii)
+			}
 		}
 		return .None
 	}
 
-	// Multi-segment Romaji mode.
+	seg_target := 1
 	if s.focused_seg == 0 && has_whole {
-		matched := s.english.matched || (s.english_lookup != nil && len(whole_word) >= 3 && len(whole_word) <= 48 && s.english_lookup(whole_word))
-		if matched {
-			return place_typed_candidate(s, whole_word, 1, .Second_Whole, true)
+		whole_idx := 0 if lead_typed else (next_after_pair if has_pair_inserted else 1)
+		whole_slot := Typed_Slot.First_Whole if lead_typed else Typed_Slot.Second_Whole
+		if err := place_typed_candidate(s, whole_word, whole_idx, whole_slot, true); err != .None {
+			return err
 		}
-		return place_typed_candidate(s, whole_word, min(len(s.seg_cands), CAND_PAGE_SIZE - 1), .Page1_Last, true)
+		seg_target = max(whole_idx + 1, 2)
+		if is_digits_or_digit_symbols(whole_word) {
+			if fw, ok := ascii_run_to_fullwidth_into(whole_word, fw_buf[:]); ok && fw != whole_word {
+				fw_idx := 2 if lead_typed else (whole_idx + 1)
+				if err := place_typed_candidate(s, fw, fw_idx, .None, true, 0, .Fullwidth_Ascii); err != .None {
+					return err
+				}
+				seg_target = max(fw_idx + 1, 2)
+			}
+		}
+	} else if s.focused_seg == 0 && has_pair_inserted {
+		seg_target = max(next_after_pair, 2)
 	}
-	if has_seg {
-		return place_typed_candidate(s, seg_word, min(len(s.seg_cands), CAND_PAGE_SIZE - 1), .Page1_Last, false)
+	if has_seg && (!has_whole || s.focused_seg != 0 || seg_word != whole_word) {
+		if err := place_typed_candidate(s, seg_word, seg_target, .Second_Seg, false); err != .None {
+			return err
+		}
+		if is_digits_or_digit_symbols(seg_word) {
+			if fw, ok := ascii_run_to_fullwidth_into(seg_word, fw_buf[:]); ok && fw != seg_word {
+				return place_typed_candidate(s, fw, seg_target + 1, .None, false, 0, .Fullwidth_Ascii)
+			}
+		}
 	}
 	return .None
 }

@@ -266,6 +266,15 @@ test_settings_page_unattended_changes_all_four_fields :: proc(t: ^testing.T) {
 				r = settings.load(s.sf_path, context.allocator)
 				testing.expect_value(s.t, r.settings.punctuation, settings.Punctuation.Kuten_Period)
 
+				app_set_scroll(app, app_max_scroll(app))
+				testing.expect(s.t, app_click_control(app, ID_LATIN_KEYS_US), "click latin_keys us")
+				r = settings.load(s.sf_path, context.allocator)
+				testing.expect_value(s.t, r.settings.latin_keys, settings.Latin_Keys.US)
+
+				testing.expect(s.t, app_click_control(app, ID_LATIN_KEYS_EVENT), "click latin_keys event")
+				r = settings.load(s.sf_path, context.allocator)
+				testing.expect_value(s.t, r.settings.latin_keys, settings.Latin_Keys.Event)
+
 				s.stage = 1
 			}
 		case 1:
@@ -968,14 +977,14 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 			testing.expect(t, has_sb && f64(sb.left + sb.width) <= w && f64(sb.top + sb.height) <= h, "LP17: scrollbar inside window bounds")
 		}
 
-		// Scroll down with real scroll-wheel events to reach Punctuation & footer status.
-		for _ in 0 ..< 16 {
+		// Scroll down with real scroll-wheel events to reach latin_keys & footer status.
+		for _ in 0 ..< 24 {
 			app_handle_scroll(&app, window.Scroll{x = w * 0.5, y = h * 0.5, dy = -48.0, precise = true})
 		}
 		testing.expect(t, app.scroll_y[.Settings] == app_max_scroll(&app), "LP17: settings reaches exact max scroll")
-		pr, has_p := app_control_rect(&app, ID_PUNCT_COMMA_PERIOD)
-		testing.expect(t, has_p, "punctuation control reachable at small size")
-		testing.expect(t, f64(pr.top) >= TOP_BAR_HEIGHT && f64(pr.top + pr.height) <= h && f64(pr.left + pr.width) <= w, "LP17: punctuation inside viewport")
+		lr_btn, has_l := app_control_rect(&app, ID_LATIN_KEYS_US)
+		testing.expect(t, has_l, "latin_keys control reachable at small size")
+		testing.expect(t, f64(lr_btn.top) >= TOP_BAR_HEIGHT && f64(lr_btn.top + lr_btn.height) <= h && f64(lr_btn.left + lr_btn.width) <= w, "LP17: latin_keys inside viewport")
 		// Footer status message must be reachable inside viewport at bottom of Settings.
 		saw_status := false
 		for lbl in app.labels {

@@ -21,10 +21,15 @@ NSEVENT_MOD_OPTION    :: NS.UInteger(1 << 19)
 NSEVENT_MOD_COMMAND   :: NS.UInteger(1 << 20)
 
 // macOS virtual key codes (HIToolbox/Events.h).
-KEYCODE_A         :: u16(0x00)
-KEYCODE_Z         :: u16(0x06)
-KEYCODE_QUOTE     :: u16(0x27)
-KEYCODE_SLASH     :: u16(0x2C)
+KEYCODE_A             :: u16(0x00)
+KEYCODE_Z             :: u16(0x06)
+KEYCODE_RIGHT_BRACKET :: u16(0x1E)
+KEYCODE_LEFT_BRACKET  :: u16(0x21)
+KEYCODE_QUOTE         :: u16(0x27)
+KEYCODE_BACKSLASH     :: u16(0x2A)
+KEYCODE_SLASH         :: u16(0x2C)
+KEYCODE_JIS_YEN       :: u16(0x5D)
+KEYCODE_JIS_UNDER     :: u16(0x5E)
 KEYCODE_R         :: u16(0x0F)
 KEYCODE_H         :: u16(0x04)
 KEYCODE_F         :: u16(0x03)
@@ -117,6 +122,78 @@ is_nsevent_key_down :: proc(event: rawptr) -> bool {
 	return intrinsics.objc_send(NS.UInteger, ev, "type") == NSEVENT_TYPE_KEY_DOWN
 }
 
+// Map a macOS virtual key code and Shift state to its US ANSI keyboard printable ASCII character,
+// including Karabiner JIS-presented chords in Kana mode (`0x5E` -> '`', `0x5D` -> '_',
+// `Shift+0x2A` -> '+' when event char is not '|', `Shift+0x27` -> '~' when event char is not '"').
+us_key_ascii :: proc "contextless" (kc: u16, shifted: bool, event_r: rune = 0) -> u8 {
+	switch kc {
+	case 0x00: return 'A' if shifted else 'a'
+	case 0x01: return 'S' if shifted else 's'
+	case 0x02: return 'D' if shifted else 'd'
+	case 0x03: return 'F' if shifted else 'f'
+	case 0x04: return 'H' if shifted else 'h'
+	case 0x05: return 'G' if shifted else 'g'
+	case 0x06: return 'Z' if shifted else 'z'
+	case 0x07: return 'X' if shifted else 'x'
+	case 0x08: return 'C' if shifted else 'c'
+	case 0x09: return 'V' if shifted else 'v'
+	case 0x0B: return 'B' if shifted else 'b'
+	case 0x0C: return 'Q' if shifted else 'q'
+	case 0x0D: return 'W' if shifted else 'w'
+	case 0x0E: return 'E' if shifted else 'e'
+	case 0x0F: return 'R' if shifted else 'r'
+	case 0x10: return 'Y' if shifted else 'y'
+	case 0x11: return 'T' if shifted else 't'
+	case 0x12: return '!' if shifted else '1'
+	case 0x13: return '@' if shifted else '2'
+	case 0x14: return '#' if shifted else '3'
+	case 0x15: return '$' if shifted else '4'
+	case 0x16: return '^' if shifted else '6'
+	case 0x17: return '%' if shifted else '5'
+	case 0x18: return '+' if shifted else '='
+	case 0x19: return '(' if shifted else '9'
+	case 0x1A: return '&' if shifted else '7'
+	case 0x1B: return '_' if shifted else '-'
+	case 0x1C: return '*' if shifted else '8'
+	case 0x1D: return ')' if shifted else '0'
+	case 0x1E: return '}' if shifted else ']'
+	case 0x1F: return 'O' if shifted else 'o'
+	case 0x20: return 'U' if shifted else 'u'
+	case 0x21: return '{' if shifted else '['
+	case 0x22: return 'I' if shifted else 'i'
+	case 0x23: return 'P' if shifted else 'p'
+	case 0x25: return 'L' if shifted else 'l'
+	case 0x26: return 'J' if shifted else 'j'
+	case 0x27:
+		if shifted {
+			// Plain US sends '"' for Shift+0x27; Karabiner maps Shift+grave ('~') to Shift+0x27 ('ヶ', JIS '*').
+			return '"' if event_r == '"' else '~'
+		}
+		return '\''
+	case 0x28: return 'K' if shifted else 'k'
+	case 0x29: return ':' if shifted else ';'
+	case 0x2A:
+		if shifted {
+			// Plain US sends '|' for Shift+0x2A; Karabiner maps Shift+equal ('+') to Shift+0x2A ('」', JIS '}').
+			return '|' if event_r == '|' else '+'
+		}
+		return '\\'
+	case 0x2B: return '<' if shifted else ','
+	case 0x2C: return '?' if shifted else '/'
+	case 0x2D: return 'N' if shifted else 'n'
+	case 0x2E: return 'M' if shifted else 'm'
+	case 0x2F: return '>' if shifted else '.'
+	case 0x32: return '~' if shifted else '`'
+	case KEYCODE_JIS_YEN:
+		// Karabiner maps US Shift+hyphen ('_') to JIS Yen (0x5D, 'ー').
+		return '_'
+	case KEYCODE_JIS_UNDER:
+		// Karabiner maps US grave ('`') to JIS Underscore (0x5E, 'ろ').
+		return '~' if shifted else '`'
+	}
+	return 0
+}
+
 // Translate an AppKit NSEvent into an engine.Key.
 // Returns `ok = false` for non-keyDown events or system/function keys that should pass through untouched.
 translate_nsevent :: proc(
@@ -124,6 +201,7 @@ translate_nsevent :: proc(
 	kana_mode := false,
 	choose_digits := false,
 	fix_showing := false,
+	us_latin_keys := false,
 ) -> (key: engine.Key, ok: bool) {
 	if event == nil {
 		return engine.Key{}, false
@@ -210,6 +288,19 @@ translate_nsevent :: proc(
 	chars_obj := intrinsics.objc_send(rawptr, ev, "characters")
 	buf: [64]u8
 	s, s_ok := copy_nsstring_utf8(chars_obj, buf[:])
+	// Karabiner disambiguates US Shift+\ ('|') from Shift+[ ('{') by sending Option+Shift+0x21
+	// for Konbu kana: treat this chord as '「' with typed character '|' even if the layout treats
+	// Option+Shift+0x21 as a dead key with empty characters.
+	if kana_mode && kc == KEYCODE_LEFT_BRACKET && .Option in mods && .Shift in mods {
+		if !s_ok || len(s) == 0 {
+			return engine.Key{kind = .Char, r = '「', mods = mods - {.Option}, jis_kana = true, latin = '|'}, true
+		}
+		dr, dw := utf8.decode_rune_in_string(s)
+		if dw > 0 && dw == len(s) && dr >= 0x20 && dr != 0x7F && !(dr >= 0xF700 && dr <= 0xF8FF) {
+			return engine.Key{kind = .Char, r = '「', mods = mods - {.Option}, jis_kana = true, latin = '|'}, true
+		}
+		return engine.Key{}, false
+	}
 	if !s_ok || len(s) == 0 {
 		return engine.Key{}, false
 	}
@@ -242,28 +333,33 @@ translate_nsevent :: proc(
 		return engine.Key{kind = .Space, mods = mods}, true
 	}
 	latin: u8
-	if .Option not_in mods && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
-		latin = u8(r)
+	if .Option not_in mods {
+		if kana_mode && us_latin_keys {
+			latin = us_key_ascii(kc, .Shift in mods, r)
+		} else if r >= 0x21 && r <= 0x7E {
+			latin = u8(r)
+		} else if kana_mode && r == '¥' {
+			latin = '\\'
+		}
 	}
 	// Validate the complete event before looking up a physical key. A client
 	// may already supply composed kana or a multi-scalar text event.
-	// Apple Kana uses Option+Shift+/ for a full-width question mark.
-	// ABC supplies the inverted question mark for that same chord.
+	// Option+Shift+/ produces half-width '?' (never full-width '？'; '？' stays in the list after '?').
 	if kana_mode && kc == KEYCODE_SLASH && .Option in mods && .Shift in mods &&
 	   (r == '¿' || r == '?' || r == '？') {
-		return engine.Key{kind = .Char, r = '？', mods = mods, jis_kana = true}, true
+		return engine.Key{kind = .Char, r = '?', mods = mods - {.Option}, jis_kana = true, latin = '?'}, true
 	}
 	// On a US keyboard Shift+0x27 (right of ';') produces '"'; keep '"' as typed
 	// instead of JIS 'ヶ' while leaving JIS keyboards (which give '*') on 'ヶ'.
 	if kana_mode && kc == KEYCODE_QUOTE && .Option not_in mods && .Shift in mods && r == '"' {
-		return engine.Key{kind = .Char, r = '"', mods = mods}, true
+		return engine.Key{kind = .Char, r = '"', mods = mods, latin = '"'}, true
 	}
 	// A US keyboard that Karabiner presents as JIS sends '*' for Shift+0x27, the key of 'ヶ'.
 	// Option+Shift on the same key (otherwise 'Æ') stands for '"' there, as Option+Shift+/ does
-	// for '？'. From here on it is an ordinary Shift key. Option+Shift+digit is no choice:
+	// for '?'. From here on it is an ordinary Shift key. Option+Shift+digit is no choice:
 	// window managers bind it.
 	if kana_mode && kc == KEYCODE_QUOTE && .Option in mods && .Shift in mods && (r == 'Æ' || r == '"') {
-		return engine.Key{kind = .Char, r = '"', mods = mods - {.Option}}, true
+		return engine.Key{kind = .Char, r = '"', mods = mods - {.Option}, latin = '"'}, true
 	}
 	if kana_mode && .Option not_in mods && (r < 0x7F || r == '¥') {
 		if choose_digits && .Shift not_in mods {

@@ -71,6 +71,9 @@ map_to_halfwidth_ascii :: proc(r: rune) -> rune {
 	if r >= 0xFF01 && r <= 0xFF5E {
 		return r - 0xFEE0
 	}
+	if r == 0xFFE5 {
+		return '\\'
+	}
 	if r == 0x3000 {
 		return ' '
 	}

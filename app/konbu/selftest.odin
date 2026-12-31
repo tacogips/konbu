@@ -929,7 +929,7 @@ check_live_sequences :: proc() -> bool {
 		if keys == "kikai" {
 			_ = send_key_event(ctrl, engine.Key{kind = .Space})
 			entry, found := imk.session_table_lookup(st, id)
-			if !found || !panel.is_open(p) || panel.row_count(p) < 2 {
+			if !found || !panel.is_open(p) || panel.row_count(p) < 3 {
 				return false
 			}
 			cands, _ := engine.session_seg_candidates(&entry.sess)
@@ -938,7 +938,12 @@ check_live_sequences :: proc() -> bool {
 			}
 			_ = send_key_event(ctrl, engine.Key{kind = .Space})
 			fmt.printf(" next=%s ", imk.fake_client_text(&fc))
-			if panel.focused(p) != 1 || imk.fake_client_text(&fc) != "機械" {
+			if panel.focused(p) != 1 || imk.fake_client_text(&fc) != "kikai" {
+				return false
+			}
+			_ = send_key_event(ctrl, engine.Key{kind = .Space})
+			fmt.printf(" next2=%s ", imk.fake_client_text(&fc))
+			if panel.focused(p) != 2 || imk.fake_client_text(&fc) != "機械" {
 				return false
 			}
 		}
@@ -1068,6 +1073,7 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 			return passed, total, false
 		}
 		defer delete(cand1_surf)
+		cand1_whole := cands0[1].whole_comp
 
 		_ = send_key_event(ctrl, engine.Key{kind = .Down})
 		_ = send_key_event(ctrl, engine.Key{kind = .Escape})
@@ -1084,8 +1090,10 @@ check_panel_and_menu :: proc() -> (passed: int, total: int, ok: bool) {
 			return passed, total, false
 		}
 		defer delete(expected_commit)
-		if entry.sess.display_segs[0].surface != cand1_surf {
-			fmt.eprintln("self-test FAIL: panel scenario 1n (Down preview)")
+		preview_ok := (entry.sess.whole_comp_preview && strings.has_suffix(expected_commit, cand1_surf)) if cand1_whole else (entry.sess.display_segs[0].surface == cand1_surf)
+		if !preview_ok {
+			fmt.eprintf("self-test FAIL: panel scenario 1n (Down preview, whole=%v preview=%v seg0=%q cand1=%q text=%q)\n",
+				cand1_whole, entry.sess.whole_comp_preview, entry.sess.display_segs[0].surface, cand1_surf, expected_commit)
 			return passed, total, false
 		}
 		_ = send_key_event(ctrl, engine.Key{kind = .Enter})

@@ -473,7 +473,7 @@ evaluate_mozc_with_model :: proc(
 		}
 
 		dict_surface := res.candidates[0].surface
-		dict_hit := dict_surface == row.expected
+		dict_hit := engine.eval_surfaces_width_equal(dict_surface, row.expected)
 		if dict_hit {
 			st.dict_top1_hits += 1
 			if row.is_test {
@@ -483,7 +483,7 @@ evaluate_mozc_with_model :: proc(
 			}
 		}
 		for c in res.candidates {
-			if c.surface == row.expected {
+			if engine.eval_surfaces_width_equal(c.surface, row.expected) {
 				st.dict_top16_hits += 1
 				break
 			}
@@ -536,7 +536,7 @@ evaluate_mozc_with_model :: proc(
 			st.protected_changed += 1
 		}
 
-		model_hit := chosen.surface == row.expected
+		model_hit := engine.eval_surfaces_width_equal(chosen.surface, row.expected)
 		if model_hit {
 			st.model_top1_hits += 1
 			if row.is_test {
@@ -614,7 +614,7 @@ evaluate_context_with_model :: proc(
 			continue
 		}
 
-		dict_hit := res.candidates[0].surface == row.expected
+		dict_hit := engine.eval_surfaces_width_equal(res.candidates[0].surface, row.expected)
 		if dict_hit {
 			st.dict_top1_hits += 1
 			if row.is_test {
@@ -632,7 +632,7 @@ evaluate_context_with_model :: proc(
 			}
 		}
 		for c in res.candidates {
-			if c.surface == row.expected {
+			if engine.eval_surfaces_width_equal(c.surface, row.expected) {
 				st.dict_top16_hits += 1
 				break
 			}
@@ -685,7 +685,7 @@ evaluate_context_with_model :: proc(
 			st.protected_changed += 1
 		}
 
-		model_hit := chosen.surface == row.expected
+		model_hit := engine.eval_surfaces_width_equal(chosen.surface, row.expected)
 		if model_hit {
 			st.model_top1_hits += 1
 			if row.is_test {

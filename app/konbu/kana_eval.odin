@@ -161,7 +161,7 @@ drive_kana_keys_row :: proc(
 	}
 
 	t0 := time.tick_now()
-	pump_until_settled(st, entry, 3 * time.Second)
+	pump_until_pause_settled(st, entry, id, 3 * time.Second)
 	settle_ns = time.duration_nanoseconds(time.tick_since(t0))
 	final_en = entry.sess.english.visible
 
@@ -205,8 +205,13 @@ drive_kana_list_row :: proc(
 	for k in keys {
 		_ = imk.session_handle_key(st, id, &c, k)
 	}
-	pump_until_settled(st, entry, 3 * time.Second)
+	pump_until_pause_settled(st, entry, id, 3 * time.Second)
 	_ = imk.session_handle_key(st, id, &c, engine.Key{kind = .Space})
+	dl := time.tick_add(time.tick_now(), 3 * time.Second)
+	for time.tick_diff(time.tick_now(), dl) > 0 {
+		if entry.active_ticket == 0 && !entry.english_pending_valid do break
+		imk.pump_main_runloop(0.001)
+	}
 
 	cands, focused := engine.session_seg_candidates(&entry.sess)
 	if len(cands) > 0 && focused == 0 {

@@ -318,7 +318,7 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		word_reading: [int(compose.MAX_READING) * 4 + MAX_KANA_EMIT_BYTES]u8
 		if s.english.visible {
 			boundary = 0
-			surface = string(s.english.letters[:s.english.count])
+			surface = english_word(s)
 			copy(word_reading[:], s.reading_buf[:s.reading_bytes])
 			copy(word_reading[s.reading_bytes:], buf[:out_len])
 			reading = string(word_reading[:s.reading_bytes + out_len])

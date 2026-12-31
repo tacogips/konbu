@@ -46,6 +46,11 @@ Punctuation :: enum u8 {
 	Comma_Touten, // "comma_touten" -> "，。"
 }
 
+Latin_Keys :: enum u8 {
+	Event, // "event" (default; event's character)
+	US,    // "us" (key code and Shift read as a US keyboard)
+}
+
 DEFAULT_CONTEXT_RANGE :: u16(40)
 MIN_CONTEXT_RANGE     :: u16(1)
 MAX_CONTEXT_RANGE     :: u16(200)
@@ -66,6 +71,7 @@ Settings :: struct {
 	use_context:   bool, // serialized as JSON key "context"
 	context_range: Context_Range, // serialized as JSON key "context_range" (1..200 or "line")
 	punctuation:   Punctuation,
+	latin_keys:    Latin_Keys, // serialized as JSON key "latin_keys" ("event" or "us")
 }
 
 Field :: enum u8 {
@@ -74,11 +80,12 @@ Field :: enum u8 {
 	Context,
 	Context_Range,
 	Punctuation,
+	Latin_Keys,
 }
 
 Fields :: bit_set[Field; u8]
 
-ALL_FIELDS :: Fields{.Live, .Model, .Context, .Context_Range, .Punctuation}
+ALL_FIELDS :: Fields{.Live, .Model, .Context, .Context_Range, .Punctuation, .Latin_Keys}
 
 Paths :: struct {
 	data_dir:      string,
@@ -141,6 +148,7 @@ defaults :: proc "contextless" () -> Settings {
 		use_context   = true,
 		context_range = default_context_range(),
 		punctuation   = .Kuten_Touten,
+		latin_keys    = .Event,
 	}
 }
 
@@ -230,6 +238,26 @@ parse_punctuation :: proc "contextless" (s: string) -> (Punctuation, bool) {
 		return .Comma_Touten, true
 	}
 	return .Kuten_Touten, false
+}
+
+latin_keys_name :: proc "contextless" (lk: Latin_Keys) -> string {
+	switch lk {
+	case .Event:
+		return "event"
+	case .US:
+		return "us"
+	}
+	return "event"
+}
+
+parse_latin_keys :: proc "contextless" (s: string) -> (Latin_Keys, bool) {
+	switch s {
+	case "event":
+		return .Event, true
+	case "us":
+		return .US, true
+	}
+	return .Event, false
 }
 
 // paths_for_dir constructs owned Paths rooted at `data_dir`.
@@ -467,6 +495,19 @@ parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: r
 				continue
 			}
 			cfg.punctuation = pv
+		case "latin_keys":
+			s, sok := parse_string_raw(m.raw_value, allocator)
+			if !sok {
+				if strict { return defaults(), .None, false, false }
+				continue
+			}
+			defer delete(s, allocator)
+			lk, lkok := parse_latin_keys(s)
+			if !lkok {
+				if strict { return defaults(), .None, false, false }
+				continue
+			}
+			cfg.latin_keys = lk
 		}
 	}
 	return cfg, legacy, invalid_ctx_range, true
@@ -615,6 +656,11 @@ settings_valid :: proc "contextless" (s: Settings) -> bool {
 	case:
 		return false
 	}
+	switch s.latin_keys {
+	case .Event, .US:
+	case:
+		return false
+	}
 	return true
 }
 
@@ -739,17 +785,18 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	if .Context in fields       { merged.use_context = s.use_context }
 	if .Context_Range in fields { merged.context_range = s.context_range }
 	if .Punctuation in fields   { merged.punctuation = s.punctuation }
+	if .Latin_Keys in fields    { merged.latin_keys = s.latin_keys }
 
 	Out_Entry :: struct {
 		key:       string,
 		raw_value: string,
 	}
-	out_entries := make([dynamic]Out_Entry, 0, len(members) + 5, allocator)
+	out_entries := make([dynamic]Out_Entry, 0, len(members) + 6, allocator)
 	defer delete(out_entries)
 
 	if has_members {
 		for m in members {
-			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "context_range" || m.key == "punctuation" {
+			if m.key == "live" || m.key == "model" || m.key == "context" || m.key == "context_range" || m.key == "punctuation" || m.key == "latin_keys" {
 				continue
 			}
 			if _, aerr := append(&out_entries, Out_Entry{key = m.key, raw_value = m.raw_value}); aerr != nil {
@@ -762,6 +809,8 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	defer delete(model_json, allocator)
 	punct_json := fmt.aprintf("\"%s\"", punctuation_name(merged.punctuation), allocator = allocator)
 	defer delete(punct_json, allocator)
+	latin_keys_json := fmt.aprintf("\"%s\"", latin_keys_name(merged.latin_keys), allocator = allocator)
+	defer delete(latin_keys_json, allocator)
 	ctx_range_json: string
 	if merged.context_range.kind == .Line {
 		ctx_range_json = fmt.aprintf("\"line\"", allocator = allocator)
@@ -770,12 +819,13 @@ save_fields :: proc(path: string, s: Settings, fields: Fields, allocator := cont
 	}
 	defer delete(ctx_range_json, allocator)
 
-	known := [5]Out_Entry{
+	known := [6]Out_Entry{
 		{key = "live",          raw_value = "true" if merged.live else "false"},
 		{key = "model",         raw_value = model_json},
 		{key = "context",       raw_value = "true" if merged.use_context else "false"},
 		{key = "context_range", raw_value = ctx_range_json},
 		{key = "punctuation",   raw_value = punct_json},
+		{key = "latin_keys",    raw_value = latin_keys_json},
 	}
 	for k in known {
 		if _, aerr := append(&out_entries, k); aerr != nil {
