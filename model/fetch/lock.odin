@@ -38,6 +38,16 @@ foreign lock_libc {
 DL_LOCK_EX :: c.int(0x02)
 @(private = "file")
 DL_LOCK_NB :: c.int(0x04)
+@(private = "file")
+DL_LOCK_UN :: c.int(0x08)
+
+// Unlock before closing: a process forked meanwhile may still share this open file, and close alone
+// would leave the lock held until that process ends.
+@(private = "file")
+unlock_and_close :: proc(fd: posix.FD) {
+	_ = dl_flock(fd, DL_LOCK_UN)
+	_ = posix.close(fd)
+}
 
 DOWNLOAD_LOCK_FILE   :: ".download.lock"
 DOWNLOAD_STATUS_FILE :: ".download.status"
@@ -132,7 +142,7 @@ write_atomic_small :: proc(dir, target_path: string, content: string, allocator:
 	}
 	defer delete(ctarget, allocator)
 
-	fd := posix.open(ctmp, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+	fd := posix.open(ctmp, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return false
 	}
@@ -187,7 +197,7 @@ try_acquire_download_mutex :: proc(
 	}
 	defer delete(clock, allocator)
 
-	f := posix.open(clock, {.RDWR, .CREAT, .NOFOLLOW}, {.IRUSR, .IWUSR})
+	f := posix.open(clock, {.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if f < 0 {
 		return -1, false, false
 	}
@@ -205,7 +215,7 @@ try_acquire_download_mutex :: proc(
 @(private)
 release_download_mutex :: proc(fd: ^posix.FD) {
 	if fd != nil && fd^ >= 0 {
-		_ = posix.close(fd^)
+		unlock_and_close(fd^)
 		fd^ = -1
 	}
 }
@@ -238,7 +248,7 @@ acquire_download_lock :: proc(
 	}
 	defer delete(clock, allocator)
 
-	fd := posix.open(clock, {.RDWR, .CREAT, .NOFOLLOW}, {.IRUSR, .IWUSR})
+	fd := posix.open(clock, {.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return {lock_fd = -1}, false, false
 	}
@@ -262,7 +272,7 @@ acquire_download_lock :: proc(
 		delete(cp, allocator)
 		delete(mn, allocator)
 		delete(tok, allocator)
-		_ = posix.close(fd)
+		unlock_and_close(fd)
 		return {lock_fd = -1}, false, false
 	}
 
@@ -362,7 +372,7 @@ release_download_lock :: proc(h: ^Download_Lock_Handle) {
 		}
 	}
 	if h.lock_fd >= 0 {
-		_ = posix.close(h.lock_fd)
+		unlock_and_close(h.lock_fd)
 	}
 	if al.procedure != nil {
 		delete(h.models_dir, al)
@@ -446,13 +456,13 @@ read_active_download :: proc(models_dir: string, allocator := context.allocator)
 	}
 	defer delete(clock, allocator)
 
-	fd := posix.open(clock, {.RDWR, .NOFOLLOW})
+	fd := posix.open(clock, {.RDWR, .NOFOLLOW, .CLOEXEC})
 	if fd < 0 {
 		return info
 	}
 	if dl_flock(fd, DL_LOCK_EX | DL_LOCK_NB) == 0 {
 		// Lock is not held by any live process.
-		_ = posix.close(fd)
+		unlock_and_close(fd)
 		return info
 	}
 	e := posix.errno()
@@ -555,7 +565,7 @@ mark_model_user_deleted :: proc(models_dir, model_name: string, allocator := con
 		return false
 	}
 	defer delete(cmarker, allocator)
-	fd := posix.open(cmarker, {.WRONLY, .CREAT, .TRUNC, .NOFOLLOW}, {.IRUSR, .IWUSR})
+	fd := posix.open(cmarker, {.WRONLY, .CREAT, .TRUNC, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return false
 	}

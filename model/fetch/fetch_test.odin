@@ -982,3 +982,34 @@ test_cross_process_cancel_and_user_delete_marker :: proc(t: ^testing.T) {
 	testing.expect(t, !macq && !mbusy, "try_acquire_download_mutex refuses symlink .download.lock")
 	testing.expect(t, !read_active_download(sym_dir, context.allocator).active, "read_active_download refuses symlink .download.lock")
 }
+
+// A process forked while a download runs shares the open lock file; the lock must end with the
+// download and not with that process.
+@(test)
+test_download_lock_ends_although_descriptor_is_shared :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "konbu-lock-*", context.allocator)
+	testing.expect(t, err == nil)
+	if err != nil { return }
+	defer { _ = os.remove_all(dir); delete(dir) }
+
+	fd, ok, _ := try_acquire_download_mutex(dir, context.allocator)
+	testing.expect(t, ok)
+	if !ok { return }
+	flags := posix.fcntl(fd, .GETFD)
+	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "lock file is closed on exec")
+	shared := posix.dup(fd)
+	testing.expect(t, shared >= 0)
+	defer posix.close(shared)
+
+	testing.expect(t, read_active_download(dir, context.allocator).active)
+	release_download_mutex(&fd)
+	testing.expect(t, !read_active_download(dir, context.allocator).active)
+
+	h, ok2, busy := acquire_download_lock(dir, "tiny-gpt2", context.allocator)
+	testing.expect(t, ok2 && !busy)
+	if !ok2 { return }
+	shared2 := posix.dup(h.lock_fd)
+	defer posix.close(shared2)
+	release_download_lock(&h)
+	testing.expect(t, !read_active_download(dir, context.allocator).active)
+}

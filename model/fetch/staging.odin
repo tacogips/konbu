@@ -262,7 +262,7 @@ cleanup_stale_staging :: proc(model_dir: string, allocator: runtime.Allocator) {
 		if cerr != nil {
 			continue
 		}
-		fd := posix.open(clock, {.RDWR})
+		fd := posix.open(clock, {.RDWR, .CLOEXEC})
 		if fd < 0 {
 			delete(clock, allocator)
 			continue
@@ -352,7 +352,7 @@ create_locked_staging :: proc(model_dir: string, allocator: runtime.Allocator) -
 			return {}, false
 		}
 
-		fd := posix.open(clock, {.RDWR, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+		fd := posix.open(clock, {.RDWR, .CREAT, .EXCL, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if fd < 0 {
 			errno := posix.errno()
 			delete(clock, allocator)

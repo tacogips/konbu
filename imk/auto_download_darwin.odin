@@ -26,6 +26,8 @@ AUTODL_POSIX_SPAWN_CLOEXEC_DEFAULT :: c.short(0x4000)
 AUTODL_LOCK_EX :: c.int(0x02)
 @(private = "file")
 AUTODL_LOCK_NB :: c.int(0x04)
+@(private = "file")
+AUTODL_LOCK_UN :: c.int(0x08)
 
 @(private = "file", default_calling_convention = "c")
 foreign autodl_system_lib {
@@ -659,11 +661,12 @@ darwin_read_external_download :: proc(
 	if !ok1 {
 		return false, "", 0
 	}
-	fd := posix.open(clock, {.RDWR, .NOFOLLOW})
+	fd := posix.open(clock, {.RDWR, .NOFOLLOW, .CLOEXEC})
 	if fd < 0 {
 		return false, "", 0
 	}
 	if autodl_flock(fd, AUTODL_LOCK_EX | AUTODL_LOCK_NB) == 0 {
+		_ = autodl_flock(fd, AUTODL_LOCK_UN)
 		_ = posix.close(fd)
 		return false, "", 0
 	}
@@ -679,7 +682,7 @@ darwin_read_external_download :: proc(
 	if !ok2 {
 		return true, "", 0
 	}
-	sfd := posix.open(cstatus, {.NOFOLLOW})
+	sfd := posix.open(cstatus, {.NOFOLLOW, .CLOEXEC})
 	if sfd < 0 {
 		return true, "", 0
 	}
