@@ -2379,6 +2379,8 @@ panel_on_click :: proc(user: rawptr, row_idx: int) {
 				if !entry.closed {
 					engine.session_scrub_buffers(&entry.sess)
 				}
+			} else {
+				engine.session_predict_set_visible(&entry.sess, false)
 			}
 		} else {
 			dismiss_entry_prediction(st, entry, hide_panel = true)
