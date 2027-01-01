@@ -71,6 +71,7 @@ Client :: struct {
 	window_level:      proc(data: rawptr) -> (level: i32, ok: bool),
 	first_rect:        proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
 	first_rect_inline: proc(data: rawptr, req: UTF16_Range, marked_offset: i64, has_known_marked: bool, known_marked: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
+	first_rect_char:   proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool),
 	marked_loc_offset: i64,
 	marked_offset_ctx: rawptr,
 	get_marked_offset: proc(ctx: rawptr) -> i64,
@@ -168,6 +169,21 @@ client_first_rect :: proc(c: ^Client, req: UTF16_Range) -> (rect: Rect, actual: 
 		return {}, NOT_FOUND_RANGE, false
 	}
 	return c.first_rect(c.data, req)
+}
+
+// Query Client.first_rect directly via firstRectForCharacterRange: (bypassing
+// attributesForCharacterIndex:), preserving the character's bounding width for inline placement.
+client_char_rect :: proc(c: ^Client, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
+	if client_aborted(c) {
+		return {}, NOT_FOUND_RANGE, false
+	}
+	if c.first_rect_char != nil {
+		return c.first_rect_char(c.data, req)
+	}
+	if c.first_rect != nil {
+		return c.first_rect(c.data, req)
+	}
+	return {}, NOT_FOUND_RANGE, false
 }
 
 // True iff the client is nil or its owning session was closed during an in-flight callback (LL2).

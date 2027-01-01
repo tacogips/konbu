@@ -943,10 +943,10 @@ score_trie_pass :: proc(
 		}
 	}
 
-	if n_cands > model.MAX_PREDICT_CANDIDATES {
+	if n_cands > model.MAX_CANDIDATES {
 		return .Failed
 	}
-	cand_q_base: [model.MAX_PREDICT_CANDIDATES]int
+	cand_q_base: [model.MAX_CANDIDATES]int
 	chunk_q_starts: [MAX_HEAD_CHUNKS]int
 	chunk_q_counts: [MAX_HEAD_CHUNKS]int
 	if total_queries > 0 {

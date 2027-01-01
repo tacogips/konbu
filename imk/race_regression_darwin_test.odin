@@ -148,41 +148,6 @@ race_mock_generate :: proc(h: model.Handle, r: model.Generate_Request, cancel: ^
 }
 
 @(private = "file")
-race_mock_score_lm :: proc(h: model.Handle, r: model.LM_Request, cancel: ^u32, out: []model.LM_Score) -> model.Status {
-	_ = h; _ = cancel
-	for cand, i in r.candidates {
-		lp := f32(-6.5)
-		if cand == "予測語テスト" || i == 0 {
-			lp = -0.2 if cand == "予測語テスト" else -0.4
-		}
-		out[i] = model.LM_Score{
-			cand_log_prob  = lp,
-			right_log_prob = 0,
-			token_count    = 2,
-		}
-	}
-	return .Done
-}
-
-@(private = "file")
-race_mock_continue_lm :: proc(
-	h: model.Handle,
-	r: model.Continue_Request,
-	cancel: ^u32,
-	out: ^model.Continue_Result,
-	allocator: runtime.Allocator,
-) -> model.Status {
-	_ = h; _ = r; _ = cancel
-	out^ = {}
-	ct := model.Continue_Token{log_prob = -0.05, len = u8(len("を"))}
-	copy(ct.piece[:len("を")], transmute([]u8)string("を"))
-	out.tokens[0] = ct
-	out.token_count = 1
-	out.text, _ = strings.clone("を", allocator)
-	return .Done
-}
-
-@(private = "file")
 race_mock_adapter :: proc() -> model.Adapter {
 	return model.Adapter{
 		open             = race_mock_open,
@@ -190,8 +155,6 @@ race_mock_adapter :: proc() -> model.Adapter {
 		info             = race_mock_info,
 		score            = race_mock_score,
 		generate         = race_mock_generate,
-		score_lm         = race_mock_score_lm,
-		continue_lm      = race_mock_continue_lm,
 		rank_deadline_ms = 5000,
 	}
 }
@@ -672,8 +635,8 @@ test_race_seeded_async_schedules_kana_romaji_and_loading :: proc(t: ^testing.T) 
 	}
 }
 
-// Extended seeded schedule search covering predictions (TASK Round 2):
-// Interleaves early, late, stale, out-of-order, and dropped PREDICT_ROUND + Round 1 +
+// Extended seeded schedule search covering instant user-dictionary predictions:
+// Interleaves early, late, stale, out-of-order, and dropped Round 1 +
 // MIXED_ROUND + ENGLISH_ROUND results with keys, Backspace, Escape, Return, Space, Tab,
 // mode switches, focus loss, secure input, and closing sessions on both safe and fallback
 // clients. Asserts `session_entry_check_invariant` at every step and proves no unaccepted
@@ -709,6 +672,14 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 		handoff            = race_test_handoff,
 		use_context        = true,
 	}))
+	// Inject invented user-dictionary entries (never reads the real user dictionary of this Mac).
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"かいせき", "予測語テスト"},
+		{"てがみ", "予測語テスト"},
+		{"おんど", "予測語テスト"},
+		{"そせな", "予測語テスト"},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
 
 	// Trigger worker ready once.
 	warm_ctl := create_controller_for_test()
@@ -789,7 +760,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 			op := int(rand.int_max(14, rng))
 			switch op {
 			case 0, 1, 2:
-				// Calm pause + deliver queued worker results (Round 1 -> PREDICT_ROUND).
+				// Calm pause + deliver queued worker results (Round 1 / mixed / English) alongside instant predictions.
 				race_wait_worker_idle(st, 5)
 				for race_hq_len() > 0 {
 					it, _ := race_hq_pop(int(rand.int_max(race_hq_len(), rng)))
@@ -808,7 +779,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 				}
 				if entry.sess.predict.visible {
 					saw_visible_pred = true
-					testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+					testing.expect(t, entry.predict_display != .None)
 					// Marked text must NEVER contain the unaccepted prediction!
 					testing.expect(t, !strings.contains(host_marked_text(&fc), "予測語テスト"))
 				}
@@ -908,7 +879,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 					}
 				}
 			case 7, 10:
-				if (trial % 3) == 0 && op == 7 {
+				if (trial % 3) == 0 && op == 7 && !entry.sess.predict.visible {
 					// Tab while no prediction is visible commits open composition first, then passes Tab
 					// to the real fake client (so typed text is preserved before "\t", NEVER replaced!).
 					testing.expect(t, !entry.sess.predict.visible)
@@ -926,7 +897,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 					break
 				}
 				// Drain any in-flight Round 1 before calm pause, then advance past calm pause
-				// and pump worker rounds (Round 1 -> MIXED/ENGLISH -> PREDICT) deterministically.
+				// and pump worker rounds deterministically.
 				race_wait_worker_idle(st, 50)
 				for race_hq_len() > 0 {
 					it, _ := race_hq_pop(0)
@@ -948,7 +919,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 				}
 				if entry.sess.predict.visible {
 					saw_visible_pred = true
-					testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+					testing.expect(t, entry.predict_display != .None)
 					testing.expect(t, !strings.contains(host_marked_text(&fc), "予測語テスト"))
 					if (trial % 4) == 0 {
 						// Shift+Tab must NEVER accept predictions; commits open composition and passes through.
@@ -989,7 +960,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 		}
 		if entry.sess.predict.visible {
 			saw_visible_pred = true
-			testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+			testing.expect(t, entry.predict_display == .Inline || entry.predict_display == .Panel)
 			testing.expect(t, !strings.contains(host_marked_text(&fc), "予測語テスト"))
 		}
 

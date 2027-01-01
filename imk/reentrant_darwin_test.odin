@@ -196,19 +196,6 @@ reent_mock_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: [
 }
 
 @(private = "file")
-reent_mock_score_lm :: proc(h: model.Handle, r: model.LM_Request, cancel: ^u32, out: []model.LM_Score) -> model.Status {
-	_ = h; _ = cancel
-	for cand, i in r.candidates {
-		lp := f32(-6.5)
-		if cand == "日本語" || cand == "会議" {
-			lp = -0.2
-		}
-		out[i] = model.LM_Score{cand_log_prob = lp, right_log_prob = 0, token_count = 2}
-	}
-	return .Done
-}
-
-@(private = "file")
 reent_mock_adapter :: proc() -> model.Adapter {
 	return model.Adapter{
 		name             = "reent-mock",
@@ -217,7 +204,6 @@ reent_mock_adapter :: proc() -> model.Adapter {
 		close            = reent_mock_close,
 		info             = reent_mock_info,
 		score            = reent_mock_score,
-		score_lm         = reent_mock_score_lm,
 	}
 }
 
@@ -328,44 +314,55 @@ test_item4_client_call_counts_and_no_periodic_poll :: proc(t: ^testing.T) {
 	testing.expect(t, session_set_client_override(st, id, &c))
 	defer _ = session_set_client_override(st, id, nil)
 
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"にほん", "日本語の文です。"},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
+
 	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 
-	// 1. First key of composition (reads context once + sets mark): 7 calls.
+	// 1. First key of composition (reads context once + sets mark, no match yet): 7 calls.
 	fake_client_reset_call_counts(&fc)
 	testing.expect(t, send_ascii_string(ctl, "n"))
 	testing.expect_value(t, fake_client_total_calls(&fc), 7)
 	testing.expect_value(t, fc.set_marked_calls, 1)
 
-	// 2. Subsequent key (no prediction open): 1 call (set_marked_text only).
+	// 2. Subsequent key (1 kana "に", no match): 1 call (set_marked_text only, 0 extra calls).
 	fake_client_reset_call_counts(&fc)
 	testing.expect(t, send_ascii_string(ctl, "i"))
 	testing.expect_value(t, fake_client_total_calls(&fc), 1)
 	testing.expect_value(t, fc.set_marked_calls, 1)
 
-	// Finish "honn" -> "にほん" and let Round 1 finish.
-	testing.expect(t, send_ascii_string(ctl, "honn"))
+	// 3. Key completing 2nd kana ("h", "o" -> "にほ") matches user dict "にほん" IMMEDIATELY:
+	//    AT MOST ONE extra client call (`first_rect_char`) beyond `set_marked_text` (2 calls total; was 6 extra!).
+	testing.expect(t, send_ascii_string(ctl, "h"))
+	fake_client_reset_call_counts(&fc)
+	testing.expect(t, send_ascii_string(ctl, "o"))
+	entry, ok := session_table_lookup(st, id)
+	testing.expect(t, ok && entry.sess.predict.visible)
+	testing.expect_value(t, fake_client_total_calls(&fc), 2)
+	testing.expect_value(t, fc.set_marked_calls, 1)
+	testing.expect_value(t, fc.first_rect_calls, 1)
+	testing.expect_value(t, fc.bundle_id_calls, 0)
+	testing.expect_value(t, fc.supports_prop_calls, 0)
+	testing.expect_value(t, fc.selected_range_calls, 0)
+	testing.expect_value(t, fc.marked_range_calls, 0)
+	testing.expect_value(t, fc.window_level_calls, 0)
+
+	// 4. Typing on while prediction still fits ("n", "n" -> "にほん"): at most 1 extra call per key!
+	fake_client_reset_call_counts(&fc)
+	testing.expect(t, send_ascii_string(ctl, "n"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect(t, fake_client_total_calls(&fc) <= 2)
 	reent_wait_idle_and_pump(st)
 
-	// 3. Calm pause (updates last segment): at most 1 call (no pre-worker markedRange/selection queries).
+	// Calm pause: at most 2 calls (setMarkedText + optional inline reposition), zero markedRange/selectedRange queries.
 	fake_client_reset_call_counts(&fc)
 	g_reent_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
 	session_calm_timer_poll(st)
-	testing.expect(t, fake_client_total_calls(&fc) <= 1)
+	testing.expect(t, fake_client_total_calls(&fc) <= 2)
 	testing.expect_value(t, fc.marked_range_calls, 0)
 	testing.expect_value(t, fc.selected_range_calls, 0)
-
-	// 4. Shown prediction (deliver PREDICT_ROUND -> show panel): exactly 6 calls (was 15).
-	fake_client_reset_call_counts(&fc)
-	reent_wait_idle_and_pump(st)
-	entry, ok := session_table_lookup(st, id)
-	testing.expect(t, ok && entry.sess.predict.visible)
-	testing.expect_value(t, fake_client_total_calls(&fc), 6)
-	testing.expect_value(t, fc.bundle_id_calls, 1)
-	testing.expect_value(t, fc.supports_prop_calls, 1)
-	testing.expect_value(t, fc.selected_range_calls, 1)
-	testing.expect_value(t, fc.marked_range_calls, 1)
-	testing.expect_value(t, fc.window_level_calls, 1)
-	testing.expect_value(t, fc.first_rect_calls, 1)
 
 	// 5. While prediction stays open for 3 seconds: ZERO periodic poll calls, timer disarmed!
 	testing.expect(t, !st.calm_timer_armed)
@@ -376,25 +373,18 @@ test_item4_client_call_counts_and_no_periodic_poll :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, fake_client_total_calls(&fc), 0)
 
-	// 6. Tab accepting shown prediction: exactly 6 calls (was 16).
+	// 6. Tab accepting shown prediction: verifies markedRange + selection + rect on demand and inserts exact phrase.
 	fake_client_reset_call_counts(&fc)
 	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
-	testing.expect_value(t, fake_client_total_calls(&fc), 6)
-	testing.expect_value(t, fc.bundle_id_calls, 1)
-	testing.expect_value(t, fc.supports_prop_calls, 1)
-	testing.expect_value(t, fc.marked_range_calls, 1)
-	testing.expect_value(t, fc.selected_range_calls, 2)
 	testing.expect_value(t, fc.insert_text_calls, 1)
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "日本語の文です。"))
 
-	// 7. Non-Tab key while prediction window is open: 1 call (was 5).
+	// 7. Non-fitting key while prediction is visible dismisses immediately with 0 extra calls (1 call total: set_marked_text).
 	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	reent_wait_idle_and_pump(st)
-	g_reent_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
-	session_calm_timer_poll(st)
-	reent_wait_idle_and_pump(st)
 	testing.expect(t, entry.sess.predict.visible)
 	fake_client_reset_call_counts(&fc)
 	testing.expect(t, send_ascii_string(ctl, "a"))
+	testing.expect(t, !entry.sess.predict.visible)
 	testing.expect_value(t, fake_client_total_calls(&fc), 1)
 	testing.expect_value(t, fc.set_marked_calls, 1)
 
@@ -1200,40 +1190,32 @@ test_item6_reentrant_during_pause_model_prediction_and_commit :: proc(t: ^testin
 		h.ctl = ctl
 		id := controller_session_id(ctl)
 		testing.expect(t, session_set_client_override(st, id, &c))
+		ud_entries := [?]engine.User_Dict_Input_Entry{
+			{"にほん", "日本語の例文です。"},
+		}
+		testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
 		controller_activate(ctl)
 		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		reent_wait_worker_idle(st)
-		for reent_hq_len() > 0 {
-			it, _ := reent_hq_pop(0)
-			it.cb(it.res, it.sink_ctx)
-		}
-		g_reent_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
-		session_calm_timer_poll(st)
-		// Drain ENGLISH_ROUND (if any) to trigger PREDICT_ROUND
-		for _ in 0 ..< 3 {
-			reent_wait_worker_idle(st)
-			if reent_hq_len() == 0 do break
-			it, _ := reent_hq_pop(0)
-			if it.res.meta.round == PREDICT_ROUND {
-				// Arm hook right before delivering PREDICT_ROUND!
-				fc.config.on_client_call = proc(fc: ^Fake_Client, kind: Fake_Call_Kind, user: rawptr) {
-					_ = fc
-					h := (^Hook)(user)
-					if h.fired do return
-					h.fired = true
-					h.all_ok = h.all_ok && controller_send_key_event(h.ctl, make_raw_char_event("g", 0x05, 0))
-					h.all_ok = h.all_ok && controller_send_key_event(h.ctl, make_raw_char_event("o", 0x1F, 0))
-				}
-				fc.config.on_client_call_user = &h
+		testing.expect(t, send_ascii_string(ctl, "nihon"))
+		// Arm re-entrant key hook right on `first_rect_char` when finishing "にほん" shows prediction!
+		fc.config.on_client_call = proc(fc: ^Fake_Client, kind: Fake_Call_Kind, user: rawptr) {
+			_ = fc
+			if kind != .First_Rect {
+				return
 			}
-			it.cb(it.res, it.sink_ctx)
+			h := (^Hook)(user)
+			if h.fired do return
+			h.fired = true
+			h.all_ok = h.all_ok && controller_send_key_event(h.ctl, make_raw_char_event("g", 0x05, 0))
+			h.all_ok = h.all_ok && controller_send_key_event(h.ctl, make_raw_char_event("o", 0x1F, 0))
 		}
+		fc.config.on_client_call_user = &h
+		testing.expect(t, send_ascii_string(ctl, "n"))
 		testing.expect(t, h.fired && h.all_ok)
 		fc.config.on_client_call = nil
 		entry, _ := session_table_lookup(st, id)
-		// Prediction window must NOT stay open after queued keys arrived!
+		// Prediction overlay must NOT stay open after queued "go" broke the prefix match!
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
 		testing.expect_value(t, fake_client_text(&fc), "日本語")

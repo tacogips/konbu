@@ -23,7 +23,7 @@ import gtext "gekko:text"
 import ui "gekko:ui"
 
 @(private)
-MAX_SCENE_QUADS :: 64
+MAX_SCENE_QUADS :: 256
 @(private)
 MAX_SCENE_LABELS :: 96
 @(private = "file")
@@ -464,7 +464,14 @@ set_rows :: proc(p: ^Panel, rows: []Row, cursor := 0, status: string = "", hint:
 			}
 			return .Out_Of_Memory
 		}
-		if _, a1 := append(&new_rows, Row{text = tc, annotation = ac, disabled = r.disabled}); a1 != nil {
+		if _, a1 := append(&new_rows, Row{
+			text           = tc,
+			annotation     = ac,
+			disabled       = r.disabled,
+			predict_styled = r.predict_styled,
+			predict_prefix = clamp(r.predict_prefix, 0, len(tc)),
+			show_whole     = r.show_whole,
+		}); a1 != nil {
 			if len(tc) > 0 {
 				delete(tc, st.allocator)
 			}
@@ -843,14 +850,57 @@ build_scene :: proc(st: ^State) -> bool {
 			return false
 		}
 	}
-	// Focused row highlight.
+	// Focused row highlight (and dotted underline for styled prediction rows).
+	have_fonts := ensure_fonts(st)
+	ensure_trunc_cache(st, have_fonts)
 	for s in 0 ..< st.layout.visible_count {
-		if st.layout.row_indices[s] == st.list.cursor {
-			if ui.add_decoration(&st.scene, st.layout.focus_rects[s], .Ordinary, COLOR_FOCUS_BG) != .None {
+		idx := st.layout.row_indices[s]
+		row := st.rows[idx]
+		if idx == st.list.cursor {
+			bg_col := COLOR_PREDICT_ROW_BG if row.predict_styled else COLOR_FOCUS_BG
+			if ui.add_decoration(&st.scene, st.layout.focus_rects[s], .Ordinary, bg_col) != .None {
 				ok = false
 				return false
 			}
-			break
+		}
+		if row.predict_styled && len(st.trunc_row_text[s]) > 0 && st.layout.text_rects[s].width > 0 {
+			shown := st.trunc_row_text[s]
+			tr := st.layout.text_rects[s]
+			row_y := f64(st.layout.row_tops[s])
+			split_off := row.predict_prefix if (row.predict_prefix > 0 && row.predict_prefix < len(shown)) else 0
+			pref_w := 0.0
+			added_str := shown
+			if split_off > 0 {
+				pref_str := shown[:split_off]
+				added_str = shown[split_off:]
+				pref_w = estimate_text_width(pref_str, TEXT_FONT_PT)
+				if have_fonts {
+					if m, merr := gtext.font_measure(&st.font_text, pref_str); merr == .None {
+						pref_w = m.advance
+					}
+				}
+			}
+			added_w := estimate_text_width(added_str, TEXT_FONT_PT)
+			if have_fonts {
+				if m, merr := gtext.font_measure(&st.font_text, added_str); merr == .None {
+					added_w = m.advance
+				}
+			}
+			dot_start := f64(tr.left) + pref_w
+			dot_end := min(dot_start + added_w, f64(tr.left + tr.width))
+			dot_y := f32(row_y + 22.5)
+			dots := 0
+			for x := dot_start; x + 0.5 < dot_end && dots < 120; x += INLINE_DOT_STEP {
+				dw := min(f32(INLINE_DOT_WIDTH), f32(dot_end - x))
+				if dw <= 0 {
+					break
+				}
+				if ui.add_decoration(&st.scene, ui.Rect{f32(x), dot_y, dw, f32(INLINE_DOT_HEIGHT)}, .Ordinary, COLOR_PREDICT_DOT) != .None {
+					ok = false
+					return false
+				}
+				dots += 1
+			}
 		}
 	}
 	// 1pt outer border on all four edges.
@@ -935,9 +985,9 @@ build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) 
 		ar := st.layout.anno_rects[s]
 		row_y := f64(st.layout.row_tops[s])
 
-		num_tint := COLOR_FOCUS_NUM if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_NUM)
-		text_tint := COLOR_FOCUS_TEXT if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_TEXT)
-		anno_tint := COLOR_FOCUS_ANNO if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_ANNO)
+		num_tint := COLOR_NUM if row.predict_styled else (COLOR_FOCUS_NUM if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_NUM))
+		text_tint := COLOR_TEXT if row.predict_styled else (COLOR_FOCUS_TEXT if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_TEXT))
+		anno_tint := COLOR_ANNO if row.predict_styled else (COLOR_FOCUS_ANNO if is_focused else (COLOR_DISABLED_TEXT if row.disabled else COLOR_ANNO))
 
 		if n_labels < MAX_SCENE_LABELS {
 			labels[n_labels] = paint.Label{
@@ -950,14 +1000,56 @@ build_render_labels :: proc(st: ^State, labels: ^[MAX_SCENE_LABELS]paint.Label) 
 			n_labels += 1
 		}
 		if len(st.trunc_row_text[s]) > 0 && tr.width > 0 && n_labels < MAX_SCENE_LABELS {
-			labels[n_labels] = paint.Label{
-				text     = st.trunc_row_text[s],
-				size_pt  = TEXT_FONT_PT,
-				tint     = text_tint,
-				baseline = {f64(tr.left), row_y + 19.5},
-				clip     = tr,
+			shown := st.trunc_row_text[s]
+			if row.predict_styled {
+				split_off := row.predict_prefix if (row.predict_prefix > 0 && row.predict_prefix < len(shown)) else 0
+				if split_off > 0 {
+					pref_str := shown[:split_off]
+					added_str := shown[split_off:]
+					pref_w := estimate_text_width(pref_str, TEXT_FONT_PT)
+					if have_fonts {
+						if m, merr := gtext.font_measure(&st.font_text, pref_str); merr == .None {
+							pref_w = m.advance
+						}
+					}
+					labels[n_labels] = paint.Label{
+						text     = pref_str,
+						size_pt  = TEXT_FONT_PT,
+						tint     = COLOR_TEXT,
+						baseline = {f64(tr.left), row_y + 19.5},
+						clip     = tr,
+					}
+					n_labels += 1
+					if len(added_str) > 0 && n_labels < MAX_SCENE_LABELS {
+						labels[n_labels] = paint.Label{
+							text     = added_str,
+							size_pt  = TEXT_FONT_PT,
+							tint     = COLOR_PREDICT_ADDED_TEXT,
+							baseline = {f64(tr.left) + pref_w, row_y + 19.5},
+							clip     = tr,
+						}
+						n_labels += 1
+					}
+				} else {
+					labels[n_labels] = paint.Label{
+						text     = shown,
+						size_pt  = TEXT_FONT_PT,
+						tint     = COLOR_PREDICT_ADDED_TEXT,
+						baseline = {f64(tr.left), row_y + 19.5},
+						clip     = tr,
+					}
+					n_labels += 1
+				}
+			} else {
+				labels[n_labels] = paint.Label{
+					text     = shown,
+					size_pt  = TEXT_FONT_PT,
+					tint     = text_tint,
+					baseline = {f64(tr.left), row_y + 19.5},
+					clip     = tr,
+				}
+				n_labels += 1
 			}
-			n_labels += 1
 		}
 		if len(st.trunc_row_anno[s]) > 0 && ar.width > 0 && n_labels < MAX_SCENE_LABELS {
 			labels[n_labels] = paint.Label{
@@ -1299,6 +1391,20 @@ show_among_screens :: proc(p: ^Panel, anchor: overlay.Rect, screens: []overlay.S
 		st.last_draw_err = .Placement_Failed
 		hide_overlay(p, clear_placement = true)
 		return {}, .Placement_Failed
+	}
+	// If a wide user-dictionary candidate row made the panel wider than the target screen's
+	// visible width, clamp layout width to fit cleanly inside that screen.
+	max_scr_w := max(MIN_PANEL_WIDTH, res.screen.visible.w - 2.0 * PLACEMENT_INSET)
+	if st.layout.width > max_scr_w {
+		st.layout = compute_layout(st.list, st.rows[:], math.floor(max_scr_w), st.status, st.hint)
+		layout_columns(st)
+		res2, ok2 := place_among_screens(anchor, {st.layout.width, st.layout.height}, screens)
+		if !ok2 {
+			st.last_draw_err = .Placement_Failed
+			hide_overlay(p, clear_placement = true)
+			return {}, .Placement_Failed
+		}
+		res = res2
 	}
 	st.last_frame = res.frame
 	st.last_screen = res.screen

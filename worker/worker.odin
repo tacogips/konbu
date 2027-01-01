@@ -1,12 +1,10 @@
 package worker
 
 import "base:runtime"
-import "core:math"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
-import "core:unicode/utf8"
 import "konbu:core/request"
 import "konbu:model"
 
@@ -317,61 +315,6 @@ publish :: proc(
 	if w.next_ticket < max(u32) {
 		cand_ticket := w.next_ticket + 1
 		pub := request.publish(&w.slots, cand_ticket, kind)
-		if pub.outcome == .Queued {
-			w.next_ticket = cand_ticket
-			assigned_ticket = cand_ticket
-			job.ticket = cand_ticket
-			if pub.replaced != 0 {
-				replaced_job = w.waiting_job
-			}
-			w.waiting_job = job
-			if w.slots.cancel {
-				sync.atomic_store_explicit(&w.cancel, 1, .Release)
-			}
-			sync_gate_locked(w)
-			queued = true
-		}
-	}
-	sync.mutex_unlock(&w.mu)
-
-	if !queued {
-		free_job(job)
-		return 0, false
-	}
-
-	if replaced_job != nil {
-		free_job(replaced_job)
-	}
-	sync.cond_signal(&w.cond)
-	return assigned_ticket, true
-}
-
-// publish_predict copies `req` (up to MAX_PREDICT_CANDIDATES = 24) into an owned Job and publishes
-// it to the worker slot under `.Rank` (same single-slot cancellation/freshness protocol as `publish`).
-// Never blocks on model loading or inference. Returns (0, false) if refused or on OOM.
-publish_predict :: proc(
-	w: ^Worker,
-	meta: Job_Meta,
-	req: model.LM_Request,
-	cfg: Predict_Job_Config,
-) -> (ticket: u32, ok: bool) {
-	if w == nil || len(req.candidates) == 0 || len(req.candidates) > model.MAX_PREDICT_CANDIDATES {
-		return 0, false
-	}
-
-	job, job_err := make_predict_job(meta, req, cfg, w.allocator)
-	if job_err != .None {
-		return 0, false
-	}
-
-	replaced_job: ^Job = nil
-	queued := false
-	assigned_ticket: u32 = 0
-
-	sync.mutex_lock(&w.mu)
-	if w.next_ticket < max(u32) {
-		cand_ticket := w.next_ticket + 1
-		pub := request.publish(&w.slots, cand_ticket, .Rank)
 		if pub.outcome == .Queued {
 			w.next_ticket = cand_ticket
 			assigned_ticket = cand_ticket
@@ -717,9 +660,6 @@ gated_on_result :: proc(res: ^Result, sink_ctx: rawptr) {
 			res.delivery = .Drop
 			res.status = .Stale
 			res.score_count = 0
-			res.lm_score_count = 0
-			res.predict_ending_len = 0
-			res.predict_ending_cand_idx = -1
 			if res.generated_count > 0 {
 				n := min(res.generated_count, model.MAX_BEAMS)
 				model.free_generated_candidates(res.generated[:n], res._allocator)
@@ -729,9 +669,6 @@ gated_on_result :: proc(res: ^Result, sink_ctx: rawptr) {
 		case .Status:
 			res.delivery = .Status
 			res.score_count = 0
-			res.lm_score_count = 0
-			res.predict_ending_len = 0
-			res.predict_ending_cand_idx = -1
 			if res.generated_count > 0 {
 				n := min(res.generated_count, model.MAX_BEAMS)
 				model.free_generated_candidates(res.generated[:n], res._allocator)
@@ -840,238 +777,7 @@ handle_open :: proc(w: ^Worker, open_ver: u32, spec: ^Open_Spec) {
 }
 
 @(private = "file")
-is_hiragana_ending_piece :: proc(s: string) -> bool {
-	if len(s) == 0 {
-		return false
-	}
-	for r in s {
-		if !((r >= 0x3041 && r <= 0x3096) || r == 0x30FC) {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
-handle_predict_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
-	lm_out: [model.MAX_PREDICT_CANDIDATES]model.LM_Score
-	n_cands := len(run_job.candidates) if run_job != nil else 0
-	mstatus: model.Status = .Failed
-	ending_buf: [32]u8
-	ending_len := 0
-	ending_cand_idx := -1
-
-	if run_job != nil && n_cands > 0 && n_cands <= model.MAX_PREDICT_CANDIDATES {
-		if sync.atomic_load_explicit(&w.cancel, .Acquire) != 0 {
-			mstatus = .Cancelled
-		} else if deadline_passed(run_job.deadline) {
-			mstatus = .Deadline
-		} else if w.active_handle == nil || w.active_adapter.score_lm == nil {
-			mstatus = .Cancelled
-		} else {
-			lreq := model.LM_Request{
-				left                   = run_job.left,
-				right                  = run_job.right,
-				candidates             = run_job.candidates,
-				deadline               = run_job.deadline,
-				context_range          = run_job.context_range,
-				context_reserve_tokens = run_job.context_reserve_tokens,
-			}
-			mstatus = w.active_adapter.score_lm(w.active_handle, lreq, &w.cancel, lm_out[:n_cands])
-		}
-	}
-
-	if mstatus == .Invalid {
-		mstatus = .Failed
-	} else if mstatus == .Done {
-		if deadline_passed(run_job.deadline) {
-			mstatus = .Deadline
-		} else {
-			for i in 0 ..< n_cands {
-				if math.is_nan(lm_out[i].cand_log_prob) || math.is_inf(lm_out[i].cand_log_prob, 0) || lm_out[i].cand_log_prob > 0 ||
-				   math.is_nan(lm_out[i].right_log_prob) || math.is_inf(lm_out[i].right_log_prob, 0) || lm_out[i].right_log_prob > 0 {
-					mstatus = .Failed
-					break
-				}
-			}
-		}
-	}
-
-	// Optional high-certainty hiragana particle/ending attachment when top-1 passes threshold and right is empty.
-	cfg := run_job.predict_cfg
-	if mstatus == .Done && cfg.allow_ending && len(run_job.right) == 0 &&
-	   w.active_adapter.continue_lm != nil && w.active_handle != nil &&
-	   sync.atomic_load_explicit(&w.cancel, .Acquire) == 0 && !deadline_passed(run_job.deadline) {
-		scores: [model.MAX_PREDICT_CANDIDATES]f32
-		best_idx := 0
-		max_s := f32(0)
-		for i in 0 ..< n_cands {
-			left_lp := lm_out[i].cand_log_prob
-			if cfg.length_norm_alpha > 0 && lm_out[i].token_count > 1 {
-				left_lp /= f32(math.pow(f64(lm_out[i].token_count), f64(cfg.length_norm_alpha)))
-			}
-			sc := cfg.base_scores[i] + cfg.lm_left_weight * left_lp + cfg.lm_right_weight * lm_out[i].right_log_prob
-			scores[i] = sc
-			if i == 0 || sc > scores[best_idx] {
-				best_idx = i
-			}
-			if i == 0 || sc > max_s {
-				max_s = sc
-			}
-		}
-		has_other := !math.is_nan(cfg.other_prior_score) && !math.is_inf(cfg.other_prior_score, 0)
-		if has_other && cfg.other_prior_score > max_s {
-			max_s = cfg.other_prior_score
-		}
-		denom := f64(0)
-		if has_other {
-			denom += math.exp(f64(cfg.other_prior_score - max_s))
-		}
-		for i in 0 ..< n_cands {
-			denom += math.exp(f64(scores[i] - max_s))
-		}
-		top1_cert := f32(0)
-		if denom > 0 && !math.is_nan(denom) && !math.is_inf(denom, 0) {
-			top1_cert = f32(clamp(math.exp(f64(scores[best_idx] - max_s)) / denom, 0.0, 1.0))
-		}
-		if top1_cert >= cfg.certainty_threshold && !cfg.is_english[best_idx] {
-			ext_left_buf: [1024]u8
-			l_tail := run_job.left
-			if len(l_tail) > 700 {
-				cut := len(l_tail) - 700
-				for cut < len(l_tail) && (l_tail[cut] & 0xC0) == 0x80 {
-					cut += 1
-				}
-				l_tail = l_tail[cut:]
-			}
-			top_surf := run_job.candidates[best_idx]
-			if len(l_tail) + len(top_surf) <= len(ext_left_buf) {
-				copy(ext_left_buf[:len(l_tail)], transmute([]u8)l_tail)
-				copy(ext_left_buf[len(l_tail) : len(l_tail) + len(top_surf)], transmute([]u8)top_surf)
-				ext_left := string(ext_left_buf[:len(l_tail) + len(top_surf)])
-
-				max_t := clamp(int(cfg.ending_max_tokens) if cfg.ending_max_tokens > 0 else 2, 1, 4)
-				cres: model.Continue_Result
-				cst := w.active_adapter.continue_lm(w.active_handle, model.Continue_Request{
-					left          = ext_left,
-					max_tokens    = max_t,
-					stop_at_punct = true,
-					deadline      = run_job.deadline,
-					context_range = run_job.context_range,
-				}, &w.cancel, &cres, w.allocator)
-				defer model.free_continue_result(&cres, w.allocator)
-
-				if cst == .Done && cres.token_count > 0 && !deadline_passed(run_job.deadline) {
-					min_lp := f32(math.ln(f64(clamp(cfg.ending_min_prob, 0.01, 0.999))))
-					runes_added := 0
-					for ti in 0 ..< cres.token_count {
-						tk := cres.tokens[ti]
-						if tk.log_prob < min_lp || tk.len == 0 {
-							break
-						}
-						piece := string(tk.piece[:tk.len])
-						if !is_hiragana_ending_piece(piece) {
-							break
-						}
-						rc := utf8.rune_count_in_string(piece)
-						if runes_added + rc > 3 || ending_len + len(piece) > len(ending_buf) {
-							break
-						}
-						copy(ending_buf[ending_len : ending_len + len(piece)], transmute([]u8)piece)
-						ending_len += len(piece)
-						runes_added += rc
-					}
-					if ending_len > 0 {
-						ending_cand_idx = best_idx
-					}
-				}
-			}
-		}
-	}
-
-	fs: request.Finish_Status
-	switch mstatus {
-	case .Done:
-		fs = .Done
-	case .Cancelled:
-		fs = .Cancelled
-	case .Deadline:
-		fs = .Deadline
-	case .Failed, .Invalid:
-		fs = .Failed
-	}
-
-	dropped_job: ^Job = nil
-	is_stopping := false
-
-	sync.mutex_lock(&w.mu)
-	fin := request.finish(&w.slots, fs)
-	if fin.dropped != 0 {
-		dropped_job = w.waiting_job
-		w.waiting_job = nil
-	}
-	is_stopping = w.slots.stopping
-	if is_stopping {
-		record_stopped_job_locked(w, run_job)
-		record_stopped_job_locked(w, dropped_job)
-	}
-	sync_gate_locked(w)
-	sync.cond_broadcast(&w.state_cond)
-	sync.mutex_unlock(&w.mu)
-
-	if is_stopping {
-		return
-	}
-
-	res_status: Result_Status
-	switch fin.delivery {
-	case .Scores:
-		res_status = .Scores
-	case .Drop:
-		res_status = .Stale
-	case .Status:
-		switch mstatus {
-		case .Deadline:
-			res_status = .Deadline
-		case .Failed, .Invalid:
-			res_status = .Failed
-		case .Cancelled, .Done:
-			res_status = .Cancelled
-		}
-	}
-
-	res := prepare_result(run_job, fin.delivery, res_status, nil, run_ver)
-	if res == nil {
-		free_job(run_job)
-	} else {
-		if fin.delivery == .Scores && n_cands > 0 {
-			copy(res.lm_scores[:n_cands], lm_out[:n_cands])
-			res.lm_score_count = n_cands
-			if ending_len > 0 && ending_cand_idx >= 0 {
-				copy(res.predict_ending_buf[:ending_len], ending_buf[:ending_len])
-				res.predict_ending_len = u8(ending_len)
-				res.predict_ending_cand_idx = i8(ending_cand_idx)
-			}
-		}
-		deliver_result(w, res)
-	}
-
-	if dropped_job != nil {
-		dres := prepare_result(dropped_job, .Status, .Failed, nil, run_ver)
-		if dres == nil {
-			free_job(dropped_job)
-		} else {
-			deliver_result(w, dres)
-		}
-	}
-}
-
-@(private = "file")
 handle_score :: proc(w: ^Worker, run_job: ^Job, run_ver: u32) {
-	if run_job != nil && run_job.is_predict {
-		handle_predict_score(w, run_job, run_ver)
-		return
-	}
 	raw_scores: [model.MAX_CANDIDATES]model.Score
 	gen_buf: [model.MAX_BEAMS]model.Generated_Candidate
 	gen_scores: [model.MAX_BEAMS]model.Score

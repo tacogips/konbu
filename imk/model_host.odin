@@ -24,7 +24,6 @@ Model_Host_Config :: struct {
 	enabled:            bool,
 	settings_path:      string,              // optional path to settings.json (re-checked at activateServer:)
 	models_dir:         string,              // optional directory holding downloaded models
-	learning_path:      string,              // optional path to predict_learning.bin (empty disables disk persistence)
 	initial_model:      worker.Model_Config, // direct model config used when resolver == nil
 	initial_model_name: string,              // optional display name for initial_model
 	resolver:           Model_Resolver,      // maps settings.Model_Choice -> worker.Model_Config
@@ -57,9 +56,6 @@ free_model_host_config :: proc(st: ^Session_Table) {
 	}
 	if len(st.model_host.models_dir) > 0 {
 		delete(st.model_host.models_dir, st.allocator)
-	}
-	if len(st.model_host.learning_path) > 0 {
-		delete(st.model_host.learning_path, st.allocator)
 	}
 	if len(st.model_host.initial_model.dir) > 0 {
 		delete(st.model_host.initial_model.dir, st.allocator)
@@ -382,7 +378,6 @@ invalidate_entry_request :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	clear_entry_round2_cands(st, entry)
 	clear_entry_english_pending(entry)
 	clear_entry_mixed_pending(entry)
-	clear_entry_predict_pending(st, entry)
 	if st != nil && st.model_worker != nil && entry.active_ticket != 0 {
 		_ = worker.invalidate(st.model_worker, entry.active_ticket)
 	}
@@ -521,11 +516,6 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 		if err != .None do return false
 		next.models_dir = s
 	}
-	if len(cfg.learning_path) > 0 {
-		s, err := strings.clone(cfg.learning_path, st.allocator)
-		if err != .None do return false
-		next.learning_path = s
-	}
 	if len(cfg.initial_model.dir) > 0 {
 		s, err := strings.clone(cfg.initial_model.dir, st.allocator)
 		if err != .None do return false
@@ -553,9 +543,6 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 	st.space_after_english = st.settings_cur.space_after_english
 	st.predict_enabled = st.settings_cur.predict
 	st.keys = st.settings_cur.keys
-	if len(next.learning_path) > 0 {
-		_ = session_table_set_predict_learning_path(st, next.learning_path)
-	}
 	ok = true
 	return true
 }
@@ -1528,9 +1515,6 @@ finish_english_decision :: proc(
 		entry.calm.fallback_deadline_ns = 0
 		entry.calm.fallback_gen = 0
 		calm_sync_entry_pause(st, entry)
-		if !entry.closed && entry.active_ticket == 0 && entry.calm.pause_applied_gen == res.meta.gen && entry.sess.comp.gen == res.meta.gen {
-			_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
-		}
 		return
 	}
 
@@ -1551,9 +1535,6 @@ finish_english_decision :: proc(
 	}
 	entry.last_applied_gen = res.meta.gen
 	engine.session_scrub_buffers(&entry.sess)
-	if !entry.closed && entry.active_ticket == 0 && entry.calm.pause_applied_gen == res.meta.gen && entry.sess.comp.gen == res.meta.gen {
-		_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
-	}
 }
 
 // Main-thread result callback registered with `worker.Worker` (design 5.3, 7.1, 9.2, 12).
@@ -1624,17 +1605,6 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	if entry.active_ticket == 0 || res.ticket == 0 || res.ticket != entry.active_ticket ||
 	   (entry.active_round != 0 && res.meta.round != entry.active_round) {
 		st.model_results_ignored += 1
-		return
-	}
-	if res.meta.round == PREDICT_ROUND {
-		if entry.active_ticket != 0 && res.ticket == entry.active_ticket && entry.active_round == PREDICT_ROUND {
-			entry.active_ticket = 0
-			entry.active_round = 0
-			deliver_predict_result(st, entry, gc, res)
-		} else {
-			st.predict_results_ignored += 1
-			st.model_results_ignored += 1
-		}
 		return
 	}
 	if res.meta.round == WORD_ROUND {
@@ -1721,9 +1691,6 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 					}
 					entry.last_applied_gen = res.meta.gen
 					engine.session_scrub_buffers(&entry.sess)
-					if !entry.closed && entry.active_ticket == 0 && entry.calm.pause_applied_gen == res.meta.gen && entry.sess.comp.gen == res.meta.gen {
-						_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
-					}
 					return
 				}
 			}
@@ -1733,9 +1700,6 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		entry.calm.fallback_deadline_ns = 0
 		entry.calm.fallback_gen = 0
 		calm_sync_entry_pause(st, entry)
-		if !entry.closed && entry.active_ticket == 0 && entry.calm.pause_applied_gen == res.meta.gen && entry.sess.comp.gen == res.meta.gen {
-			_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
-		}
 		return
 	}
 	if res.meta.round == ENGLISH_ROUND || res.meta.round == ENGLISH_BASE_ROUND {
@@ -2049,10 +2013,6 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 		}
 		if err == .None {
 			apply_async_model_output(st, entry, gc, out, res.meta.gen, prev_marked, has_prev)
-			if !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == res.meta.gen &&
-			   entry.calm.pause_applied_gen == res.meta.gen && entry_needs_pause_predict(st, entry) {
-				_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
-			}
 		}
 		return
 	}
@@ -2231,22 +2191,13 @@ model_host_on_result :: proc(res: ^worker.Result, sink_ctx: rawptr) {
 	out, err := engine.session_scores(&entry.sess, res.meta.gen, true, false, lp1[:qn1], nil, params, req_left, req_right, req_ctx_range)
 	if err == .None {
 		apply_async_model_output(st, entry, gc, out, res.meta.gen, prev_marked, has_prev)
-		// Point 6: if Space was pressed while Round 1 was in flight, launch Choose ENGLISH_ROUND
-		// now; otherwise if the calm pause already elapsed while Round 1 was in flight, launch
-		// the live-pause English/symbol/pair judgement ONCE now.
 		if !entry.closed && entry.active_ticket == 0 {
 			if entry.sess.comp.mode == .Choose && !entry.sess.choose_touched &&
 			   !entry.sess.kana_list_reordered &&
 			   (!entry.sess.kana_list_decided || entry.sess.kana_list_gen != res.meta.gen) {
 				_ = publish_pause_english_decision(st, entry, res.meta.gen, for_choose = true)
 			} else if entry_in_calm_live_edit(entry) && entry.calm.pause_applied_gen == res.meta.gen {
-				if !publish_pause_english_decision(st, entry, res.meta.gen, for_choose = false) &&
-				   !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == res.meta.gen {
-					_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
-				}
-			} else if entry_needs_pause_predict(st, entry) && entry.calm.pause_applied_gen == res.meta.gen &&
-			          !entry.closed && entry.active_ticket == 0 && entry.sess.comp.gen == res.meta.gen {
-				_ = publish_pause_prediction(st, entry, gc, res.meta.gen)
+				_ = publish_pause_english_decision(st, entry, res.meta.gen, for_choose = false)
 			}
 		}
 	}

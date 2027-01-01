@@ -101,10 +101,10 @@ Fields :: bit_set[Field; u16]
 ALL_FIELDS :: Fields{.Live, .Model, .Auto_Download_Model, .Context, .Context_Range, .Punctuation, .Latin_Keys, .Space_After_English, .Predict, .Keys}
 
 Paths :: struct {
-	data_dir:      string,
-	settings_file: string,
-	models_dir:    string,
-	learning_file: string,
+	data_dir:        string,
+	settings_file:   string,
+	models_dir:      string,
+	dictionary_file: string, // ~/.config/konbu/dictionary.toml (or <KONBU_HOME>/dictionary.toml)
 }
 
 Load_Status :: enum u8 {
@@ -334,7 +334,7 @@ paths_for_dir :: proc(data_dir: string, allocator := context.allocator) -> (Path
 		delete(dd, allocator)
 		return {}, .Allocation
 	}
-	lf, err4 := filepath.join({dd, "predict_learning.bin"}, allocator)
+	df, err4 := filepath.join({dd, "dictionary.toml"}, allocator)
 	if err4 != nil {
 		delete(md, allocator)
 		delete(sf, allocator)
@@ -342,15 +342,15 @@ paths_for_dir :: proc(data_dir: string, allocator := context.allocator) -> (Path
 		return {}, .Allocation
 	}
 	return Paths{
-		data_dir      = dd,
-		settings_file = sf,
-		models_dir    = md,
-		learning_file = lf,
+		data_dir        = dd,
+		settings_file   = sf,
+		models_dir      = md,
+		dictionary_file = df,
 	}, .None
 }
 
 // resolve_paths is the single source of truth for konbu runtime paths (design 4.3).
-// When KONBU_HOME is set and non-empty, it replaces Application Support/konbu.
+// When KONBU_HOME is set and non-empty, it replaces Application Support/konbu and ~/.config/konbu.
 resolve_paths :: proc(allocator := context.allocator) -> (Paths, Error) {
 	if allocator.procedure == nil {
 		return {}, .Invalid_Argument
@@ -379,7 +379,18 @@ resolve_paths :: proc(allocator := context.allocator) -> (Paths, Error) {
 		return {}, .Allocation
 	}
 	defer delete(app_dir, allocator)
-	return paths_for_dir(app_dir, allocator)
+	p, perr := paths_for_dir(app_dir, allocator)
+	if perr != .None {
+		return {}, perr
+	}
+	cfg_dict, derr := filepath.join({trimmed_home, ".config", "konbu", "dictionary.toml"}, allocator)
+	if derr != nil {
+		destroy_paths(&p, allocator)
+		return {}, .Allocation
+	}
+	delete(p.dictionary_file, allocator)
+	p.dictionary_file = cfg_dict
+	return p, .None
 }
 
 destroy_paths :: proc(p: ^Paths, allocator := context.allocator) {
@@ -395,8 +406,8 @@ destroy_paths :: proc(p: ^Paths, allocator := context.allocator) {
 	if len(p.models_dir) > 0 {
 		delete(p.models_dir, allocator)
 	}
-	if len(p.learning_file) > 0 {
-		delete(p.learning_file, allocator)
+	if len(p.dictionary_file) > 0 {
+		delete(p.dictionary_file, allocator)
 	}
 	p^ = {}
 }

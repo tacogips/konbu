@@ -338,7 +338,6 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		// fails before commit, replace the staged view with the plain conversion of the full reading
 		// (or raw full reading on allocation failure) so typed text is never lost or corrupted.
 		session_guard_before_commit(s)
-		chosen_batch := capture_commit_chosen_words(s) if trigger == .Enter else Session_Chosen_Batch{}
 		stage_pending := trigger != .Secure
 		reserve_undo := trigger == .Enter
 		// Stage exactly the visible word (or previewed whole-composition / mixed-span choice),
@@ -413,7 +412,6 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		clear_active_composition_buffers(s)
 		if trigger == .Secure {
 			s.kana_state = kana.State{}
-			s.pending_chosen_words = {}
 			strings.builder_reset(&s.pending_commit_reading)
 			strings.builder_reset(&s.pending_commit_surface)
 			s.pending_commit_keys = {}
@@ -423,10 +421,8 @@ finalize_whole_commit :: proc(s: ^Session, trigger: Commit_Trigger, agg: ^compos
 		} else {
 			if stage_pending && trigger == .Enter {
 				s.pending_commit_keys = saved_keys
-				s.pending_chosen_words = chosen_batch
 			} else {
 				s.pending_commit_keys = {}
-				s.pending_chosen_words = {}
 			}
 			if !s.staged_commits && s.comp.pending_insert > 0 {
 				_ = session_commit_done(s, .Confirmed)

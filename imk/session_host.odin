@@ -67,6 +67,7 @@ Menu_Tag :: enum i32 {
 	Open_Check         = 9,
 	Check_Selection    = 10,
 	Mode_Kana          = 11,
+	User_Dict_Note     = 12,
 }
 
 // Current model state displayed in the input method menu (design 9.1, 14).
@@ -117,6 +118,9 @@ Session_Entry :: struct {
 	ctx_right:          string,
 	ctx_range:          model.Context_Range,
 	has_context:        bool,
+	comp_start_loc:         u64,  // real document UTF-16 offset captured at composition start or lazily on first prediction
+	has_comp_start_loc:     bool,
+	comp_start_loc_queried: bool,
 	context_read_ns:    i64,
 	ctx_privacy_gen:    u64,
 
@@ -161,14 +165,17 @@ Session_Entry :: struct {
 	// Calm live-conversion presentation state and timers (design 7.2).
 	calm:                      Calm_State,
 
-	// Word prediction presentation, on-demand range verification, and async request tracking.
+	// User-dictionary prediction presentation and on-demand range/position verification.
 	predict_display:             Predict_Display_Mode,
-	predict_attempt_gen:         u32,
-	predict_pending:             ^Predict_Pending,
 	predict_has_expected_marked: bool,
 	predict_expected_marked:     UTF16_Range,
 	predict_has_expected_sel:    bool,
 	predict_expected_sel:        UTF16_Range,
+	predict_has_expected_rect:   bool,
+	predict_expected_rect:       Rect,
+	predict_last_level:          i32,
+	predict_shown_surf_buf:      [512]u8,
+	predict_shown_surf_len:      u16,
 	predict_shown_ns:            i64,
 	predict_dismiss_deadline_ns: i64,
 
@@ -358,18 +365,24 @@ Session_Table :: struct {
 	on_init_controller_ref:    proc(slot: ^rawptr, ctrl: rawptr),
 	on_destroy_controller_ref: proc(slot: ^rawptr),
 
-	// Word prediction prefix index, count-only own learning, unanswered timeout, and counters (counts only; no text logged).
-	predict_index:              engine.Predict_Index,
-	predict_index_ready:        bool,
-	predict_learning:           engine.Predict_Learning,
-	predict_learning_ready:     bool,
-	predict_learning_path:      string,
+	// User dictionary snapshot, macOS change observer, file status, unanswered timeout, and counters (counts only; no text logged).
+	user_dict:                  ^engine.User_Dict,
+	user_dict_host:             ^User_Dict_Host,
+	user_dict_file_status:      engine.User_Dict_File_Status,
+	user_dict_dirty:            bool,
+	user_dict_reloads:          u64,
+	spell_host:                 ^Spell_Host,
 	predict_timeout_ns:         i64,
-	predict_requests_published: u64,
 	predict_results_applied:    u64,
-	predict_results_ignored:    u64,
 	predict_accepted_count:     u64,
+	predict_inline_shown:       u64,
 	predict_panel_shown:        u64,
+
+	// Process-wide transparent click-through inline prediction overlay (lazy init).
+	inline_predict:               panel.Inline_Predict,
+	inline_predict_initialized:   bool,
+	inline_predict_owner:         Session_ID,
+	inline_predict_show_override: proc(p: ^panel.Inline_Predict, cocoa_char_rect: panel.Rect, level: i32) -> panel.Error,
 
 	// Process-wide candidate & findings panel (one Metal pipeline / overlay per process, lazy init).
 	cand_panel:              panel.Panel,
@@ -517,6 +530,9 @@ clear_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	entry.ctx_left = ""
 	entry.ctx_right = ""
 	entry.has_context = false
+	entry.comp_start_loc = 0
+	entry.has_comp_start_loc = false
+	entry.comp_start_loc_queried = false
 	entry.context_read_ns = 0
 	entry.ctx_privacy_gen = 0
 	if entry.has_sess {
@@ -723,9 +739,10 @@ read_or_fallback_context :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 		max_chars := model.context_range_limit(st.context_range)
 		if left_copy, ok := trim_left_context_tail(entry.own_left, max_chars, st.allocator); ok && len(left_copy) > 0 {
 			return Context_Result{
-				left      = left_copy,
-				right     = "",
-				supported = true,
+				left          = left_copy,
+				right         = "",
+				supported     = true,
+				from_own_left = true,
 			}
 		}
 	}
@@ -1233,7 +1250,6 @@ session_deactivate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 	if entry.has_sess {
 		engine.session_clear_field_context(&entry.sess)
 	}
-	predict_learning_flush_if_dirty(st)
 	sync_calm_timer(st)
 	sync_privacy_timer_after_clear(st)
 }
@@ -1386,6 +1402,15 @@ set_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry, ctx: Contex
 	entry.ctx_right = ctx.right
 	entry.ctx_range = model.resolve_context_range(st.context_range)
 	entry.has_context = ctx.supported
+	if ctx.supported && !ctx.from_own_left {
+		entry.comp_start_loc = ctx.left_end
+		entry.has_comp_start_loc = true
+		entry.comp_start_loc_queried = true
+	} else {
+		entry.comp_start_loc = 0
+		entry.has_comp_start_loc = false
+		entry.comp_start_loc_queried = false
+	}
 	if entry.has_sess {
 		if ctx.supported {
 			engine.session_set_left_brackets(&entry.sess, engine.bracket_stack_on_line(entry.ctx_left))
@@ -1404,7 +1429,15 @@ set_entry_context :: proc(st: ^Session_Table, entry: ^Session_Entry, ctx: Contex
 
 @(private = "file")
 advance_entry_left_context :: proc(st: ^Session_Table, entry: ^Session_Entry, inserted: string, now: i64) {
-	if entry == nil || !entry.has_context || len(inserted) == 0 {
+	if entry == nil || len(inserted) == 0 {
+		return
+	}
+	if entry.has_comp_start_loc {
+		if u16_n, ok := utf16_len_of_utf8(inserted); ok {
+			entry.comp_start_loc += u64(u16_n)
+		}
+	}
+	if !entry.has_context {
 		return
 	}
 	combined, cerr := strings.concatenate({entry.ctx_left, inserted}, st.allocator)
@@ -1479,7 +1512,6 @@ destroy_session_entry :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 		return
 	}
 	fix_end_session(st, entry)
-	clear_entry_predict_pending(st, entry)
 	calm_destroy(st, entry)
 	strings.builder_destroy(&entry.last_marked_text)
 	unregister_controller_weak(st, entry)
@@ -1564,6 +1596,7 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 		entry.sess.english_lookup = likely_english
 		entry.sess.punctuation = st.punctuation_default
 		entry.sess.space_after_english = st.space_after_english
+		engine.session_set_user_dict(&entry.sess, st.user_dict)
 		entry.has_sess = true
 	}
 
@@ -1735,6 +1768,7 @@ enter_secure_if_needed_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, 
 	secure_now := st != nil && st.is_secure_input != nil && st.is_secure_input()
 	if secure_now {
 		clear_english_base_cache(st)
+		spell_host_clear_cache(st)
 		if entry != nil && !entry.closed {
 			drop_queued_keys_for_secure(st, entry)
 			fix_end_session(st, entry)
@@ -1842,6 +1876,10 @@ session_activate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client
 	}
 	if !is_secure {
 		sync_mode_from_input_source(st, entry)
+		user_dict_check_file_on_activate(st)
+		if st.user_dict_dirty {
+			session_table_request_user_dict_reload(st)
+		}
 	}
 	if !entry.active {
 		clear_entry_marked_offset(entry)
@@ -2016,7 +2054,6 @@ flush_pending_commit :: proc(
 	switch status {
 	case .Confirmed:
 		_ = engine.session_commit_done(&entry.sess, .Confirmed)
-		predict_record_confirmed_chosen_words(st, entry)
 		clear_pending_client(entry)
 		// Confirmed insertText: always clears the client's marked range before any new mark is set (LP2).
 		clear_entry_mark(entry)
@@ -2589,7 +2626,7 @@ session_toggle_live :: proc(st: ^Session_Table, id: Session_ID, client: ^Client)
 
 // ---- Candidate panel integration (design 11.1, 12) -----------------------------------
 
-@(private = "file")
+@(private = "package")
 FALLBACK_WINDOW_LEVEL :: i32(101)
 
 // Hide the shared candidate/findings panel when owned by `id` (or unconditionally when `id == 0`).
@@ -2854,7 +2891,7 @@ sync_panel_for_session :: proc(
 		return
 	}
 	if entry.sess.comp.mode != .Choose {
-		if st.panel_mode != .Fix {
+		if st.panel_mode != .Fix && !(st.panel_mode == .Predict && entry.predict_display == .Panel) {
 			session_hide_panel(st, entry.id)
 		}
 		return
@@ -2895,6 +2932,7 @@ sync_panel_for_session :: proc(
 			rows[i] = panel.Row{
 				text       = c.surface,
 				annotation = seg_cand_annotation(c.kind),
+				show_whole = c.kind == .User_Dict,
 			}
 		}
 		status, hint := "", ""
@@ -3045,13 +3083,28 @@ apply_step_to_client :: proc(
 			} else {
 				clear_entry_context(st, entry)
 			}
-		} else if insert_ok && out.prefix_committed && len(out.inserted) > 0 && st.use_context {
-			if entry.has_context {
+		} else if insert_ok && out.prefix_committed && len(out.inserted) > 0 {
+			if st.use_context && entry.has_context {
 				advance_entry_left_context(st, entry, out.inserted, current_time_ns(st))
-			} else if len(entry.own_left) > 0 && same_own_left_client(entry, client) {
-				max_chars := model.context_range_limit(st.context_range)
-				if left_copy, lok := trim_left_context_tail(entry.own_left, max_chars, st.allocator); lok && len(left_copy) > 0 {
-					set_entry_context(st, entry, Context_Result{left = left_copy, supported = true}, current_time_ns(st))
+			} else {
+				prev_has_loc := entry.has_comp_start_loc
+				prev_loc := entry.comp_start_loc
+				prev_queried := entry.comp_start_loc_queried
+				if prev_has_loc {
+					if u16_n, ok := utf16_len_of_utf8(out.inserted); ok {
+						prev_loc += u64(u16_n)
+					}
+				}
+				if st.use_context && len(entry.own_left) > 0 && same_own_left_client(entry, client) {
+					max_chars := model.context_range_limit(st.context_range)
+					if left_copy, lok := trim_left_context_tail(entry.own_left, max_chars, st.allocator); lok && len(left_copy) > 0 {
+						set_entry_context(st, entry, Context_Result{left = left_copy, supported = true, from_own_left = true}, current_time_ns(st))
+					}
+				}
+				if prev_has_loc {
+					entry.comp_start_loc = prev_loc
+					entry.has_comp_start_loc = true
+					entry.comp_start_loc_queried = prev_queried
 				}
 			}
 		}
@@ -3224,6 +3277,14 @@ apply_step_to_client :: proc(
 				set_entry_mark(entry, client, .Unknown)
 			}
 		}
+		// Instant synchronous user-dictionary prediction on Char keys (zero model, zero pause,
+		// <= 1 client call while visible, 0 otherwise).
+		if !out.pass && move_key == .Char {
+			refresh_user_dict_prediction(st, entry, client)
+			if entry.closed {
+				return
+			}
+		}
 	}
 	if entry.sess.comp.mode == .Empty && entry.sess.kana_state.pending_len == 0 && entry.sess.comp.pending_insert == 0 {
 		clear_entry_marked_offset(entry)
@@ -3248,13 +3309,13 @@ apply_step_to_client :: proc(
 			}
 		}
 		calm_sync_entry_pause(st, entry)
+	} else if st.spell_host != nil && entry.has_sess && entry.sess.comp.mode == .Edit &&
+	          !entry.sess.comp.secure && !entry.sess.comp.escaped && entry.sess.comp.pending_insert == 0 &&
+	          entry.sess.typed.count >= engine.ENGLISH_SPLIT_MIN_LEN {
+		entry.calm.last_key_ns = current_time_ns(st)
+		calm_sync_entry_pause(st, entry)
 	} else {
-		if !out.pass && entry.sess.comp.mode == .Edit && !entry.sess.comp.live && entry_needs_pause_predict(st, entry) {
-			entry.calm.last_key_ns = current_time_ns(st)
-			calm_sync_entry_pause(st, entry)
-		} else {
-			sync_calm_timer(st)
-		}
+		sync_calm_timer(st)
 	}
 }
 
@@ -3552,7 +3613,7 @@ session_process_raw_key_inner :: proc(
 	fix_keys := entry.fix_state.sm.phase == .Showing ||
 		(entry.fix_state.sm.phase == .Idle && entry.fix_state.notice_open)
 	prediction_visible := entry.sess.predict.visible &&
-		entry.predict_display == .Panel && entry.sess.comp.mode == .Edit &&
+		entry.predict_display != .None && entry.sess.comp.mode == .Edit &&
 		!entry.sess.comp.secure && !fix_is_open(entry)
 
 	key, key_ok := translate_raw_key_event(
@@ -3567,9 +3628,9 @@ session_process_raw_key_inner :: proc(
 		prediction_visible = prediction_visible,
 	)
 
-	// Verify client selection/markedRange on demand ONLY when the key would take a visible prediction.
+	// Verify client selection/markedRange/position on demand ONLY when the key would take a visible prediction.
 	predict_verified := false
-	if key_ok && key.kind == .Take_Prediction && entry.predict_display == .Panel {
+	if key_ok && key.kind == .Take_Prediction && entry.predict_display != .None {
 		valid := predict_verify_client(st, entry, gc)
 		if entry.closed {
 			return false
@@ -3937,20 +3998,21 @@ session_handle_key_inner :: proc(
 	}
 
 	if key.kind == .Take_Prediction {
-		if entry.predict_display == .Panel && !predict_verified && !predict_verify_client(st, entry, gc) {
+		if entry.predict_display != .None && !predict_verified && !predict_verify_client(st, entry, gc) {
 			if entry.closed {
 				return false
 			}
 		} else {
 			entry.predict_display = .None
 			clear_entry_predict_watch(entry)
-			clear_entry_predict_pending(st, entry)
+			session_hide_inline_predict(st, entry.id)
 			if st.panel_mode == .Predict && st.panel_owner == entry.id {
 				session_hide_panel(st, entry.id)
 			}
 		}
-	} else if key.kind == .Space && entry.sess.comp.mode != .Choose {
-		prepare_space_predictions_before_choose(st, entry)
+	} else if key.kind == .Char && entry.predict_display != .None && entry.sess.predict.visible && entry.sess.comp.mode == .Edit {
+		// Keep a visible prediction across `.Char` so fitting continuations stay visible
+		// without flicker; `refresh_user_dict_prediction` updates or dismisses right after marked text.
 	} else {
 		dismiss_entry_prediction(st, entry, hide_panel = true)
 	}
@@ -3967,6 +4029,8 @@ session_handle_key_inner :: proc(
 		had_trailing_pend_mixed = engine.session_has_trailing_pending_mixed(&entry.sess),
 	}
 	calm_cancel_timers(entry)
+	prev_mode := entry.sess.comp.mode
+	prev_cands_gen := entry.sess.seg_cands_gen
 
 	out, err := engine.session_key(&entry.sess, key)
 	if err != .None {
@@ -3985,6 +4049,19 @@ session_handle_key_inner :: proc(
 	}
 	if key.kind == .Take_Prediction && !out.pass {
 		st.predict_accepted_count += 1
+	}
+	// English joined-word splitting on Space, segment navigation, or segment resize in Choose:
+	// checks per-composition cache first (0 ms), or waits <= 30 ms off the run loop;
+	// never runs on regular typing keys or in secure fields.
+	split_marked_buf: [2048]u8
+	if !out.pass && entry.sess.comp.mode == .Choose && !entry.sess.comp.secure &&
+	   (prev_mode != .Choose || entry.sess.seg_cands_gen != prev_cands_gen) {
+		_, preview_changed := spell_host_apply_for_choose(st, entry)
+		if preview_changed {
+			if mtxt, mok := capture_real_marked(entry, split_marked_buf[:]); mok {
+				out.marked = mtxt
+			}
+		}
 	}
 	replace_auto_space_range := NOT_FOUND_RANGE
 	if range_valid(saved_auto_space_range) {

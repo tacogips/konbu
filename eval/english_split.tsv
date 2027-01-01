@@ -1,0 +1,147 @@
+# Evaluation set for splitting joined English words by conversion (written before tuning).
+# Columns: group	input	expected
+# Groups:
+#   joined_2    - two joined English words (expected split within top 2; split first when joined form is not a known word)
+#   joined_3    - three or more joined English words (expected split within top 2)
+#   single_word - single English words & standard compounds that must stay first as typed
+#   name_id     - product names & identifiers that must stay first as typed
+joined_2	machinelearning	machine learning
+joined_2	MachineLearning	Machine Learning
+joined_2	helloworld	hello world
+joined_2	HelloWorld	Hello World
+joined_2	opensource	open source
+joined_2	OpenSource	Open Source
+joined_2	pullrequest	pull request
+joined_2	memoryleak	memory leak
+joined_2	inputmethod	input method
+joined_2	userinterface	user interface
+joined_2	githubactions	github actions
+joined_2	gitcommit	git commit
+joined_2	deeplearning	deep learning
+joined_2	unittest	unit test
+joined_2	codereview	code review
+joined_2	commandline	command line
+joined_2	darkmode	dark mode
+joined_2	lightmode	light mode
+joined_2	versioncontrol	version control
+joined_2	datastructure	data structure
+joined_2	systemdesign	system design
+joined_2	errorhandling	error handling
+joined_2	fileformat	file format
+joined_2	testbench	test bench
+joined_2	buildsystem	build system
+joined_2	searchbar	search bar
+joined_2	statusbar	status bar
+joined_2	menubar	menu bar
+joined_2	keybinding	key binding
+joined_2	fontfamily	font family
+joined_2	lineheight	line height
+joined_2	texteditor	text editor
+joined_2	webbrowser	web browser
+joined_2	cloudstorage	cloud storage
+joined_2	loadbalancer	load balancer
+joined_2	ratelimit	rate limit
+joined_2	accesscontrol	access control
+joined_2	staticanalysis	static analysis
+joined_2	typechecker	type checker
+joined_2	stacktrace	stack trace
+joined_2	racecondition	race condition
+joined_2	deadlockfree	deadlock free
+joined_2	fastpath	fast path
+joined_2	coldstart	cold start
+joined_2	hotreload	hot reload
+joined_2	releasebuild	release build
+joined_2	debuginfo	debug info
+joined_2	goodmorning	good morning
+joined_2	thankyou	thank you
+joined_2	nextweek	next week
+joined_3	thisisapen	this is a pen
+joined_3	iamhere	i am here
+joined_3	IAmHere	I Am Here
+joined_3	howareyou	how are you
+joined_3	seeyousoon	see you soon
+joined_3	letmeknow	let me know
+joined_3	bytheway	by the way
+joined_3	stepbystep	step by step
+joined_3	daybyday	day by day
+joined_3	endtoend	end to end
+joined_3	FaceToFace	Face To Face
+joined_3	backtoback	back to back
+joined_3	outofmemory	out of memory
+joined_3	savethefile	save the file
+joined_3	runalltests	run all tests
+joined_3	checkthelogs	check the logs
+joined_3	fixthebug	fix the bug
+joined_3	readthemanual	read the manual
+joined_3	openanewtab	open a new tab
+joined_3	addanewfile	add a new file
+joined_3	ontheotherhand	on the other hand
+joined_3	inthelongrun	in the long run
+joined_3	asfastaspossible	as fast as possible
+joined_3	naturallanguageprocessing	natural language processing
+joined_3	continuousintegration	continuous integration
+single_word	javascript	javascript
+single_word	JavaScript	JavaScript
+single_word	screenshot	screenshot
+single_word	laptop	laptop
+single_word	keyboard	keyboard
+single_word	software	software
+single_word	hardware	hardware
+single_word	database	database
+single_word	network	network
+single_word	notebook	notebook
+single_word	filename	filename
+single_word	username	username
+single_word	password	password
+single_word	timeline	timeline
+single_word	deadline	deadline
+single_word	feedback	feedback
+single_word	workflow	workflow
+single_word	framework	framework
+single_word	benchmark	benchmark
+single_word	algorithm	algorithm
+single_word	compiler	compiler
+single_word	terminal	terminal
+single_word	protocol	protocol
+single_word	checkbox	checkbox
+single_word	dropdown	dropdown
+single_word	overflow	overflow
+single_word	markdown	markdown
+single_word	download	download
+single_word	upload	upload
+single_word	bookmark	bookmark
+single_word	firewall	firewall
+single_word	sunlight	sunlight
+single_word	moonlight	moonlight
+single_word	football	football
+single_word	baseball	baseball
+single_word	airplane	airplane
+single_word	birthday	birthday
+single_word	everyone	everyone
+single_word	something	something
+single_word	understand	understand
+name_id	konbu	konbu
+name_id	Konbu	Konbu
+name_id	gekko	gekko
+name_id	genmai	genmai
+name_id	macOS	macOS
+name_id	iPhone	iPhone
+name_id	iPad	iPad
+name_id	GitHub	GitHub
+name_id	Xcode	Xcode
+name_id	TypeScript	TypeScript
+name_id	PostgreSQL	PostgreSQL
+name_id	Kubernetes	Kubernetes
+name_id	nginx	nginx
+name_id	kubectl	kubectl
+name_id	neovim	neovim
+name_id	Ghostty	Ghostty
+name_id	AppKit	AppKit
+name_id	CoreText	CoreText
+name_id	Metal	Metal
+name_id	Odin	Odin
+name_id	WebKit	WebKit
+name_id	Chromium	Chromium
+name_id	Electron	Electron
+name_id	SQLite	SQLite
+name_id	OpenAI	OpenAI

@@ -70,6 +70,17 @@ foreign {
 		out_w: ^f64,
 		out_h: ^f64,
 	) -> bool ---
+	konbu_client_first_rect_char :: proc(
+		client: rawptr,
+		loc: u64,
+		len: u64,
+		out_actual_loc: ^u64,
+		out_actual_len: ^u64,
+		out_x: ^f64,
+		out_y: ^f64,
+		out_w: ^f64,
+		out_h: ^f64,
+	) -> bool ---
 	konbu_client_free :: proc(ptr: rawptr) ---
 	konbu_sdk_input_mode_property_tag :: proc() -> c.long ---
 }
@@ -98,6 +109,7 @@ objc_client :: proc(client_obj: rawptr) -> Client {
 		window_level      = objc_window_level,
 		first_rect        = objc_first_rect,
 		first_rect_inline = objc_first_rect_inline,
+		first_rect_char   = objc_first_rect_char,
 	}
 }
 
@@ -309,4 +321,28 @@ objc_first_rect_inline :: proc(
 @(private = "file")
 objc_first_rect :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
 	return objc_first_rect_inline(data, req, 0, false, NOT_FOUND_RANGE)
+}
+
+@(private = "file")
+objc_first_rect_char :: proc(data: rawptr, req: UTF16_Range) -> (rect: Rect, actual: UTF16_Range, ok: bool) {
+	if data == nil {
+		return {}, NOT_FOUND_RANGE, false
+	}
+	act_loc: u64 = NOT_FOUND
+	act_len: u64 = NOT_FOUND
+	x, y, w, h: f64
+	if !konbu_client_first_rect_char(
+		data,
+		req.location,
+		req.length,
+		&act_loc,
+		&act_len,
+		&x,
+		&y,
+		&w,
+		&h,
+	) {
+		return {}, NOT_FOUND_RANGE, false
+	}
+	return Rect{x = x, y = y, w = w, h = h}, UTF16_Range{location = act_loc, length = act_len}, true
 }

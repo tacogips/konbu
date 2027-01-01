@@ -98,8 +98,8 @@ seg_cand_annotation :: proc "contextless" (kind: engine.Seg_Candidate_Kind) -> s
 		return "記号"
 	case .Single_Kanji:
 		return "単漢字"
-	case .Prediction:
-		return "予測"
+	case .User_Dict:
+		return "ユーザ辞書"
 	}
 	return ""
 }

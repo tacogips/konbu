@@ -14,6 +14,7 @@ import tf "gekko:text_field"
 import ui "gekko:ui"
 
 import "konbu:correct"
+import "konbu:engine"
 import model_fetch "konbu:model/fetch"
 import "konbu:settings"
 
@@ -574,6 +575,37 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	pred_btn := ui.Rect{pad + card_w - 92, y + 20, 76, 32}
 	draw_content_button(app, ID_TOGGLE_PREDICT, pred_btn, TEXT_ON if app.cfg.predict else TEXT_OFF, app.cfg.predict, scroll, h)
 	y += r4p_h + 12
+
+	// Row 4b3: User dictionary sources (macOS user dictionary + dictionary.toml; read-only summary + Finder button)
+	ud_macos_buf: [128]u8
+	ud_macos_str := fmt.bprintf(ud_macos_buf[:], TEXT_SETTINGS_UD_MACOS_FMT, app.macos_user_dict_count)
+	ud_file_buf: [128]u8
+	ud_file_str := fmt.bprintf(ud_file_buf[:], TEXT_SETTINGS_UD_FILE_FMT, app.user_dict_file_status.file_entries) if app.user_dict_file_status.file_exists else TEXT_SETTINGS_UD_FILE_ABSENT
+	ud_path_buf: [1100]u8
+	ud_path_str := fmt.bprintf(ud_path_buf[:], TEXT_SETTINGS_UD_PATH_FMT, app.paths.dictionary_file)
+	ud_note_buf: [160]u8
+	ud_note_str := engine.format_user_dict_file_note(app.user_dict_file_status, ud_note_buf[:])
+
+	has_reveal := app.user_dict_file_status.file_exists
+	ud_btn_w := f32(118)
+	ud_text_w := max(f64(card_w) - (f64(ud_btn_w) + 40 if has_reveal else 32), 48)
+	ud_y := y + 38
+	ud_y += push_wrapped_content_text(app, ud_macos_str, 11.5, COLOR_TEXT, f64(pad) + 16, f64(ud_y), ud_text_w, 18.0, scroll_f, h_f) + 2
+	ud_y += push_wrapped_content_text(app, ud_file_str, 11.5, COLOR_TEXT, f64(pad) + 16, f64(ud_y), ud_text_w, 18.0, scroll_f, h_f) + 2
+	ud_y += push_wrapped_content_text(app, ud_path_str, 10.5, COLOR_MUTED, f64(pad) + 16, f64(ud_y), f64(card_w) - 32, 16.0, scroll_f, h_f)
+	if len(ud_note_str) > 0 {
+		ud_y += 4
+		note_tint := COLOR_ERR_TEXT if app.user_dict_file_status.note_kind != .Unknown_Ignored else COLOR_WARN_TEXT
+		ud_y += push_wrapped_content_text(app, ud_note_str, 11.5, note_tint, f64(pad) + 16, f64(ud_y), f64(card_w) - 32, 18.0, scroll_f, h_f)
+	}
+	r4u_h := max((ud_y - y) + 12, f32(96))
+	add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r4u_h + 2}, COLOR_BORDER, scroll, h)
+	add_content_decoration(app, ui.Rect{pad, y, card_w, r4u_h}, COLOR_CARD, scroll, h)
+	push_content_label(app, TEXT_SETTINGS_UD_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 12, ud_text_w, 22, scroll_f, h_f)
+	if has_reveal {
+		draw_content_button(app, ID_REVEAL_USER_DICT_FILE, ui.Rect{pad + card_w - ud_btn_w - 16, y + 18, ud_btn_w, 30}, TEXT_SETTINGS_UD_REVEAL_BTN, false, scroll, h)
+	}
+	y += r4u_h + 12
 
 	// Row 4c: Automatic model download
 	r4c_text_w := max(f64(card_w) - 116, 48)

@@ -207,7 +207,6 @@ run_300_keys_pass :: proc(
 		return "", 0, false, 0, false
 	}
 	defer imk.runtime_destroy()
-	_ = imk.ensure_predict_ready(imk.runtime_table())
 
 	ctrl_block: Blocking_Bench_Control
 	if with_blocking_model {
@@ -406,7 +405,6 @@ measure_footprint_with_real_model :: proc(
 		return {}
 	}
 	defer imk.runtime_destroy()
-	_ = imk.ensure_predict_ready(imk.runtime_table())
 
 	base_name := filepath.base(strings.trim_right(model_dir, "/"))
 	if len(base_name) == 0 {

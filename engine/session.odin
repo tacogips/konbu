@@ -187,9 +187,9 @@ Session :: struct {
 	step_trim_cut:              u16,
 	invariant_commit_fallbacks: u64,
 
-	// Word prediction state (active only in Edit mode; never alters Return commit).
+	// User dictionary snapshot (non-owning; lifetime managed by host) and active prediction state.
+	user_dict:                 ^User_Dict,
 	predict:                   Session_Predict,
-	pending_chosen_words:      Session_Chosen_Batch,
 
 	// Saved staged commit awaiting client confirmation (synchronized with comp.pending_insert).
 	pending_commit_reading:       strings.Builder,
@@ -702,7 +702,6 @@ session_reset :: proc(s: ^Session) {
 	clear_scored_cands(s)
 	clear_seg_cands(s)
 	session_predict_clear(s)
-	s.pending_chosen_words = {}
 	s.settled_end = 0
 	s.scores_invalid_gen = 0
 	s.focused_seg = 0
@@ -761,7 +760,6 @@ session_scrub_buffers :: proc(s: ^Session) {
 		strings.builder_reset(&s.pending_commit_surface)
 		s.pending_commit_keys = {}
 		s.pending_commit_auto_space = false
-		s.pending_chosen_words = {}
 	}
 }
 

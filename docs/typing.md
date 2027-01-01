@@ -74,6 +74,16 @@ For English words, digits, symbols, and enclosing marks in both Japanese modes (
   offered at index 0 unless Japanese is at least 95% certain (`d <= -0.5 * ln(19)`),
   in which case Japanese stays first and typed ASCII is second (replacing the
   older Romaji last-of-page-1 slot).
+- **Splitting joined English words (`Space`, both modes)**: when converting a
+  joined English word (`machinelearning`, `MachineLearning`, or an English span
+  inside Japanese such as `このmachinelearningのmodel`), Space offers up to 3
+  space- or hyphen-separated candidates preserving the exact typed letters and
+  case (`machine learning`, `machinelearning`, `machine-learning`). Known single
+  words (`javascript`, `screenshot`, `laptop`) and unsplittable names (`konbu`)
+  keep their as-typed form first. Live conversion never adds spaces by itself;
+  lookups run off the key path via macOS `NSSpellChecker` (prefetched during
+  calm pauses, cached per composition, bounded to 30 ms on Space without
+  re-entering the run loop, and skipped in secure fields).
 - **Setting `space_after_english`**: `true` (default) or `false` in `settings.json` and Settings (`英語のあとに空白を入れる`). When enabled, committing text whose last character is an ASCII letter or a digit of a typed English word containing at least one ASCII letter (`konbu`, `mp3`, `foo-bar`, Romaji or Kana) appends one half-width space in the same insertion (never after any ASCII symbol such as `c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`, and skipped for digits/symbols only, URLs/paths/mail with `/` or `@`, Japanese, full-width letters, secure fields, same-key line breaks, or when space/closing punctuation already follows). Typing closing punctuation (`, . ; : ! ? ) ] }` or `、 。 」`) right after removes that space safely where the client supports document replacement; Undo removes word and space together.
 - **Setting `latin_keys`**: `"event"` (default) or `"us"` in `settings.json`
   and Settings (`かな入力の英数キー`). With `"us"`, Karabiner US-as-JIS chords

@@ -1,34 +1,41 @@
 package imk
 
 import "core:strings"
-import "core:time"
+import "core:unicode/utf8"
+import "konbu:core/kana"
 import "konbu:engine"
 import "konbu:model"
 import "konbu:panel"
-import "konbu:worker"
+import "konbu:settings"
 
-// Host-side word prediction lifecycle:
-// - Runs strictly on calm pause (never while keys arrive), at most once per generation.
-// - Offloads 24-candidate Self-LM scoring + high-certainty ending check to the resident worker.
-// - Displays top-1 exclusively in the one-line candidate window (`Panel_Mode.Predict`) beside
-//   the text with `Tab` as its hint. Marked text NEVER contains anything that was not typed.
-// - Dismisses immediately on every interrupting event (typing, Backspace, Escape, Return, Space,
-//   focus loss, mode switch, commitComposition, session close, secure input, passthrough key,
-//   live/classic toggle), whenever Tab or a panel click detects that the client changed its
-//   selection or marked range, and after a single bounded timeout when the client did not answer
-//   marked-range or selection queries (no periodic polling).
-// - Persists count-only chosen-word learning atomically on deactivate/shutdown when configured.
+// Host-side instant user-dictionary prediction lifecycle:
+// - Synchronous, main-thread lookup from the immutable `engine.User_Dict` snapshot on every
+//   `.Char` key press — zero model calls, zero calm pause, zero file I/O on the key path.
+// - Displays at most one matching phrase in a transparent, click-through, non-activating inline
+//   overlay directly right of the last marked character (`firstRectForCharacterRange` of
+//   `{end-1, 1}`), in light grey with a dotted underline and a small mark showing the configured
+//   `take_prediction` chord (default `Tab`).
+// - Long phrases hitting the right edge of the screen are truncated with `…` in the inline
+//   overlay; falls back to the styled one-line candidate window (`Panel_Mode.Predict`) when text
+//   follows on the same line or no usable screen position / room exists.
+// - Marked text and document NEVER contain anything that was not typed or taken.
+// - Issues AT MOST ONE extra client call per key (`first_rect_char`) while a prediction is
+//   visible, and ZERO extra client calls otherwise (0 calls while idle, no periodic polling).
+// - Verifies marked range, selection, and position on demand when `Tab` is pressed or the
+//   fallback prediction row is clicked; arms a single bounded one-shot dismiss timeout when
+//   the client did not report document position at composition start.
 
-@(private = "package")
-PREDICT_ROUND :: u8(7)
-
-// Bounded lifetime for the prediction window when the client does not answer marked-range
-// or selection queries (e.g. no document access, excluded apps, or unresponsive client).
+// Bounded lifetime for prediction display when the client does not answer document-position
+// queries (e.g. no document access, terminals, excluded apps, or unresponsive client).
 // Fires once as a one-shot dismiss with zero client calls.
 PREDICT_UNANSWERED_TIMEOUT_MS :: i64(3000)
 
+// Position drift tolerance (points) for detecting client scroll/window move on verification.
+PREDICT_RECT_DRIFT_PT :: f64(2.0)
+
 Predict_Display_Mode :: enum u8 {
 	None,
+	Inline,
 	Panel,
 }
 
@@ -41,65 +48,37 @@ effective_predict_unanswered_timeout_ns :: proc(st: ^Session_Table) -> i64 {
 }
 
 @(private = "package")
-Predict_Pending :: struct {
-	drafts:            [engine.MAX_PREDICT_CANDIDATES]engine.Predict_Draft,
-	count:             int,
-	gen:               u32,
-	replace_start:     u16,
-	complete_kana:     u16,
-	typed_letters_len: u16,
-	keys_scanned:      u32,
-	params:            engine.Predict_Params,
-}
-
-// Lazily initialize `st.predict_index` (immutable over `st.eng.dict`) and `st.predict_learning`.
-// Safe to call repeatedly; performs work at most once per Session_Table lifetime.
-ensure_predict_ready :: proc(st: ^Session_Table) -> bool {
+ensure_inline_predict :: proc(st: ^Session_Table) -> bool {
 	if st == nil || !st.initialized {
 		return false
 	}
-	if !st.predict_learning_ready {
-		st.predict_learning = engine.predict_learning_init(st.allocator)
-		st.predict_learning_ready = true
-		if len(st.predict_learning_path) > 0 {
-			_ = engine.predict_learning_load(&st.predict_learning, st.predict_learning_path)
-		}
+	if st.inline_predict_initialized {
+		return true
 	}
-	if !st.predict_index_ready && st.eng != nil && engine.dict_loaded(st.eng.dict) {
-		idx, ierr := engine.predict_index_init(st.eng.dict, st.allocator)
-		if ierr != .None {
-			return false
-		}
-		st.predict_index = idx
-		st.predict_index_ready = true
-	}
-	return st.predict_index_ready || st.predict_learning_ready
-}
-
-// Configure optional persistent count-only learning file path (empty disables disk I/O in tests/evals).
-session_table_set_predict_learning_path :: proc(st: ^Session_Table, path: string) -> bool {
-	if st == nil || !st.initialized {
+	if err := panel.inline_init(&st.inline_predict, st.panel_unattended, st.allocator); err != .None {
+		st.last_panel_err = err
+		st.panel_draw_failures += 1
 		return false
 	}
-	next := ""
-	if len(path) > 0 {
-		cl, err := strings.clone(path, st.allocator)
-		if err != .None {
-			return false
-		}
-		next = cl
-	}
-	if len(st.predict_learning_path) > 0 {
-		delete(st.predict_learning_path, st.allocator)
-	}
-	st.predict_learning_path = next
-	if st.predict_learning_ready && len(next) > 0 {
-		_ = engine.predict_learning_load(&st.predict_learning, next)
-	}
+	st.inline_predict_initialized = true
 	return true
 }
 
-// Enable or disable word prediction on `st` at runtime.
+@(private = "package")
+session_hide_inline_predict :: proc(st: ^Session_Table, id: Session_ID) {
+	if st == nil {
+		return
+	}
+	if id == 0 || st.inline_predict_owner == id {
+		if st.inline_predict_initialized {
+			panel.inline_hide(&st.inline_predict)
+		}
+		st.inline_predict_owner = 0
+	}
+}
+
+// Enable or disable light inline prediction on `st` at runtime.
+// Note: user dictionary exact matches remain ordinary conversion candidates when Space opens the list.
 session_table_set_predict_enabled :: proc(st: ^Session_Table, enabled: bool) {
 	if st == nil || !st.initialized {
 		return
@@ -114,49 +93,42 @@ session_table_set_predict_enabled :: proc(st: ^Session_Table, enabled: bool) {
 	}
 }
 
-// Flush dirty count-only chosen-word learning to disk (only on deactivate / shutdown, never per keystroke).
-@(private = "package")
-predict_learning_flush_if_dirty :: proc(st: ^Session_Table) {
-	if st == nil || !st.initialized || !st.predict_learning_ready {
-		return
-	}
-	if len(st.predict_learning_path) == 0 || !st.predict_learning.dirty {
-		return
-	}
-	_ = engine.predict_learning_save(&st.predict_learning, st.predict_learning_path)
-}
-
 @(private = "package")
 destroy_table_prediction_state :: proc(st: ^Session_Table) {
 	if st == nil {
 		return
 	}
-	predict_learning_flush_if_dirty(st)
-	if st.predict_index_ready {
-		engine.predict_index_destroy(&st.predict_index)
-		st.predict_index_ready = false
+	if st.inline_predict_initialized {
+		panel.inline_destroy(&st.inline_predict)
+		st.inline_predict_initialized = false
 	}
-	if st.predict_learning_ready {
-		engine.predict_learning_destroy(&st.predict_learning)
-		st.predict_learning_ready = false
-	}
-	if len(st.predict_learning_path) > 0 {
-		delete(st.predict_learning_path, st.allocator)
-		st.predict_learning_path = ""
-	}
+	st.inline_predict_owner = 0
+	destroy_table_user_dict(st)
+	destroy_table_spell_host(st)
 }
 
 @(private = "package")
-clear_entry_predict_pending :: proc(st: ^Session_Table, entry: ^Session_Entry) {
-	if entry == nil || entry.predict_pending == nil {
-		return
+predict_shown_surface :: proc(entry: ^Session_Entry) -> string {
+	if entry == nil || entry.predict_shown_surf_len == 0 {
+		return ""
 	}
-	alloc := st.allocator if st != nil else context.allocator
-	free(entry.predict_pending, alloc)
-	entry.predict_pending = nil
+	n := min(int(entry.predict_shown_surf_len), len(entry.predict_shown_surf_buf))
+	return string(entry.predict_shown_surf_buf[:n])
 }
 
-// Clear only the prediction panel snapshot/timeout tracking fields on `entry`.
+@(private = "file")
+set_entry_predict_shown_surface :: proc(entry: ^Session_Entry, surf: string) {
+	if entry == nil {
+		return
+	}
+	n := min(len(surf), len(entry.predict_shown_surf_buf))
+	if n > 0 {
+		copy(entry.predict_shown_surf_buf[:n], transmute([]u8)surf[:n])
+	}
+	entry.predict_shown_surf_len = u16(n)
+}
+
+// Clear only the prediction display snapshot/timeout tracking fields on `entry`.
 @(private = "package")
 clear_entry_predict_watch :: proc(entry: ^Session_Entry) {
 	if entry == nil {
@@ -166,11 +138,14 @@ clear_entry_predict_watch :: proc(entry: ^Session_Entry) {
 	entry.predict_expected_marked = NOT_FOUND_RANGE
 	entry.predict_has_expected_sel = false
 	entry.predict_expected_sel = NOT_FOUND_RANGE
+	entry.predict_has_expected_rect = false
+	entry.predict_expected_rect = {}
+	entry.predict_shown_surf_len = 0
 	entry.predict_shown_ns = 0
 	entry.predict_dismiss_deadline_ns = 0
 }
 
-// Dismiss any active prediction display/state on `entry` and cancel any in-flight PREDICT_ROUND.
+// Dismiss any active prediction display/state on `entry` with zero client calls.
 @(private = "package")
 dismiss_entry_prediction :: proc(st: ^Session_Table, entry: ^Session_Entry, hide_panel := true) {
 	if entry == nil {
@@ -179,182 +154,219 @@ dismiss_entry_prediction :: proc(st: ^Session_Table, entry: ^Session_Entry, hide
 	had_deadline := entry.predict_dismiss_deadline_ns > 0
 	entry.predict_display = .None
 	clear_entry_predict_watch(entry)
-	clear_entry_predict_pending(st, entry)
 	if entry.has_sess {
 		engine.session_predict_clear(&entry.sess)
 	}
-	if st != nil && st.model_worker != nil && entry.active_ticket != 0 && entry.active_round == PREDICT_ROUND {
-		_ = worker.invalidate(st.model_worker, entry.active_ticket)
-		entry.active_ticket = 0
-		entry.active_round = 0
-	}
-	if hide_panel && st != nil && st.panel_mode == .Predict && st.panel_owner == entry.id {
-		session_hide_panel(st, entry.id)
+	if hide_panel && st != nil {
+		session_hide_inline_predict(st, entry.id)
+		if st.panel_mode == .Predict && st.panel_owner == entry.id {
+			session_hide_panel(st, entry.id)
+		}
 	}
 	if had_deadline && st != nil && st.initialized {
 		sync_calm_timer(st)
 	}
 }
 
-// Verify on demand (only when Tab is pressed or the prediction panel row is clicked) that
-// the client's marked range and selection still match the snapshot taken when the prediction
-// window opened, and enforce the bounded timeout when the client does not answer.
-// Returns `true` iff the prediction remains valid and visible.
+// Format the configured `take_prediction` chord display string (e.g. "Tab", "Control+E").
+// Returns "" if the user unbound every chord for `take_prediction`.
 @(private = "package")
-predict_verify_client :: proc(
-	st: ^Session_Table,
-	entry: ^Session_Entry,
-	gc: ^Client,
-) -> bool {
-	if st == nil || entry == nil || entry.closed || !entry.has_sess ||
-	   entry.predict_display != .Panel || !entry.sess.predict.visible {
-		return false
+format_take_prediction_key_label :: proc(entry: ^Session_Entry, buf: []u8) -> string {
+	if entry == nil {
+		return panel.INLINE_TAB_TEXT
 	}
-	if st.panel_mode != .Predict || st.panel_owner != entry.id {
-		dismiss_entry_prediction(st, entry, hide_panel = true)
-		return false
+	binding := entry.active_keys[.Take_Prediction]
+	if binding.count == 0 {
+		return ""
 	}
-	now := current_time_ns(st)
-	timeout_ns := effective_predict_unanswered_timeout_ns(st)
-
-	// If a one-shot unanswered dismiss deadline has already elapsed, dismiss without calling client.
-	if entry.predict_dismiss_deadline_ns > 0 && now >= entry.predict_dismiss_deadline_ns {
-		dismiss_entry_prediction(st, entry, hide_panel = true)
-		return false
+	if lbl, ok := settings.format_chord_display(binding.chords[0], buf); ok && len(lbl) > 0 {
+		return lbl
 	}
-
-	mr_answered := false
-	if gc != nil && !client_aborted(gc) && gc.marked_range != nil {
-		mr, mr_ok := client_marked_range(gc)
-		if entry.closed {
-			return false
-		}
-		if mr_ok {
-			if !range_valid(mr) || mr.length == 0 {
-				dismiss_entry_prediction(st, entry, hide_panel = true)
-				return false
-			}
-			if entry.predict_has_expected_marked && mr != entry.predict_expected_marked {
-				dismiss_entry_prediction(st, entry, hide_panel = true)
-				return false
-			}
-			if !entry.predict_has_expected_marked {
-				entry.predict_has_expected_marked = true
-				entry.predict_expected_marked = mr
-			}
-			mr_answered = true
-		}
-	}
-
-	sr_answered := false
-	if gc != nil && !client_aborted(gc) {
-		sr, sr_ok := document_selection(gc, st.allocator)
-		if entry.closed {
-			return false
-		}
-		if sr_ok && range_valid(sr) {
-			if entry.predict_has_expected_sel && sr != entry.predict_expected_sel {
-				dismiss_entry_prediction(st, entry, hide_panel = true)
-				return false
-			}
-			if !entry.predict_has_expected_sel {
-				entry.predict_has_expected_sel = true
-				entry.predict_expected_sel = sr
-			}
-			sr_answered = true
-		}
-	}
-
-	if mr_answered && sr_answered {
-		if entry.predict_dismiss_deadline_ns != 0 {
-			entry.predict_dismiss_deadline_ns = 0
-			sync_calm_timer(st)
-		}
-		return true
-	}
-
-	// Client did not answer one or both queries: enforce bounded timeout since window opened.
-	if entry.predict_shown_ns == 0 {
-		entry.predict_shown_ns = now
-	}
-	if now - entry.predict_shown_ns >= timeout_ns {
-		dismiss_entry_prediction(st, entry, hide_panel = true)
-		return false
-	}
-	if entry.predict_dismiss_deadline_ns == 0 {
-		entry.predict_dismiss_deadline_ns = entry.predict_shown_ns + timeout_ns
-		sync_calm_timer(st)
-	}
-	return true
-}
-
-// Record confirmed chosen words into count-only own learning (called ONLY after confirmed insert).
-@(private = "package")
-predict_record_confirmed_chosen_words :: proc(st: ^Session_Table, entry: ^Session_Entry) {
-	if st == nil || entry == nil || !entry.has_sess {
-		return
-	}
-	batch := engine.session_take_chosen_words(&entry.sess)
-	if batch.count == 0 || !st.predict_enabled || entry.sess.comp.secure {
-		return
-	}
-	if !ensure_predict_ready(st) || !st.predict_learning_ready {
-		return
-	}
-	for i in 0 ..< batch.count {
-		rec := &batch.items[i]
-		surf := engine.chosen_word_surface(rec)
-		if rec.is_english {
-			_ = engine.predict_learning_record_english(&st.predict_learning, surf)
-		} else {
-			rd := engine.chosen_word_reading(rec)
-			_ = engine.predict_learning_record_word(&st.predict_learning, rd, surf)
-		}
-	}
+	return panel.INLINE_TAB_TEXT
 }
 
 @(private = "file")
-table_has_predict_model :: proc(st: ^Session_Table) -> bool {
-	return st != nil && st.model_worker != nil && model_is_active(st) && st.active_model_cfg.adapter.score_lm != nil
+format_predict_panel_hint :: proc(key_label: string, buf: []u8) -> string {
+	if len(key_label) == 0 {
+		return "Space 候補"
+	}
+	suffix :: " 確定　Space 候補"
+	if len(key_label) + len(suffix) > len(buf) {
+		return "Tab 確定　Space 候補"
+	}
+	pos := copy(buf[:], transmute([]u8)key_label)
+	pos += copy(buf[pos:], transmute([]u8)string(suffix))
+	return string(buf[:pos])
 }
 
-// True iff `entry` is eligible for a calm-pause prediction request (live or classic Edit,
-// resident model supporting `score_lm`, not immediately after Backspace, k >= 2 complete
-// kana or learned English >= 2 letters, and not yet attempted for `entry.sess.comp.gen`).
+// True iff the client reported text right of the cursor on the SAME line at composition start.
+// When the client does not answer (e.g. terminals), `ctx_right` is empty and this returns false.
 @(private = "package")
-entry_needs_pause_predict :: proc(st: ^Session_Table, entry: ^Session_Entry) -> bool {
-	if st == nil || !st.initialized || !st.predict_enabled || st.dict_error {
+entry_has_right_text_same_line :: proc(st: ^Session_Table, entry: ^Session_Entry) -> bool {
+	if st == nil || entry == nil || !st.use_context || !entry.has_context || len(entry.ctx_right) == 0 {
 		return false
 	}
-	if !table_has_predict_model(st) {
+	r, w := utf8.decode_rune_in_string(entry.ctx_right)
+	if w <= 0 {
 		return false
 	}
-	if entry == nil || entry.closed || !entry.has_sess {
-		return false
+	return !model.is_context_line_break(r)
+}
+
+// Compute the currently SHOWN text of the active word `[replace_start, comp.reading) + pending`
+// (from `entry.calm` when in calm live Edit so prefix/proposal split always matches the client's screen).
+@(private = "package")
+capture_shown_word_display :: proc(entry: ^Session_Entry, replace_start: u16, buf: []u8) -> (string, bool) {
+	if entry == nil || !entry.has_sess {
+		return "", false
 	}
 	s := &entry.sess
-	if s.comp.mode != .Edit || s.comp.escaped || s.comp.secure || s.comp.pending_insert != 0 {
-		return false
+	if entry_in_calm_live_edit(entry) {
+		if entry.calm.shown_english && replace_start == 0 {
+			w := engine.english_word(s)
+			if len(w) > len(buf) {
+				return "", false
+			}
+			copy(buf[:len(w)], transmute([]u8)w)
+			return string(buf[:len(w)]), true
+		}
+		if len(entry.calm.segs) > 0 {
+			pos := 0
+			for sg in entry.calm.segs {
+				if sg.end <= replace_start {
+					continue
+				}
+				piece := sg.surface
+				if sg.start < replace_start && replace_start < sg.end && sg.end <= s.comp.reading {
+					b0 := int(s.rune_offs[replace_start])
+					b1 := int(s.rune_offs[sg.end])
+					if b0 >= 0 && b1 >= b0 && b1 <= s.reading_bytes {
+						piece = string(s.reading_buf[b0:b1])
+					}
+				}
+				if pos + len(piece) > len(buf) {
+					return "", false
+				}
+				copy(buf[pos : pos + len(piece)], transmute([]u8)piece)
+				pos += len(piece)
+			}
+			plen := int(min(s.kana_state.pending_len, kana.MAX_PENDING))
+			if plen > 0 {
+				if pos + plen > len(buf) {
+					return "", false
+				}
+				copy(buf[pos : pos + plen], s.kana_state.pending[:plen])
+				pos += plen
+			}
+			return string(buf[:pos]), true
+		}
 	}
-	if s.raw_last_seg || entry.mark_state != .Active || entry.predict_attempt_gen == s.comp.gen {
-		return false
-	}
-	if s.comp.reading >= engine.PREDICT_MIN_COMPLETE_KANA {
-		return true
-	}
-	if st.predict_learning_ready && len(st.predict_learning.english) > 0 && s.typed.count >= 2 {
-		return true
-	}
-	return false
+	return engine.session_predict_word_display(s, replace_start, buf)
 }
 
-// Decide whether the client's `selectedRange` (`sr`) allows opening the prediction window
+@(private = "file")
+last_marked_char_u16_len :: proc(entry: ^Session_Entry) -> u64 {
+	if entry == nil || !entry.has_last_marked {
+		return 1
+	}
+	txt := strings.to_string(entry.last_marked_text)
+	if len(txt) == 0 {
+		return 1
+	}
+	r, w := utf8.decode_last_rune_in_string(txt)
+	if w > 0 && r > 0xFFFF {
+		return 2
+	}
+	return 1
+}
+
+// Compute the UTF-16 range `{end - last_u16, last_u16}` of the last character of marked text.
+@(private = "file")
+last_char_range_from_marked :: proc(entry: ^Session_Entry, mr: UTF16_Range) -> (UTF16_Range, bool) {
+	if !range_valid(mr) || mr.length == 0 {
+		return NOT_FOUND_RANGE, false
+	}
+	last_u16 := min(last_marked_char_u16_len(entry), mr.length)
+	return UTF16_Range{
+		location = mr.location + mr.length - last_u16,
+		length   = last_u16,
+	}, true
+}
+
+// Lazily capture the marked-range start location once per composition when `context = false`
+// or in apps excluded from context reading (reading NO document text). Cached on `entry` so
+// subsequent keys while typing on make 0 extra `markedRange` calls (steady state <= +1 call/key).
+@(private = "file")
+ensure_comp_start_loc_for_predict :: proc(entry: ^Session_Entry, client: ^Client) {
+	if entry == nil || entry.has_comp_start_loc || entry.comp_start_loc_queried {
+		return
+	}
+	entry.comp_start_loc_queried = true
+	if client == nil || client_aborted(client) || client.marked_range == nil {
+		return
+	}
+	mr, mr_ok := client_marked_range(client)
+	if entry.closed || client_aborted(client) {
+		return
+	}
+	if mr_ok && range_valid(mr) && mr.length > 0 {
+		entry.comp_start_loc = mr.location
+		entry.has_comp_start_loc = true
+	}
+}
+
+// Compute the known marked range without querying the client:
+// uses `entry.comp_start_loc` (captured once at composition start or lazily on first prediction
+// display when `context = false`) plus `entry.last_marked_len_u16` (known from `setMarkedText`).
+@(private = "file")
+known_marked_range_for_predict :: proc(entry: ^Session_Entry) -> (mr: UTF16_Range, has_doc_pos: bool) {
+	if entry == nil || !entry.has_last_marked || entry.last_marked_len_u16 == 0 {
+		return NOT_FOUND_RANGE, false
+	}
+	if entry.has_comp_start_loc {
+		return UTF16_Range{
+			location = entry.comp_start_loc,
+			length   = entry.last_marked_len_u16,
+		}, entry.has_context
+	}
+	return UTF16_Range{
+		location = 0,
+		length   = entry.last_marked_len_u16,
+	}, false
+}
+
+// Query the screen rectangle (Cocoa coords) of the last character of marked text using
+// `firstRectForCharacterRange` of `{end-1, 1}` (2 units for a trailing surrogate pair).
+// Issues AT MOST ONE client call (`client_char_rect`); uses cached window level / fallback
+// and known marked range so typing with a visible prediction adds at most 1 client call per key.
+@(private = "package")
+query_last_char_cocoa_rect_fast :: proc(
+	entry: ^Session_Entry,
+	client: ^Client,
+) -> (rect: panel.Rect, level: i32, has_rect: bool) {
+	level = entry.predict_last_level if (entry != nil && entry.predict_last_level != 0) else FALLBACK_WINDOW_LEVEL
+	if client == nil || client_aborted(client) || (client.first_rect_char == nil && client.first_rect == nil) {
+		return {}, level, false
+	}
+	mr, _ := known_marked_range_for_predict(entry)
+	req := UTF16_Range{location = 0, length = 1}
+	if lr, lok := last_char_range_from_marked(entry, mr); lok {
+		req = lr
+	}
+	r, _, r_ok := client_char_rect(client, req)
+	if client_aborted(client) || !r_ok {
+		return {}, level, false
+	}
+	return panel.Rect{x = r.x, y = r.y, w = r.w, h = r.h}, level, true
+}
+
+// Decide whether the client's `selectedRange` (`sr`) allows keeping/taking the prediction
 // for marked range `mr` and expected selection `exp_sel`.
 // `sr` is evidence that the user moved the cursor only if it can belong to `mr`:
-// - equal to `exp_sel` or to `mr`: show;
+// - equal to `exp_sel` or to `mr`: allow;
 // - inside `mr` (bounds included) but elsewhere: refuse, except the empty selection `{0, 0}`
-//   when `mr` starts at 0 (clients that do not track the composition cursor report `{0, 0}`);
-// - wholly or partly outside `mr`: the client does not report the composition cursor, so show.
+//   when `mr` starts at 0 (clients such as Ghostty that do not track the composition cursor);
+// - wholly or partly outside `mr`: the client does not report the composition cursor, so allow.
 @(private = "package")
 predict_selection_allows_panel :: proc(
 	mr: UTF16_Range,
@@ -378,84 +390,340 @@ predict_selection_allows_panel :: proc(
 	return false
 }
 
-// Show the top prediction as a single line in the candidate window beside the text,
-// with `Tab` as its hint. Never modifies the client's marked text.
+// Verify on demand (ONLY when Tab is pressed or the fallback prediction panel row is clicked)
+// that the client's marked range, selection, and last-character screen position (scroll/move)
+// still match the snapshot taken when the prediction opened, and enforce the bounded timeout
+// when the client does not answer. Returns `true` iff the prediction remains valid and visible.
+@(private = "package")
+predict_verify_client :: proc(
+	st: ^Session_Table,
+	entry: ^Session_Entry,
+	gc: ^Client,
+) -> bool {
+	if st == nil || entry == nil || entry.closed || !entry.has_sess ||
+	   entry.predict_display == .None || !entry.sess.predict.visible {
+		return false
+	}
+	if entry.predict_display == .Panel && (st.panel_mode != .Predict || st.panel_owner != entry.id) {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+	if entry.predict_display == .Inline && st.inline_predict_owner != entry.id {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+	// Ensure Tab takes ONLY the exact phrase currently shown on screen.
+	if len(entry.sess.predict.phrase) == 0 ||
+	   entry.sess.predict.phrase != predict_shown_surface(entry) {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+	now := current_time_ns(st)
+	timeout_ns := effective_predict_unanswered_timeout_ns(st)
+
+	// If a one-shot unanswered dismiss deadline has already elapsed, dismiss without calling client.
+	if entry.predict_dismiss_deadline_ns > 0 && now >= entry.predict_dismiss_deadline_ns {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+
+	mr_answered := false
+	cur_mr := NOT_FOUND_RANGE
+	if gc != nil && !client_aborted(gc) && gc.marked_range != nil {
+		mr, mr_ok := client_marked_range(gc)
+		if entry.closed {
+			return false
+		}
+		if mr_ok {
+			if !range_valid(mr) || mr.length == 0 {
+				dismiss_entry_prediction(st, entry, hide_panel = true)
+				return false
+			}
+			if entry.predict_has_expected_marked && mr != entry.predict_expected_marked {
+				dismiss_entry_prediction(st, entry, hide_panel = true)
+				return false
+			}
+			if !entry.predict_has_expected_marked {
+				entry.predict_has_expected_marked = true
+				entry.predict_expected_marked = mr
+			}
+			cur_mr = mr
+			mr_answered = true
+		}
+	}
+
+	sr_answered := false
+	if gc != nil && !client_aborted(gc) {
+		sr, sr_ok := document_selection(gc, st.allocator)
+		if entry.closed {
+			return false
+		}
+		if sr_ok && range_valid(sr) {
+			if entry.predict_has_expected_sel {
+				if mr_answered && !predict_selection_allows_panel(cur_mr, sr, entry.predict_expected_sel) {
+					dismiss_entry_prediction(st, entry, hide_panel = true)
+					return false
+				}
+				if !mr_answered && sr != entry.predict_expected_sel {
+					dismiss_entry_prediction(st, entry, hide_panel = true)
+					return false
+				}
+			} else if mr_answered && entry.has_last_marked && entry.last_marked_len_u16 == cur_mr.length {
+				exp_sel := UTF16_Range{
+					location = cur_mr.location + entry.last_marked_sel.location,
+					length   = entry.last_marked_sel.length,
+				}
+				if !predict_selection_allows_panel(cur_mr, sr, exp_sel) {
+					dismiss_entry_prediction(st, entry, hide_panel = true)
+					return false
+				}
+				entry.predict_has_expected_sel = true
+				entry.predict_expected_sel = sr
+			} else {
+				entry.predict_has_expected_sel = true
+				entry.predict_expected_sel = sr
+			}
+			sr_answered = true
+		}
+	}
+
+	// Detect client scroll or window move on demand (no periodic polling).
+	if entry.predict_has_expected_rect && gc != nil && !client_aborted(gc) &&
+	   (gc.first_rect_char != nil || gc.first_rect != nil) {
+		req := UTF16_Range{location = 0, length = 1}
+		if mr_answered {
+			if lr, lok := last_char_range_from_marked(entry, cur_mr); lok {
+				req = lr
+			}
+		} else if entry.predict_has_expected_marked {
+			if lr, lok := last_char_range_from_marked(entry, entry.predict_expected_marked); lok {
+				req = lr
+			}
+		} else if entry.has_last_marked && entry.last_marked_len_u16 > 0 {
+			if lr, lok := last_char_range_from_marked(entry, UTF16_Range{location = 0, length = entry.last_marked_len_u16}); lok {
+				req = lr
+			}
+		}
+		r, _, r_ok := client_char_rect(gc, req)
+		if entry.closed {
+			return false
+		}
+		if r_ok {
+			exp := entry.predict_expected_rect
+			if !(r.h > 0) || abs(r.x - exp.x) > PREDICT_RECT_DRIFT_PT || abs(r.y - exp.y) > PREDICT_RECT_DRIFT_PT {
+				dismiss_entry_prediction(st, entry, hide_panel = true)
+				return false
+			}
+		}
+	}
+
+	if mr_answered && sr_answered {
+		if entry.predict_dismiss_deadline_ns != 0 {
+			entry.predict_dismiss_deadline_ns = 0
+			sync_calm_timer(st)
+		}
+		return true
+	}
+
+	// Client did not answer one or both queries: enforce bounded timeout since display opened.
+	if entry.predict_shown_ns == 0 {
+		entry.predict_shown_ns = now
+	}
+	if now - entry.predict_shown_ns >= timeout_ns {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+	if entry.predict_dismiss_deadline_ns == 0 {
+		entry.predict_dismiss_deadline_ns = entry.predict_shown_ns + timeout_ns
+		sync_calm_timer(st)
+	}
+	return true
+}
+
+// Show (or update in place without flicker) the single matched user-dictionary phrase:
+// 1. Prefer the transparent, click-through inline overlay right of the last marked character
+//    (truncating long phrases with `…` at the right screen edge when room exists).
+// 2. Fall back to the styled one-line candidate window (`Panel_Mode.Predict`) when text follows
+//    on the same line or the rect is missing, empty, off screen, or too close to the right edge.
+// Issues AT MOST ONE client call (`first_rect_char`), and 0 calls when refreshing an already-open
+// fallback panel in place. Never modifies marked text.
 @(private = "file")
-show_predict_panel :: proc(
+show_predict_display :: proc(
 	st: ^Session_Table,
 	entry: ^Session_Entry,
 	client: ^Client,
-	top_surface: string,
+	word_disp: string,
+	phrase: string,
+	is_reposition := false,
 ) -> bool {
-	if st == nil || entry == nil || entry.closed || !entry.has_sess || len(top_surface) == 0 || fix_is_open(entry) {
+	if st == nil || entry == nil || entry.closed || !entry.has_sess || len(phrase) == 0 || fix_is_open(entry) {
 		return false
 	}
 	if client == nil || client_aborted(client) {
 		return false
 	}
 
-	// Snapshot the client's marked range and selection ONCE before opening the window.
-	// `gc`'s per-callback cache reuses `mr` inside `query_caret_cocoa_rect` and `konbu_client_first_rect`.
-	// If the client affirmatively reports no marked text, or selection was moved inside the
-	// marked span before/during the worker run, refuse to show.
-	mr := NOT_FOUND_RANGE
-	mr_ok := false
-	if client.marked_range != nil {
-		mr, mr_ok = client_marked_range(client)
-		if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
-			return false
-		}
-		if mr_ok && (!range_valid(mr) || mr.length == 0) {
-			return false
-		}
-	}
-	sr, sr_ok := document_selection(client, st.allocator)
-	if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
+	split := panel.inline_predict_split(word_disp, phrase)
+	if len(split.added) == 0 {
 		return false
 	}
-	mr_answered := mr_ok && range_valid(mr) && mr.length > 0
-	sr_answered := sr_ok && range_valid(sr)
-	if mr_answered && sr_answered && entry.has_last_marked && entry.last_marked_len_u16 == mr.length {
-		exp_sel := UTF16_Range{
-			location = mr.location + entry.last_marked_sel.location,
+
+	key_buf: [64]u8
+	key_label := format_take_prediction_key_label(entry, key_buf[:])
+	hint_buf: [128]u8
+	panel_hint := format_predict_panel_hint(key_label, hint_buf[:])
+
+	ensure_comp_start_loc_for_predict(entry, client)
+	if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+
+	known_mr, has_doc_pos := known_marked_range_for_predict(entry)
+	exp_sel := NOT_FOUND_RANGE
+	if has_doc_pos && entry.has_last_marked {
+		exp_sel = UTF16_Range{
+			location = known_mr.location + entry.last_marked_sel.location,
 			length   = entry.last_marked_sel.length,
-		}
-		if !predict_selection_allows_panel(mr, sr, exp_sel) {
-			return false
 		}
 	}
 
+	// Fast path when already showing the one-line fallback panel while typing on:
+	// refresh in place with ZERO client calls!
+	if is_reposition && entry.predict_display == .Panel && st.panel_mode == .Predict && st.panel_owner == entry.id {
+		row := [1]panel.Row{{
+			text           = phrase,
+			annotation     = "ユーザ辞書",
+			predict_styled = true,
+			predict_prefix = len(split.prefix),
+			show_whole     = true,
+		}}
+		if serr := panel.set_rows(&st.cand_panel, row[:], 0, "", panel_hint); serr != .None {
+			dismiss_entry_prediction(st, entry, hide_panel = true)
+			return false
+		}
+		st.panel_cands_gen = u64(entry.sess.comp.gen)
+		rerr: panel.Error
+		if st.panel_show_override != nil {
+			rerr = st.panel_show_override(&st.cand_panel, panel.Rect{
+				x = entry.predict_expected_rect.x,
+				y = entry.predict_expected_rect.y,
+				w = entry.predict_expected_rect.w,
+				h = entry.predict_expected_rect.h,
+			}, entry.predict_last_level)
+		} else {
+			rerr = panel.refresh(&st.cand_panel)
+		}
+		if rerr != .None {
+			dismiss_entry_prediction(st, entry, hide_panel = true)
+			return false
+		}
+		if has_doc_pos {
+			entry.predict_has_expected_marked = true
+			entry.predict_expected_marked = known_mr
+			entry.predict_has_expected_sel = true
+			entry.predict_expected_sel = exp_sel
+		}
+		set_entry_predict_shown_surface(entry, phrase)
+		engine.session_predict_set_visible(&entry.sess, true)
+		return true
+	}
+
+	// Query the last character screen rectangle ONCE (at most 1 client call per key!).
+	has_right_same_line := entry_has_right_text_same_line(st, entry)
+	char_rect, level, has_char_rect := query_last_char_cocoa_rect_fast(entry, client)
+	if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
+		return false
+	}
+
+	// 1. Try transparent click-through inline overlay right of the last marked char
+	//    unless text sits right of the cursor on the same line.
+	if !has_right_same_line {
+		rect_usable := has_char_rect &&
+			char_rect.w > 0 &&
+			char_rect.h >= panel.MIN_PLAUSIBLE_CHAR_HEIGHT &&
+			char_rect.h <= panel.MAX_PLAUSIBLE_CHAR_HEIGHT
+
+		if rect_usable && ensure_inline_predict(st) {
+			if cerr := panel.inline_set_content(&st.inline_predict, word_disp, phrase, char_rect.h, key_label); cerr == .None {
+				ierr: panel.Error
+				if st.inline_predict_show_override != nil {
+					ierr = st.inline_predict_show_override(&st.inline_predict, char_rect, level)
+				} else {
+					_, ierr = panel.inline_show_cocoa(&st.inline_predict, char_rect, level)
+				}
+				if ierr == .None {
+					if st.panel_mode == .Predict && st.panel_owner == entry.id {
+						session_hide_panel(st, entry.id)
+					}
+					st.last_panel_err = .None
+					st.inline_predict_owner = entry.id
+					entry.predict_display = .Inline
+					entry.predict_has_expected_marked = has_doc_pos
+					entry.predict_expected_marked = known_mr if has_doc_pos else NOT_FOUND_RANGE
+					entry.predict_has_expected_sel = has_doc_pos
+					entry.predict_expected_sel = exp_sel if has_doc_pos else NOT_FOUND_RANGE
+					entry.predict_has_expected_rect = true
+					entry.predict_expected_rect = Rect{x = char_rect.x, y = char_rect.y, w = char_rect.w, h = char_rect.h}
+					entry.predict_last_level = level
+					set_entry_predict_shown_surface(entry, phrase)
+					now := current_time_ns(st)
+					if !is_reposition {
+						entry.predict_shown_ns = now
+						if has_doc_pos {
+							entry.predict_dismiss_deadline_ns = 0
+						} else {
+							entry.predict_dismiss_deadline_ns = now + effective_predict_unanswered_timeout_ns(st)
+						}
+						st.predict_inline_shown += 1
+						st.predict_results_applied += 1
+					}
+					engine.session_predict_set_visible(&entry.sess, true)
+					sync_calm_timer(st)
+					return true
+				}
+			}
+			// Inline failed (off screen or too close to right edge even with truncation): fall back to panel.
+			session_hide_inline_predict(st, entry.id)
+		}
+	} else {
+		session_hide_inline_predict(st, entry.id)
+	}
+
+	// 2. Fallback: styled one-line candidate window (`Panel_Mode.Predict`), reusing `char_rect`
+	//    with ZERO extra client calls.
 	if !ensure_session_panel(st) {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
 		return false
 	}
 	row := [1]panel.Row{{
-		text       = top_surface,
-		annotation = "予測",
+		text           = phrase,
+		annotation     = "ユーザ辞書",
+		predict_styled = true,
+		predict_prefix = len(split.prefix),
+		show_whole     = true,
 	}}
-	if serr := panel.set_rows(&st.cand_panel, row[:], 0, "", "Tab 確定　Space 候補"); serr != .None {
+	if serr := panel.set_rows(&st.cand_panel, row[:], 0, "", panel_hint); serr != .None {
 		st.last_panel_err = serr
 		st.panel_draw_failures += 1
+		dismiss_entry_prediction(st, entry, hide_panel = true)
 		return false
 	}
 	st.panel_owner = entry.id
 	st.panel_mode = .Predict
 	st.panel_cands_gen = u64(entry.sess.comp.gen)
 
-	cocoa_rect, level, has_rect := query_caret_cocoa_rect(entry, client)
-	if entry.closed || client_aborted(client) || entry.deferred.len > 0 {
-		session_hide_panel(st, entry.id)
-		return false
-	}
 	perr: panel.Error
 	if st.panel_show_override != nil {
-		perr = st.panel_show_override(&st.cand_panel, cocoa_rect, level)
-	} else if !has_rect {
+		perr = st.panel_show_override(&st.cand_panel, char_rect, level)
+	} else if !has_char_rect {
 		perr = .Placement_Failed
 	} else {
-		_, perr = panel.show_cocoa(&st.cand_panel, cocoa_rect, level)
+		_, perr = panel.show_cocoa(&st.cand_panel, char_rect, level)
 	}
 	if perr != .None {
-		panel.hide_overlay(&st.cand_panel, clear_placement = !has_rect || perr == .Placement_Failed)
+		panel.hide_overlay(&st.cand_panel, clear_placement = !has_char_rect || perr == .Placement_Failed)
 		session_hide_panel(st, entry.id)
 		st.last_panel_err = perr
 		st.panel_draw_failures += 1
@@ -466,372 +734,81 @@ show_predict_panel :: proc(
 	}
 	st.last_panel_err = .None
 	entry.predict_display = .Panel
-	entry.predict_has_expected_marked = mr_answered
-	entry.predict_expected_marked = mr if mr_answered else NOT_FOUND_RANGE
-	entry.predict_has_expected_sel = sr_answered
-	entry.predict_expected_sel = sr if sr_answered else NOT_FOUND_RANGE
-	now := current_time_ns(st)
-	entry.predict_shown_ns = now
-	// No periodic polling: only arm a single one-shot dismiss timeout (0 client calls) when
-	// the client did not answer marked-range or selection queries.
-	if mr_answered && sr_answered {
-		entry.predict_dismiss_deadline_ns = 0
+	entry.predict_has_expected_marked = has_doc_pos
+	entry.predict_expected_marked = known_mr if has_doc_pos else NOT_FOUND_RANGE
+	entry.predict_has_expected_sel = has_doc_pos
+	entry.predict_expected_sel = exp_sel if has_doc_pos else NOT_FOUND_RANGE
+	if has_char_rect && char_rect.h > 0 {
+		entry.predict_has_expected_rect = true
+		entry.predict_expected_rect = Rect{x = char_rect.x, y = char_rect.y, w = char_rect.w, h = char_rect.h}
 	} else {
-		entry.predict_dismiss_deadline_ns = now + effective_predict_unanswered_timeout_ns(st)
+		entry.predict_has_expected_rect = false
+		entry.predict_expected_rect = {}
+	}
+	entry.predict_last_level = level
+	set_entry_predict_shown_surface(entry, phrase)
+	now := current_time_ns(st)
+	if !is_reposition {
+		entry.predict_shown_ns = now
+		if has_doc_pos {
+			entry.predict_dismiss_deadline_ns = 0
+		} else {
+			entry.predict_dismiss_deadline_ns = now + effective_predict_unanswered_timeout_ns(st)
+		}
+		st.predict_panel_shown += 1
+		st.predict_results_applied += 1
 	}
 	engine.session_predict_set_visible(&entry.sess, true)
-	st.predict_panel_shown += 1
-	st.predict_results_applied += 1
 	sync_calm_timer(st)
 	return true
 }
 
-// Install a finalized Predict_Result on `entry`, displaying the top prediction exclusively
-// in the one-line candidate window iff `show_top1` holds and the session is still at `gen`.
-@(private = "file")
-apply_prediction_result :: proc(
+// Instant synchronous user-dictionary prediction update right after a `.Char` key updated
+// marked text (or after calm live conversion redrew marked text).
+// - Zero model calls, zero calm pause, < 0.1 ms lookup for 2,000 entries.
+// - At most 1 client call (`first_rect_char`) when a prediction is shown, 0 calls otherwise.
+@(private = "package")
+refresh_user_dict_prediction :: proc(
 	st: ^Session_Table,
 	entry: ^Session_Entry,
 	gc: ^Client,
-	gen: u32,
-	pred_res: ^engine.Predict_Result,
-	replace_start: u16,
-	complete_kana: u16,
-	typed_letters_len: u16,
-	params: engine.Predict_Params,
 ) {
-	if st == nil || entry == nil || entry.closed || !entry.has_sess || gc == nil || client_aborted(gc) {
+	if st == nil || entry == nil || entry.closed || !entry.has_sess {
 		return
 	}
-	if !st.predict_enabled || entry.sess.comp.mode != .Edit || entry.sess.comp.secure ||
-	   entry.sess.comp.escaped || entry.sess.comp.pending_insert > 0 || entry.sess.comp.gen != gen ||
-	   entry.deferred.len > 0 || entry.mark_state != .Active ||
-	   fix_is_open(entry) {
-		st.predict_results_ignored += 1
+	s := &entry.sess
+	if !st.predict_enabled || st.user_dict == nil || len(st.user_dict.entries) == 0 ||
+	   s.comp.mode != .Edit || s.comp.secure || s.comp.escaped || s.comp.pending_insert != 0 ||
+	   s.raw_last_seg || entry.mark_state != .Active || fix_is_open(entry) || entry.deferred.len > 0 {
+		if entry.predict_display != .None || s.predict.visible || len(s.predict.phrase) > 0 {
+			dismiss_entry_prediction(st, entry, hide_panel = true)
+		}
 		return
 	}
 
-	if !engine.session_predict_set(&entry.sess, gen, replace_start, complete_kana, typed_letters_len, pred_res, make_visible = false, params = params) {
-		return
-	}
-	if !entry.sess.predict.show_top1 || len(entry.sess.predict.candidates) == 0 {
-		return
-	}
-	// Without a calibrated language model (`used_model == false`), never show unlearned
-	// dictionary completions; only own-learned chosen words may display.
-	if !pred_res.used_model && (len(pred_res.candidates) == 0 || pred_res.candidates[0].learn_count == 0) {
+	m, ok := engine.session_user_dict_lookup(s, st.user_dict)
+	if !ok || m.entry == nil || len(m.entry.phrase) == 0 {
+		if entry.predict_display != .None || s.predict.visible || len(s.predict.phrase) > 0 {
+			dismiss_entry_prediction(st, entry, hide_panel = true)
+		}
 		return
 	}
 
 	word_buf: [512]u8
-	word_disp, wok := engine.session_predict_word_display(&entry.sess, replace_start, word_buf[:])
-	if !wok {
-		return
-	}
-	top_surface := entry.sess.predict.candidates[0].surface
-	if len(top_surface) == 0 || top_surface == word_disp {
-		return
-	}
-
-	_ = show_predict_panel(st, entry, gc, top_surface)
-}
-
-// Launch at most ONE prediction request for `gen` when the calm pause elapses (TASK points 4, 6).
-// Never called while keys arrive; runs Self-LM scoring asynchronously on the resident worker.
-@(private = "package")
-publish_pause_prediction :: proc(
-	st: ^Session_Table,
-	entry: ^Session_Entry,
-	gc: ^Client,
-	gen: u32,
-) -> bool {
-	if !entry_needs_pause_predict(st, entry) || gen == 0 || entry.sess.comp.gen != gen {
-		return false
-	}
-	if entry.active_ticket != 0 || entry.deferred.len > 0 {
-		return false
-	}
-	if gc == nil || client_aborted(gc) {
-		return false
-	}
-
-	entry.predict_attempt_gen = gen
-	if !ensure_predict_ready(st) {
-		return false
-	}
-
-	idx_ptr: ^engine.Predict_Index = &st.predict_index if st.predict_index_ready else nil
-	lrn_ptr: ^engine.Predict_Learning = &st.predict_learning if st.predict_learning_ready else nil
-
-	rd_buf: [256]u8
-	pend_buf: [16]u8
-	typed_buf: [engine.MAX_TYPED_KEYS]u8
-	seg_left_buf: [1024]u8
-	rep_start, rd_pref, pend_rom, typed_let, seg_left, comp_kana, ext_ok := engine.session_predict_extract_span(
-		&entry.sess, idx_ptr, lrn_ptr, rd_buf[:], pend_buf[:], typed_buf[:], seg_left_buf[:],
-	)
-	if !ext_ok {
-		return false
-	}
-
-	// Enforce Round 2 k >= 2 complete-kana gate before assembling candidates or waking the worker!
-	has_en_learn := lrn_ptr != nil && len(lrn_ptr.english) > 0 && len(typed_let) >= 2
-	if int(comp_kana) < engine.PREDICT_MIN_COMPLETE_KANA && !has_en_learn {
-		return false
-	}
-
-	params := engine.default_predict_params()
-	ctx_range := entry.ctx_range if entry.has_context else model.resolve_context_range(st.context_range)
-	params.context_range = ctx_range
-
-	// Build combined left context (document/own_left context + preceding composition segments).
-	left_buf: [2048]u8
-	doc_left := entry.ctx_left if (st.use_context && entry.has_context) else ""
-	lpos := 0
-	if len(doc_left) > 0 {
-		l_keep := doc_left
-		max_doc := len(left_buf) - len(seg_left)
-		if max_doc > 0 && len(l_keep) > max_doc {
-			cut := len(l_keep) - max_doc
-			for cut < len(l_keep) && (l_keep[cut] & 0xC0) == 0x80 {
-				cut += 1
-			}
-			l_keep = l_keep[cut:]
+	word_disp, wok := capture_shown_word_display(entry, m.replace_start, word_buf[:])
+	if !wok || m.entry.phrase == word_disp {
+		if entry.predict_display != .None || s.predict.visible || len(s.predict.phrase) > 0 {
+			dismiss_entry_prediction(st, entry, hide_panel = true)
 		}
-		if len(l_keep) <= len(left_buf) - len(seg_left) {
-			lpos = copy(left_buf[:], transmute([]u8)l_keep)
-		}
-	}
-	if len(seg_left) > 0 && lpos + len(seg_left) <= len(left_buf) {
-		lpos += copy(left_buf[lpos:], transmute([]u8)seg_left)
-	}
-	left_ctx := string(left_buf[:lpos])
-	right_ctx := entry.ctx_right if (st.use_context && entry.has_context) else ""
-
-	req := engine.Predict_Request{
-		reading_prefix = rd_pref,
-		pending_romaji = pend_rom,
-		typed_letters  = typed_let,
-		left_context   = left_ctx,
-		right_context  = right_ctx,
-	}
-
-	sync_model_status_from_worker(st)
-	use_worker_model := st.model_worker != nil && model_is_active(st) && st.active_model_cfg.adapter.score_lm != nil
-	if !use_worker_model {
-		params.mode = .Dict_And_Learning
-	}
-
-	drafts: [engine.MAX_PREDICT_CANDIDATES]engine.Predict_Draft
-	n_drafts, scanned, aerr := engine.predict_assemble_drafts(idx_ptr, lrn_ptr, req, params, drafts[:])
-	if aerr != .None || n_drafts == 0 {
-		return false
-	}
-
-	if use_worker_model {
-		pend, perr := new(Predict_Pending, st.allocator)
-		if perr != .None {
-			return false
-		}
-		pend.count = n_drafts
-		pend.gen = gen
-		pend.replace_start = rep_start
-		pend.complete_kana = comp_kana
-		pend.typed_letters_len = u16(len(typed_let))
-		pend.keys_scanned = scanned
-		pend.params = params
-		for i in 0 ..< n_drafts {
-			pend.drafts[i] = drafts[i]
-		}
-
-		cand_strs: [engine.MAX_PREDICT_CANDIDATES]string
-		cfg := worker.Predict_Job_Config{
-			allow_ending        = params.allow_ending,
-			ending_min_prob     = params.ending_min_prob,
-			ending_max_tokens   = u8(clamp(params.ending_max_tokens, 1, 4)),
-			lm_left_weight      = params.lm_left_weight,
-			lm_right_weight     = params.lm_right_weight,
-			length_norm_alpha   = params.length_norm_alpha,
-			other_prior_score   = params.other_prior_score,
-			certainty_threshold = params.certainty_threshold,
-		}
-		for i in 0 ..< n_drafts {
-			cand_strs[i] = engine.predict_draft_surface(&pend.drafts[i])
-			cfg.base_scores[i] = engine.predict_draft_base_score(&pend.drafts[i], params)
-			cfg.is_english[i] = pend.drafts[i].source == .Learned_English
-		}
-
-		deadline_ms := max(worker.rank_deadline_ms(st.model_worker), params.deadline_ms)
-		deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
-		lm_req := model.LM_Request{
-			left                   = left_ctx,
-			right                  = right_ctx,
-			candidates             = cand_strs[:n_drafts],
-			deadline               = deadline,
-			context_range          = ctx_range,
-			context_reserve_tokens = model.COMPOSITION_RESERVE_TOKENS,
-		}
-		meta := worker.Job_Meta{
-			session_id = u64(entry.id),
-			gen        = gen,
-			round      = PREDICT_ROUND,
-			live       = entry.sess.comp.live,
-		}
-		clear_entry_round2_cands(st, entry)
-		clear_entry_english_pending(entry)
-		clear_entry_mixed_pending(entry)
-		clear_entry_predict_pending(st, entry)
-
-		ticket, pok := worker.publish_predict(st.model_worker, meta, lm_req, cfg)
-		if !pok {
-			free(pend, st.allocator)
-			return false
-		}
-		entry.predict_pending = pend
-		entry.active_ticket = ticket
-		entry.active_round = PREDICT_ROUND
-		entry.rank_gen = gen
-		entry.rank_deadline = deadline
-		st.predict_requests_published += 1
-		return true
-	}
-
-	// Model Off / no score_lm: finalize fast dictionary + own-learning predictions synchronously.
-	res, ferr := engine.predict_finalize_drafts(
-		drafts[:n_drafts],
-		int(comp_kana),
-		len(typed_let),
-		params,
-		keys_scanned = scanned,
-		allocator = st.allocator,
-	)
-	if ferr != .None {
-		return false
-	}
-	defer engine.free_predict_result(&res, st.allocator)
-	apply_prediction_result(st, entry, gc, gen, &res, rep_start, comp_kana, u16(len(typed_let)), params)
-	return true
-}
-
-// Handle a completed PREDICT_ROUND worker result on the main thread.
-@(private = "package")
-deliver_predict_result :: proc(
-	st: ^Session_Table,
-	entry: ^Session_Entry,
-	gc: ^Client,
-	res: ^worker.Result,
-) {
-	if entry.predict_pending == nil || entry.predict_pending.gen != res.meta.gen {
-		clear_entry_predict_pending(st, entry)
-		st.predict_results_ignored += 1
 		return
 	}
-	pend := entry.predict_pending
-	entry.predict_pending = nil
-	defer free(pend, st.allocator)
 
-	if res.delivery != .Scores || res.status != .Scores || !res.is_predict {
-		st.predict_results_ignored += 1
+	was_showing := entry.predict_display != .None && predict_shown_surface(entry) == m.entry.phrase
+	if !engine.session_predict_set_match(s, s.comp.gen, m, make_visible = false) {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
 		return
 	}
-	lm_sc := worker.result_lm_scores(res)
-	if len(lm_sc) != pend.count {
-		st.predict_results_ignored += 1
-		return
+	if !show_predict_display(st, entry, gc, word_disp, m.entry.phrase, is_reposition = was_showing) {
+		dismiss_entry_prediction(st, entry, hide_panel = true)
 	}
-	ending_str, ending_idx := worker.result_predict_ending(res)
-	ending_for_surf := ""
-	if len(ending_str) > 0 && ending_idx >= 0 && ending_idx < pend.count {
-		ending_for_surf = engine.predict_draft_surface(&pend.drafts[ending_idx])
-	}
-
-	pred_res, ferr := engine.predict_finalize_drafts(
-		pend.drafts[:pend.count],
-		int(pend.complete_kana),
-		int(pend.typed_letters_len),
-		pend.params,
-		lm_sc,
-		.Done,
-		pend.keys_scanned,
-		ending_str,
-		ending_for_surf,
-		st.allocator,
-	)
-	if ferr != .None {
-		st.predict_results_ignored += 1
-		return
-	}
-	defer engine.free_predict_result(&pred_res, st.allocator)
-
-	apply_prediction_result(
-		st, entry, gc, res.meta.gen, &pred_res,
-		pend.replace_start, pend.complete_kana, pend.typed_letters_len, pend.params,
-	)
-}
-
-// Before Space opens `.Choose`, ensure up to 5 predictions are staged on `entry.sess.predict`
-// (reusing calm-pause model-scored predictions when already present for `gen`, or fast
-// dict+learning lookup otherwise) and dismiss the prediction window.
-@(private = "package")
-prepare_space_predictions_before_choose :: proc(st: ^Session_Table, entry: ^Session_Entry) {
-	if st == nil || entry == nil || !entry.has_sess || entry.sess.comp.mode == .Choose {
-		return
-	}
-	entry.predict_display = .None
-	clear_entry_predict_watch(entry)
-	clear_entry_predict_pending(st, entry)
-	if st.model_worker != nil && entry.active_ticket != 0 && entry.active_round == PREDICT_ROUND {
-		_ = worker.invalidate(st.model_worker, entry.active_ticket)
-		entry.active_ticket = 0
-		entry.active_round = 0
-	}
-	if st.panel_mode == .Predict && st.panel_owner == entry.id {
-		session_hide_panel(st, entry.id)
-	}
-	if !st.predict_enabled || st.dict_error || entry.sess.comp.secure || entry.sess.comp.escaped {
-		engine.session_predict_clear(&entry.sess)
-		return
-	}
-	// Keep model-scored pause predictions if already populated for this exact generation!
-	if len(entry.sess.predict.candidates) > 0 && entry.sess.predict.gen == entry.sess.comp.gen {
-		engine.session_predict_set_visible(&entry.sess, false)
-		return
-	}
-	engine.session_predict_clear(&entry.sess)
-	if entry.sess.comp.mode != .Edit || entry.sess.comp.pending_insert > 0 {
-		return
-	}
-	if !ensure_predict_ready(st) {
-		return
-	}
-	idx_ptr: ^engine.Predict_Index = &st.predict_index if st.predict_index_ready else nil
-	lrn_ptr: ^engine.Predict_Learning = &st.predict_learning if st.predict_learning_ready else nil
-
-	rd_buf: [256]u8
-	pend_buf: [16]u8
-	typed_buf: [engine.MAX_TYPED_KEYS]u8
-	seg_left_buf: [1024]u8
-	rep_start, rd_pref, pend_rom, typed_let, _, comp_kana, ext_ok := engine.session_predict_extract_span(
-		&entry.sess, idx_ptr, lrn_ptr, rd_buf[:], pend_buf[:], typed_buf[:], seg_left_buf[:],
-	)
-	if !ext_ok {
-		return
-	}
-	has_en_learn := lrn_ptr != nil && len(lrn_ptr.english) > 0 && len(typed_let) >= 2
-	if int(comp_kana) < engine.PREDICT_MIN_COMPLETE_KANA && !has_en_learn {
-		return
-	}
-	params := engine.default_predict_params()
-	params.mode = .Dict_And_Learning
-	params.allow_ending = false
-	res, err := engine.predict_words(idx_ptr, lrn_ptr, {}, nil, engine.Predict_Request{
-		reading_prefix = rd_pref,
-		pending_romaji = pend_rom,
-		typed_letters  = typed_let,
-	}, params, allocator = st.allocator)
-	if err != .None {
-		return
-	}
-	defer engine.free_predict_result(&res, st.allocator)
-	_ = engine.session_predict_set(&entry.sess, entry.sess.comp.gen, rep_start, comp_kana, u16(len(typed_let)), &res, make_visible = false, params = params)
 }

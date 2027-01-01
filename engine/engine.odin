@@ -104,7 +104,7 @@ Seg_Candidate_Kind :: enum u8 {
 	Kanji_Numeral,
 	Symbol,
 	Single_Kanji,
-	Prediction,
+	User_Dict,
 }
 
 Typed_Slot :: enum u8 {
@@ -128,9 +128,6 @@ Seg_Candidate :: struct {
 	span_start:      u16, // span_end > span_start: replaces reading [span_start, span_end)
 	span_end:        u16,
 	span_split:      u16, // span_start < span_split < span_end: [start, split) typed + [split, end) jp
-	predict_reading: string, // owned when kind == .Prediction
-	predict_base:    string, // owned when kind == .Prediction
-	predict_source:  Predict_Source,
 }
 
 Engine :: struct {
@@ -472,8 +469,6 @@ free_prefix_result :: proc(res: ^Prefix_Result, allocator := context.allocator) 
 free_seg_candidates :: proc(cands: []Seg_Candidate, allocator := context.allocator) {
 	for &c in cands {
 		if c.surface != "" do delete(c.surface, allocator)
-		if c.predict_reading != "" do delete(c.predict_reading, allocator)
-		if c.predict_base != "" do delete(c.predict_base, allocator)
 	}
 	if cands != nil do delete(cands, allocator)
 }
@@ -1667,7 +1662,7 @@ translit_pos_id :: proc(e: ^Engine, surface: string, kind: Seg_Candidate_Kind) -
 			return e.number_pos
 		}
 		return e.unknown_pos
-	case .Homophone, .Hiragana, .Fullwidth_Katakana, .Halfwidth_Katakana, .Symbol, .Single_Kanji, .Prediction:
+	case .Homophone, .Hiragana, .Fullwidth_Katakana, .Halfwidth_Katakana, .Symbol, .Single_Kanji, .User_Dict:
 		return e.unknown_pos
 	}
 	return e.unknown_pos

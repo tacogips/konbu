@@ -1,79 +1,52 @@
-# Word Prediction
+# User-Dictionary Prediction and English Word Splitting
 
-This document describes Konbu's word prediction system across engine lookup, count-only own learning, Self-LM context scoring, calm-pause worker scheduling, one-line candidate-window display, `Tab` / `Space` acceptance, settings, invariants, and offline evaluation (`konbu-eval predict`).
+Konbu predicts only from the user's own dictionaries—never from the general dictionary, the language model, or own learning—and shows the matching continuation in light grey with a dotted underline directly right of the marked text as you type. Konbu also splits joined English words (such as `machinelearning` → `machine learning`) when opening the candidate list with `Space`.
 
-## 1. Engine, Index, Learning, and Scoring
+## 1. User Dictionary Sources
 
-- **Reading-prefix dictionary lookup** (`dictfile/prefix.odin`, `engine/predict_index.odin`):
-  - `dictfile.key_prefix_iter` seeks in `O(log B)` over front-coded v3 key blocks via `core/dict.find_compact_block` and stops immediately once the lexicographical prefix range ends.
-  - `engine.Predict_Index` precomputes compact CSR top-K tables in a single sequential scan (~22–32 ms on `konbu.dict`, ~1.28M entries): top 64 lowest-cost strict completions per 1-kana prefix (`ぁ..ゖ`, `ー`) and top 32 per 2-kana prefix.
-  - For 3+-kana and non-hiragana prefixes, `predict_index_lookup` scans at most `PREDICT_SCAN_MAX_KEYS` (`1,024`) keys and merges matching entries from the 2-kana bucket if the scan cap is reached, keeping work strictly bounded.
-  - `SuggestOnlyWord` and `IsolatedWord` POS classes are filtered out, and optional pending romaji bytes (`pending_romaji`) filter candidates by valid next kana using the compiled romaji table.
-- **Indexed, privacy-safe count-only own learning** (`engine/predict_learn.odin`):
-  - `engine.Predict_Learning` stores bounded counts of confirmed chosen Japanese `(reading, surface)` pairs (`<= 4,096`) and confirmed chosen English words (`<= 1,024`, case-insensitive prefix lookup preserving chosen case).
-  - Lookups use an open-addressed FNV-1a hash table (`PREDICT_LEARN_HASH_CAP = 8,192`, O(1) lookup and update) plus intrusive first-kana (`word_buckets`) and first-letter (`eng_buckets`) prefix chains so candidate assembly never linearly scans all learned entries.
-  - English predictions come strictly from own learning only (never an English dictionary).
-  - Counts persist atomically to `~/Library/Application Support/konbu/predict_learning.bin` with mode `0600` (magic `"KBL1"`, symlink/NUL/corrupt refusal), flushed on session deactivation and table teardown. No typed sentences, surrounding text, or keystroke logs are ever written.
-- **Engine prediction procedure** (`engine/predict.odin`):
-  - `engine.predict_assemble_drafts` and `engine.predict_finalize_drafts` (and the convenience wrapper `engine.predict_words`) assemble up to `MAX_PREDICT_CANDIDATES` (`24`) deduplicated candidates from own learning and the reading-prefix index, then sort deterministically by `(score desc, dict_cost asc, reading asc, surface asc)`.
-  - Under `.Model_In_Context`, the 24 candidates are scored in one Self-LM trie pass (`model.Adapter.score_lm` on `<s> EE02 left <cand> [right]`, sharing `lm_cache`).
-  - Combined score: `score = -dict_cost_weight * (dict_cost / 1000) + learn_weight * ln(1 + learn_count) + lm_left_weight * log P_LM(cand | left) + lm_right_weight * log P_LM(right | left, cand)`.
-  - Calibrated Bayesian certainty over the candidate set plus a virtual unseen-word prior (`other_prior_score`):
-    `certainty = exp(s_1) / (exp(other_prior_score) + sum_j exp(s_j))`.
-  - **Display gate (`k >= 2` and certainty >= `0.60`)**: `show_top1` is true only when `complete_kana >= 2` (identical in Kana and Romaji modes; pending romaji bytes do not count toward `k`, and English own-learned completions require `>= 2` typed ASCII letters) AND `top1_certainty >= 0.60`.
-  - **Certain particles and endings**: when `allow_ending` is enabled, `show_top1` holds, the model ran, and `right_context` is empty, `model.Adapter.continue_lm` checks up to 3 greedy continuation tokens after `left + base_surface` and attaches pure-hiragana tokens whose individual probability is `>= 0.85`, up to 3 kana.
+- **macOS user dictionary** (`imk/user_dict_darwin.odin`, `imk/client_call.m`):
+  - Read via the public `NSSpellChecker.sharedSpellChecker.userReplacementsDictionary` API off the key path, and reloaded without a restart on `NSSpellCheckerDidChangeAutomaticTextReplacementNotification`.
+  - Never reads macOS plist files directly; never read or shown in secure fields; never read in tests or evaluations (tests inject entries via `session_table_set_user_dict_entries` / `session_table_set_user_dict_provider`).
+- **TOML user dictionary file** (`~/.config/konbu/dictionary.toml`, `engine/user_dict_file.odin`):
+  - Read-only file for dotfiles (symlinks to regular files are followed; Konbu never writes, creates, or deletes it; bounded to 1 MiB, UTF-8 required).
+  - Connected through the single `engine.User_Dict_TOML_Reader` procedure type (raw bytes in; zero-copy `(input, phrase, line)` slices and `(line)` errors out; without a reader the file counts as absent). The store keeps the single raw file buffer and frees it only when replacing the whole set.
+  - Checked at activation (`activateServer:`) via `stat(2)` (mtime, size, inode—covering edits, atomic renames, and symlink target changes), never on a key press and never in secure fields.
+  - Parse errors skip only the bad entry and show a privacy-safe note (`dictionary.toml: 3行目に誤り`, with no text of the file) in the input menu and Settings window while keeping valid entries.
+- **Combined ordering & bounds** (`engine/user_dict.odin`):
+  - Same input: `dictionary.toml` entries first in file order, then macOS entries, without duplicates.
+  - Bounded in entry count (`<= 2,048`) and input/phrase length (`<= 128` / `<= 512` bytes). Katakana in kana inputs is normalized to hiragana; non-kana inputs match typed ASCII letters/characters. Phrases with line breaks are never predicted.
+  - Predictions no longer learn; any existing `predict_learning.bin` is left untouched (neither read, changed, nor deleted).
 
-## 2. Calm-Pause Scheduling, Display, and Acceptance
+## 2. Matching, Ranking, and Conversion Candidates
 
-- **Calm-pause worker scheduling** (`worker/job.odin`, `worker/worker.odin`, `imk/calm.odin`, `imk/model_host.odin`, `imk/predict_host.odin`):
-  - No prediction work runs while keys are arriving. At most one `PREDICT_ROUND` (`7`) job is published per calm pause (`120 ms` idle in live or classic Edit, after any Round 1 / MIXED / ENGLISH work finishes for the same `comp.gen`, and only when a resident model is ready and `settings.predict` is enabled).
-  - Any newer key, Backspace, Escape, Return, mode switch, focus loss, secure input, or session close immediately cancels in-flight prediction jobs and invalidates stale results via `(session_id, comp.gen, ticket)`.
-- **One-line candidate window beside the text** (`imk/predict_host.odin`, `imk/calm.odin`):
-  - Marked text never contains anything that was not typed. When `show_top1` holds, Konbu opens the existing one-line candidate window (`Panel_Mode.Predict`) beside the marked text showing the top prediction annotated `"予測"` with `"Tab 確定　Space 候補"` as its hint.
-  - Typing on, Backspace, Escape, Return, Space, focus loss (`deactivateServer:`), mode switch (`setValue:forTag:`), `commitComposition:`, session close (`inputControllerWillClose`), secure input, passthrough keys, live/classic toggle, and disabling `predict` dismiss the prediction window and clear `Session.predict` immediately so Return and non-acceptance exits never commit an unaccepted prediction.
-  - While the prediction window is open, Konbu does not poll the client periodically (zero idle client calls when the client answered `markedRange` and `document_selection` on open). Instead, Konbu verifies `markedRange` and `document_selection` on demand only when `Tab` is pressed or the prediction row is clicked, dismissing the window immediately if the client changed selection or marked range (such as clicking inside or outside marked text). When a client did not answer those queries on open (e.g. `no_document_access`, excluded apps, or an unresponsive client), a single one-shot timer dismisses the window automatically after `3,000 ms` with zero client calls.
-- **Accepting predictions (`Tab` and `Space`) and passed-key commit safety** (`engine/session_predict.odin`, `engine/session_keys.odin`, `imk/key_darwin.odin`, `imk/controller_darwin.odin`, `imk/session_host.odin`):
-  - When the prediction window is visible (and client ranges are unchanged), `Tab` (or any configured `keys.take_prediction` chord; `Shift+Tab` is never bound or accepted) accepts the top prediction, replaces the active word span, commits the composition, and records the chosen base word into `Predict_Learning` only after confirmed client insertion. Clicking the prediction row also accepts it when client ranges are unchanged.
-  - When no prediction is visible, every key passed on while a composition is open (including `Tab`, `Shift+Tab`, forward Delete, Home, End, function keys, and multi-scalar events) first commits what is shown—exactly as a Command chord does—and then goes to the client so marked text is never replaced or lost. Without a composition, nothing changes. Candidate-list, range-check, and notice keys keep their existing behavior while preventing text loss.
-  - Pressing `Space` opens the candidate list with all typed conversions first, followed by up to 5 deduplicated predictions annotated `"予測"` (`Seg_Candidate_Kind.Prediction`), selectable with the same keys (`Space`, arrows, `1`–`9`, `Return`).
-- **Settings** (`settings/settings.odin`, `app/konbu-ui/{pages.odin,scene.odin,texts.odin}`):
-  - `predict` boolean setting in `settings.json` and the **入力予測** toggle in the Settings window (default `true`, since all precision, latency, memory, and safety gates hold).
+- **Word-start border rule** (`engine/session_predict.odin`):
+  - A match starts only at a composition border, a conversion phrase border, or a transition between ASCII letters and kana—never inside a longer word.
+  - Requires at least 2 kana or 2 letters for prefix matches, or an exact match to a shorter input (e.g. `@`).
+- **Ranking**: exact input first, then shortest remaining input, then dictionary order (`dictionary.toml` before macOS). Only one prediction is shown.
+- **Instant lookup**: `O(log N)` binary search over pre-sorted index arrays on the main thread, with no model call and no calm pause (< 0.1 ms with 2,000 entries). Typing on keeps a still-fitting prediction without flicker and removes one that no longer fits on that key.
+- **Conversion candidates**: exact-input user-dictionary entries also appear first in the `Space` candidate list marked `ユーザ辞書` (`Seg_Candidate_Kind.User_Dict`). Live conversion never inserts them by itself.
 
-## 3. Session Invariants and Seeded Schedule Verification
+## 3. Inline Overlay Display and Fallback
 
-- `engine.session_check_invariant` (`engine/session_invariant.odin`) verifies `Predict_State_Invalid`: `s.predict` is empty outside `.Edit`, empty when secure/escaped/pending commit, generation-matched, span-bounded, and never `visible` unless `show_top1` and `k >= 2` (or `>= 2` English letters) hold. `session_guard_before_commit` clears `s.predict` before any commit staging.
-- `imk.session_entry_check_invariant` (`imk/calm.odin`) additionally checks `Predict_Panel_Invalid` so `predict_display`, the one-shot unanswered dismiss deadline, and `s.predict.visible` stay strictly synchronized.
-- `imk.test_race_seeded_async_schedules_with_predictions` (`imk/race_regression_darwin_test.odin`) runs 80 deterministic seeded schedules interleaving early, late, stale, out-of-order, and dropped `PREDICT_ROUND`, Round 1, `MIXED_ROUND`, and `ENGLISH_ROUND` worker results with Kana/Romaji typing, Backspace, Escape, Return, Space, `Tab` (with realistic passed-key text replacement on `Fake_Client`), `Shift+Tab`, mode switches, focus loss, click inside marked text, click outside (`keep marked text + commitComposition:`), unanswered-client timeouts, secure input, and abrupt session closes.
+- **Marked text purity**: marked text and the document never contain unaccepted prediction text.
+- **Transparent overlay** (`panel/inline_predict.odin`, `panel/inline_predict_darwin.odin`, `imk/predict_host.odin`):
+  - Rendered in a transparent, click-through (`ignoresMouseEvents`), non-activating `gekko:overlay` window placed directly at the right edge of the last marked character (`firstRectForCharacterRange:{end-1, 1}`), matching line height and font size. Works with NSTextView, WebKit/Chromium, Electron, and terminals including Ghostty 1.4.0 (`{0, n}` marked range, `{0, 0}` selection, single full-preedit rect).
+  - If the displayed word is a prefix of the phrase, only the suffix is drawn; otherwise the whole phrase is drawn set apart as a proposal, followed by a light key mark (`Tab` or the configured `keys.take_prediction` chord).
+  - Drawn in light grey with a dotted underline over a faint contrast-safe backing (verified >= 4.5:1 contrast on white, black, and mid-grey). Long phrases truncate with `…` at the screen edge while the `Space` candidate list widens to show them whole.
+- **Fallback**: when text follows right of the cursor on the same line or no usable rectangle/room is available, Konbu falls back to the one-line candidate panel (`Panel_Mode.Predict`) with the predicted suffix styled in light grey with a dotted underline.
+- **Client call budget**: zero periodic polling; at most 1 extra client call (`firstRectForCharacterRange`) per key while a prediction is visible and 0 otherwise. Client selection/marked range and rect drift are verified on demand when `Tab` is pressed.
+- **Acceptance & dismissal**: `Tab` (or configured `take_prediction` chord, never `Shift+Tab`) inserts and confirms the exact visible phrase. When no prediction is visible, `Tab` behaves as before (commits an open composition before passing through, or passes through unchanged when idle). Setting `predict` toggles inline prediction.
 
-## 4. Measurement Command (`konbu-eval predict`)
+## 4. Joined English Word Splitting
 
-```sh
-python3 -B scripts/build_eval.py
-../out/konbu-eval predict \
-  --dict ../out/konbu.dict \
-  --model-dir ../out/models/genmai-90M \
-  --eval-dir eval \
-  --out ../out/eval/predict_round2.json
-```
-
-Useful flags:
-- `--tune-only`: evaluate the tune half only (never touches test).
-- `--tune-sweep`: run a single model pass on the tune half and sweep weights and certainty thresholds on tune only.
-- `--threshold F`: override certainty threshold in `[0, 1]`.
-- `--no-continue`: skip the Point 8 sentence-continuation measurement.
-
-Datasets and deterministic 50/50 tune/test splits (by `core/dict.key_hash(...) & 1`):
-- `eval/context.tsv` (270 rows / 135 pairs, split by `pair_id`, exact left and right context)
-- `eval/long.tsv` (40 rows, split by `id`, DP-aligned into words, left-to-right typing with empty right context)
-- `eval/typing.tsv` (50 rows, split by `keys`, exact romaji key boundaries, left-to-right typing with empty right context)
-
-## 5. Tests
-
-- `dictfile/prefix_test.odin`: v3 reading-prefix lookup
-- `model/gpt2/predict_lm_test.odin`, `model/gpt2/metal/predict_lm_darwin_test.odin`: 24-candidate Self-LM & continuation
-- `engine/predict_test.odin`: prefix index, bounded scan, `k >= 2` gate, tie-break sort, hash/bucket learning index, `0600` persistence, privacy, certainty gate, endings
-- `engine/session_invariant_test.odin`: prediction session invariants, `Tab` accept, dismissal, `Space` 5 marked predictions
-- `worker/worker_test.odin`: `publish_predict`, LM scoring, ending continuation, cancellation
-- `settings/settings_test.odin` & `app/konbu-ui/ui_test.odin`: `predict` setting default/roundtrip and UI toggle
-- `imk/predict_darwin_test.odin` & `imk/race_regression_darwin_test.odin`: one-line candidate-window prediction display, marked-text purity, all dismissal paths (including `commitComposition:`, client selection/marked-range changes, and bounded unanswered timeouts), passed-key commit safety (`Tab`, `Shift+Tab`, `ForwardDelete`, `Home`, `End`, `F5`, multi-scalar, Choose/Fix/idle preservation), `Tab`/custom chord acceptance, `Space` list, calm-pause scheduling, learning persistence, privacy, realistic `Fake_Client` behaviors, and 80-trial seeded async schedule search
-- `cmd/konbu-eval/predict_test.odin`: romaji mapping and continuation helpers
+- **Behaviour** (`engine/english_split.odin`, `imk/spell_host.odin`):
+  - When opening the candidate list with `Space` in either Kana or Romaji mode, joined English words—whether a whole composition (`machinelearning`) or an English span inside Japanese (`このmachinelearningのmodel`)—offer up to 3 split candidates preserving exact typed letters, order, and case (`MachineLearning` → `Machine Learning`), with only spaces or hyphens added.
+  - Live conversion never inserts spaces by itself; splits appear only in the candidate list and work normally with Return, number keys `1`–`9`, undo, and `space_after_english`.
+- **Algorithm**:
+  - Backed by macOS `NSSpellChecker` (`guessesForWordRange:` for fast 2-word splits + a bounded DP search over `checkSpellingOfString:` for 3+ words and tech terms: fewest words first, no 1-letter part except `a`/`I`, length <= 40, bounded calls).
+  - Known single words (`javascript`, `screenshot`, `laptop`) and unsplittable names/identifiers (`konbu`, `macOS`, `iPhone`) keep their as-typed form first; unknown joined words put the best split first (`machine learning`, `machinelearning`, `machine-learning`).
+- **Timing & privacy**:
+  - Zero work on key presses. Prefetched during the calm pause on a dedicated serial background queue and cached per composition (64-entry LRU).
+  - `Space` waits at most 30 ms without re-entering the main run loop; if a slow spell checker replies later, the split candidates are inserted on the main queue without moving the focused row.
+  - Never runs in secure fields; typed words are never added to the spell checker or logged.
+  - Evaluated on `eval/english_split.tsv` (140 rows); normal unit tests use an injected `engine.Spell_Checker`.

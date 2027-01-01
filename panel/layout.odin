@@ -22,6 +22,7 @@ ANNO_GAP :: 10.0
 PAGE_MARK_WIDTH :: 64.0
 MIN_PANEL_WIDTH :: 220.0
 MAX_PANEL_WIDTH :: 440.0
+MAX_WIDE_PANEL_WIDTH :: 960.0
 
 NUM_FONT_PT :: 12.0
 TEXT_FONT_PT :: 15.0
@@ -47,15 +48,21 @@ COLOR_FOCUS_ANNO :: ui.Color{0.88, 0.95, 1.00, 1.0}
 COLOR_FOOTER_BG :: ui.Color{0.92, 0.93, 0.96, 1.0}
 COLOR_FOOTER_TEXT :: ui.Color{0.28, 0.31, 0.37, 1.0}
 COLOR_HINT_TEXT :: ui.Color{0.34, 0.37, 0.43, 1.0}
+COLOR_PREDICT_ROW_BG :: ui.Color{0.93, 0.94, 0.97, 1.0}
+COLOR_PREDICT_ADDED_TEXT :: ui.Color{0.36, 0.38, 0.43, 1.0}
+COLOR_PREDICT_DOT :: ui.Color{0.42, 0.45, 0.50, 0.95}
 
 Move :: popup.Move
 Rect :: overlay.Rect
 Screen :: overlay.Screen
 
 Row :: struct {
-	text:       string,
-	annotation: string,
-	disabled:   bool,
+	text:           string,
+	annotation:     string,
+	disabled:       bool,
+	predict_styled: bool, // render `text[predict_prefix:]` light grey with dotted underline
+	predict_prefix: int,  // UTF-8 byte offset in `text` where predicted part begins (0 = whole word)
+	show_whole:     bool, // allow panel to widen beyond MAX_PANEL_WIDTH (up to screen width) to show long phrases whole
 }
 
 Page_Info :: struct {
@@ -157,7 +164,11 @@ measure_size :: proc "contextless" (rows: []Row, status: string = "", hint: stri
 		return {0, 0}
 	}
 	need_w := MIN_PANEL_WIDTH
+	want_wide := false
 	for r in rows {
+		if r.show_whole {
+			want_wide = true
+		}
 		w := PAD_X + NUM_COL_WIDTH + NUM_GAP + estimate_text_width(r.text, TEXT_FONT_PT) + PAD_X + 12.0
 		if len(r.annotation) > 0 {
 			w += ANNO_GAP + estimate_text_width(r.annotation, ANNO_FONT_PT) + 8.0
@@ -178,7 +189,8 @@ measure_size :: proc "contextless" (rows: []Row, status: string = "", hint: stri
 			need_w = hw
 		}
 	}
-	width := math.ceil(clamp(need_w, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH))
+	max_w := MAX_WIDE_PANEL_WIDTH if want_wide else MAX_PANEL_WIDTH
+	width := math.ceil(clamp(need_w, MIN_PANEL_WIDTH, max_w))
 	hint_h := HINT_HEIGHT if len(hint) > 0 else 0.0
 	if len(rows) == 0 {
 		return {width, FOOTER_HEIGHT + 2 * LIST_PAD_Y + hint_h}

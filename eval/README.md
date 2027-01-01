@@ -19,6 +19,7 @@ All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design
 | `kana_letters.tsv` | 100 | Written for konbu | Kana-mode letters-only evaluation (50 Japanese words typed with letter keys only + 50 English words, names, commands, abbreviations; half with context, half without) evaluated through the real controller in Kana mode |
 | `mixed_typing.tsv` | 565 | Written for konbu | English-inside-Japanese evaluation in both Kana and Romaji modes: 130 mixed sentences (`M`), 150 pure Japanese sentences (`J`, including rare literary kanji), 245 word+particle rows (`P`, 35 each of `に/の/と/も/は/を/で` including multi-morpheme compounds), and 40 words ending in `i/k/s/m/f` (`W`), split 50/50 by FNV-1a hash into tune/test. (`mixed.tsv` remains the canonical 24-row protected-span set for `cmd/konbu-eval`.) |
 | `homophones_context.tsv` | 176 (88 pairs) | Written for konbu | Context- and mixed-span homophone disambiguation in Romaji and Kana modes: 44 rows (22 pairs) each for `(a)` previous line has the other homophone, `(b)` previous line has the same homophone and is needed, `(c)` no previous line, and `(d)` mixed Latin span in the same sentence; deterministic 50/50 tune/test split by `dict.key_hash(pair_id) & 1` (22 tune / 22 test per group). |
+| `english_split.tsv` | 140 | Written for konbu | Joined English word splitting evaluation: 50 two-word joined terms (`joined_2`), 25 three-word joined terms (`joined_3`), 40 known single words (`single_word`), and 25 names/identifiers (`name_id`) that must stay first as typed. |
 
 ## `context.tsv` Format and Split Rules
 
@@ -71,3 +72,8 @@ pair_id	context_side	left	reading	right	expected
 - Four balanced groups of 44 rows (22 pairs) each: `(a)` previous line separated by `\n` contains the competing homophone while the typed sentence itself is self-contained; `(b)` previous line contains the same homophone and is needed to disambiguate an otherwise ambiguous sentence; `(c)` empty `doc_before` (separate self-contained sentences without a preceding line); and `(d)` a mixed Latin span in the same sentence followed by a Japanese homophone.
 - **Tune / Test split**: Assigned deterministically by `core/dict.key_hash(pair_id) & 1` (`0` = `tune`, `1` = `test`), balanced at exactly 22 tune / 22 test rows in every group (`a`, `b`, `c`, `d`).
 - **Authoring discipline**: All 176 rows were written for konbu before changing any ranking or mixed-span code, and exclude the two observed regression sentences from `TASK.md` (which are tested separately).
+
+## `english_split.tsv` Format
+
+- `english_split.tsv` has 3 tab-separated columns: `group<TAB>input<TAB>expected`, where `group` is `joined_2` (50 rows), `joined_3` (25 rows), `single_word` (40 rows), or `name_id` (25 rows).
+- Written before tuning `engine/english_split.odin`. Gates: single words and names stay first in >= 98% of rows; joined terms place the expected split within the first two candidates in >= 80% of rows.

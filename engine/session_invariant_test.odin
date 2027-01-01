@@ -766,21 +766,14 @@ test_commit_invariant_guard_oom_fallback_emits_raw_reading :: proc(t: ^testing.T
 @(test)
 test_session_predict_invariant_take_reject_and_space_list :: proc(t: ^testing.T) {
 	entries := [?]Sess_Mock_Entry{
-		{"かい", "貝", 3, 3, 2200},
-		{"かいぎ", "会議", 3, 3, 1800},
-		{"かいしゃ", "会社", 3, 3, 1900},
-		{"かいせき", "解析", 3, 3, 2000},
-		{"かいとう", "回答", 3, 3, 2100},
-		{"かいぜん", "改善", 3, 3, 2150},
-		{"かいはつ", "開発", 3, 3, 2180},
-		{"かいもの", "買い物", 3, 3, 2190},
+		{"よろ", "与呂", 3, 3, 2200},
 		{"か", "蚊", 3, 3, 1500},
 		{"は", "は", 5, 5, 800},
 		{"わたし", "私", 3, 3, 1400},
 	}
 	rom := [?]Sess_Mock_Romaji{
-		{"ka", "か", ""}, {"i", "い", ""}, {"gi", "ぎ", ""}, {"a", "あ", ""},
-		{"wa", "わ", ""}, {"ta", "た", ""}, {"si", "し", ""}, {"ha", "は", ""},
+		{"yo", "よ", ""}, {"ro", "ろ", ""}, {"si", "し", ""}, {"ku", "く", ""},
+		{"ka", "か", ""}, {"i", "い", ""}, {"wa", "わ", ""}, {"ta", "た", ""}, {"ha", "は", ""},
 	}
 	md := build_sess_mock_dict(entries[:], rom[:])
 	defer sess_mock_destroy(&md)
@@ -788,30 +781,21 @@ test_session_predict_invariant_take_reject_and_space_list :: proc(t: ^testing.T)
 	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
 	defer destroy(&eng)
 
-	make_pred_res :: proc(surfs: []string, reads: []string, show: bool, cert: f32) -> Predict_Result {
-		cands := make([]Predict_Candidate, len(surfs))
-		for i in 0 ..< len(surfs) {
-			cands[i] = Predict_Candidate{
-				surface      = strings.clone(surfs[i]),
-				base_surface = strings.clone(surfs[i]),
-				reading      = strings.clone(reads[i]),
-				source       = .Dict,
-				certainty    = cert if i == 0 else 0.05,
-			}
-		}
-		return Predict_Result{
-			candidates     = cands,
-			show_top1      = show,
-			top1_certainty = cert,
-			used_model     = true,
-		}
+	ud_raw := [?]User_Dict_Input_Entry{
+		{"よろ", "よろしくお願いいたします。"},
+		{"よろしく", "よろしくお願い申し上げます。"},
+		{"か", "課長"},
 	}
+	ud, ud_err := user_dict_build(ud_raw[:])
+	if !testing.expect_value(t, ud_err, runtime.Allocator_Error.None) do return
+	defer user_dict_destroy(&ud)
 
-	// 1. Invariant rejects empty-mode dirty prediction, stale gen, and k=1 visible prediction.
+	// 1. Invariant rejects empty-mode dirty prediction, stale gen, and non-exact k=1 visible prediction.
 	{
 		s, serr := session_init(&eng, live = true, model_off = false)
 		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
 		defer session_destroy(&s)
+		session_set_user_dict(&s, &ud)
 
 		s.predict.visible = true
 		ok, err := session_check_invariant(&s)
@@ -819,30 +803,26 @@ test_session_predict_invariant_take_reject_and_space_list :: proc(t: ^testing.T)
 		testing.expect_value(t, err, Session_Invariant_Error.Empty_Mode_Dirty)
 		s.predict.visible = false
 
-		// 1-kana "か": session_predict_set refuses show_top1 even when res.show_top1 == true.
-		_, _ = session_key(&s, Key{kind = .Char, r = 'k', latin = 'k'})
-		_, _ = session_key(&s, Key{kind = .Char, r = 'a', latin = 'a'})
+		// 1-kana "よ": non-exact prefix for "よろ" must NOT match or become visible.
+		_, _ = session_key(&s, Key{kind = .Char, r = 'y', latin = 'y'})
+		_, _ = session_key(&s, Key{kind = .Char, r = 'o', latin = 'o'})
 		testing.expect_value(t, s.comp.reading, u16(1))
-		pr1 := make_pred_res({"会議"}, {"かいぎ"}, true, 0.95)
-		defer free_predict_result(&pr1)
-		_ = session_predict_set(&s, s.comp.gen, 0, 1, 0, &pr1, true)
-		testing.expect(t, !s.predict.visible)
-		testing.expect(t, !s.predict.show_top1)
-		// Forcing visible=true on k=1 must be caught by session_check_invariant!
-		s.predict.show_top1 = true
-		s.predict.visible = true
-		ok, err = session_check_invariant(&s)
-		testing.expect(t, !ok)
-		testing.expect_value(t, err, Session_Invariant_Error.Predict_State_Invalid)
-		session_predict_clear(&s)
+		_, mok := session_user_dict_lookup(&s, &ud)
+		testing.expect(t, !mok)
+		fake_m := User_Dict_Match{entry = &ud.entries[0], replace_start = 0, complete_kana = 1, rem_runes = 1, is_exact = false}
+		testing.expect(t, !session_predict_set_match(&s, s.comp.gen, fake_m, true))
 
-		// Type 'i' -> "かい" (2 complete kana).
-		_, _ = session_key(&s, Key{kind = .Char, r = 'i', latin = 'i'})
+		// Type "ro" -> "よろ" (2 complete kana): exact match to "よろ" -> "よろしくお願いいたします。".
+		_, _ = session_key(&s, Key{kind = .Char, r = 'r', latin = 'r'})
+		_, _ = session_key(&s, Key{kind = .Char, r = 'o', latin = 'o'})
 		testing.expect_value(t, s.comp.reading, u16(2))
-		// Stale gen is rejected by session_predict_set.
-		testing.expect(t, !session_predict_set(&s, s.comp.gen - 1, 0, 2, 0, &pr1, true))
+		m2, m2ok := session_user_dict_lookup(&s, &ud)
+		testing.expect(t, m2ok)
+		testing.expect_value(t, m2.entry.phrase, "よろしくお願いいたします。")
+		// Stale gen is rejected.
+		testing.expect(t, !session_predict_set_match(&s, s.comp.gen - 1, m2, true))
 		// Current gen succeeds and passes invariant.
-		testing.expect(t, session_predict_set(&s, s.comp.gen, 0, 2, 0, &pr1, true))
+		testing.expect(t, session_predict_set_match(&s, s.comp.gen, m2, true))
 		testing.expect(t, s.predict.visible)
 		ok, err = session_check_invariant(&s)
 		testing.expect(t, ok)
@@ -855,73 +835,59 @@ test_session_predict_invariant_take_reject_and_space_list :: proc(t: ^testing.T)
 		testing.expect_value(t, err, Session_Invariant_Error.Predict_State_Invalid)
 		s.predict.gen += 1
 
-		// Return NEVER commits the visible prediction ("会議"); it commits typed conversion ("貝").
+		// Live conversion never put user dict into marked text; Return commits typed conversion ("与呂").
 		out_ret, rerr := session_key(&s, Key{kind = .Enter})
 		testing.expect_value(t, rerr, Error.None)
-		testing.expect_value(t, out_ret.inserted, "貝")
+		testing.expect_value(t, out_ret.inserted, "与呂")
 		testing.expect(t, !s.predict.visible)
 		ok, err = session_check_invariant(&s)
 		testing.expect(t, ok)
 		testing.expect_value(t, err, Session_Invariant_Error.None)
 	}
 
-	// 2. Take_Prediction accepts and commits top visible prediction and captures chosen word;
-	//    passes through untouched when no prediction is visible.
+	// 2. Take_Prediction accepts and commits the visible user-dict phrase; passes when none visible.
 	{
 		s, serr := session_init(&eng, live = true, model_off = false)
 		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
 		defer session_destroy(&s)
+		session_set_user_dict(&s, &ud)
 
-		// No composition -> Take_Prediction passes.
 		out0, err0 := session_key(&s, Key{kind = .Take_Prediction})
 		testing.expect_value(t, err0, Error.None)
 		testing.expect(t, out0.pass)
 
-		for ch in string("kai") {
+		for ch in string("yoro") {
 			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
 		}
-		// Composing without visible prediction -> Take_Prediction passes.
+		// Without visible prediction, Take_Prediction passes.
 		out1, err1 := session_key(&s, Key{kind = .Take_Prediction})
 		testing.expect_value(t, err1, Error.None)
 		testing.expect(t, out1.pass)
-		testing.expect_value(t, s.comp.reading, u16(2))
 
-		// Install visible prediction "会社" and accept via Take_Prediction.
-		pr := make_pred_res({"会社", "会議"}, {"かいしゃ", "かいぎ"}, true, 0.85)
-		defer free_predict_result(&pr)
-		testing.expect(t, session_predict_set(&s, s.comp.gen, 0, 2, 0, &pr, true))
+		m, mok := session_user_dict_lookup(&s, &ud)
+		testing.expect(t, mok)
+		testing.expect(t, session_predict_set_match(&s, s.comp.gen, m, true))
 
 		out2, err2 := session_key(&s, Key{kind = .Take_Prediction})
 		testing.expect_value(t, err2, Error.None)
 		testing.expect(t, !out2.pass)
-		testing.expect_value(t, out2.inserted, "会社")
+		testing.expect_value(t, out2.inserted, "よろしくお願いいたします。")
 		testing.expect_value(t, s.comp.mode, compose.Mode.Empty)
-		batch := session_take_chosen_words(&s)
-		testing.expect_value(t, batch.count, 1)
-		testing.expect_value(t, chosen_word_reading(&batch.items[0]), "かいしゃ")
-		testing.expect_value(t, chosen_word_surface(&batch.items[0]), "会社")
 		ok, err := session_check_invariant(&s)
 		testing.expect(t, ok)
 		testing.expect_value(t, err, Session_Invariant_Error.None)
 	}
 
-	// 3. Space candidate list puts typed conversions first, then up to 5 marked .Prediction items.
+	// 3. Space candidate list puts exact-input user-dict entries FIRST, marked .User_Dict.
 	{
 		s, serr := session_init(&eng, live = true, model_off = false)
 		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
 		defer session_destroy(&s)
+		session_set_user_dict(&s, &ud)
 
-		for ch in string("kai") {
+		for ch in string("yoro") {
 			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
 		}
-		pr6 := make_pred_res(
-			{"会議", "会社", "解析", "回答", "改善", "開発"},
-			{"かいぎ", "かいしゃ", "かいせき", "かいとう", "かいぜん", "かいはつ"},
-			true, 0.80,
-		)
-		defer free_predict_result(&pr6)
-		testing.expect(t, session_predict_set(&s, s.comp.gen, 0, 2, 0, &pr6, true))
-
 		_, sperr := session_key(&s, Key{kind = .Space})
 		testing.expect_value(t, sperr, Error.None)
 		testing.expect_value(t, s.comp.mode, compose.Mode.Choose)
@@ -929,105 +895,67 @@ test_session_predict_invariant_take_reject_and_space_list :: proc(t: ^testing.T)
 
 		cands, focused := session_seg_candidates(&s)
 		testing.expect_value(t, focused, 0)
-		// Typed conversion "貝" comes first; predictions follow at the tail, capped at 5.
-		testing.expect(t, len(cands) > 5)
-		testing.expect_value(t, cands[0].surface, "貝")
-		testing.expect(t, cands[0].kind != .Prediction)
-		pred_count := 0
-		first_pred_idx := -1
-		for c, ci in cands {
-			if c.kind == .Prediction {
-				if first_pred_idx < 0 { first_pred_idx = ci }
-				pred_count += 1
-			} else {
-				// No non-prediction may appear after predictions begin.
-				testing.expect(t, first_pred_idx < 0)
-			}
+		testing.expect(t, len(cands) >= 2)
+		testing.expect_value(t, cands[0].kind, Seg_Candidate_Kind.User_Dict)
+		testing.expect_value(t, cands[0].surface, "よろしくお願いいたします。")
+		// Prefix-only entry "よろしく" must NOT appear in Space list for "よろ"!
+		for c in cands {
+			testing.expect(t, c.surface != "よろしくお願い申し上げます。")
 		}
-		testing.expect_value(t, pred_count, MAX_PREDICT_LIST)
-		testing.expect_value(t, cands[first_pred_idx].surface, "会議")
-
-		// Navigating to the first prediction and pressing Return commits it cleanly.
-		_, ferr := session_focus_candidate(&s, first_pred_idx)
-		testing.expect_value(t, ferr, Error.None)
 		out_e, eerr2 := session_key(&s, Key{kind = .Enter})
 		testing.expect_value(t, eerr2, Error.None)
-		testing.expect_value(t, out_e.inserted, "会議")
+		testing.expect_value(t, out_e.inserted, "よろしくお願いいたします。")
 		ok, err := session_check_invariant(&s)
 		testing.expect(t, ok)
 		testing.expect_value(t, err, Session_Invariant_Error.None)
 	}
 
-	// 4. session_set_live clears active prediction state so live/classic toggle never leaves stale predictions.
+	// 4. session_set_live clears active prediction state cleanly.
 	{
 		s, serr := session_init(&eng, live = true, model_off = false)
 		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
 		defer session_destroy(&s)
+		session_set_user_dict(&s, &ud)
 
-		for ch in string("kai") {
+		for ch in string("yoro") {
 			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
 		}
-		pr := make_pred_res({"会社", "会議"}, {"かいしゃ", "かいぎ"}, true, 0.85)
-		defer free_predict_result(&pr)
-		testing.expect(t, session_predict_set(&s, s.comp.gen, 0, 2, 0, &pr, true))
+		m, mok := session_user_dict_lookup(&s, &ud)
+		testing.expect(t, mok)
+		testing.expect(t, session_predict_set_match(&s, s.comp.gen, m, true))
 		testing.expect(t, s.predict.visible)
 
 		_, lerr := session_set_live(&s, false)
 		testing.expect_value(t, lerr, Error.None)
 		testing.expect(t, !s.predict.visible)
-		testing.expect_value(t, len(s.predict.candidates), 0)
+		testing.expect_value(t, len(s.predict.phrase), 0)
 		ok, err := session_check_invariant(&s)
 		testing.expect(t, ok)
 		testing.expect_value(t, err, Session_Invariant_Error.None)
-
-		// Take_Prediction must now pass through unchanged.
-		tp_out, tp_err := session_key(&s, Key{kind = .Take_Prediction})
-		testing.expect_value(t, tp_err, Error.None)
-		testing.expect(t, tp_out.pass)
 	}
 
-	// 5. Multi-segment Space candidate list (`open_seg_candidate_list`) appends predictions
-	//    strictly once on the last segment AFTER all typed conversions and injected typed candidates.
+	// 5. Multi-segment composition: user dict matches at phrase border and replaces only that span on Tab.
 	{
 		s, serr := session_init(&eng, live = true, model_off = false)
 		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
 		defer session_destroy(&s)
+		session_set_user_dict(&s, &ud)
 		s.word_navigation = true
 
-		for ch in string("watasihaka") {
+		for ch in string("watasihayoro") {
 			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
 		}
-		_, _ = session_key(&s, Key{kind = .Char, r = 'i', latin = 'i'})
-		segs := session_display_segs(&s)
-		if testing.expect(t, len(segs) >= 2) {
-			last_sg := segs[len(segs) - 1]
-			pr_m := make_pred_res({"会議", "会社", "解析"}, {"かいぎ", "かいしゃ", "かいせき"}, true, 0.82)
-			defer free_predict_result(&pr_m)
-			testing.expect(t, session_predict_set(&s, s.comp.gen, last_sg.start, s.comp.reading - last_sg.start, 0, &pr_m, true))
+		m, mok := session_user_dict_lookup(&s, &ud)
+		testing.expect(t, mok)
+		testing.expect(t, m.replace_start > 0)
+		testing.expect_value(t, m.entry.phrase, "よろしくお願いいたします。")
+		testing.expect(t, session_predict_set_match(&s, s.comp.gen, m, true))
 
-			_, sperr := session_key(&s, Key{kind = .Space})
-			testing.expect_value(t, sperr, Error.None)
-			testing.expect_value(t, s.comp.mode, compose.Mode.Choose)
-
-			// Navigate right to the last segment so we inspect its candidate list.
-			for s.focused_seg < len(s.display_segs) - 1 {
-				_, _ = session_key(&s, Key{kind = .Right})
-			}
-			cands, _ := session_seg_candidates(&s)
-			first_pred := -1
-			pred_cnt := 0
-			for cd, ci in cands {
-				if cd.kind == .Prediction {
-					if first_pred < 0 { first_pred = ci }
-					pred_cnt += 1
-				} else {
-					testing.expectf(t, first_pred < 0, "non-prediction %q appeared at %d after prediction at %d", cd.surface, ci, first_pred)
-				}
-			}
-			testing.expect_value(t, pred_cnt, 3)
-			ok, err := session_check_invariant(&s)
-			testing.expect(t, ok)
-			testing.expect_value(t, err, Session_Invariant_Error.None)
-		}
+		out_t, terr := session_key(&s, Key{kind = .Take_Prediction})
+		testing.expect_value(t, terr, Error.None)
+		testing.expect_value(t, out_t.inserted, "私はよろしくお願いいたします。")
+		ok, err := session_check_invariant(&s)
+		testing.expect(t, ok)
+		testing.expect_value(t, err, Session_Invariant_Error.None)
 	}
 }

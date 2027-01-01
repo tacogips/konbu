@@ -943,11 +943,11 @@ test_predict_setting_default_roundtrip_and_invalid :: proc(t: ^testing.T) {
 	testing.expect_value(t, reloaded.settings.predict, false)
 	testing.expect_value(t, reloaded.settings.live, true)
 
-	// Paths include learning_file alongside settings.json.
+	// Paths resolve cleanly alongside settings.json (no learning_file).
 	p, perr := paths_for_dir(tmp_dir, context.allocator)
 	testing.expect_value(t, perr, Error.None)
 	defer destroy_paths(&p, context.allocator)
-	testing.expect(t, strings.has_suffix(p.learning_file, "/predict_learning.bin"))
+	testing.expect(t, strings.has_suffix(p.settings_file, "/settings.json"))
 
 	// Non-boolean predict marks file .Broken and leaves it untouched.
 	bad_json := `{"predict": 1}`
@@ -955,4 +955,37 @@ test_predict_setting_default_roundtrip_and_invalid :: proc(t: ^testing.T) {
 	r_bad := load(sf, context.allocator)
 	testing.expect_value(t, r_bad.status, Load_Status.Broken)
 	testing.expect_value(t, r_bad.settings.predict, true)
+}
+
+@(test)
+test_paths_dictionary_file_location :: proc(t: ^testing.T) {
+	p1, err1 := paths_for_dir("/tmp/konbu_test_home", context.allocator)
+	testing.expect_value(t, err1, Error.None)
+	defer destroy_paths(&p1, context.allocator)
+	testing.expect_value(t, p1.dictionary_file, "/tmp/konbu_test_home/dictionary.toml")
+
+	// With KONBU_HOME unset and custom HOME, dictionary_file lives at <HOME>/.config/konbu/dictionary.toml.
+	prev_kh, had_kh := os.lookup_env("KONBU_HOME", context.allocator)
+	defer {
+		if had_kh {
+			_ = os.set_env("KONBU_HOME", prev_kh)
+			delete(prev_kh)
+		} else {
+			_ = os.unset_env("KONBU_HOME")
+		}
+	}
+	prev_home, had_home := os.lookup_env("HOME", context.allocator)
+	defer {
+		if had_home {
+			_ = os.set_env("HOME", prev_home)
+			delete(prev_home)
+		}
+	}
+	_ = os.unset_env("KONBU_HOME")
+	_ = os.set_env("HOME", "/tmp/konbu_fake_user")
+	p2, err2 := resolve_paths(context.allocator)
+	testing.expect_value(t, err2, Error.None)
+	defer destroy_paths(&p2, context.allocator)
+	testing.expect_value(t, p2.dictionary_file, "/tmp/konbu_fake_user/.config/konbu/dictionary.toml")
+	testing.expect_value(t, p2.settings_file, "/tmp/konbu_fake_user/Library/Application Support/konbu/settings.json")
 }

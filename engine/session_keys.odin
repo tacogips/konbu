@@ -418,12 +418,12 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 				return ierr
 			}
 			enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf, sg.reading, open_at_focus)
-			if perr := append_space_predictions(s); perr != .None {
+			if perr := prepend_user_dict_candidates(s); perr != .None {
 				clear_current_list(s)
 				return perr
 			}
 			if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
-			   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+			   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg || s.seg_cands[0].kind == .User_Dict) {
 				if perr := preview_focused_candidate(s); perr != .None {
 					clear_current_list(s)
 					return perr
@@ -488,12 +488,12 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 			return ierr
 		}
 		enforce_halfwidth_before_fullwidth(s.seg_cands, pinned_surf2, sg.reading, open_at_focus2)
-		if perr := append_space_predictions(s); perr != .None {
+		if perr := prepend_user_dict_candidates(s); perr != .None {
 			clear_current_list(s)
 			return perr
 		}
 		if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
-		   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+		   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg || s.seg_cands[0].kind == .User_Dict) {
 			if perr := preview_focused_candidate(s); perr != .None {
 				clear_current_list(s)
 				return perr
@@ -1899,9 +1899,9 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		eff_kind = .Undo
 	}
 
-	// Dismiss prediction state immediately on every key except Take_Prediction and Space
-	// (Space consumes cached predictions into the candidate list and clears `s.predict` right after).
-	if eff_kind != .Take_Prediction && eff_kind != .Space {
+	// Dismiss prediction state immediately on every key except Take_Prediction.
+	// On Char in Edit, the host refreshes user-dictionary predictions synchronously right after `session_key`.
+	if eff_kind != .Take_Prediction {
 		session_predict_clear(s)
 	}
 

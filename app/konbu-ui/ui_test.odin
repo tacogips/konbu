@@ -6,6 +6,7 @@ package konbu_ui
 // Run inline on the main thread (`-define:ODIN_TEST_INLINE=true`) with fatal bad-memory checks.
 // Every test uses a temporary KONBU_HOME and local file:// URLs; never touches ~/Library.
 
+import "base:runtime"
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:encoding/json"
@@ -29,6 +30,7 @@ import window "gekko:window"
 
 import "konbu:correct"
 import "konbu:dictfile"
+import "konbu:engine"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
 import "konbu:model/gpt2"
@@ -669,7 +671,7 @@ test_offscreen_capture_settings_and_models_pages :: proc(t: ^testing.T) {
 	defer restore_konbu_home(&guard)
 
 	app: App
-	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json"}), "app_init")
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json", unattended = true, has_user_dict_override = true}), "app_init")
 	defer app_destroy(&app)
 
 	painter: paint.Painter
@@ -741,9 +743,11 @@ test_lp13_cancel_release_never_starts_download :: proc(t: ^testing.T) {
 
 	app: App
 	testing.expect(t, app_init(&app, App_Config{
-		initial_page  = .Models,
-		manifest_path = fx.manifest_bad,
-		base_url      = fx.base_url,
+		initial_page           = .Models,
+		manifest_path          = fx.manifest_bad,
+		base_url               = fx.base_url,
+		unattended             = true,
+		has_user_dict_override = true,
 	}), "app_init")
 	defer app_destroy(&app)
 
@@ -842,7 +846,7 @@ test_lp14_ui_save_preserves_concurrent_writer :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed) == nil, "seed settings")
 
 	app: App
-	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok}), "app_init")
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok, unattended = true, has_user_dict_override = true}), "app_init")
 	defer app_destroy(&app)
 
 	// Another writer updates context=false on disk while the window is open.
@@ -888,7 +892,7 @@ test_lp16_ui_model_page_states_missing_invalid_installed :: proc(t: ^testing.T) 
 
 	// 1. Missing: Not installed + Download.
 	app: App
-	testing.expect(t, app_init(&app, App_Config{initial_page = .Models, manifest_path = fx.manifest_ok, base_url = fx.base_url}), "app_init missing")
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Models, manifest_path = fx.manifest_ok, base_url = fx.base_url, unattended = true, has_user_dict_override = true}), "app_init missing")
 	defer app_destroy(&app)
 	testing.expect_value(t, app.models[0].install_state, model_fetch.Install_State.Missing)
 	testing.expect(t, !app.models[0].installed, "missing is not installed")
@@ -949,7 +953,7 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)string("{broken")) == nil, "seed broken settings")
 
 	app: App
-	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json"}), "app_init")
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json", unattended = true, has_user_dict_override = true}), "app_init")
 	defer app_destroy(&app)
 
 	// Also simulate a failed download status message on model 1 so progress/error height is included.
@@ -1246,7 +1250,7 @@ test_g3_legacy_settings_banner_and_genmai_model_disclosures :: proc(t: ^testing.
 		testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed) == nil, "seed legacy settings")
 
 		app: App
-		testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json"}), "app_init")
+		testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json", unattended = true, has_user_dict_override = true}), "app_init")
 		defer app_destroy(&app)
 
 		testing.expect_value(t, app.load_status, settings.Load_Status.Ok)
@@ -1325,7 +1329,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed) == nil, "seed invalid context_range")
 
 	app: App
-	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok}), "app_init")
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok, unattended = true, has_user_dict_override = true}), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect_value(t, app.load_status, settings.Load_Status.Ok)
@@ -1377,8 +1381,16 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	app.width = MIN_WIDTH
 	app.height = 560.0
 	testing.expect(t, app_rebuild_scene(&app), "rebuild at MIN_WIDTH")
-	app_set_scroll(&app, app_max_scroll(&app) * 0.6)
-	lr_btn, has_lr := app_control_rect(&app, ID_CTX_RANGE_LINE)
+	lr_btn: ui.Rect
+	has_lr := false
+	for step in 0 ..= 20 {
+		app_set_scroll(&app, app_max_scroll(&app) * f64(step) / 20.0)
+		if r, ok := app_control_rect(&app, ID_CTX_RANGE_LINE); ok {
+			lr_btn = r
+			has_lr = true
+			break
+		}
+	}
 	testing.expect(t, has_lr && f64(lr_btn.left + lr_btn.width) <= MIN_WIDTH, "Whole line button fits in 320px width")
 
 	// 5. Combined retired model + invalid context_range shows both banners once each without overwriting settings.json.
@@ -1386,7 +1398,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)both_seed) == nil, "seed combined retired model + invalid context_range")
 
 	app_both: App
-	testing.expect(t, app_init(&app_both, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok}), "app_init combined")
+	testing.expect(t, app_init(&app_both, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok, unattended = true, has_user_dict_override = true}), "app_init combined")
 	defer app_destroy(&app_both)
 
 	testing.expect_value(t, app_both.load_status, settings.Load_Status.Ok)
@@ -1677,7 +1689,7 @@ test_u1_konbu_ui_320px_truncation_overlap_3digit_and_glyphs :: proc(t: ^testing.
 	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed) == nil, "seed settings")
 
 	app: App
-	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json"}), "app_init")
+	testing.expect(t, app_init(&app, App_Config{initial_page = .Settings, manifest_path = "models/models.json", unattended = true, has_user_dict_override = true}), "app_init")
 	defer app_destroy(&app)
 
 	// Set 3-digit context_range (200) and check Settings page at 320 px and 720 px across scroll positions.
@@ -1982,10 +1994,11 @@ test_waker_delivers_download_and_empty_click_is_clean :: proc(t: ^testing.T) {
 
 	app: App
 	testing.expect(t, app_init(&app, App_Config{
-		initial_page  = .Models,
-		manifest_path = fx.manifest_ok,
-		base_url      = fx.base_url,
-		unattended    = true,
+		initial_page           = .Models,
+		manifest_path          = fx.manifest_ok,
+		base_url               = fx.base_url,
+		unattended             = true,
+		has_user_dict_override = true,
 	}), "app_init")
 	defer app_destroy(&app)
 
@@ -2052,15 +2065,26 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 
 	app: App
 	testing.expect(t, app_init(&app, App_Config{
-		initial_page  = .Settings,
-		manifest_path = fx.manifest_ok,
-		unattended    = true,
+		initial_page           = .Settings,
+		manifest_path          = fx.manifest_ok,
+		unattended             = true,
+		has_user_dict_override = true,
 	}))
 	defer app_destroy(&app)
 
+	scroll_to_id :: proc(a: ^App, id: ui.ID) -> bool {
+		if _, ok := app_control_rect(a, id); ok do return true
+		ms := app_max_scroll(a)
+		for step in 0 ..= 20 {
+			app_set_scroll(a, ms * f64(step) / 20.0)
+			if _, ok := app_control_rect(a, id); ok do return true
+		}
+		return false
+	}
+
 	// Default space_after_english is true; clicking toggle saves false, clicking again saves true.
 	testing.expect_value(t, app.cfg.space_after_english, true)
-	app_set_scroll(&app, app_max_scroll(&app))
+	testing.expect(t, scroll_to_id(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
 	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_SPACE_EN_TITLE))
 	testing.expect(t, app_click_control(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
 	testing.expect_value(t, app.cfg.space_after_english, false)
@@ -2075,6 +2099,7 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 
 	// Default predict is true; clicking toggle saves false, clicking again saves true.
 	testing.expect_value(t, app.cfg.predict, true)
+	testing.expect(t, scroll_to_id(&app, ID_TOGGLE_PREDICT))
 	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_PREDICT_TITLE))
 	testing.expect(t, app_click_control(&app, ID_TOGGLE_PREDICT))
 	testing.expect_value(t, app.cfg.predict, false)
@@ -2155,8 +2180,9 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 	// Verify clicking all 9 punctuation styles saves each to settings.json.
 	app.width = 720
 	app.height = 560
-	app_set_scroll(&app, app_max_scroll(&app))
+	testing.expect(t, scroll_to_id(&app, ID_PUNCT_KUTEN_TOUTEN))
 	for pi in 0 ..< 9 {
+		testing.expect(t, scroll_to_id(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi)))
 		testing.expect(t, app_click_control(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi)))
 		loaded := settings.load(sf_path, context.allocator)
 		testing.expect_value(t, loaded.settings.punctuation, settings.Punctuation(pi))
@@ -2193,6 +2219,7 @@ test_keys_page_record_conflicts_and_invalid_banner :: proc(t: ^testing.T) {
 		has_system_hotkeys_override  = true,
 		system_hotkeys_override      = sys_hk,
 		system_hotkey_count_override = 2,
+		has_user_dict_override       = true,
 	}))
 	defer app_destroy(&app)
 
@@ -2317,10 +2344,11 @@ test_auto_download_toggle_external_cancel_and_model_delete :: proc(t: ^testing.T
 
 	app: App
 	testing.expect(t, app_init(&app, App_Config{
-		initial_page  = .Settings,
-		manifest_path = fx.manifest_ok,
-		base_url      = fx.base_url,
-		unattended    = true,
+		initial_page           = .Settings,
+		manifest_path          = fx.manifest_ok,
+		base_url               = fx.base_url,
+		unattended             = true,
+		has_user_dict_override = true,
 	}))
 	defer app_destroy(&app)
 
@@ -2439,4 +2467,178 @@ test_auto_download_toggle_external_cancel_and_model_delete :: proc(t: ^testing.T
 
 	testing.expect(t, !app.models[0].installed, "model uninstalled after delete confirm")
 	testing.expect(t, model_fetch.is_model_user_deleted(app.paths.models_dir, app.models[0].entry.name), "user_deleted marker persisted")
+}
+
+@(test)
+test_settings_user_dict_sources_error_note_and_reveal :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-ui-ud-*", context.allocator)
+	if !testing.expect(t, terr == nil) do return
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	guard := set_temp_konbu_home(tmp_dir)
+	defer restore_konbu_home(&guard)
+
+	scroll_to_control :: proc(a: ^App, id: ui.ID) -> bool {
+		if _, ok := app_control_rect(a, id); ok {
+			return true
+		}
+		max_s := app_max_scroll(a)
+		for step in 0 ..= 20 {
+			app_set_scroll(a, max_s * f64(step) / 20.0)
+			if _, ok := app_control_rect(a, id); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	ui_test_reader :: proc(
+		bytes: []u8,
+		allocator: runtime.Allocator,
+	) -> (
+		entries: []engine.User_Dict_File_Entry,
+		errors: []engine.User_Dict_File_Error,
+		unknown_ignored: bool,
+		alloc_err: runtime.Allocator_Error,
+	) {
+		ent_d, _ := make([dynamic]engine.User_Dict_File_Entry, 0, 4, allocator)
+		err_d, _ := make([dynamic]engine.User_Dict_File_Error, 0, 2, allocator)
+		s := string(bytes)
+		lno := 0
+		pos := 0
+		for pos <= len(s) {
+			end := pos
+			for end < len(s) && s[end] != '\n' { end += 1 }
+			line := s[pos:end]
+			lno += 1
+			if len(line) > 0 && line != "[words]" {
+				if strings.has_prefix(line, "BAD") {
+					_, _ = append(&err_d, engine.User_Dict_File_Error{line = lno})
+				} else if eq := strings.index_byte(line, '='); eq > 0 {
+					_, _ = append(&ent_d, engine.User_Dict_File_Entry{
+						input  = line[:eq],
+						phrase = line[eq + 1:],
+						line   = lno,
+					})
+				}
+			}
+			if end >= len(s) do break
+			pos = end + 1
+		}
+		if len(ent_d) > 0 {
+			oe, _ := make([]engine.User_Dict_File_Entry, len(ent_d), allocator)
+			copy(oe, ent_d[:])
+			entries = oe
+		}
+		if len(err_d) > 0 {
+			oer, _ := make([]engine.User_Dict_File_Error, len(err_d), allocator)
+			copy(oer, err_d[:])
+			errors = oer
+		}
+		delete(ent_d)
+		delete(err_d)
+		return entries, errors, false, .None
+	}
+
+	has_label :: proc(app: ^App, sub: string) -> bool {
+		for lbl in app.labels {
+			if strings.contains(lbl.text, sub) do return true
+		}
+		return false
+	}
+
+	// 1. Absent dictionary.toml: shows macOS count, absent file status, and NO Finder button.
+	{
+		app: App
+		ok := app_init(&app, App_Config{
+			initial_page                   = .Settings,
+			manifest_path                  = "models/models.json",
+			unattended                     = true,
+			has_system_hotkeys_override    = true,
+			has_user_dict_override         = true,
+			macos_user_dict_count_override = 7,
+			has_user_dict_reader_override  = true,
+			user_dict_reader_override      = ui_test_reader,
+		})
+		if !testing.expect(t, ok) do return
+		defer app_destroy(&app)
+
+		app_set_scroll(&app, app_max_scroll(&app))
+		testing.expect(t, has_label(&app, "macOS ユーザ辞書: 7件"))
+		testing.expect(t, has_label(&app, "未作成"))
+		testing.expect(t, !scroll_to_control(&app, ID_REVEAL_USER_DICT_FILE))
+	}
+
+	// 2. Present dictionary.toml with line-3 error: shows both counts, exact `dictionary.toml: 3行目に誤り`
+	//    with NO file text, and Finder reveal button invokes hook with exact path!
+	dict_path, _ := filepath.join({tmp_dir, "dictionary.toml"}, context.allocator)
+	defer delete(dict_path)
+	content := "[words]\nよろ=よろしくお願いいたします。\nBAD SECRET_UI_VALUE\nおせわ=お世話になっております。\n"
+	testing.expect(t, os.write_entire_file(dict_path, transmute([]u8)content) == nil)
+
+	Reveal_Cap :: struct {
+		called: int,
+		path:   string,
+	}
+	cap := Reveal_Cap{}
+	reveal_cb :: proc(path: string, user: rawptr) -> bool {
+		c := (^Reveal_Cap)(user)
+		c.called += 1
+		c.path = path
+		return true
+	}
+
+	{
+		app: App
+		ok := app_init(&app, App_Config{
+			initial_page                   = .Settings,
+			manifest_path                  = "models/models.json",
+			unattended                     = true,
+			has_system_hotkeys_override    = true,
+			has_user_dict_override         = true,
+			macos_user_dict_count_override = 12,
+			has_user_dict_reader_override  = true,
+			user_dict_reader_override      = ui_test_reader,
+			reveal_in_finder_hook          = reveal_cb,
+			reveal_in_finder_user          = &cap,
+		})
+		if !testing.expect(t, ok) do return
+		defer app_destroy(&app)
+
+		app_set_scroll(&app, app_max_scroll(&app))
+		testing.expect(t, has_label(&app, "macOS ユーザ辞書: 12件"))
+		testing.expect(t, has_label(&app, "辞書ファイル: 2件"))
+		testing.expect(t, has_label(&app, "dictionary.toml: 3行目に誤り"))
+		testing.expect(t, !has_label(&app, "SECRET_UI_VALUE"))
+
+		testing.expect(t, scroll_to_control(&app, ID_REVEAL_USER_DICT_FILE))
+		testing.expect(t, app_click_control(&app, ID_REVEAL_USER_DICT_FILE))
+		testing.expect_value(t, cap.called, 1)
+		testing.expect_value(t, cap.path, dict_path)
+	}
+
+	// 3. Present dictionary.toml on disk WITHOUT a TOML reader (`reader == nil`):
+	//    per TASK.md Section 2b ("Without a reader the file counts as absent"), shows 未作成 and NO Finder button!
+	{
+		app: App
+		ok := app_init(&app, App_Config{
+			initial_page                   = .Settings,
+			manifest_path                  = "models/models.json",
+			unattended                     = true,
+			has_system_hotkeys_override    = true,
+			has_user_dict_override         = true,
+			macos_user_dict_count_override = 5,
+			has_user_dict_reader_override  = true,
+			user_dict_reader_override      = nil,
+		})
+		if !testing.expect(t, ok) do return
+		defer app_destroy(&app)
+
+		app_set_scroll(&app, app_max_scroll(&app))
+		testing.expect(t, has_label(&app, "macOS ユーザ辞書: 5件"))
+		testing.expect(t, has_label(&app, "未作成"))
+		testing.expect(t, !scroll_to_control(&app, ID_REVEAL_USER_DICT_FILE))
+	}
 }

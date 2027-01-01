@@ -55,7 +55,15 @@ TEXT_SETTINGS_SPACE_EN_TITLE :: "英語のあとに空白を入れる"
 TEXT_SETTINGS_SPACE_EN_SUB   :: "英単語を確定した直後に半角空白を1つ入れます（既定: オン）。記号のみ・日本語・URL・パス・メールアドレスのあとには入れません。"
 
 TEXT_SETTINGS_PREDICT_TITLE  :: "入力予測"
-TEXT_SETTINGS_PREDICT_SUB    :: "2文字以上の入力で手を止めたとき、確度の高い単語予測を1行の候補ウィンドウに表示します（Tab で確定、既定: オン）。選んだ単語の回数のみ記録し、入力文は保存しません。"
+TEXT_SETTINGS_PREDICT_SUB    :: "ユーザ辞書に一致する候補を入力中に薄い文字で即時表示します（Tab で確定、既定: オン）。入力内容は記録・学習しません。"
+
+TEXT_SETTINGS_UD_TITLE       :: "ユーザ辞書"
+TEXT_SETTINGS_UD_MACOS_FMT   :: "macOS ユーザ辞書: %d件（入力メニュー「ユーザ辞書を編集…」）"
+TEXT_SETTINGS_UD_FILE_FMT    :: "辞書ファイル: %d件"
+TEXT_SETTINGS_UD_FILE_ABSENT :: "辞書ファイル: 未作成（0件）"
+TEXT_SETTINGS_UD_PATH_FMT    :: "場所: %s"
+TEXT_SETTINGS_UD_REVEAL_BTN  :: "Finder で表示"
+TEXT_STATUS_UD_REVEAL_FAILED :: "Finder で辞書ファイルを表示できませんでした"
 
 TEXT_SETTINGS_LATIN_TITLE    :: "かな入力の英数キー"
 TEXT_SETTINGS_LATIN_SUB      :: "かな入力で記録する英数字・記号の文字（既定: イベントの文字／US 配列はキーコードと Shift から取得）"

@@ -190,8 +190,6 @@ adapter :: proc() -> model.Adapter {
 		score            = score_handle,
 		fits             = fits_handle,
 		generate         = generate_handle,
-		score_lm         = score_lm_handle,
-		continue_lm      = continue_lm_handle,
 	}
 }
 

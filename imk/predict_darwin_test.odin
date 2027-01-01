@@ -3,163 +3,991 @@
 package imk
 
 import "base:runtime"
+import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
-import NS "core:sys/darwin/Foundation"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import NS "core:sys/darwin/Foundation"
+import "base:intrinsics"
 import "konbu:core/compose"
 import "konbu:engine"
-import "konbu:model"
 import "konbu:panel"
 import "konbu:settings"
-import "konbu:worker"
-
-// Dedicated IMK tests for Word Prediction (candidate window only) and passed-key commit safety:
-// - Predictions appear exclusively in the one-line candidate window (`Panel_Mode.Predict`)
-//   beside the text with `Tab` as its hint. Marked text NEVER contains anything not typed.
-// - Measured rules hold: k >= 2 complete kana (Kana & Romaji), certainty >= 0.60, zero
-//   requests while keys arrive, at most one request per calm pause.
-// - Prediction vanishes on every interrupting event (typing, Backspace, Escape, Return, Space,
-//   focus loss, mode switch, commitComposition, session close, secure input, passthrough key,
-//   toggle live, predict=false), on client selection or marked-range change, and after a
-//   bounded time without the client answering.
-// - Every key passed on while a composition is open first commits what is shown (as a Command
-//   chord does), then goes to the client; idle, candidate-list, range-check, and notice
-//   meanings are preserved with zero text loss.
 
 @(private = "file")
-Predict_Test_Model :: struct {
-	mu:            sync.Mutex,
-	prefer_surf:   string,
-	high_cert:     bool,
-	attach_ending: string,
-	lm_calls:      int,
-}
-
-@(private = "file")
-g_ptm: Predict_Test_Model
-@(private = "file")
-g_pred_clock_ns: i64 = 20_000_000_000
-@(private = "file")
-g_pred_secure: bool = false
-
-@(private = "file")
-pred_clock_hook :: proc() -> i64 {
-	return g_pred_clock_ns
-}
-
-@(private = "file")
-pred_secure_hook :: proc() -> bool {
-	return g_pred_secure
-}
-
-@(private = "file")
-ptm_open :: proc(dir: string, allocator: runtime.Allocator) -> (model.Handle, model.Error) {
-	_ = dir; _ = allocator
-	return model.Handle(&g_ptm), .None
-}
-
-@(private = "file")
-ptm_close :: proc(h: model.Handle) { _ = h }
-
-@(private = "file")
-ptm_info :: proc(h: model.Handle) -> model.Info {
-	_ = h
-	return model.Info{name = "predict-mock", backend = "mock", max_tokens = 256, rank_deadline_ms = 5000}
-}
-
-@(private = "file")
-ptm_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
-	_ = h; _ = cancel
-	for i in 0 ..< len(r.candidates) {
-		out[i] = model.Score{log_prob = -4.0 - f32(i) * 0.5, kkc_log_prob = -4.0 - f32(i) * 0.5, has_kkc_log_prob = true, diverge_at = -1}
+build_user_dict_test_mock :: proc() -> Test_Mock_Dict {
+	entries := [?]Test_Dict_Entry{
+		{"よろ", "与呂", 3, 3, 2200},
+		{"よろしく", "宜しく", 3, 3, 1800},
+		{"おせわ", "お世話", 3, 3, 1500},
+		{"この", "この", 3, 3, 1100},
+		{"の", "の", 5, 5, 700},
+		{"は", "は", 5, 5, 700},
+		{"きょう", "今日", 3, 3, 1200},
+		{"かいぎ", "会議", 3, 3, 1500},
+		{"かいしゃ", "会社", 3, 3, 1600},
+		{"にほん", "日本", 3, 3, 1400},
+		{"にほんご", "日本語", 3, 3, 1300},
 	}
-	return .Done
+	rom := [?]Test_Romaji_Rule{
+		{"yo", "よ", ""}, {"ro", "ろ", ""}, {"si", "し", ""}, {"shi", "し", ""}, {"ku", "く", ""},
+		{"o", "お", ""}, {"se", "せ", ""}, {"wa", "わ", ""},
+		{"ko", "こ", ""}, {"no", "の", ""}, {"ha", "は", ""}, {"kyo", "きょ", ""}, {"u", "う", ""},
+		{"ka", "か", ""}, {"i", "い", ""}, {"gi", "ぎ", ""}, {"sha", "しゃ", ""},
+		{"ni", "に", ""}, {"ho", "ほ", ""}, {"nn", "ん", ""}, {"go", "ご", ""},
+		{"ma", "ま", ""}, {"chi", "ち", ""}, {"ne", "ね", ""}, {"e", "え", ""}, {"a", "あ", ""},
+		{"mo", "も", ""}, {"de", "で", ""}, {"ja", "じゃ", ""}, {"va", "ゔぁ", ""},
+		{"bu", "ぶ", ""}, {"to", "と", ""}, {"hi", "ひ", ""}, {"sa", "さ", ""}, {"pe", "ぺ", ""},
+	}
+	return build_test_mock_dict(entries[:], rom[:])
 }
 
-@(private = "file")
-ptm_score_lm :: proc(h: model.Handle, r: model.LM_Request, cancel: ^u32, out: []model.LM_Score) -> model.Status {
-	_ = h; _ = cancel
-	sync.mutex_lock(&g_ptm.mu)
-	pref := g_ptm.prefer_surf
-	high := g_ptm.high_cert
-	g_ptm.lm_calls += 1
-	sync.mutex_unlock(&g_ptm.mu)
-	for cand, i in r.candidates {
-		lp := f32(-6.5)
-		if high && len(pref) > 0 && cand == pref {
-			lp = -0.2
-		} else if !high {
-			lp = -5.0
+// 1. User-dictionary-only instant prediction (no general dict/LM/learning), typing-on without flicker,
+//    non-fitting dismiss, line-break skip, Space exact-input `ユーザ辞書` first, `predict` setting toggle.
+@(test)
+test_user_dict_predict_instant_no_model_no_pause_and_space_list :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"よろ", "よろしくお願いいたします。"},
+		{"よろしく", "よろしくお願い申し上げます。"},
+		{"omw", "On my way!"},
+		{"@", "user@example.com"},
+		{"かいぎょう", "一行目\n二行目"},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
+	controller_activate(ctl)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+
+	// A. General dictionary words ("かい" -> "会議"/"会社", "にほん" -> "日本語") produce ZERO predictions!
+	testing.expect(t, send_ascii_string(ctl, "kai"))
+	testing.expect(t, !entry.sess.predict.visible)
+	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	cands_gen, _ := engine.session_seg_candidates(&entry.sess)
+	for cd in cands_gen {
+		testing.expect(t, cd.kind != .User_Dict)
+		testing.expect(t, cd.surface != "会議" && cd.surface != "会社")
+	}
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// B. Line-break user-dict entry ("かいぎょう" -> "一行目\n二行目") is NEVER predicted.
+	testing.expect(t, send_ascii_string(ctl, "kaigyo"))
+	testing.expect(t, !entry.sess.predict.visible)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// C. Instant user-dict prediction on 2nd kana ("yoro" -> "よろ") WITHOUT model and WITHOUT calm pause!
+	testing.expect(t, send_ascii_string(ctl, "yo"))
+	testing.expect(t, !entry.sess.predict.visible) // 1 kana non-exact does not show
+	testing.expect(t, send_ascii_string(ctl, "ro"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+	testing.expect_value(t, entry.sess.predict.phrase, "よろしくお願いいたします。")
+	// Marked text NEVER contains the unaccepted prediction!
+	testing.expect(t, !strings.contains(host_marked_text(&fc), "よろしくお願いいたします。"))
+
+	// Typing on ("s", "i" -> "よろし") switches cleanly to "よろしくお願い申し上げます。" without flicker!
+	testing.expect(t, send_ascii_string(ctl, "si"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.sess.predict.phrase, "よろしくお願い申し上げます。")
+	// Non-fitting key ("a" -> "よろしあ") disappears immediately with that key (0 extra calls)!
+	fake_client_reset_call_counts(&fc)
+	testing.expect(t, send_ascii_string(ctl, "a"))
+	testing.expect(t, !entry.sess.predict.visible)
+	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+	testing.expect_value(t, fake_client_total_calls(&fc), 1)
+
+	// Return commits ONLY typed conversion, NEVER the dismissed prediction!
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect(t, !strings.contains(fake_client_text(&fc), "よろしくお願"))
+
+	// D. Tab accepts the exact visible phrase and confirms it into the document.
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+	testing.expect(t, !entry.sess.predict.visible)
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "よろしくお願いいたします。"))
+
+	// E. Non-kana entry ("omw" -> "On my way!") and 1-char exact ("@" -> "user@example.com").
+	testing.expect(t, send_ascii_string(ctl, "om"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.sess.predict.phrase, "On my way!")
+	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+	testing.expect(t, strings.contains(fake_client_text(&fc), "On my way!"))
+
+	testing.expect(t, send_ascii_string(ctl, "@"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.sess.predict.phrase, "user@example.com")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// F. Disabling `predict` turns off light prediction while Space STILL shows `ユーザ辞書` first!
+	session_table_set_predict_enabled(st, false)
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expect(t, !entry.sess.predict.visible)
+	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+	// Live conversion did NOT put user dict into marked text!
+	testing.expect(t, !strings.contains(host_marked_text(&fc), "よろしくお願いいたします。"))
+	// Space opens candidate list with exact user-dict entry FIRST, marked `ユーザ辞書`.
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	cands_ud, foc_ud := engine.session_seg_candidates(&entry.sess)
+	testing.expect_value(t, foc_ud, 0)
+	testing.expect(t, len(cands_ud) >= 2)
+	testing.expect_value(t, cands_ud[0].kind, engine.Seg_Candidate_Kind.User_Dict)
+	testing.expect_value(t, cands_ud[0].surface, "よろしくお願いいたします。")
+	testing.expect_value(t, seg_cand_annotation(cands_ud[0].kind), "ユーザ辞書")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect(t, strings.has_suffix(fake_client_text(&fc), "よろしくお願いいたします。"))
+}
+
+// 2. Live reload of user dictionary without restart + secure field refusal.
+@(test)
+test_user_dict_live_reload_without_restart_and_secure_field :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	@(static) ud_secure: bool
+	ud_secure = false
+	sec_fn :: proc() -> bool { return ud_secure }
+
+	Provider_State :: struct {
+		version: int,
+		calls:   int,
+	}
+	pstate := Provider_State{version = 1}
+	provider_fn :: proc(ctx: rawptr, alloc: runtime.Allocator) -> ([]engine.User_Dict_Input_Entry, bool, bool) {
+		ps := (^Provider_State)(ctx)
+		ps.calls += 1
+		arr, _ := make([]engine.User_Dict_Input_Entry, 1, alloc)
+		if ps.version == 1 {
+			arr[0] = {input = "よろ", phrase = "第一版です。"}
+		} else {
+			arr[0] = {input = "よろ", phrase = "更新後の文章です。"}
 		}
-		out[i] = model.LM_Score{
-			cand_log_prob  = lp,
-			right_log_prob = 0,
-			token_count    = 2,
+		return arr, false, true
+	}
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	st.is_secure_input = sec_fn
+	testing.expect(t, session_table_set_user_dict_provider(st, provider_fn, &pstate, load_sync = true))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
+	controller_activate(ctl)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	entry, _ := session_table_lookup(st, id)
+
+	// Version 1 active.
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.sess.predict.phrase, "第一版です。")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// Change notification reloads dictionary WITHOUT restart!
+	pstate.version = 2
+	session_table_notify_user_dict_changed(st, sync_reload = true)
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.sess.predict.phrase, "更新後の文章です。")
+
+	// Entering secure field immediately dismisses prediction and never shows or reloads in secure mode.
+	calls_before_sec := pstate.calls
+	ud_secure = true
+	testing.expect(t, !send_ascii_string(ctl, "a"))
+	testing.expect(t, !entry.sess.predict.visible)
+	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+	session_table_request_user_dict_reload(st)
+	testing.expect_value(t, pstate.calls, calls_before_sec)
+}
+
+// 3. Inline overlay across Ghostty ({0,n} marked, {0,0} sel, single preedit rect), multi-line,
+//    right-side text fallback, screen edge, custom take_prediction chord, scroll drift, and click-through.
+@(test)
+test_inline_overlay_ghostty_multiline_fallback_custom_chord_and_dismiss :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	@(static) ov_clock_ns: i64
+	ov_clock_ns = 10_000_000_000
+	clk :: proc() -> i64 { return ov_clock_ns }
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	st.now_mono_ns = clk
+
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"よろ", "よろしくお願いいたします。"},
+		{"おせわ", "お世話になっております。"},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
+
+	// A. Ghostty 1.4.0 style client: {0, n} marked range, {0, 0} selection, single full-preedit rect.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                         = "com.mitchellh.ghostty",
+			no_document_access                = true,
+			fixed_selected_range_while_marked = true,
+			fixed_selected_range              = UTF16_Range{location = 0, length = 0},
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 120, y = 300, w = 48, h = 22} // whole preedit rect
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		testing.expect(t, send_ascii_string(ctl, "yoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		testing.expect(t, panel.inline_ignores_mouse_events(&st.inline_predict))
+		// Placed directly at right edge of preedit rect (120 + 48 = 168).
+		testing.expect_value(t, panel.inline_last_frame(&st.inline_predict).x, 168.0)
+		// Tab accepts exact visible phrase even with Ghostty's {0, 0} selection!
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+		testing.expect_value(t, fake_client_text(&fc), "よろしくお願いいたします。")
+	}
+
+	// B. Multi-line marked text: verifies firstRectForCharacterRange queries `{end-1, 1}`!
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "一行目\n", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 150, y = 260, w = 16, h = 24}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		testing.expect(t, send_ascii_string(ctl, "kyouhayoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		// Must have queried the LAST UTF-16 unit of marked text `{marked_end - 1, 1}`!
+		exp_end := fc.marked_start_u16 + fc.marked_len_u16
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{location = u64(exp_end - 1), length = 1})
+
+		// Client scroll / window move (> 2 pt drift) causes Tab to dismiss instead of accepting!
+		fc.first_rect.y += 40
+		testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+		testing.expect(t, !entry.sess.predict.visible)
+		testing.expect(t, !strings.contains(fake_client_text(&fc), "よろしくお願いいたします。"))
+	}
+
+	// C. Text right of cursor on same line -> falls back to styled one-line candidate window (`Panel_Mode.Predict`).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "前。続き", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.sel_start_u16 = 2 // cursor between "前。" and "続き" on same line
+		fc.sel_len_u16 = 0
+		fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		testing.expect(t, send_ascii_string(ctl, "yoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+	}
+
+	// D. Configured custom `take_prediction` chord (`Control+E`): badge shows "Control+E", Tab does NOT accept.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+		c := fake_client_table(&fc)
+
+		custom_keys := settings.default_keys()
+		custom_keys[.Take_Prediction] = settings.Key_Binding{
+			chords = {0 = {keycode = settings.VK_E, mods = {.Control}}},
+			count  = 1,
+		}
+		st.keys = custom_keys
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		testing.expect(t, send_ascii_string(ctl, "yoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, panel.inline_key_label(&st.inline_predict), "Control+E")
+		// Pressing Control+E accepts the exact visible phrase!
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("e", settings.VK_E, NSEVENT_MOD_CONTROL)))
+		testing.expect_value(t, fake_client_text(&fc), "よろしくお願いいたします。")
+		st.keys = settings.default_keys()
+	}
+
+	// E. Multi-line document with `context = false`: captures marked start location lazily without
+	//    reading document text so `firstRectForCharacterRange` queries `{marked_end - 1, 1}` on line 3
+	//    (NOT `{1, 1}` on line 1), and caches it so typing on stays <= +1 client call per key!
+	{
+		prev_ctx := st.use_context
+		st.use_context = false
+		defer func_restore_ctx(st, prev_ctx)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "一行目のテキストです。\n二行目のテキストです。\n", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 180, y = 200, w = 16, h = 22}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		testing.expect(t, send_ascii_string(ctl, "yoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		exp_end := fc.marked_start_u16 + fc.marked_len_u16
+		testing.expect(t, fc.marked_start_u16 >= 20)
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{location = u64(exp_end - 1), length = 1})
+
+		// Typing on (`s`) reuses cached `comp_start_loc`: 0 extra `markedRange` calls, <= 2 calls total!
+		mr_before := fc.marked_range_calls
+		fake_client_reset_call_counts(&fc)
+		testing.expect(t, send_ascii_string(ctl, "s"))
+		testing.expect_value(t, fc.marked_range_calls, 0)
+		_ = mr_before
+		testing.expect(t, fake_client_total_calls(&fc) <= 2)
+		testing.expect_value(t, fc.string_from_calls, 0)
+	}
+}
+
+@(private = "file")
+func_restore_ctx :: proc(st: ^Session_Table, prev: bool) {
+	if st != nil do st.use_context = prev
+}
+
+// 4. Joined English word splitting: Romaji + Kana + mixed span inside Japanese + calm-pause prefetch +
+//    <= 30 ms Space wait + late arrival without moving focused row + failing checker + secure field.
+@(test)
+test_english_split_imk_prefetch_timeout_late_and_secure :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	Spell_Mock :: struct {
+		mu:       sync.Mutex,
+		cond:     sync.Cond,
+		block:    bool,
+		fail:     bool,
+		calls:    int,
+	}
+	@(static) sm: Spell_Mock
+	sm = {}
+
+	mock_check :: proc(ctx: rawptr, word: string) -> (bool, bool) {
+		m := (^Spell_Mock)(ctx)
+		sync.mutex_lock(&m.mu)
+		m.calls += 1
+		for m.block {
+			_ = sync.cond_wait_with_timeout(&m.cond, &m.mu, 5 * time.Millisecond)
+		}
+		fail := m.fail
+		sync.mutex_unlock(&m.mu)
+		if fail do return false, false
+		switch word {
+		case "machine", "learning", "this", "is", "pen", "github", "actions", "git", "commit",
+		     "java", "script", "javascript", "screenshot", "laptop", "model":
+			return true, true
+		}
+		return false, true
+	}
+	mock_guesses :: proc(ctx: rawptr, word: string, out_bufs: [][]u8, out_lens: []int) -> (int, bool) {
+		m := (^Spell_Mock)(ctx)
+		sync.mutex_lock(&m.mu)
+		fail := m.fail
+		sync.mutex_unlock(&m.mu)
+		if fail do return 0, false
+		if strings.equal_fold(word, "machinelearning") {
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("machine learning"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("machine-learning"))
+			return 2, true
+		}
+		return 0, true
+	}
+
+	@(static) sp_clock_ns: i64
+	sp_clock_ns = 10_000_000_000
+	sp_clk :: proc() -> i64 { return sp_clock_ns }
+	@(static) sp_secure: bool
+	sp_secure = false
+	sp_sec :: proc() -> bool { return sp_secure }
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	st.now_mono_ns = sp_clk
+	st.is_secure_input = sp_sec
+	st.space_after_english = true
+
+	testing.expect(t, session_table_set_spell_checker(st, engine.Spell_Checker{
+		ctx        = &sm,
+		check_word = mock_check,
+		guesses    = mock_guesses,
+	}, space_wait_ms = 30))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
+	controller_activate(ctl)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	entry, _ := session_table_lookup(st, id)
+
+	// A. Zero spell-checker calls on typing keys; calm pause prefetches off the key path!
+	testing.expect(t, send_ascii_string(ctl, "machinelearning"))
+	sync.mutex_lock(&sm.mu)
+	calls_on_keys := sm.calls
+	sync.mutex_unlock(&sm.mu)
+	testing.expect_value(t, calls_on_keys, 0)
+	// Live conversion NEVER adds spaces by itself!
+	testing.expect(t, !strings.contains(host_marked_text(&fc), "machine learning"))
+
+	// Calm pause triggers background prefetch.
+	sp_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+	session_calm_timer_poll(st)
+	time.sleep(15 * time.Millisecond)
+
+	// Space hits cache (0 ms) -> `machine learning`, `machinelearning`, `machine-learning`!
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	cands, foc := engine.session_seg_candidates(&entry.sess)
+	testing.expect_value(t, foc, 0)
+	testing.expect(t, len(cands) >= 3)
+	testing.expect_value(t, cands[0].surface, "machine learning")
+	testing.expect_value(t, cands[1].surface, "machinelearning")
+	testing.expect_value(t, cands[2].surface, "machine-learning")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(&fc), "machine learning ")
+
+	// B. Slow spell checker (> 30 ms): Space returns within bounded wait without moving focused row
+	//    when the late answer arrives on the main queue!
+	spell_host_clear_cache(st)
+	sync.mutex_lock(&sm.mu)
+	sm.block = true
+	sync.mutex_unlock(&sm.mu)
+
+	testing.expect(t, send_ascii_string(ctl, "thisisapen"))
+	t0 := time.tick_now()
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	wait_ms := f64(time.duration_nanoseconds(time.tick_since(t0))) / 1e6
+	testing.expectf(t, wait_ms < 120.0, "expected bounded Space wait ~30 ms, got %.1f ms", wait_ms)
+
+	cands_before, foc_before := engine.session_seg_candidates(&entry.sess)
+	foc_surf_before := strings.clone(cands_before[foc_before].surface)
+	defer delete(foc_surf_before)
+
+	// Unblock slow spell checker and pump main queue -> late answer added WITHOUT moving focused row!
+	sync.mutex_lock(&sm.mu)
+	sm.block = false
+	sync.cond_broadcast(&sm.cond)
+	sync.mutex_unlock(&sm.mu)
+	dl := time.tick_add(time.tick_now(), 500 * time.Millisecond)
+	for time.tick_diff(time.tick_now(), dl) > 0 {
+		pump_main_runloop(0.005)
+		sync.mutex_lock(&st.spell_host.mu)
+		applied := st.spell_host.late_applied
+		sync.mutex_unlock(&st.spell_host.mu)
+		if applied > 0 do break
+	}
+	cands_after, foc_after := engine.session_seg_candidates(&entry.sess)
+	testing.expect_value(t, foc_after, foc_before)
+	testing.expect_value(t, cands_after[foc_after].surface, foc_surf_before)
+	found_late := false
+	for cd in cands_after {
+		if cd.surface == "this is a pen" { found_late = true }
+	}
+	testing.expect(t, found_late)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// C. Failing spell checker loses nothing.
+	spell_host_clear_cache(st)
+	sync.mutex_lock(&sm.mu)
+	sm.fail = true
+	sync.mutex_unlock(&sm.mu)
+	testing.expect(t, send_ascii_string(ctl, "konbu"))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect(t, strings.contains(fake_client_text(&fc), "konbu") || len(fake_client_text(&fc)) > 0)
+
+	// D. Secure field NEVER calls spell checker.
+	spell_host_clear_cache(st)
+	sync.mutex_lock(&sm.mu)
+	sm.fail = false
+	calls_before_sec := sm.calls
+	sync.mutex_unlock(&sm.mu)
+	sp_secure = true
+	_ = send_ascii_string(ctl, "machinelearning")
+	_ = send_key(ctl, engine.Key{kind = .Space})
+	sync.mutex_lock(&sm.mu)
+	calls_after_sec := sm.calls
+	sync.mutex_unlock(&sm.mu)
+	testing.expect_value(t, calls_after_sec, calls_before_sec)
+
+	// E. Classic mode (`live = false`) calm-pause prefetches English splits off the key path,
+	//    and segment resize (`Shift+Left`/`Shift+Right`) in `.Choose` re-runs split lookup!
+	sp_secure = false
+	spell_host_clear_cache(st)
+	st.live_default = false
+	entry.sess.comp.live = false
+	{
+		sync.mutex_lock(&sm.mu)
+		calls_before := sm.calls
+		sync.mutex_unlock(&sm.mu)
+
+		testing.expect(t, send_ascii_string(ctl, "machinelearning"))
+		sync.mutex_lock(&sm.mu)
+		calls_on_classic_keys := sm.calls
+		sync.mutex_unlock(&sm.mu)
+		testing.expect_value(t, calls_on_classic_keys, calls_before)
+
+		sp_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		dl_cl := time.tick_add(time.tick_now(), 500 * time.Millisecond)
+		for time.tick_diff(time.tick_now(), dl_cl) > 0 {
+			sync.mutex_lock(&sm.mu)
+			c_now := sm.calls
+			sync.mutex_unlock(&sm.mu)
+			if c_now > calls_before do break
+			time.sleep(2 * time.Millisecond)
+		}
+		time.sleep(10 * time.Millisecond)
+
+		sync.mutex_lock(&sm.mu)
+		calls_after_classic_pause := sm.calls
+		sync.mutex_unlock(&sm.mu)
+		testing.expect(t, calls_after_classic_pause > calls_before)
+
+		// Classic mode: 1st Space converts, 2nd Space opens the candidate list (hits prefetched cache!).
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		cands_cl, _ := engine.session_seg_candidates(&entry.sess)
+		if testing.expect(t, len(cands_cl) >= 3) {
+			testing.expect_value(t, cands_cl[0].surface, "machine learning")
+		}
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		pump_main_runloop(0.02)
+	}
+}
+
+// 5. Randomized invariant script: document + marked text = ONLY what was typed, converted, or taken,
+//    NEVER a prediction that was not taken!
+@(test)
+test_randomized_invariant_no_unaccepted_prediction_leaks :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	SECRET_PRED :: "未採用予測フレーズ禁止文字列"
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"よろ", SECRET_PRED},
+		{"おせわ", SECRET_PRED},
+		{"omw", SECRET_PRED},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
+
+	words := [?]string{"yoro", "osewa", "kyouhayoro", "omw", "konbu", "kaiseki"}
+	rng_st := rand.create(0x20270101_cafe1234)
+	rng := rand.default_random_generator(&rng_st)
+
+	saw_visible := false
+	saw_taken := false
+
+	for trial in 0 ..< 50 {
+		ghostty := (trial % 3) == 0
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                         = "com.mitchellh.ghostty" if ghostty else "com.apple.TextEdit",
+			no_document_access                = ghostty,
+			fixed_selected_range_while_marked = ghostty,
+			fixed_selected_range              = UTF16_Range{location = 0, length = 0},
+		}))
+		fc.first_rect = Rect{x = 120, y = 300, w = 24, h = 22}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		took_secret := false
+		w := words[trial % len(words)]
+		for ch in w {
+			_ = send_key(ctl, engine.Key{kind = .Char, r = ch, latin = u8(ch)})
+			if entry.sess.predict.visible {
+				saw_visible = true
+			}
+			// Marked text MUST NEVER contain SECRET_PRED while in Edit!
+			testing.expect(t, !strings.contains(host_marked_text(&fc), SECRET_PRED))
+			if !took_secret {
+				testing.expect(t, !strings.contains(fake_client_text(&fc), SECRET_PRED))
+			}
+			inv_ok, _ := session_entry_check_invariant(entry)
+			testing.expect(t, inv_ok)
+		}
+
+		action := int(rand.int_max(6, rng))
+		switch action {
+		case 0: // Return (must NOT commit unaccepted prediction!)
+			_ = send_key(ctl, engine.Key{kind = .Enter})
+		case 1: // Tab (explicitly takes prediction if visible)
+			if entry.sess.predict.visible {
+				if controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)) {
+					took_secret = true
+					saw_taken = true
+				}
+			} else {
+				_ = controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0))
+			}
+		case 2: // Escape + Escape
+			_ = send_key(ctl, engine.Key{kind = .Escape})
+			_ = send_key(ctl, engine.Key{kind = .Escape})
+		case 3: // Backspace + Enter
+			_ = send_key(ctl, engine.Key{kind = .Backspace})
+			_ = send_key(ctl, engine.Key{kind = .Enter})
+		case 4: // Focus loss (`deactivateServer:`)
+			controller_deactivate(ctl)
+		case 5: // `commitComposition:`
+			controller_commit(ctl)
+		}
+
+		if !took_secret {
+			testing.expectf(t, !strings.contains(fake_client_text(&fc), SECRET_PRED),
+				"trial=%d action=%d leaked unaccepted prediction into document: %q", trial, action, fake_client_text(&fc))
+		}
+		inv_ok, _ := session_entry_check_invariant(entry)
+		testing.expect(t, inv_ok)
+
+		_ = session_set_client_override(st, id, nil)
+		controller_will_close(ctl)
+		release_controller(ctl)
+		fake_client_destroy(&fc)
+	}
+	testing.expect(t, saw_visible)
+	testing.expect(t, saw_taken)
+}
+
+// 6. Section 2b (dictionary.toml via injected reader): activation reload on mtime/size/inode/rename/symlink,
+//    zero file reads on key press, file entries before macOS without duplicates, line-3 error notice in input menu
+//    (`dictionary.toml: 3行目に誤り`, no file text), good entries kept, never read in secure fields.
+@(test)
+test_user_dict_toml_file_imk_activation_menu_and_priority :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	@(static) ud_reader_calls: int
+	ud_reader_calls = 0
+
+	fake_toml_reader :: proc(
+		bytes: []u8,
+		allocator: runtime.Allocator,
+	) -> (
+		entries: []engine.User_Dict_File_Entry,
+		errors: []engine.User_Dict_File_Error,
+		unknown_ignored: bool,
+		alloc_err: runtime.Allocator_Error,
+	) {
+		ud_reader_calls += 1
+		ent_d, _ := make([dynamic]engine.User_Dict_File_Entry, 0, 8, allocator)
+		err_d, _ := make([dynamic]engine.User_Dict_File_Error, 0, 4, allocator)
+		s := string(bytes)
+		lno := 0
+		pos := 0
+		for pos <= len(s) {
+			end := pos
+			for end < len(s) && s[end] != '\n' { end += 1 }
+			line := s[pos:end]
+			lno += 1
+			if len(line) > 0 && line != "[words]" {
+				if strings.has_prefix(line, "BAD") {
+					_, _ = append(&err_d, engine.User_Dict_File_Error{line = lno})
+				} else if eq := strings.index_byte(line, '='); eq > 0 {
+					_, _ = append(&ent_d, engine.User_Dict_File_Entry{
+						input  = line[:eq],
+						phrase = line[eq + 1:],
+						line   = lno,
+					})
+				}
+			}
+			if end >= len(s) do break
+			pos = end + 1
+		}
+		if len(ent_d) > 0 {
+			out_e, _ := make([]engine.User_Dict_File_Entry, len(ent_d), allocator)
+			copy(out_e, ent_d[:])
+			entries = out_e
+		}
+		if len(err_d) > 0 {
+			out_er, _ := make([]engine.User_Dict_File_Error, len(err_d), allocator)
+			copy(out_er, err_d[:])
+			errors = out_er
+		}
+		delete(ent_d)
+		delete(err_d)
+		return entries, errors, false, .None
+	}
+
+	macos_provider :: proc(
+		ctx: rawptr,
+		allocator: runtime.Allocator,
+	) -> (entries: []engine.User_Dict_Input_Entry, owned_strings: bool, ok: bool) {
+		_ = ctx
+		arr, _ := make([]engine.User_Dict_Input_Entry, 2, allocator)
+		arr[0] = {"よろ", "ファイル側と重複するフレーズ"} // overridden/ordered behind file entry
+		arr[1] = {"よろ", "macOS側の別フレーズ"}
+		return arr, false, true
+	}
+
+	tmp_dir, terr := os.make_directory_temp("", "konbu-imk-toml-*", context.allocator)
+	if !testing.expect(t, terr == nil) do return
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	dict_path, _ := filepath.join({tmp_dir, "dictionary.toml"}, context.allocator)
+	defer delete(dict_path)
+	tmp_new, _ := filepath.join({tmp_dir, "dictionary.toml.tmp"}, context.allocator)
+	defer delete(tmp_new)
+
+	// Line 3 is BAD (secret text must never appear in menu!), lines 2 and 4 are good.
+	initial := "[words]\nよろ=ファイル側と重複するフレーズ\nBAD SECRET_TOML_TEXT\nおせわ=お世話になっております。\n"
+	testing.expect(t, os.write_entire_file(dict_path, transmute([]u8)initial) == nil)
+
+	@(static) f_secure: bool
+	f_secure = false
+	f_sec_fn :: proc() -> bool { return f_secure }
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	st.is_secure_input = f_sec_fn
+
+	testing.expect(t, session_table_set_user_dict_provider(st, macos_provider, nil, load_sync = false))
+	testing.expect(t, session_table_configure_user_dict_file(st, dict_path, fake_toml_reader, load_sync = true))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
+	controller_activate(ctl)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	entry, _ := session_table_lookup(st, id)
+
+	// 1. Input menu shows exact `dictionary.toml: 3行目に誤り` with NO file text!
+	menu_ptr := controller_menu(ctl)
+	testing.expect(t, menu_ptr != nil)
+	found_note := false
+	leaked_secret := false
+	if menu_ptr != nil {
+		pool := NS.AutoreleasePool.alloc()->init()
+		defer pool->drain()
+		cnt := intrinsics.objc_send(NS.Integer, (^NS.Object)(menu_ptr), "numberOfItems")
+		for idx := NS.Integer(0); idx < cnt; idx += 1 {
+			item := intrinsics.objc_send(^NS.Object, (^NS.Object)(menu_ptr), "itemAtIndex:", idx)
+			if item == nil do continue
+			title_obj := intrinsics.objc_send(rawptr, item, "title")
+			tbuf: [256]u8
+			if tstr, tok := copy_nsstring_utf8(title_obj, tbuf[:]); tok {
+				if tstr == "dictionary.toml: 3行目に誤り" {
+					found_note = true
+					testing.expect(t, !intrinsics.objc_send(bool, item, "isEnabled"))
+				}
+				if strings.contains(tstr, "SECRET_TOML_TEXT") {
+					leaked_secret = true
+				}
+			}
 		}
 	}
-	return .Done
-}
+	testing.expect(t, found_note)
+	testing.expect(t, !leaked_secret)
 
-@(private = "file")
-ptm_continue_lm :: proc(
-	h: model.Handle,
-	r: model.Continue_Request,
-	cancel: ^u32,
-	out: ^model.Continue_Result,
-	allocator: runtime.Allocator,
-) -> model.Status {
-	_ = h; _ = r; _ = cancel
-	sync.mutex_lock(&g_ptm.mu)
-	ending := g_ptm.attach_ending
-	sync.mutex_unlock(&g_ptm.mu)
-	out^ = {}
-	if len(ending) == 0 {
-		return .Done
+	// 2. Typing keys NEVER invokes the file reader! And file entries come before macOS without duplicates.
+	calls_before_keys := ud_reader_calls
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expect_value(t, ud_reader_calls, calls_before_keys)
+	testing.expect(t, entry.sess.predict.visible)
+	testing.expect_value(t, entry.sess.predict.phrase, "ファイル側と重複するフレーズ")
+
+	// Space shows file entry first, then distinct macOS entry, with duplicate removed!
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+	cands, _ := engine.session_seg_candidates(&entry.sess)
+	testing.expect(t, len(cands) >= 2)
+	testing.expect_value(t, cands[0].surface, "ファイル側と重複するフレーズ")
+	testing.expect_value(t, cands[0].kind, engine.Seg_Candidate_Kind.User_Dict)
+	testing.expect_value(t, cands[1].surface, "macOS側の別フレーズ")
+	testing.expect_value(t, cands[1].kind, engine.Seg_Candidate_Kind.User_Dict)
+	// Ensure no duplicate of `ファイル側と重複するフレーズ` exists.
+	dup_cnt := 0
+	for cd in cands {
+		if cd.surface == "ファイル側と重複するフレーズ" { dup_cnt += 1 }
 	}
-	ct := model.Continue_Token{log_prob = -0.05, len = u8(min(len(ending), len(model.Continue_Token{}.piece)))}
-	copy(ct.piece[:ct.len], transmute([]u8)ending[:ct.len])
-	out.tokens[0] = ct
-	out.token_count = 1
-	out.text, _ = strings.clone(ending, allocator)
-	return .Done
-}
+	testing.expect_value(t, dup_cnt, 1)
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 
-@(private = "file")
-ptm_adapter :: proc() -> model.Adapter {
-	return model.Adapter{
-		name             = "predict-mock",
-		rank_deadline_ms = 5000,
-		open             = ptm_open,
-		close            = ptm_close,
-		info             = ptm_info,
-		score            = ptm_score,
-		score_lm         = ptm_score_lm,
-		continue_lm      = ptm_continue_lm,
+	// 3. Atomic rename (editor save) detected at next activation -> reloads without restart and clears error note!
+	updated := "[words]\nよろ=改訂版フレーズ！\n"
+	testing.expect(t, os.write_entire_file(tmp_new, transmute([]u8)updated) == nil)
+	c_new := strings.clone_to_cstring(tmp_new)
+	defer delete(c_new)
+	c_dst := strings.clone_to_cstring(dict_path)
+	defer delete(c_dst)
+	testing.expect(t, posix.rename(c_new, c_dst) == 0)
+
+	// Re-activate while NOT secure -> triggers background reload; pump main runloop until installed.
+	reloads_before := st.user_dict_reloads
+	controller_deactivate(ctl)
+	controller_activate(ctl)
+	dl := time.tick_add(time.tick_now(), 500 * time.Millisecond)
+	for time.tick_diff(time.tick_now(), dl) > 0 {
+		pump_main_runloop(0.005)
+		if st.user_dict_reloads > reloads_before do break
 	}
+	testing.expect(t, st.user_dict_reloads > reloads_before)
+	testing.expect_value(t, st.user_dict_file_status.note_kind, engine.User_Dict_File_Note_Kind.None)
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expect_value(t, entry.sess.predict.phrase, "改訂版フレーズ！")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// 4. Activation in a secure field NEVER reads or reloads `dictionary.toml`!
+	testing.expect(t, os.write_entire_file(tmp_new, transmute([]u8)string("[words]\nよろ=シークレット中\n")) == nil)
+	testing.expect(t, posix.rename(c_new, c_dst) == 0)
+	calls_before_sec := ud_reader_calls
+	f_secure = true
+	controller_deactivate(ctl)
+	controller_activate(ctl)
+	pump_main_runloop(0.02)
+	testing.expect_value(t, ud_reader_calls, calls_before_sec)
 }
 
 @(private = "file")
-pred_sync_handoff :: proc(res: ^worker.Result, cb: worker.Result_Proc, sink_ctx: rawptr) {
-	// Deliver via main dispatch so worker thread never touches main-thread Session_Table directly.
-	worker.dispatch_to_main_queue(res, cb, sink_ctx)
-}
-
-@(private = "file")
-build_predict_imk_dict :: proc() -> Test_Mock_Dict {
+build_kept_imk_dict :: proc() -> Test_Mock_Dict {
 	entries := [?]Test_Dict_Entry{
 		{"か", "蚊", 3, 3, 1800},
 		{"かい", "貝", 3, 3, 2100},
 		{"かい", "会", 3, 3, 2150},
 		{"かいぎ", "会議", 3, 3, 1700},
-		{"かいしゃ", "会社", 3, 3, 1750},
-		{"かいせき", "解析", 3, 3, 1850},
-		{"かいとう", "回答", 3, 3, 1900},
-		{"かいぜん", "改善", 3, 3, 1950},
-		{"かいはつ", "開発", 3, 3, 1980},
 		{"にほん", "日本", 3, 3, 1600},
 		{"にほん", "二本", 3, 3, 1680},
 		{"にほんご", "日本語", 3, 3, 1650},
@@ -176,34 +1004,6 @@ build_predict_imk_dict :: proc() -> Test_Mock_Dict {
 }
 
 @(private = "file")
-wait_predict_idle_and_pump :: proc(st: ^Session_Table, max_ms := 250) {
-	w := session_table_worker(st)
-	dl := time.tick_add(time.tick_now(), time.Duration(max_ms) * time.Millisecond)
-	for time.tick_diff(time.tick_now(), dl) > 0 {
-		pump_main_runloop(0.002)
-		if w == nil {
-			return
-		}
-		sn := worker.snapshot(w)
-		if sn.waiting == 0 && sn.running == 0 {
-			pump_main_runloop(0.005)
-			return
-		}
-		time.sleep(1 * time.Millisecond)
-	}
-	pump_main_runloop(0.01)
-}
-
-@(private = "file")
-fire_pause_and_deliver :: proc(st: ^Session_Table) {
-	// Wait for Round 1 to finish first if running, then advance past calm pause (130 ms) and drain PREDICT_ROUND.
-	wait_predict_idle_and_pump(st)
-	g_pred_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
-	session_calm_timer_poll(st)
-	wait_predict_idle_and_pump(st)
-}
-
-@(private = "file")
 send_event_to_real_fake_client :: proc(ctl: rawptr, fc: ^Fake_Client, ev: rawptr, insert_text_if_passed := "") -> bool {
 	handled := controller_send_key_event(ctl, ev)
 	if !handled && len(insert_text_if_passed) > 0 {
@@ -217,794 +1017,27 @@ real_fake_commit_cb :: proc(ctx: rawptr) {
 	controller_commit(ctx)
 }
 
-// Point 1: k >= 2 complete-kana gate (Kana & Romaji), no request while keys arrive,
-// one request per calm pause, candidate-window-only display with Tab hint, marked text
-// NEVER contains unaccepted predictions, and threshold 0.60 suppression.
-@(test)
-test_predict_k2_gate_kana_and_romaji_calm_pause_and_window_only :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-k2", rank_deadline_ms = 5000},
-		initial_model_name = "pred-k2",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	fc: Fake_Client
-	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-	defer fake_client_destroy(&fc)
-	fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-	c := fake_client_table(&fc)
-	testing.expect(t, session_set_client_override(st, id, &c))
-	defer _ = session_set_client_override(st, id, nil)
-
-	// 1. Romaji 1 complete kana ("ni") + pending consonant ("h"): still only 1 complete kana -> NO prediction!
-	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-	testing.expect(t, send_ascii_string(ctl, "nih"))
-	testing.expect_value(t, entry.sess.comp.reading, u16(1))
-	testing.expect_value(t, st.predict_requests_published, u64(0))
-	fire_pause_and_deliver(st)
-	testing.expect_value(t, st.predict_requests_published, u64(0))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-
-	// 2. Complete second kana ('o' -> "にほ", 2 complete kana): while keys arrive, ZERO prediction request!
-	testing.expect(t, send_ascii_string(ctl, "o"))
-	testing.expect_value(t, entry.sess.comp.reading, u16(2))
-	testing.expect_value(t, st.predict_requests_published, u64(0))
-	testing.expect(t, !entry.sess.predict.visible)
-
-	// Advance to "にほん" ("nn"): still ZERO prediction request while keys arrive!
-	testing.expect(t, send_ascii_string(ctl, "nn"))
-	testing.expect_value(t, entry.sess.comp.reading, u16(3))
-	testing.expect_value(t, st.predict_requests_published, u64(0))
-
-	// Calm pause fires ONCE -> 1 prediction request -> 1-line candidate window with "日本語",
-	// while marked text stays strictly "日本" (NEVER contains "日本語")!
-	fire_pause_and_deliver(st)
-	testing.expect_value(t, st.predict_requests_published, u64(1))
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-	testing.expect_value(t, panel.row_count(&st.cand_panel), 1)
-	testing.expect_value(t, host_marked_text(&fc), "日本")
-	testing.expect_value(t, fake_client_text(&fc), "日本")
-	testing.expect_value(t, fc.sel_start_u16, u32(2))
-	testing.expect_value(t, fc.sel_len_u16, u32(0))
-	inv_ok, inv_err := session_entry_check_invariant(entry)
-	testing.expect(t, inv_ok)
-	testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-	// Polling again at same generation must NOT publish a second request or redraw marked text;
-	// client answers unchanged marked/selected range so window stays open.
-	marks_at_rest := fc.set_marked_calls
-	g_pred_clock_ns += 500_000_000
-	session_calm_timer_poll(st)
-	wait_predict_idle_and_pump(st)
-	testing.expect_value(t, st.predict_requests_published, u64(1))
-	testing.expect_value(t, fc.set_marked_calls, marks_at_rest)
-	testing.expect(t, entry.sess.predict.visible)
-
-	// Clear via Escape -> Escape.
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-
-	// 3. Kana mode: 1 kana ('か' = key 't' 0x11) -> NO prediction; 2 kana ('かい' = 't' + 'e' 0x0E) -> prediction panel!
-	g_ptm.prefer_surf = "会議"
-	controller_set_mode(ctl, INPUT_MODE_KANA)
-	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("t", settings.VK_T, 0))) // か
-	fire_pause_and_deliver(st)
-	testing.expect_value(t, st.predict_requests_published, u64(1))
-	testing.expect(t, !entry.sess.predict.visible)
-
-	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("e", settings.VK_E, 0))) // い -> かい
-	fire_pause_and_deliver(st)
-	testing.expect_value(t, st.predict_requests_published, u64(2))
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-	testing.expect_value(t, host_marked_text(&fc), "貝") // marked text NEVER has "会議"!
-
-	// 4. Low certainty (< 0.60): must NOT show prediction window!
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	g_ptm.high_cert = false
-	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-	testing.expect(t, send_ascii_string(ctl, "kai"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect_value(t, host_marked_text(&fc), "貝")
-}
-
-// Point 1 & 2: Tab accepts visible prediction (with attached particle/ending), Tab without a
-// visible prediction commits what is shown then passes Tab to client, Shift+Tab never accepts
-// predictions (commits & passes through), and custom take_prediction chords work.
-@(test)
-test_predict_tab_accept_custom_chord_shift_tab_and_non_prediction_tab :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = "を"}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-tab", rank_deadline_ms = 5000},
-		initial_model_name = "pred-tab",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	fc: Fake_Client
-	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-	defer fake_client_destroy(&fc)
-	fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-	c := fake_client_table(&fc)
-	testing.expect(t, session_set_client_override(st, id, &c))
-	defer _ = session_set_client_override(st, id, nil)
-
-	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-
-	// 1. Idle: Tab passes through unchanged (false) -> client inserts "\t".
-	testing.expect(t, !send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t"))
-	testing.expect_value(t, fake_client_text(&fc), "\t")
-
-	// 2. Composing before calm pause (no prediction visible): Tab commits "日本" first, then passes Tab -> "\t日本\t"!
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect(t, !send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t"))
-	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "\t日本\t")
-
-	// 3. After calm pause (prediction "日本語を" visible in window, marked text strictly "日本"):
-	//    Shift+Tab is NEVER used -> dismisses window, commits "日本", and passes Shift+Tab through!
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect_value(t, host_marked_text(&fc), "日本")
-	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, NSEVENT_MOD_SHIFT)))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "\t日本\t日本")
-
-	// 4. Fresh word + calm pause -> plain Tab accepts and commits "日本語を"!
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
-	testing.expect_value(t, fake_client_text(&fc), "\t日本\t日本日本語を")
-	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect_value(t, st.predict_accepted_count, u64(1))
-	// Base word "日本語" (without attached particle "を") is recorded in count-only learning!
-	testing.expect_value(t, engine.predict_learning_word_count(&st.predict_learning, "にほんご", "日本語"), u32(1))
-	inv_ok, inv_err := session_entry_check_invariant(entry)
-	testing.expect(t, inv_ok)
-	testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-	// 5. Custom configured chord (ctrl+tab) works while plain Tab commits typed text + passes through.
-	km := settings.default_keys()
-	km[.Take_Prediction] = settings.Key_Binding{
-		chords = {0 = {keycode = settings.VK_TAB, mods = {.Control}}},
-		count  = 1,
-	}
-	st.keys = km
-	entry.active_keys = km
-	g_ptm.attach_ending = ""
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	// Plain Tab is no longer bound -> dismisses window, commits "日本", passes Tab -> client inserts "\t"!
-	testing.expect(t, !send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t"))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, fake_client_text(&fc), "\t日本\t日本日本語を日本\t")
-	// Re-type and accept via Ctrl+Tab.
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, NSEVENT_MOD_CONTROL)))
-	testing.expect_value(t, fake_client_text(&fc), "\t日本\t日本日本語を日本\t日本語")
-	testing.expect_value(t, st.predict_accepted_count, u64(2))
-}
-
-// Point 1 placement failure & no-document-access clients:
-// When overlay placement fails, panel stays closed, predict.visible stays false, and Tab
-// commits typed text + passes through (never committing an invisible prediction).
-@(test)
-test_predict_window_placement_and_no_doc_access :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-place", rank_deadline_ms = 5000},
-		initial_model_name = "pred-place",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	// Case A: Client with no document access (Terminal) still shows 1-line candidate window when
-	// first_rect succeeds, never touches marked text, and Tab accepts "日本語".
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
-			bundle_id          = "com.apple.Terminal",
-			no_document_access = true,
-		}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, host_marked_text(&fc), "日本")
-		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
-		testing.expect_value(t, fake_client_text(&fc), "日本語")
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	}
-
-	// Case B: Client with throw_on_first_rect -> overlay placement fails -> panel stays closed,
-	// predict.visible stays false, and Tab commits "日本" + passes "\t" (NEVER commits "日本語").
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
-			bundle_id           = "com.apple.Terminal",
-			no_document_access  = true,
-			throw_on_first_rect = true,
-		}))
-		defer fake_client_destroy(&fc)
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, st.panel_show_override == nil)
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-
-		testing.expect(t, !panel.is_open(&st.cand_panel))
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect_value(t, st.panel_owner, Session_ID(0))
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect(t, !entry.sess.predict.visible)
-		inv_ok, inv_err := session_entry_check_invariant(entry)
-		testing.expect(t, inv_ok)
-		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-		testing.expect(t, !send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t"))
-		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, fake_client_text(&fc), "日本\t")
-	}
-}
-
-// Point 1 dismissal guards: Return, typing on, Backspace, Escape, focus loss, mode switch,
-// commitComposition, click outside, session close, secure input, and passthrough keys dismiss
-// the prediction window immediately and NEVER commit the unaccepted prediction!
-@(test)
-test_predict_dismissal_never_commits_unaccepted_prediction :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "会議", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-dismiss", rank_deadline_ms = 5000},
-		initial_model_name = "pred-dismiss",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	setup_with_panel :: proc(t: ^testing.T, st: ^Session_Table, ctl: rawptr, id: Session_ID, fc: ^Fake_Client) -> ^Session_Entry {
-		entry, _ := session_table_lookup(st, id)
-		clear(&fc.buf)
-		fc.sel_start_u16 = 0
-		fc.sel_len_u16 = 0
-		fc.has_marked = false
-		fc.marked_start_u16 = 0
-		fc.marked_len_u16 = 0
-		controller_activate(ctl)
-		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-		testing.expect(t, send_ascii_string(ctl, "kai"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, host_marked_text(fc), "貝")
-		return entry
-	}
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	fc: Fake_Client
-	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-	defer fake_client_destroy(&fc)
-	fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-	c := fake_client_table(&fc)
-	testing.expect(t, session_set_client_override(st, id, &c))
-
-	// 1. Return commits ONLY "貝", NEVER "会議"!
-	entry := setup_with_panel(t, st, ctl, id, &fc)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-
-	// 2. Typing on dismisses panel immediately.
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	testing.expect(t, send_ascii_string(ctl, "a"))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect(t, !strings.contains(host_marked_text(&fc), "会議"))
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-
-	// 3. Backspace dismisses panel immediately.
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Backspace}))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect_value(t, host_marked_text(&fc), "か")
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-
-	// 4. Escape dismisses panel immediately.
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect_value(t, host_marked_text(&fc), "かい")
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-
-	// 5. Focus loss (deactivateServer:) commits ONLY "貝", NEVER "会議"!
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	controller_deactivate(ctl)
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !fc.has_marked)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-
-	// 6. Mode switch (setValue:forTag:) commits ONLY "貝", NEVER "会議"!
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	controller_set_mode(ctl, INPUT_MODE_ROMAN)
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !fc.has_marked)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-
-	// 7. Direct commitComposition: dismisses panel and commits ONLY "貝".
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	controller_commit(ctl)
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !fc.has_marked)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-
-	// 8. Click outside (keeps marked text as document text and calls commitComposition:).
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	fake_client_click_outside(&fc, 0, real_fake_commit_cb, ctl)
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !fc.has_marked)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-
-	// 9. Secure input dismisses panel and commits ONLY "貝", zero learning!
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	g_pred_secure = true
-	_ = controller_send_key_event(ctl, make_raw_char_event("a", settings.VK_A, 0))
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !fc.has_marked)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	g_pred_secure = false
-
-	// 10. Passthrough key (ForwardDelete) dismisses panel, commits "貝", and passes through.
-	entry = setup_with_panel(t, st, ctl, id, &fc)
-	testing.expect(t, !controller_send_key_event(ctl, make_raw_char_event("\uF728", settings.VK_FORWARD_DELETE, 0)))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-
-	// 11. Session close (inputControllerWillClose) commits ONLY "貝", NEVER "会議"!
-	_ = setup_with_panel(t, st, ctl, id, &fc)
-	wait_predict_idle_and_pump(st)
-	controller_will_close(ctl)
-	release_controller(ctl)
-	testing.expect_value(t, fake_client_text(&fc), "貝")
-	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-}
-
-// Point 1 client-change & unanswered-timeout tests:
-// - Prediction vanishes when the client changes selection (click inside marked text) or
-//   marked range, both on the watch poll and immediately before Tab / panel click.
-// - Prediction vanishes after a bounded time when the client does not answer (no document
-//   access, excluded app, throwing marked_range, or client stops answering).
-@(test)
-test_predict_vanishes_on_selection_marked_range_change_and_timeout :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-watch", rank_deadline_ms = 5000},
-		initial_model_name = "pred-watch",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	// 1. Click inside marked text changes selection: NO periodic poll timer is armed while
-	//    the prediction window is open (zero client calls while idle); pressing Tab or clicking
-	//    the panel checks the client once, sees the changed selection, dismisses the window,
-	//    commits typed text, and passes Tab through -> "前。日本\t"!
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		// Client answered both markedRange and selectedRange: NO periodic poll timer armed!
-		testing.expect(t, !st.calm_timer_armed)
-
-		calls_before_idle := fake_client_total_calls(&fc)
-		g_pred_clock_ns += 1_000_000_000
-		session_calm_timer_poll(st)
-		testing.expect_value(t, fake_client_total_calls(&fc), calls_before_idle)
-
-		// Click inside marked text (h14/h15 case 5): selection moves from {4, 0} to {3, 0}.
-		fake_client_click_inside(&fc, 3)
-		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
-		testing.expect(t, !handled)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, !st.calm_timer_armed)
-		inv_ok, inv_err := session_entry_check_invariant(entry)
-		testing.expect(t, inv_ok)
-		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
-	}
-
-	// 2. Click inside marked text BEFORE any timer fires -> immediate Tab does NOT accept prediction;
-	//    instead dismisses it, commits "日本", and passes Tab through -> "前。日本\t"!
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-
-		fake_client_click_inside(&fc, 3)
-		// Press Tab immediately (no clock advance, no poll!).
-		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
-		testing.expect(t, !handled)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
-	}
-
-	// 3. Client changes marked range externally (without commitComposition) -> Tab verifies client
-	//    once, detects the changed marked range, dismisses prediction, commits "日本", passes Tab!
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-
-		// Client alters marked range (e.g. shrinks without calling commitComposition:).
-		fc.marked_len_u16 = 1
-		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
-		testing.expect(t, !handled)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, !st.calm_timer_armed)
-	}
-
-	// 4. Client does NOT answer selection (no_document_access / Terminal) -> stays visible
-	//    briefly, then vanishes automatically after PREDICT_UNANSWERED_TIMEOUT_MS with ZERO
-	//    extra client calls!
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
-			bundle_id          = "com.apple.Terminal",
-			no_document_access = true,
-		}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-
-		calls_at_show := fake_client_total_calls(&fc)
-		// Still visible after 500 ms (< 3000 ms) with zero client calls.
-		g_pred_clock_ns += 500 * 1_000_000
-		session_calm_timer_poll(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, fake_client_total_calls(&fc), calls_at_show)
-
-		// Vanishes once bounded timeout elapses (total > 3000 ms) with zero client calls!
-		g_pred_clock_ns += PREDICT_UNANSWERED_TIMEOUT_MS * 1_000_000
-		session_calm_timer_poll(st)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, !st.calm_timer_armed)
-		testing.expect_value(t, fake_client_total_calls(&fc), calls_at_show)
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-	}
-
-	// 5. Client answers initially, then stops answering (throw_on_marked_range = true):
-	//    after PREDICT_UNANSWERED_TIMEOUT_MS, Tab sees the elapsed timeout and dismisses
-	//    without accepting the stale prediction.
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-
-		// Client stops answering markedRange and timeout elapses -> Tab dismisses & commits "日本".
-		fc.config.throw_on_marked_range = true
-		g_pred_clock_ns += (PREDICT_UNANSWERED_TIMEOUT_MS + 100) * 1_000_000
-		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
-		testing.expect(t, !handled)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect_value(t, fake_client_text(&fc), "日本\t")
-		fc.config.throw_on_marked_range = false
-	}
-
-	// 6. Excluded app (Microsoft Word: document_selection returns false without querying selectedRange)
-	//    also vanishes after PREDICT_UNANSWERED_TIMEOUT_MS.
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.microsoft.Word"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, fc.selected_range_calls, 0) // Word exclusion preserved!
-
-		g_pred_clock_ns += (PREDICT_UNANSWERED_TIMEOUT_MS + 100) * 1_000_000
-		session_calm_timer_poll(st)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect_value(t, fc.selected_range_calls, 0)
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-	}
-
-	// 7. Clicking row 0 of the prediction window accepts "日本語" when client ranges are unchanged,
-	//    and dismisses without committing when selection changed before the watch timer fired.
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		lay := panel.current_layout(runtime_panel())
-		cx := f64(lay.row_rects[0].left) + f64(lay.row_rects[0].width) * 0.5
-		cy := f64(lay.row_rects[0].top) + f64(lay.row_rects[0].height) * 0.5
-		// Selection changed by client -> panel click dismisses without accepting "日本語".
-		fake_client_click_inside(&fc, 3)
-		testing.expect(t, controller_click_panel(ctl, cx, cy))
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, fc.has_marked)
-		testing.expect_value(t, host_marked_text(&fc), "日本")
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-		_ = send_key(ctl, engine.Key{kind = .Escape})
-
-		// Unchanged client ranges -> panel click accepts and commits "日本語".
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		lay = panel.current_layout(runtime_panel())
-		cx = f64(lay.row_rects[0].left) + f64(lay.row_rects[0].width) * 0.5
-		cy = f64(lay.row_rects[0].top) + f64(lay.row_rects[0].height) * 0.5
-		testing.expect(t, controller_click_panel(ctl, cx, cy))
-		testing.expect_value(t, fake_client_text(&fc), "前。日本語")
-		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	}
-}
-
-// Point 2: Every key passed on while a composition is open first commits what is shown
-// (exactly as a Command chord does), then goes to the client. Idle, candidate-list,
-// range-check, and notice meanings are preserved with zero text loss.
+// 7. Every key passed on while a composition is open first commits what is shown
+//    (exactly as a Command chord does), then goes to the client. Idle, candidate-list,
+//    range-check, and notice meanings are preserved with zero text loss.
 @(test)
 test_passed_keys_commit_composition_and_keep_list_fix_idle_semantics :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
+	md := build_kept_imk_dict()
 	defer test_mock_dict_destroy(&md)
 	eng, eerr := engine.init(md.view)
 	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
 	defer engine.destroy(&eng)
 
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
+	@(static) pk_clock_ns: i64
+	pk_clock_ns = 20_000_000_000
+	pk_clock_hook :: proc() -> i64 { return pk_clock_ns }
+	pk_secure_hook :: proc() -> bool { return false }
 
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
+	st.now_mono_ns = pk_clock_hook
+	st.is_secure_input = pk_secure_hook
 
 	ctl := create_controller_for_test()
 	if !testing.expect(t, ctl != nil) do return
@@ -1028,7 +1061,7 @@ test_passed_keys_commit_composition_and_keep_list_fix_idle_semantics :: proc(t: 
 	// 1. Romaji "densha" + Tab (after pause and without pause) -> "電車\t" (never loses "電車"!).
 	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 	testing.expect(t, send_ascii_string(ctl, "densha"))
-	g_pred_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+	pk_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
 	session_calm_timer_poll(st)
 	testing.expect_value(t, host_marked_text(&fc), "電車")
 	testing.expect(t, !send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t"))
@@ -1123,449 +1156,16 @@ test_passed_keys_commit_composition_and_keep_list_fix_idle_semantics :: proc(t: 
 	testing.expect(t, !entry.fix_state.notice_open)
 }
 
-// Point 1 Space list + `predict` setting toggle & persistent count-only learning privacy.
-@(test)
-test_predict_space_list_setting_toggle_and_learning_privacy :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	tmp_dir, terr := os.make_directory_temp("", "konbu-imk-pred-learn-*", context.allocator)
-	testing.expect(t, terr == nil)
-	defer {
-		_ = os.remove_all(tmp_dir)
-		delete(tmp_dir)
-	}
-	set_path, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
-	defer delete(set_path)
-	learn_path, _ := filepath.join({tmp_dir, "predict_learning.bin"}, context.allocator)
-	defer delete(learn_path)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "会社", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		settings_path      = set_path,
-		learning_path      = learn_path,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-sp", rank_deadline_ms = 5000},
-		initial_model_name = "pred-sp",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	fc: Fake_Client
-	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-	defer fake_client_destroy(&fc)
-	fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-	c := fake_client_table(&fc)
-	testing.expect(t, session_set_client_override(st, id, &c))
-
-	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-
-	// 1. Space list shows conversions of "かい" first ("貝", "会", ...), then up to 5 marked "予測" rows!
-	testing.expect(t, send_ascii_string(ctl, "kai"))
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
-	testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Choose)
-	cands, focused := engine.session_seg_candidates(&entry.sess)
-	testing.expect_value(t, focused, 0)
-	testing.expect_value(t, cands[0].surface, "貝")
-	pred_n := 0
-	first_pred := -1
-	for cd, ci in cands {
-		if cd.kind == .Prediction {
-			if first_pred < 0 { first_pred = ci }
-			pred_n += 1
-			testing.expect_value(t, seg_cand_annotation(cd.kind), "予測")
-		} else {
-			testing.expect(t, first_pred < 0)
-		}
-	}
-	testing.expect_value(t, pred_n, engine.MAX_PREDICT_LIST)
-
-	// Choose the first prediction via arrow navigation + Return -> commits it & records in count-only learning!
-	for _ in 0 ..< first_pred {
-		testing.expect(t, send_key(ctl, engine.Key{kind = .Down}))
-	}
-	chosen_pred := strings.clone(cands[first_pred].surface)
-	defer delete(chosen_pred)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), chosen_pred)
-
-	// Type an unaccepted/cancelled sequence "nihonn" + Escape -> MUST NOT appear in persisted learning!
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-
-	// Deactivate flushes dirty count-only learning file.
-	controller_deactivate(ctl)
-	testing.expect(t, os.exists(learn_path))
-	raw, rerr := os.read_entire_file(learn_path, context.allocator)
-	testing.expect(t, rerr == nil)
-	defer delete(raw)
-	testing.expect(t, strings.contains(string(raw), chosen_pred))
-	testing.expect(t, !strings.contains(string(raw), "にほん"))
-	testing.expect(t, !strings.contains(string(raw), "日本"))
-
-	// 2. Setting "predict": false disables prediction window AND Space predictions on reload.
-	testing.expect(t, os.write_entire_file(set_path, transmute([]u8)string(`{"live": true, "model": "genmai-90M", "predict": false}`)) == nil)
-	controller_activate(ctl)
-	testing.expect(t, !st.predict_enabled)
-	testing.expect(t, send_ascii_string(ctl, "kai"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
-	cands_off, _ := engine.session_seg_candidates(&entry.sess)
-	for cd in cands_off {
-		testing.expect(t, cd.kind != .Prediction)
-	}
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-
-	wait_predict_idle_and_pump(st)
-	_ = session_set_client_override(st, id, nil)
-	controller_will_close(ctl)
-	release_controller(ctl)
-}
-
-// Regression tests for session_toggle_live and Control+Backspace while prediction panel is open.
-@(test)
-test_predict_toggle_live_and_ctrl_backspace_dismiss_and_invariants :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-toggle", rank_deadline_ms = 5000},
-		initial_model_name = "pred-toggle",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	// 1. session_toggle_live while prediction window is open: hides panel, clears predict.visible,
-	//    invariant holds, and Tab commits "にほん" + passes "\t".
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-		testing.expect(t, entry.sess.comp.live)
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-
-		session_toggle_live(st, id, &c)
-		testing.expect(t, !entry.sess.comp.live)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, !panel.is_open(&st.cand_panel))
-		testing.expect_value(t, host_marked_text(&fc), "にほん")
-		inv_ok, inv_err := session_entry_check_invariant(entry)
-		testing.expect(t, inv_ok)
-		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-		testing.expect(t, !send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t"))
-		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, fake_client_text(&fc), "にほん\t")
-		session_toggle_live(st, id, &c)
-		testing.expect(t, entry.sess.comp.live)
-	}
-
-	// 2. Control+Backspace while composing during visible prediction window preserves invariant
-	//    and commits only typed text ("日本"), never "日本語".
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-
-		_ = send_key(ctl, engine.Key{kind = .Backspace, mods = {.Control}})
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect(t, !panel.is_open(&st.cand_panel))
-		testing.expect_value(t, fake_client_text(&fc), "日本")
-		testing.expect(t, !strings.contains(fake_client_text(&fc), "日本語"))
-		inv_ok, inv_err := session_entry_check_invariant(entry)
-		testing.expect(t, inv_ok)
-		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-	}
-}
-
-// Classic mode (`live = false`) pause prediction displays in candidate window only, accepts
-// on Tab, dismisses cleanly on Return/Escape/Space, and preserves invariants.
-@(test)
-test_predict_classic_mode_display_tab_accept_and_dismissal :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = false, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-classic", rank_deadline_ms = 5000},
-		initial_model_name = "pred-classic",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	testing.expect(t, !entry.sess.comp.live)
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	fc: Fake_Client
-	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-	defer fake_client_destroy(&fc)
-	fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-	c := fake_client_table(&fc)
-	testing.expect(t, session_set_client_override(st, id, &c))
-	defer _ = session_set_client_override(st, id, nil)
-
-	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-	testing.expect(t, send_ascii_string(ctl, "ni"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, !entry.sess.predict.visible)
-
-	testing.expect(t, send_ascii_string(ctl, "honn"))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, host_marked_text(&fc), "にほん")
-	fire_pause_and_deliver(st)
-
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-	testing.expect_value(t, host_marked_text(&fc), "にほん") // NEVER modified!
-	testing.expect_value(t, fc.sel_start_u16, u32(3))
-	inv_ok, inv_err := session_entry_check_invariant(entry)
-	testing.expect(t, inv_ok)
-	testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-	// Tab accepts and commits "日本語", recording chosen word in learning.
-	testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
-	testing.expect_value(t, fake_client_text(&fc), "日本語")
-	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect_value(t, engine.predict_learning_word_count(&st.predict_learning, "にほんご", "日本語"), u32(1))
-
-	// Return commits ONLY raw hiragana "にほん", never "日本語"!
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "日本語にほん")
-	testing.expect(t, !entry.sess.predict.visible)
-
-	// Escape dismisses panel and clears classic composition cleanly.
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect(t, !fc.has_marked)
-
-	// Space converts classic Edit -> Convert and dismisses panel cleanly.
-	testing.expect(t, send_ascii_string(ctl, "nihonn"))
-	fire_pause_and_deliver(st)
-	testing.expect(t, entry.sess.predict.visible)
-	testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
-	testing.expect(t, !entry.sess.predict.visible)
-	testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-	testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-	testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Convert)
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-	_ = send_key(ctl, engine.Key{kind = .Escape})
-}
-
-// Reproduces the three real NSTextView faults (A: marked text contains unaccepted prediction
-// with ignored attributes; B: click outside keeps unaccepted prediction in document; C: passed
-// Tab replaces marked text so typed word disappears and only "\t" remains).
-// Failed on all 3 faults against 0.1.5 HEAD; passes completely now.
-@(test)
-test_real_client_faults_a_b_c :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
-	defer test_mock_dict_destroy(&md)
-	eng, eerr := engine.init(md.view)
-	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
-	defer engine.destroy(&eng)
-
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
-
-	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
-	defer runtime_destroy()
-	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
-
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-real-abc", rank_deadline_ms = 5000},
-		initial_model_name = "pred-real-abc",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
-
-	ctl := create_controller_for_test()
-	if !testing.expect(t, ctl != nil) do return
-	defer {
-		wait_predict_idle_and_pump(st)
-		controller_will_close(ctl)
-		release_controller(ctl)
-	}
-	id := controller_session_id(ctl)
-	controller_activate(ctl)
-	entry, eok := session_table_lookup(st, id)
-	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
-
-	// Fault A & B: Marked text must NEVER contain unaccepted prediction ("日本語"), and clicking
-	// outside must keep ONLY the typed text ("日本") in the document and dismiss the prediction.
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "abcdef。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
-		testing.expect(t, entry.sess.predict.visible)
-
-		// Fault A: marked text contains ONLY what was typed ("日本"), never "日本語"!
-		testing.expect_value(t, host_marked_text(&fc), "日本")
-		testing.expect_value(t, fake_client_text(&fc), "abcdef。日本")
-
-		// Fault B: click outside at offset 1 keeps marked text as document text and calls commitComposition:.
-		// Document stays "abcdef。日本" (neither "日本語" nor duplicated "日本" at offset 1)!
-		fake_client_click_outside(&fc, 1, real_fake_commit_cb, ctl)
-		testing.expect(t, !entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, fake_client_text(&fc), "abcdef。日本")
-		testing.expect_value(t, fc.sel_start_u16, u32(1))
-	}
-
-	// Fault C: Tab passed on without a visible prediction first commits what is shown,
-	// so "日本" + Tab gives "日本\t" instead of replacing "日本" with "\t".
-	{
-		fc: Fake_Client
-		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
-		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
-		c := fake_client_table(&fc)
-		testing.expect(t, session_set_client_override(st, id, &c))
-		defer _ = session_set_client_override(st, id, nil)
-
-		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
-		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		testing.expect(t, !entry.sess.predict.visible)
-		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
-		testing.expect(t, !handled)
-		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, fake_client_text(&fc), "日本\t")
-	}
-}
-
+// 8. Unit test of all 21 boundary cases of `predict_selection_allows_panel`.
 @(test)
 test_predict_selection_allows_panel_rules :: proc(t: ^testing.T) {
-	// Equal to expected selection or to marked range: show.
+	// Equal to expected selection or to marked range: allow.
 	testing.expect(t, predict_selection_allows_panel({0, 2}, {2, 0}, {2, 0}))
 	testing.expect(t, predict_selection_allows_panel({0, 2}, {0, 2}, {2, 0}))
 	testing.expect(t, predict_selection_allows_panel({5, 3}, {8, 0}, {8, 0}))
 	testing.expect(t, predict_selection_allows_panel({5, 3}, {5, 3}, {8, 0}))
 
-	// Empty {0, 0} with marked range starting at 0: show; other ranges inside {0, n}: refuse.
+	// Empty {0, 0} with marked range starting at 0: allow; other ranges inside {0, n}: refuse.
 	testing.expect(t, predict_selection_allows_panel({0, 2}, {0, 0}, {2, 0}))
 	testing.expect(t, predict_selection_allows_panel({0, 1}, {0, 0}, {1, 0}))
 	testing.expect(t, !predict_selection_allows_panel({0, 2}, {1, 0}, {2, 0}))
@@ -1578,7 +1178,7 @@ test_predict_selection_allows_panel_rules :: proc(t: ^testing.T) {
 	testing.expect(t, !predict_selection_allows_panel({2, 2}, {2, 1}, {4, 0}))
 	testing.expect(t, !predict_selection_allows_panel({2, 2}, {3, 1}, {4, 0}))
 
-	// Wholly or partly outside marked range: show.
+	// Wholly or partly outside marked range: allow.
 	testing.expect(t, predict_selection_allows_panel({0, 2}, {512, 20}, {2, 0}))
 	testing.expect(t, predict_selection_allows_panel({0, 2}, {1, 2}, {2, 0}))
 	testing.expect(t, predict_selection_allows_panel({0, 2}, {0, 3}, {2, 0}))
@@ -1589,39 +1189,36 @@ test_predict_selection_allows_panel_rules :: proc(t: ^testing.T) {
 	testing.expect(t, predict_selection_allows_panel({5, 3}, {512, 20}, {8, 0}))
 }
 
-// Clients that report a fixed selectedRange while composing (e.g. {0, 0} or mouse selection {512, 20})
-// still show predictions in Romaji and Kana and accept on Tab; a selection moved inside marked text
-// starting above 0 still refuses; a selection that changes between showing and Tab still dismisses.
+// 9. Clients that report a fixed selectedRange while composing ({0, 0} or mouse selection {512, 20})
+//    still show user-dictionary predictions in Romaji and Kana and accept on Tab; a cursor moved
+//    inside marked text starting above 0 refuses on Tab; a click outside or marked-range/selection
+//    change between display and Tab dismisses without leaking the unaccepted prediction.
 @(test)
 test_predict_fixed_selected_range_clients_and_cursor_move :: proc(t: ^testing.T) {
-	md := build_predict_imk_dict()
+	md := build_kept_imk_dict()
 	defer test_mock_dict_destroy(&md)
 	eng, eerr := engine.init(md.view)
 	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
 	defer engine.destroy(&eng)
 
-	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
-	g_pred_clock_ns = 20_000_000_000
-	g_pred_secure = false
+	@(static) fx_clock_ns: i64
+	fx_clock_ns = 30_000_000_000
+	fx_clock_hook :: proc() -> i64 { return fx_clock_ns }
 
 	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
 	defer runtime_destroy()
 	st := runtime_table()
-	st.now_mono_ns = pred_clock_hook
-	st.is_secure_input = pred_secure_hook
+	st.now_mono_ns = fx_clock_hook
 
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-fixed-sel", rank_deadline_ms = 5000},
-		initial_model_name = "pred-fixed-sel",
-		handoff            = pred_sync_handoff,
-		use_context        = true,
-	}))
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"にほん", "日本語"},
+		{"かい", "会議"},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
 
 	ctl := create_controller_for_test()
 	if !testing.expect(t, ctl != nil) do return
 	defer {
-		wait_predict_idle_and_pump(st)
 		controller_will_close(ctl)
 		release_controller(ctl)
 	}
@@ -1629,10 +1226,9 @@ test_predict_fixed_selected_range_clients_and_cursor_move :: proc(t: ^testing.T)
 	controller_activate(ctl)
 	entry, eok := session_table_lookup(st, id)
 	if !testing.expect(t, eok) do return
-	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
-	testing.expect(t, wok)
 
-	// 1. Fixed {0, 0} selectedRange while composing: Romaji and Kana both show and Tab takes it.
+	// 1. Fixed {0, 0} selectedRange while composing: Romaji and Kana both show inline immediately
+	//    (and stay visible across calm pause conversion) and Tab takes the exact phrase.
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
@@ -1641,51 +1237,47 @@ test_predict_fixed_selected_range_clients_and_cursor_move :: proc(t: ^testing.T)
 			fixed_selected_range              = UTF16_Range{location = 0, length = 0},
 		}))
 		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		fc.first_rect = Rect{x = 100, y = 200, w = 14, h = 22}
 		c := fake_client_table(&fc)
 		testing.expect(t, session_set_client_override(st, id, &c))
 		defer _ = session_set_client_override(st, id, nil)
 
 		// Romaji
-		g_ptm.prefer_surf = "日本語"
 		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 2})
-		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 0, length = 0})
-		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		testing.expect_value(t, entry.sess.predict.phrase, "日本語")
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, host_marked_text(&fc), "日本")
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
 		testing.expect_value(t, fake_client_text(&fc), "日本語")
 		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 
 		// Kana (reset buffer so markedRange starts at 0 again)
 		clear(&fc.buf)
 		fc.sel_start_u16 = 0
 		fc.sel_len_u16 = 0
-		g_ptm.prefer_surf = "会議"
 		controller_set_mode(ctl, INPUT_MODE_KANA)
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("t", settings.VK_T, 0))) // か
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("e", settings.VK_E, 0))) // い -> かい
-		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 1})
-		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 0, length = 0})
-		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		testing.expect_value(t, entry.sess.predict.phrase, "会議")
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, host_marked_text(&fc), "貝")
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
 		testing.expect_value(t, fake_client_text(&fc), "会議")
 		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 	}
 
-	// 2. Fixed {512, 20} selectedRange while composing: Romaji and Kana both show and Tab takes it.
+	// 2. Fixed {512, 20} mouse-selection selectedRange while composing: Romaji and Kana both show and Tab takes it.
 	{
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
@@ -1694,130 +1286,250 @@ test_predict_fixed_selected_range_clients_and_cursor_move :: proc(t: ^testing.T)
 			fixed_selected_range              = UTF16_Range{location = 512, length = 20},
 		}))
 		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		fc.first_rect = Rect{x = 100, y = 200, w = 14, h = 22}
 		c := fake_client_table(&fc)
 		testing.expect(t, session_set_client_override(st, id, &c))
 		defer _ = session_set_client_override(st, id, nil)
 
 		// Romaji
-		g_ptm.prefer_surf = "日本語"
 		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 2})
-		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 512, length = 20})
-		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		testing.expect_value(t, entry.sess.predict.phrase, "日本語")
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, host_marked_text(&fc), "日本")
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
 		testing.expect_value(t, fake_client_text(&fc), "日本語")
 		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 
 		// Kana (reset buffer so markedRange starts at 0 again)
 		clear(&fc.buf)
 		fc.sel_start_u16 = 0
 		fc.sel_len_u16 = 0
-		g_ptm.prefer_surf = "会議"
 		controller_set_mode(ctl, INPUT_MODE_KANA)
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("t", settings.VK_T, 0))) // か
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("e", settings.VK_E, 0))) // い -> かい
-		fire_pause_and_deliver(st)
 		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 1})
-		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 512, length = 20})
-		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Inline)
+		testing.expect_value(t, entry.sess.predict.phrase, "会議")
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, host_marked_text(&fc), "貝")
 		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
 		testing.expect_value(t, fake_client_text(&fc), "会議")
 		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 	}
 
-	// 3. Selection moved inside marked text starting at a location above 0 still refuses to show.
+	// 3. Cursor moved inside marked text starting above 0 ("前。" -> marked {2, 2}):
+	//    Tab refuses/dismisses the prediction, commits typed "日本", and passes "\t".
 	moved_offsets := [2]u32{2, 3}
 	for moved_off in moved_offsets {
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
 		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		fc.first_rect = Rect{x = 100, y = 200, w = 14, h = 22}
 		c := fake_client_table(&fc)
 		testing.expect(t, session_set_client_override(st, id, &c))
 		defer _ = session_set_client_override(st, id, nil)
 
-		g_ptm.prefer_surf = "日本語"
 		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-
-		// Fire calm pause so marked text is drawn at {2, 2},
-		// then move the cursor inside {2, 2} before pumping the main queue to deliver the result.
-		wait_predict_idle_and_pump(st)
-		pub_before := st.predict_requests_published
-		shown_before := st.predict_panel_shown
-		g_pred_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
 		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
 		testing.expect_value(t, fc.marked_start_u16, u32(2))
 		testing.expect_value(t, fc.marked_len_u16, u32(2))
-		fake_client_click_inside(&fc, moved_off)
-		wait_predict_idle_and_pump(st)
-		// The request was made (by the poll, or by the ranking result just delivered) and refused.
-		testing.expect_value(t, st.predict_requests_published, pub_before + 1)
 
+		// Move cursor inside marked text {2, 2} before pressing Tab.
+		fake_client_click_inside(&fc, moved_off)
+
+		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
+		testing.expect(t, !handled)
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-		testing.expect_value(t, st.predict_panel_shown, shown_before)
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
 		inv_ok, inv_err := session_entry_check_invariant(entry)
 		testing.expect(t, inv_ok)
 		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
-
-		// Tab commits typed "日本" and passes "\t", never accepting the refused prediction.
-		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
-		testing.expect(t, !handled)
-		testing.expect(t, !fc.has_marked)
-		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
 	}
 
-	// 4. Selection changing between showing and Tab still dismisses (both {0, 0} -> {512, 20} and back).
-	sel_changes := [2][2]UTF16_Range{
-		{{location = 0, length = 0}, {location = 512, length = 20}},
-		{{location = 512, length = 20}, {location = 0, length = 0}},
+	// 4. Selection moving inside {0, 2} between display and Tab (e.g. {0, 0} -> {1, 0} or {0, 1})
+	//    dismisses without accepting; clicking outside keeps ONLY typed text ("日本") in document.
+	bad_sels := [2]UTF16_Range{
+		{location = 1, length = 0},
+		{location = 0, length = 1},
 	}
-	for pair in sel_changes {
+	for bad_sel in bad_sels {
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
 			bundle_id                         = "com.example.Terminal",
 			fixed_selected_range_while_marked = true,
-			fixed_selected_range              = pair[0],
+			fixed_selected_range              = UTF16_Range{location = 0, length = 0},
 		}))
 		defer fake_client_destroy(&fc)
-		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		fc.first_rect = Rect{x = 100, y = 200, w = 14, h = 22}
 		c := fake_client_table(&fc)
 		testing.expect(t, session_set_client_override(st, id, &c))
 		defer _ = session_set_client_override(st, id, nil)
 
-		g_ptm.prefer_surf = "日本語"
 		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
 		testing.expect(t, send_ascii_string(ctl, "nihonn"))
-		fire_pause_and_deliver(st)
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
 		testing.expect(t, entry.sess.predict.visible)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
-		testing.expect_value(t, entry.predict_expected_sel, pair[0])
 
-		fc.config.fixed_selected_range = pair[1]
+		fc.config.fixed_selected_range = bad_sel
 		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
 		testing.expect(t, !handled)
 		testing.expect(t, !entry.sess.predict.visible)
 		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
-		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
 		testing.expect(t, !fc.has_marked)
 		testing.expect_value(t, fake_client_text(&fc), "日本\t")
 		inv_ok, inv_err := session_entry_check_invariant(entry)
 		testing.expect(t, inv_ok)
 		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
+	}
+
+	// Click outside at offset 1 keeps ONLY typed text ("日本"), never unaccepted prediction ("日本語").
+	// Test both when markedRange was observed (`context = false` -> `mark_range_verified == true`, exact
+	// drop without duplicating at offset 1) and with default `context = true` (zero leaked prediction).
+	{
+		prev_ctx := st.use_context
+		st.use_context = false
+		defer func_restore_ctx(st, prev_ctx)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "abcdef。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 100, y = 200, w = 14, h = 22}
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		testing.expect(t, send_ascii_string(ctl, "nihonn"))
+		fx_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect(t, entry.mark_range_verified)
+		testing.expect_value(t, host_marked_text(&fc), "日本")
+		fake_client_click_outside(&fc, 1, real_fake_commit_cb, ctl)
+		testing.expect(t, !entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+		testing.expect(t, !fc.has_marked)
+		testing.expect(t, !strings.contains(fake_client_text(&fc), "日本語"))
+		testing.expect_value(t, fake_client_text(&fc), "abcdef。日本")
+		testing.expect_value(t, fc.sel_start_u16, u32(1))
+	}
+}
+
+// 10. Cached `entry.comp_start_loc` advances on 48-rune cap prefix trim even when `context = false`,
+//     and synthetic `own_left` fallback contexts never overwrite `comp_start_loc` with `0`.
+@(test)
+test_predict_comp_start_loc_cap_trim_and_own_left_fallback :: proc(t: ^testing.T) {
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+
+	ud_entries := [?]engine.User_Dict_Input_Entry{
+		{"よろ", "よろしくお願いいたします。"},
+		{"かい", "会議のご案内です。"},
+	}
+	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
+
+	// A. `context = false`: prediction caches `comp_start_loc`; hitting 48-rune cap prefix trim
+	//    advances `comp_start_loc` by the trimmed UTF-16 length so the next prediction queries `{end-1, 1}`.
+	{
+		prev_ctx := st.use_context
+		st.use_context = false
+		defer func_restore_ctx(st, prev_ctx)
+
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "一行目のテキスト。\n", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 180, y = 220, w = 14, h = 22}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		// First prediction caches comp_start_loc = 10 ("一行目のテキスト。\n" is 10 UTF-16 units).
+		testing.expect(t, send_ascii_string(ctl, "yoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect(t, entry.has_comp_start_loc)
+		start_before_trim := entry.comp_start_loc
+		testing.expect_value(t, start_before_trim, u64(fc.marked_start_u16))
+
+		// Type enough kana to exceed the 48-rune cap so prefix trim fires (`out.prefix_committed`),
+		// ending with "yoro" at a phrase border to trigger another prediction in the same composition.
+		for _ in 0 ..< 16 {
+			testing.expect(t, send_ascii_string(ctl, "kyouha")) // 3 kana each -> 48+ kana total
+		}
+		testing.expect(t, u64(fc.marked_start_u16) > start_before_trim)
+		testing.expect_value(t, entry.comp_start_loc, u64(fc.marked_start_u16))
+
+		// Trigger a prediction after the trim and verify `firstRectForCharacterRange` hits the exact end!
+		testing.expect(t, send_ascii_string(ctl, "yoro"))
+		testing.expect(t, entry.sess.predict.visible)
+		exp_end := fc.marked_start_u16 + fc.marked_len_u16
+		testing.expect_value(t, fc.last_first_rect_req, UTF16_Range{location = u64(exp_end - 1), length = 1})
+	}
+
+	// B. Synthetic `own_left` fallback context (`from_own_left = true`) never sets `has_comp_start_loc = true`
+	//    with `0`: on a client without document text access that commits a word (`own_left` populated) and then
+	//    starts a second composition, `entry.has_context` uses `own_left` while `entry.has_comp_start_loc`
+	//    stays `false` (or lazily captures real `marked_range` if supported, never forced to `0`).
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id          = "com.example.NoDocAccess",
+			no_document_access = true,
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 180, y = 220, w = 14, h = 22}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, _ := session_table_lookup(st, id)
+
+		// Commit a first word so `entry.own_left` is populated.
+		testing.expect(t, send_ascii_string(ctl, "kyou"))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect(t, len(entry.own_left) > 0)
+
+		// Start a second composition (non-predicting single kana "k"+"a" -> "か"):
+		// `read_or_fallback_context` supplies `own_left` with `from_own_left = true`, so
+		// `entry.has_context` is true, `entry.has_comp_start_loc` is false (NOT overwritten with 0)!
+		testing.expect(t, send_ascii_string(ctl, "ka"))
+		testing.expect(t, entry.has_context)
+		testing.expect(t, !entry.has_comp_start_loc)
+		testing.expect(t, !entry.comp_start_loc_queried)
 	}
 }

@@ -13,7 +13,7 @@ Settings are stored in `~/Library/Application Support/konbu/settings.json` (or `
 | `context_range` | integer `1..=200` or `"line"` | `80` | Amount of surrounding text per side passed to the model and range correction check. See details and latency cost below. |
 | `punctuation` | `"kuten_touten"`, `"comma_period"`, `"kuten_period"`, `"comma_touten"`, `"ascii_comma_touten"`, `"ascii_comma_period"`, `"kuten_ascii_period"`, `"comma_ascii_period"`, `"ascii_comma_ascii_period"` | `"kuten_touten"` | Punctuation style (`、。`, `，．`, `、．`, `，。`, `,。`, `,．`, `、.`, `，.`, `,.`). |
 | `space_after_english` | `true`, `false` | `true` | Append one half-width space in the same insertion when a commit ends with an ASCII letter or a digit of a typed English word containing at least one ASCII letter (`konbu`, `mp3`, `foo-bar`, Romaji and Kana alike). No space after any ASCII symbol (`c++`, `foo-`, `C#`, `foo_`, `ok!`, `(ok)`), for digits/symbols only (`80`, `()`, `+`), URLs/paths/mail (`/` or `@` or `://`), Japanese, full-width letters, secure fields, same-key line breaks, or when a space or closing punctuation already follows the cursor. |
-| `predict` | `true`, `false` | `true` | Show word predictions in a one-line candidate window beside the text (never inside marked text) after a calm pause from 2 complete kana (both Kana and Romaji modes) when certainty is at least `0.60`, and append up to 5 marked predictions after typed conversions in the Space candidate list. Tab (or `keys.take_prediction`) accepts and commits the visible top prediction; when no prediction is visible, any passed key commits an open composition first before going to the app (without a composition it passes through unchanged). Learning stores chosen word counts only (`predict_learning.bin`, mode `0600`) with zero typed text in files or logs. |
+| `predict` | `true`, `false` | `true` | Show instant inline predictions from the user dictionary (macOS user dictionary and `~/.config/konbu/dictionary.toml`) directly right of the marked text in light grey with a dotted underline (never inside marked text, no model call, no pause, no learning). Exact-input user-dictionary entries also appear first in the `Space` candidate list marked `ユーザ辞書`. `Tab` (or `keys.take_prediction`) accepts and commits the visible phrase; when no prediction is visible, any passed key commits an open composition first before going to the app (without a composition it passes through unchanged). |
 | `latin_keys` | `"event"`, `"us"` | `"event"` | How Kana mode logs the typed ASCII character for each keystroke: `"event"` reads the event's character; `"us"` reads the physical key code and Shift as a US keyboard while keeping Karabiner US-as-JIS kana chords (`0x5E` ろ → `` ` ``, `0x5D` ー → `_`, `Shift+0x2A` 」 → `+`, `Option+Shift+0x21` 「 → `|`, `Option+Shift+0x2C` → `?`, `Option+Shift+0x27` → `"`). |
 | `keys` | object mapping action name to list of chords (strings) | see table below | Custom key bindings for Konbu actions. Only actions that differ from their defaults need to be written. Changes take effect at the next composition without restarting. |
 
@@ -69,6 +69,22 @@ All configurable actions live in one table (`settings/keys.odin`) and can be edi
 - **One download across all processes**: `model/fetch` coordinates all downloads (`konbu` background fetch, `konbu setup`, and `konbu-ui`) through an `flock` lock at `models/.download.lock` and an atomic status file `models/.download.status`. Opening **設定… → モデル** shows an already-running download and lets you cancel it; cancelling sets `auto_download_model` to `false` so it does not restart by itself.
 - **Deleted models stay deleted**: Deleting an installed model in **設定… → モデル** removes its weights and allowlisted source files and writes a `.user_deleted` marker inside that model's directory so automatic download does not re-fetch it (a manual download or `konbu setup` clears the marker).
 - **Network, disk, and back-off guards**: Automatic download never runs on an expensive or constrained network (`NWPathMonitor` `isExpensive` / `isConstrained`) or when free disk space is below 2 GB; it waits and retries later when conditions improve. After a failure it waits 1 minute, 5 minutes, 30 minutes, and then once per day with no busy loop and no focus-stealing error window. Progress (`モデル: genmai-90M ダウンロード中 43%`), network/disk wait state, and concise failure reasons appear in the Konbu input menu.
+
+## User Dictionary File (`~/.config/konbu/dictionary.toml`)
+
+In addition to the macOS user dictionary (入力メニュー「ユーザ辞書を編集…」), Konbu reads hand-written entries from `~/.config/konbu/dictionary.toml` (or `$KONBU_HOME/dictionary.toml` when `KONBU_HOME` is set). Symbolic links to regular files are followed for reading so the file can live in a dotfiles repository.
+
+```toml
+[words]
+"よろ" = "よろしくお願いいたします。"
+"じゅうしょ" = ["東京都...", "大阪府..."]
+```
+
+- **Format**: one table `[words]`, where each key is the input reading/letters and each value is a string or an array of strings. Unknown tables and keys are ignored with a note.
+- **Combined order**: for the same input, entries from `dictionary.toml` come first in file order, followed by entries from the macOS user dictionary, without duplicates. Both sources share the same bounds (up to 2,048 entries total; input <= 128 bytes; phrase <= 512 bytes; phrases with line breaks are not predicted).
+- **Read-only & bounded**: Konbu never writes, creates, or deletes `dictionary.toml` (it is also kept across `brew uninstall` and `brew uninstall --zap`). Maximum file size is 1 MiB. Directories, devices, unreadable files, dangling symlinks, and non-UTF-8 files produce a note and zero entries.
+- **Reload timing**: checked only at activation (`activateServer:`) via `stat(2)` (modification time, size, and inode—catching edits, atomic renames by editors, and changes through a symlink), never on a key press and never in secure fields.
+- **Errors & privacy**: an invalid entry skips only that entry while keeping all valid entries; the input menu and Settings window show `dictionary.toml: <N>行目に誤り` with no text from the file. Settings displays both sources, their entry counts, the file path, and a **Finder で表示** button when the file exists (no built-in editor).
 
 ## Unused Model Cleanup
 

@@ -16,8 +16,6 @@ Adapter :: struct {
     score:            proc(h: Handle, r: Request, cancel: ^u32, out: []Score) -> Status,
     fits:             proc(h: Handle, r: Request) -> bool,
     generate:         proc(h: Handle, r: Generate_Request, cancel: ^u32, out: []Generated_Candidate, allocator: runtime.Allocator) -> (int, Status), // optional (nil if unsupported)
-    score_lm:         proc(h: Handle, r: LM_Request, cancel: ^u32, out: []LM_Score) -> Status,                                                       // optional (nil if unsupported; up to 24 candidates)
-    continue_lm:      proc(h: Handle, r: Continue_Request, cancel: ^u32, out: ^Continue_Result, allocator: runtime.Allocator) -> Status,              // optional (nil if unsupported)
 }
 ```
 
@@ -30,7 +28,7 @@ Required invariants:
 - **`fits` purity**: `fits(h, r)` checks whether the reading, trimmed context, and every candidate fit in the model's exact token budget using its compiled tokenizer, with zero inference, cache mutation, or GPU work.
 - **Cancellation & deadlines**: Poll `sync.atomic_load_explicit(cancel, .Acquire) != 0` and `r.deadline` between layers/steps and again after the final CPU layer or GPU wait before returning `.Done`. Return `.Cancelled` or `.Deadline` while leaving the handle usable for the next request.
 - **No GPU work while idle**: Opening a handle must submit 0 GPU command buffers (`open_cbs == 0`), and no GPU work may run between typing requests. On Apple Silicon, product `open` may fall back from Metal to CPU; measurement modes (`konbu-model bench` / `parity-eval`) reject silent fallback by checking `info(h).backend`.
-- **Optional `generate`, `score_lm`, `continue_lm` & `allow_self_lm_skip`**: Leave `generate`, `score_lm`, or `continue_lm` as `nil` if the family does not support them. `score_lm` scores up to `MAX_PREDICT_CANDIDATES` (`24`) candidates under causal `P_LM(cand | left)` and `P_LM(right | left, cand)` without conditioning on a truncated KKC reading. `continue_lm` decodes greedy causal continuations from `left` (filtering control/PUA tags) for certain endings and sentence-continuation measurement. Honor `r.allow_self_lm_skip` only as an opt-in optimization when `true`; when `false` (the default), `score` must keep a single comparable log-probability scale across calls.
+- **Optional `generate` & `allow_self_lm_skip`**: Leave `generate` as `nil` if the family does not support generation. Honor `r.allow_self_lm_skip` only as an opt-in optimization when `true`; when `false` (the default), `score` must keep a single comparable log-probability scale across calls.
 - **Conformance**: Every backend must pass `model.run_conformance` (`model/conformance.odin`) for repeatability, cache-vs-fresh agreement, order independence, cancellation, deadlines, bad files, empty context, 16 candidates, and `fits` agreement.
 
 ## 2. Weight Layout & Package Boundaries

@@ -115,7 +115,7 @@ session_check_invariant :: proc(s: ^Session) -> (ok: bool, err: Session_Invarian
 		if n_runes != 0 || s.reading_bytes != 0 || len(s.display_segs) != 0 ||
 		   s.decided_mixed_count != 0 || s.english.visible || s.english.pair_visible ||
 		   s.mixed_span_preview || s.whole_comp_preview ||
-		   s.predict.visible || len(s.predict.candidates) != 0 {
+		   s.predict.visible || len(s.predict.phrase) != 0 {
 			return false, .Empty_Mode_Dirty
 		}
 		return true, .None
@@ -285,21 +285,17 @@ session_check_invariant :: proc(s: ^Session) -> (ok: bool, err: Session_Invarian
 		return false, .Preview_State_Invalid
 	}
 
-	if s.predict.visible || len(s.predict.candidates) > 0 {
+	if s.predict.visible || len(s.predict.phrase) > 0 {
 		if s.comp.mode != .Edit || s.comp.secure || s.comp.escaped || s.comp.pending_insert > 0 ||
-		   s.predict.gen != s.comp.gen || len(s.predict.candidates) == 0 ||
-		   len(s.predict.candidates) > MAX_PREDICT_LIST || s.predict.replace_start > n_runes {
+		   s.predict.gen != s.comp.gen || len(s.predict.phrase) == 0 ||
+		   s.predict.replace_start > n_runes {
 			return false, .Predict_State_Invalid
 		}
-		if s.predict.visible {
-			top := s.predict.candidates[0]
-			if !s.predict.show_top1 || len(top.surface) == 0 {
+		if s.predict.visible && !s.predict.is_exact {
+			if s.predict.kind == .Kana && (s.predict.replace_start >= n_runes || int(n_runes - s.predict.replace_start) < USER_DICT_MIN_PREFIX_RUNES) {
 				return false, .Predict_State_Invalid
 			}
-			if !predict_meets_display_prefix_gate(top.source, int(s.predict.complete_kana), int(s.predict.typed_letters_len), default_predict_params()) {
-				return false, .Predict_State_Invalid
-			}
-			if top.source != .Learned_English && (s.predict.replace_start >= n_runes || int(n_runes - s.predict.replace_start) < PREDICT_MIN_COMPLETE_KANA) {
+			if s.predict.kind == .Other && int(s.predict.typed_letters_len) < USER_DICT_MIN_PREFIX_RUNES {
 				return false, .Predict_State_Invalid
 			}
 		}

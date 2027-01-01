@@ -16,6 +16,7 @@ import window "gekko:window"
 import "konbu:core/fix"
 import "konbu:correct"
 import "konbu:dictfile"
+import "konbu:engine"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
 import "konbu:settings"
@@ -78,6 +79,7 @@ ID_LATIN_KEYS_EVENT           :: ui.ID(50)
 ID_LATIN_KEYS_US              :: ui.ID(51)
 ID_TOGGLE_SPACE_AFTER_ENGLISH :: ui.ID(52)
 ID_TOGGLE_PREDICT             :: ui.ID(53)
+ID_REVEAL_USER_DICT_FILE      :: ui.ID(54)
 ID_MODEL_ACTION_BASE          :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
 ID_MODEL_DELETE_BASE    :: ui.ID(220) // Request delete of installed model i (220 .. 220+MAX_MODELS-1)
@@ -154,9 +156,18 @@ App_Config :: struct {
 	has_check_thresholds:         bool,
 	check_thresholds:             correct.Thresholds,
 	// Optional macOS symbolic hotkeys override for deterministic offline tests (never reads real ~/Library).
-	has_system_hotkeys_override:  bool,
-	system_hotkeys_override:      [2]settings.System_Hotkey,
-	system_hotkey_count_override: int,
+	has_system_hotkeys_override:   bool,
+	system_hotkeys_override:       [2]settings.System_Hotkey,
+	system_hotkey_count_override:  int,
+	// Optional user dictionary overrides for deterministic offline tests (never reads real macOS user dict or launches Finder).
+	// `read_system_user_dict` must be explicitly opted into (interactive main.odin only).
+	read_system_user_dict:         bool,
+	has_user_dict_override:        bool,
+	macos_user_dict_count_override: int,
+	has_user_dict_reader_override: bool,
+	user_dict_reader_override:     engine.User_Dict_TOML_Reader,
+	reveal_in_finder_hook:         proc(path: string, user: rawptr) -> bool,
+	reveal_in_finder_user:         rawptr,
 }
 
 App :: struct {
@@ -171,6 +182,9 @@ App :: struct {
 	invalid_keys:          bool,
 	save_error:            settings.Error,
 	status_msg:            string,
+	// User dictionary source summary (macOS + dictionary.toml; counts and privacy-safe notes only)
+	macos_user_dict_count: int,
+	user_dict_file_status: engine.User_Dict_File_Status,
 	// Keys page state (macOS input source conflicts & interactive chord recording)
 	system_hotkeys:        [2]settings.System_Hotkey,
 	system_hotkey_count:   int,
@@ -564,6 +578,35 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 		app.system_hotkey_count = clamp(cfg.system_hotkey_count_override, 0, len(app.system_hotkeys))
 	} else if !cfg.unattended {
 		app.system_hotkeys, app.system_hotkey_count = load_macos_input_source_hotkeys(allocator)
+	}
+
+	// Inspect user dictionary sources (macOS user dictionary count + dictionary.toml status/count).
+	// Never reads real macOS user dictionary in unattended/test mode (requires explicit interactive
+	// opt-in `read_system_user_dict` AND `!ODIN_TEST`); never keeps or logs dictionary contents.
+	macos_raw: []engine.User_Dict_Input_Entry = nil
+	if !cfg.has_user_dict_override && !cfg.unattended && cfg.read_system_user_dict {
+		macos_raw = read_macos_user_dict_entries(allocator)
+	}
+	defer free_macos_user_dict_entries(macos_raw, allocator)
+
+	ud_reader := cfg.user_dict_reader_override if cfg.has_user_dict_reader_override else engine.default_user_dict_toml_reader()
+	ud_tmp, ud_fstatus, _, ud_err := engine.user_dict_load_combined(
+		app.paths.dictionary_file,
+		ud_reader,
+		macos_raw,
+		1,
+		allocator,
+	)
+	if ud_err == .None {
+		app.user_dict_file_status = ud_fstatus
+		if cfg.has_user_dict_override {
+			app.macos_user_dict_count = max(cfg.macos_user_dict_count_override, 0)
+		} else {
+			app.macos_user_dict_count = ud_tmp.macos_entry_count
+		}
+		engine.user_dict_destroy(&ud_tmp)
+	} else if cfg.has_user_dict_override {
+		app.macos_user_dict_count = max(cfg.macos_user_dict_count_override, 0)
 	}
 
 	// Load model catalogue from models.json, hiding retired legacy models from the Models page
@@ -1034,6 +1077,19 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		want := app.cfg
 		want.predict = !want.predict
 		save_settings(app, want, {.Predict})
+		app.dirty = true
+	case ID_REVEAL_USER_DICT_FILE:
+		if app.user_dict_file_status.file_exists && len(app.paths.dictionary_file) > 0 {
+			ok := false
+			if app.config.reveal_in_finder_hook != nil {
+				ok = app.config.reveal_in_finder_hook(app.paths.dictionary_file, app.config.reveal_in_finder_user)
+			} else if !app.config.unattended {
+				ok = reveal_file_in_finder(app.paths.dictionary_file)
+			}
+			if !ok {
+				set_status(app, TEXT_STATUS_UD_REVEAL_FAILED)
+			}
+		}
 		app.dirty = true
 	case ID_KEYS_RESET:
 		keys_reset_defaults(app)

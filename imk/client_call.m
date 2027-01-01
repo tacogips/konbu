@@ -448,6 +448,50 @@ bool konbu_client_first_rect(
 	}
 }
 
+bool konbu_client_first_rect_char(
+	void *client,
+	uint64_t loc,
+	uint64_t len,
+	uint64_t *out_actual_loc,
+	uint64_t *out_actual_len,
+	double *out_x,
+	double *out_y,
+	double *out_w,
+	double *out_h
+) {
+	if (!client || !out_actual_loc || !out_actual_len || !out_x || !out_y || !out_w || !out_h) {
+		return false;
+	}
+	*out_actual_loc = (uint64_t)NSNotFound;
+	*out_actual_len = (uint64_t)NSNotFound;
+	*out_x = 0;
+	*out_y = 0;
+	*out_w = 0;
+	*out_h = 0;
+	@autoreleasepool {
+		@try {
+			NSRange actual = NSMakeRange(NSNotFound, NSNotFound);
+			id<IMKTextInput> input = (__bridge id<IMKTextInput>)client;
+			// Query firstRectForCharacterRange: directly (bypassing attributesForCharacterIndex:)
+			// so the returned rectangle carries the character's width for right-edge inline placement.
+			NSRect r = [input
+				firstRectForCharacterRange:NSMakeRange((NSUInteger)loc, (NSUInteger)len)
+				actualRange:&actual];
+			*out_actual_loc = (uint64_t)actual.location;
+			*out_actual_len = (uint64_t)actual.length;
+			*out_x = (double)r.origin.x;
+			// InputMethodKit hands over the client's rectangle raised by its own height.
+			*out_y = (double)(r.origin.y - r.size.height);
+			*out_w = (double)r.size.width;
+			*out_h = (double)r.size.height;
+			return true;
+		} @catch (id e) {
+			(void)e;
+			return false;
+		}
+	}
+}
+
 void konbu_client_free(void *ptr) {
 	free(ptr);
 }
@@ -880,4 +924,310 @@ bool konbu_english_word(const uint8_t *word, size_t n) {
 		else hi = start;
 	}
 	return false;
+}
+
+// ---- macOS User Dictionary (NSSpellChecker.userReplacementsDictionary) ----------------
+
+typedef struct {
+	char  *input;
+	size_t input_len;
+	char  *phrase;
+	size_t phrase_len;
+} konbu_user_dict_pair_t;
+
+void konbu_user_dict_free_pairs(konbu_user_dict_pair_t *pairs, size_t count) {
+	if (!pairs) {
+		return;
+	}
+	for (size_t i = 0; i < count; i++) {
+		free(pairs[i].input);
+		free(pairs[i].phrase);
+	}
+	free(pairs);
+}
+
+static char *konbu_copy_nsstring_utf8_bounded(NSString *s, size_t max_bytes, size_t *out_len) {
+	if (!s || !out_len) {
+		return NULL;
+	}
+	*out_len = 0;
+	NSUInteger u16_len = [s length];
+	if (u16_len == 0) {
+		return NULL;
+	}
+	NSUInteger n = [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+	if (n == 0 || (size_t)n > max_bytes) {
+		return NULL;
+	}
+	char *buf = (char *)malloc((size_t)n);
+	if (!buf) {
+		return NULL;
+	}
+	NSUInteger used = 0;
+	NSRange rem = NSMakeRange(0, 0);
+	BOOL ok = [s getBytes:buf
+		maxLength:n
+		usedLength:&used
+		encoding:NSUTF8StringEncoding
+		options:0
+		range:NSMakeRange(0, u16_len)
+		remainingRange:&rem];
+	if (!ok || rem.length != 0 || used == 0) {
+		free(buf);
+		return NULL;
+	}
+	*out_len = (size_t)used;
+	return buf;
+}
+
+bool konbu_user_dict_copy_entries(
+	konbu_user_dict_pair_t **out_pairs,
+	size_t *out_count,
+	size_t max_entries,
+	size_t max_input_bytes,
+	size_t max_phrase_bytes
+) {
+	if (!out_pairs || !out_count || max_entries == 0) {
+		return false;
+	}
+	*out_pairs = NULL;
+	*out_count = 0;
+	@autoreleasepool {
+		konbu_user_dict_pair_t *pairs = NULL;
+		size_t count = 0;
+		@try {
+			NSSpellChecker *sc = [NSSpellChecker sharedSpellChecker];
+			if (!sc) {
+				return false;
+			}
+			NSDictionary<NSString *, NSString *> *dict = [sc userReplacementsDictionary];
+			if (!dict || [dict count] == 0) {
+				return true;
+			}
+			size_t cap = (size_t)[dict count];
+			if (cap > max_entries) {
+				cap = max_entries;
+			}
+			pairs = (konbu_user_dict_pair_t *)calloc(cap, sizeof(konbu_user_dict_pair_t));
+			if (!pairs) {
+				return false;
+			}
+			for (id raw_k in dict) {
+				if (count >= cap) {
+					break;
+				}
+				id raw_v = [dict objectForKey:raw_k];
+				if (![raw_k isKindOfClass:[NSString class]] || ![raw_v isKindOfClass:[NSString class]]) {
+					continue;
+				}
+				size_t in_len = 0;
+				size_t ph_len = 0;
+				char *in_s = konbu_copy_nsstring_utf8_bounded((NSString *)raw_k, max_input_bytes, &in_len);
+				if (!in_s) {
+					continue;
+				}
+				char *ph_s = konbu_copy_nsstring_utf8_bounded((NSString *)raw_v, max_phrase_bytes, &ph_len);
+				if (!ph_s) {
+					free(in_s);
+					continue;
+				}
+				pairs[count].input = in_s;
+				pairs[count].input_len = in_len;
+				pairs[count].phrase = ph_s;
+				pairs[count].phrase_len = ph_len;
+				count++;
+			}
+			if (count == 0) {
+				free(pairs);
+				return true;
+			}
+			*out_pairs = pairs;
+			*out_count = count;
+			return true;
+		} @catch (id e) {
+			(void)e;
+			konbu_user_dict_free_pairs(pairs, count);
+			return false;
+		}
+	}
+}
+
+@interface KonbuUserDictWatch : NSObject
+@property (nonatomic, strong) id observer;
+@property (nonatomic, assign) void (*handler)(void *ctx);
+@property (nonatomic, assign) void *ctx;
+@property (nonatomic, assign) BOOL cancelled;
+@end
+
+@implementation KonbuUserDictWatch
+@end
+
+void *konbu_user_dict_watch_create(void (*handler)(void *ctx), void *ctx) {
+	if (!handler) {
+		return NULL;
+	}
+	@autoreleasepool {
+		KonbuUserDictWatch *w = [[KonbuUserDictWatch alloc] init];
+		if (!w) {
+			return NULL;
+		}
+		w.handler = handler;
+		w.ctx = ctx;
+		w.cancelled = NO;
+		id obs = [[NSNotificationCenter defaultCenter]
+			addObserverForName:NSSpellCheckerDidChangeAutomaticTextReplacementNotification
+			object:nil
+			queue:[NSOperationQueue mainQueue]
+			usingBlock:^(NSNotification *note) {
+				(void)note;
+				if (w.cancelled) {
+					return;
+				}
+				if (w.handler) {
+					w.handler(w.ctx);
+				}
+			}];
+		if (!obs) {
+			return NULL;
+		}
+		w.observer = obs;
+		return (void *)CFBridgingRetain(w);
+	}
+}
+
+void konbu_user_dict_watch_destroy(void *watch) {
+	if (!watch) {
+		return;
+	}
+	@autoreleasepool {
+		KonbuUserDictWatch *w = (KonbuUserDictWatch *)CFBridgingRelease(watch);
+		w.cancelled = YES;
+		w.handler = NULL;
+		w.ctx = NULL;
+		if (w.observer) {
+			[[NSNotificationCenter defaultCenter] removeObserver:w.observer];
+			w.observer = nil;
+		}
+	}
+}
+
+// ---- macOS NSSpellChecker read-only English queries (off main thread) -----------------
+
+static dispatch_queue_t konbu_spell_queue(void) {
+	static dispatch_queue_t q = NULL;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+			DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0
+		);
+		q = dispatch_queue_create("dev.tacogips.konbu.spell", attr);
+	});
+	return q;
+}
+
+void konbu_spell_dispatch_bg(void (*fn)(void *ctx), void *ctx) {
+	if (!fn) {
+		return;
+	}
+	dispatch_async_f(konbu_spell_queue(), ctx, fn);
+}
+
+void konbu_dispatch_main_f(void (*fn)(void *ctx), void *ctx) {
+	if (!fn) {
+		return;
+	}
+	dispatch_async_f(dispatch_get_main_queue(), ctx, fn);
+}
+
+// Read-only spell check for a single English word/candidate (tag 0, never learns or ignores).
+bool konbu_spell_check_english(const char *utf8, size_t len, bool *out_known) {
+	if (!utf8 || len == 0 || !out_known) {
+		return false;
+	}
+	*out_known = false;
+	@autoreleasepool {
+		@try {
+			NSString *s = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+			if (!s || [s length] == 0) {
+				return false;
+			}
+			NSSpellChecker *sc = [NSSpellChecker sharedSpellChecker];
+			if (!sc) {
+				return false;
+			}
+			NSRange r = [sc checkSpellingOfString:s
+				startingAt:0
+				language:@"en"
+				wrap:NO
+				inSpellDocumentWithTag:0
+				wordCount:NULL];
+			*out_known = (r.location == NSNotFound);
+			return true;
+		} @catch (id e) {
+			(void)e;
+			return false;
+		}
+	}
+}
+
+// Read-only guesses for a joined English word (tag 0, never learns or ignores).
+// Caller frees each non-NULL out_guesses[i] with `konbu_client_free`.
+bool konbu_spell_guesses_english(
+	const char *utf8,
+	size_t len,
+	char **out_guesses,
+	size_t *out_lens,
+	size_t max_guesses,
+	size_t *out_count
+) {
+	if (!utf8 || len == 0 || !out_guesses || !out_lens || !out_count || max_guesses == 0) {
+		return false;
+	}
+	*out_count = 0;
+	@autoreleasepool {
+		size_t count = 0;
+		@try {
+			NSString *s = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+			if (!s || [s length] == 0) {
+				return false;
+			}
+			NSSpellChecker *sc = [NSSpellChecker sharedSpellChecker];
+			if (!sc) {
+				return false;
+			}
+			NSArray<NSString *> *guesses = [sc guessesForWordRange:NSMakeRange(0, [s length])
+				inString:s
+				language:@"en"
+				inSpellDocumentWithTag:0];
+			if (!guesses || [guesses count] == 0) {
+				return true;
+			}
+			for (NSString *g in guesses) {
+				if (count >= max_guesses) {
+					break;
+				}
+				if (![g isKindOfClass:[NSString class]]) {
+					continue;
+				}
+				size_t glen = 0;
+				char *gs = konbu_copy_nsstring_utf8_bounded(g, 128, &glen);
+				if (!gs) {
+					continue;
+				}
+				out_guesses[count] = gs;
+				out_lens[count] = glen;
+				count++;
+			}
+			*out_count = count;
+			return true;
+		} @catch (id e) {
+			(void)e;
+			for (size_t i = 0; i < count; i++) {
+				free(out_guesses[i]);
+				out_guesses[i] = NULL;
+				out_lens[i] = 0;
+			}
+			return false;
+		}
+	}
 }

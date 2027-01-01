@@ -828,7 +828,7 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 	model_buf: [256]u8
 	model_label := format_model_status_label(&g_session_table, model_buf[:])
 
-	rows: [20]native_menu.Row
+	rows: [24]native_menu.Row
 	n := 0
 	if g_session_table.dict_error {
 		rows[n] = native_menu.Row{
@@ -870,6 +870,18 @@ imp_menu :: proc "c" (self: rawptr, _cmd: NS.SEL) -> rawptr {
 			rows[n] = native_menu.Row{separator = true}
 			n += 1
 		}
+	}
+	ud_note_buf: [128]u8
+	ud_note := engine.format_user_dict_file_note(g_session_table.user_dict_file_status, ud_note_buf[:])
+	if len(ud_note) > 0 {
+		rows[n] = native_menu.Row{
+			title   = ud_note,
+			tag     = int(Menu_Tag.User_Dict_Note),
+			enabled = false,
+		}
+		n += 1
+		rows[n] = native_menu.Row{separator = true}
+		n += 1
 	}
 	rows[n] = native_menu.Row{
 		title   = TEXT_MENU_MODE_ROMAJI,
@@ -1027,7 +1039,7 @@ imp_menu_action :: proc "c" (self: rawptr, _cmd: NS.SEL, sender: rawptr) {
 		} else if ui_launcher_ready(g_session_table.ui_launcher) {
 			_ = ui_launcher_open(g_session_table.ui_launcher, .Check)
 		}
-	case .None, .Dict_Status, .Model_Status, .Settings_Broken:
+	case .None, .Dict_Status, .Model_Status, .Settings_Broken, .User_Dict_Note:
 	}
 }
 
@@ -1042,6 +1054,9 @@ imp_hide_palettes :: proc "c" (self: rawptr, _cmd: NS.SEL) {
 
 	id := controller_session_id(self)
 	if id != 0 {
+		if entry, ok := session_table_lookup(&g_session_table, id); ok && entry != nil && !entry.closed {
+			dismiss_entry_prediction(&g_session_table, entry, hide_panel = true)
+		}
 		session_hide_panel(&g_session_table, id)
 	}
 

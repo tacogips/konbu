@@ -673,22 +673,26 @@ calm_sync_entry_pause :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	if st == nil || entry == nil {
 		return
 	}
+	// Arm or disarm `entry`'s pause timer based on whether anything is still waiting
+	// (calm text differs from real conversion or a non-prediction conversion request is in flight).
 	in_live := entry_in_calm_live_edit(entry)
-	want_pred := entry_needs_pause_predict(st, entry)
-	if (!in_live && !want_pred) || entry.mark_state == .None || (entry.sess.comp.reading == 0 && !want_pred) {
+	in_classic_edit := !in_live && entry.has_sess && entry.sess.comp.mode == .Edit &&
+		!entry.sess.comp.secure && !entry.sess.comp.escaped && entry.sess.comp.pending_insert == 0
+	if (!in_live && !in_classic_edit) || entry.mark_state == .None || entry.sess.comp.reading == 0 {
 		calm_cancel_timers(entry)
 		sync_calm_timer(st)
 		return
 	}
 	gen := entry.sess.comp.gen
+	want_spell_prefetch := st.spell_host != nil && !entry.sess.comp.secure && entry.sess.typed.count >= engine.ENGLISH_SPLIT_MIN_LEN
 	need_pause := false
 	if in_live {
 		empty_pair_buf: [16]u8
 		_, want_empty_pair := engine.session_auto_empty_pair(&entry.sess, empty_pair_buf[:])
 		need_pause = (entry.calm.pause_applied_gen != gen) &&
-			(entry.active_ticket != 0 || calm_differs_from_real(entry) || entry_needs_pause_english(st, entry) || (want_empty_pair && !entry.sess.english.visible) || want_pred)
+			(entry.active_ticket != 0 || calm_differs_from_real(entry) || entry_needs_pause_english(st, entry) || (want_empty_pair && !entry.sess.english.visible) || want_spell_prefetch)
 	} else {
-		need_pause = (entry.calm.pause_applied_gen != gen) && want_pred
+		need_pause = (entry.calm.pause_applied_gen != gen) && want_spell_prefetch
 	}
 	if need_pause {
 		base_ns := entry.calm.last_key_ns
@@ -826,6 +830,12 @@ calm_apply_post_pause_to_client :: proc(
 		return false, false
 	}
 	_ = calm_sync_from_real(st, entry)
+	if called && entry.predict_display != .None {
+		refresh_user_dict_prediction(st, entry, gc)
+		if entry.closed {
+			return false, called
+		}
+	}
 	calm_sync_entry_pause(st, entry)
 	return true, called
 }
@@ -911,6 +921,12 @@ calm_apply_nonfinal_to_client :: proc(
 	if called && is_fallback {
 		entry.calm.fallback_updates_drawn += 1
 	}
+	if called && entry.predict_display != .None {
+		refresh_user_dict_prediction(st, entry, gc)
+		if entry.closed {
+			return false, called
+		}
+	}
 	calm_sync_entry_pause(st, entry)
 	return true, called
 }
@@ -924,8 +940,9 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 		return
 	}
 	in_live := entry_in_calm_live_edit(entry)
-	in_classic_predict := !in_live && entry_needs_pause_predict(st, entry)
-	if (!in_live && !in_classic_predict) || entry.mark_state == .None || entry.sess.comp.gen != gen {
+	in_classic_edit := !in_live && entry.has_sess && entry.sess.comp.mode == .Edit &&
+		!entry.sess.comp.secure && !entry.sess.comp.escaped && entry.sess.comp.pending_insert == 0
+	if (!in_live && !in_classic_edit) || entry.mark_state == .None || entry.sess.comp.gen != gen {
 		calm_cancel_timers(entry)
 		return
 	}
@@ -970,23 +987,25 @@ calm_fire_pause_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Cl
 				_ = calm_sync_from_real(st, entry)
 				if called {
 					entry.calm.pause_updates_drawn += 1
+					if entry.predict_display != .None {
+						refresh_user_dict_prediction(st, entry, gc)
+						if entry.closed {
+							return
+						}
+					}
 				}
 				engine.session_scrub_buffers(&entry.sess)
 			}
 		}
 
-		// Point 6: launch the additional English/symbol/pair judgement at most once per pause
-		// (when Round 1 has already finished; if Round 1 is still in flight, its result handler
-		// will launch it once because `pause_applied_gen == gen`).
+		// Launch pause English/mixed conversion at most once per pause.
 		if !entry.closed && entry.deferred.len == 0 && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
 			_ = publish_pause_english_decision(st, entry, gen, for_choose = false)
 		}
 	}
-
-	// TASK point 6: launch at most ONE word prediction request per calm pause once no
-	// conversion / English / mixed request is in flight for `gen`.
-	if !entry.closed && entry.deferred.len == 0 && entry.active_ticket == 0 && entry.sess.comp.gen == gen {
-		_ = publish_pause_prediction(st, entry, gc, gen)
+	// Prefetch English word splits off the key path during the calm pause (both live and classic modes).
+	if !entry.closed && entry.deferred.len == 0 && entry.sess.comp.gen == gen {
+		spell_host_prefetch_for_entry(st, entry)
 	}
 }
 
@@ -1001,10 +1020,13 @@ session_fire_pause_now :: proc(st: ^Session_Table, id: Session_ID) {
 		return
 	}
 	gen := entry.sess.comp.gen
-	if (!entry_in_calm_live_edit(entry) && !entry_needs_pause_predict(st, entry)) || entry.mark_state == .None {
+	in_live := entry_in_calm_live_edit(entry)
+	in_classic_edit := !in_live && entry.sess.comp.mode == .Edit &&
+		!entry.sess.comp.secure && !entry.sess.comp.escaped && entry.sess.comp.pending_insert == 0
+	if (!in_live && !in_classic_edit) || entry.mark_state == .None {
 		return
 	}
-	if entry.sess.comp.reading == 0 && !entry_needs_pause_predict(st, entry) {
+	if entry.sess.comp.reading == 0 {
 		return
 	}
 	if entry.calm.pause_applied_gen == gen {
@@ -1077,7 +1099,7 @@ session_calm_timer_poll :: proc(st: ^Session_Table) {
 		}
 		if item.kind == .Predict_Dismiss {
 			// One-shot bounded dismiss for clients that did not answer range queries: zero client calls.
-			if entry.predict_display == .Panel && entry.sess.predict.visible {
+			if entry.predict_display != .None && entry.sess.predict.visible {
 				dismiss_entry_prediction(st, entry, hide_panel = true)
 			} else {
 				clear_entry_predict_watch(entry)
@@ -1148,9 +1170,11 @@ session_entry_check_invariant :: proc(entry: ^Session_Entry) -> (ok: bool, err: 
 			if entry.sess.predict.visible || entry.predict_dismiss_deadline_ns != 0 {
 				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 			}
-		case .Panel:
+		case .Inline, .Panel:
 			if !entry.sess.predict.visible || entry.sess.predict.gen != entry.sess.comp.gen ||
-			   entry.mark_state != .Active {
+			   entry.mark_state != .Active ||
+			   len(entry.sess.predict.phrase) == 0 ||
+			   entry.sess.predict.phrase != predict_shown_surface(entry) {
 				return false, Session_Host_Invariant_Error{kind = .Predict_Panel_Invalid}
 			}
 		}

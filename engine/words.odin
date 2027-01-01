@@ -126,12 +126,10 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 		}
 		sg_i := s.display_segs[i]
 		enforce_halfwidth_before_fullwidth(s.seg_cands, sg_i.surface if sg_i.fixed else "", sg_i.reading, session_open_brackets_at_seg(s, i))
-		if i == len(s.display_segs) - 1 {
-			if perr := append_space_predictions(s); perr != .None {
-				clear_seg_cands(s)
-				s.focused_seg = focus
-				return perr
-			}
+		if perr := prepend_user_dict_candidates(s); perr != .None {
+			clear_seg_cands(s)
+			s.focused_seg = focus
+			return perr
 		}
 		if i != focus {
 			s.words.other[i] = s.seg_cands
@@ -139,7 +137,7 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 		}
 	}
 	if len(s.seg_cands) > 0 && s.focused_cand == 0 &&
-	   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg) {
+	   (s.seg_cands[0].typed_slot == .First_Whole || s.seg_cands[0].typed_slot == .First_Seg || s.seg_cands[0].kind == .User_Dict) {
 		if perr := preview_focused_candidate(s); perr != .None {
 			clear_seg_cands(s)
 			s.focused_seg = focus
@@ -230,7 +228,7 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 	{
 		si := 0
 		for i := 0; i < len(list) && i < int(MAX_CANDIDATES) && si < m; i += 1 {
-			if list[i].span_end > list[i].span_start || list[i].kind == .Prediction {
+			if list[i].span_end > list[i].span_start || list[i].kind == .User_Dict {
 				pinned_span[i] = true
 				n = i + 1
 				continue
@@ -256,7 +254,7 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 		item_scores = {}
 		for i in 0 ..< m {
 			if list[i].surface != surfaces[i] do return false
-			if list[i].span_end > list[i].span_start || list[i].kind == .Prediction {
+			if list[i].span_end > list[i].span_start || list[i].kind == .User_Dict {
 				pinned_span[i] = true
 			}
 			item_scores[i] = scores[i]

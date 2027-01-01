@@ -14,6 +14,7 @@ Context_Result :: struct {
 	supported:     bool,
 	left_read_ok:  bool, // true iff left-side stringFromRange succeeded (even if trimmed to "" at a line break)
 	right_read_ok: bool, // true iff right-side stringFromRange succeeded (even if trimmed to "" at a line break)
+	from_own_left: bool, // true iff synthesized from Konbu's own_left fallback (document offset unknown)
 	left_end:      u64,  // UTF-16 offset before selection/cursor
 	right_start:   u64,  // UTF-16 offset after selection/cursor
 }

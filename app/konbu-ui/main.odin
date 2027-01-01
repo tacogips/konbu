@@ -402,6 +402,8 @@ main :: proc() {
 		}
 	}
 
+	cfg.read_system_user_dict = !cfg.unattended
+
 	app: App
 	res, ok := run_ui(&app, cfg)
 

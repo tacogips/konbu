@@ -170,6 +170,8 @@ main :: proc() {
 		os.exit(1)
 	}
 	defer imk.runtime_destroy()
+	_ = imk.session_table_enable_system_user_dict(imk.runtime_table())
+	_ = imk.session_table_enable_system_spell_checker(imk.runtime_table())
 
 	ui_exe, ui_exe_owned := resolve_bundle_file({"konbu-ui"}, "")
 	defer if ui_exe_owned { delete(ui_exe) }
@@ -182,11 +184,15 @@ main :: proc() {
 	// start lazily at first activateServer: (design 9.2).
 	if paths, perr := settings.resolve_paths(context.allocator); perr == .None {
 		defer settings.destroy_paths(&paths, context.allocator)
+		_ = imk.session_table_configure_user_dict_file(
+			imk.runtime_table(),
+			paths.dictionary_file,
+			engine.default_user_dict_toml_reader(),
+		)
 		_ = imk.session_table_configure_model(imk.runtime_table(), imk.Model_Host_Config{
 			enabled       = !dict_error,
 			settings_path = paths.settings_file,
 			models_dir    = paths.models_dir,
-			learning_path = paths.learning_file,
 			resolver      = resolve_model_config,
 			use_context   = true,
 		})
