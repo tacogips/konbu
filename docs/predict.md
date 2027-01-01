@@ -9,7 +9,7 @@ Konbu predicts only from the user's own dictionaries—never from the general di
   - Never reads macOS plist files directly; never read or shown in secure fields; never read in tests or evaluations (tests inject entries via `session_table_set_user_dict_entries` / `session_table_set_user_dict_provider`).
 - **TOML user dictionary file** (`~/.config/konbu/dictionary.toml`, `engine/user_dict_file.odin`):
   - Read-only file for dotfiles (symlinks to regular files are followed; Konbu never writes, creates, or deletes it; bounded to 1 MiB, UTF-8 required).
-  - Connected through the single `engine.User_Dict_TOML_Reader` procedure type (raw bytes in; zero-copy `(input, phrase, line)` slices and `(line)` errors out; without a reader the file counts as absent). The store keeps the single raw file buffer and frees it only when replacing the whole set.
+  - Parsed by [odin-toml](https://github.com/tacogips/odin-toml) in `dicttoml`, the only package that knows TOML, and connected through the single `engine.User_Dict_TOML_Reader` procedure type (raw bytes in; zero-copy `(input, phrase, line)` slices and `(line)` errors out; without a reader the file counts as absent). The store keeps the single raw file buffer and frees it only when replacing the whole set.
   - Checked at activation (`activateServer:`) via `stat(2)` (mtime, size, inode—covering edits, atomic renames, and symlink target changes), never on a key press and never in secure fields.
   - Parse errors skip only the bad entry and show a privacy-safe note (`dictionary.toml: 3行目に誤り`, with no text of the file) in the input menu and Settings window while keeping valid entries.
 - **Combined ordering & bounds** (`engine/user_dict.odin`):

@@ -25,6 +25,7 @@ FIXED_TARGETS: list[tuple[str, bool]] = [
     ("core/fix", True),
     ("core/verify", True),
     ("dictfile", True),
+    ("dicttoml", True),
     ("engine", True),
     ("correct", True),
     ("cmd/konbu-dict", False),

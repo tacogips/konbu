@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "konbu:dictfile"
+import "konbu:dicttoml"
 import "konbu:engine"
 import "konbu:imk"
 import "konbu:model"
@@ -187,7 +188,7 @@ main :: proc() {
 		_ = imk.session_table_configure_user_dict_file(
 			imk.runtime_table(),
 			paths.dictionary_file,
-			engine.default_user_dict_toml_reader(),
+			dicttoml.read,
 		)
 		_ = imk.session_table_configure_model(imk.runtime_table(), imk.Model_Host_Config{
 			enabled       = !dict_error,

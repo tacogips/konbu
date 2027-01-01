@@ -58,6 +58,11 @@
       "all_packages": false,
       "mode": "pool"
     },
+    "dicttoml": {
+      "entry": "dicttoml",
+      "all_packages": false,
+      "mode": "pool"
+    },
     "settings": {
       "entry": "settings",
       "all_packages": false,
@@ -175,6 +180,15 @@
       "forbid": ["vendor/raven/cli", "quint-odin", "vendor/gekko"],
       "forbid_tests_under": ["core", "dictfile"],
       "test_group": "cli"
+    },
+    {
+      "path": "dicttoml",
+      "kind": "library",
+      "portable": true,
+      "require": ["engine", "vendor/odin-toml"],
+      "forbid": ["app", "correct", "imk", "panel", "settings", "worker", "model/bpe", "model/gpt2", "vendor/raven/cli", "quint-odin", "vendor/gekko"],
+      "forbid_tests_under": ["core", "dictfile", "dicttoml", "engine", "model", "vendor/odin-toml"],
+      "test_group": "dicttoml"
     },
     {
       "path": "engine",

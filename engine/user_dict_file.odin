@@ -51,13 +51,6 @@ User_Dict_File_Status :: struct {
 	file_entries:    int,  // valid entries loaded from `dictionary.toml`
 }
 
-// Default TOML reader slot. `nil` until the external TOML library repository is merged.
-// When `nil`, `dictionary.toml` counts as absent.
-// Integration point: assign or return the external TOML adapter matching `User_Dict_TOML_Reader`.
-default_user_dict_toml_reader :: proc "contextless" () -> User_Dict_TOML_Reader {
-	return nil
-}
-
 @(private = "file")
 path_to_cstr :: proc(path: string, buf: []u8) -> (cstring, bool) {
 	if len(path) == 0 || len(path) >= len(buf) {

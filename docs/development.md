@@ -2,10 +2,10 @@
 
 ## Quick start
 
-For a fresh checkout, fetch the pinned [Gekko](https://github.com/tacogips/gekko) once:
+For a fresh checkout, fetch the pinned [Gekko](https://github.com/tacogips/gekko) and [odin-toml](https://github.com/tacogips/odin-toml) once:
 
 ```sh
-git submodule update --init -- vendor/gekko
+git submodule update --init -- vendor/gekko vendor/odin-toml
 ```
 
 Run from the repository root in a trusted `mise` checkout:

@@ -16,6 +16,7 @@ import window "gekko:window"
 import "konbu:core/fix"
 import "konbu:correct"
 import "konbu:dictfile"
+import "konbu:dicttoml"
 import "konbu:engine"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
@@ -595,7 +596,10 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 	}
 	defer free_macos_user_dict_entries(macos_raw, allocator)
 
-	ud_reader := cfg.user_dict_reader_override if cfg.has_user_dict_reader_override else engine.default_user_dict_toml_reader()
+	ud_reader: engine.User_Dict_TOML_Reader = dicttoml.read
+	if cfg.has_user_dict_reader_override {
+		ud_reader = cfg.user_dict_reader_override
+	}
 	ud_tmp, ud_fstatus, _, ud_err := engine.user_dict_load_combined(
 		app.paths.dictionary_file,
 		ud_reader,
