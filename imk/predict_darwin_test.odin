@@ -1556,3 +1556,268 @@ test_real_client_faults_a_b_c :: proc(t: ^testing.T) {
 		testing.expect_value(t, fake_client_text(&fc), "日本\t")
 	}
 }
+
+@(test)
+test_predict_selection_allows_panel_rules :: proc(t: ^testing.T) {
+	// Equal to expected selection or to marked range: show.
+	testing.expect(t, predict_selection_allows_panel({0, 2}, {2, 0}, {2, 0}))
+	testing.expect(t, predict_selection_allows_panel({0, 2}, {0, 2}, {2, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {8, 0}, {8, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {5, 3}, {8, 0}))
+
+	// Empty {0, 0} with marked range starting at 0: show; other ranges inside {0, n}: refuse.
+	testing.expect(t, predict_selection_allows_panel({0, 2}, {0, 0}, {2, 0}))
+	testing.expect(t, predict_selection_allows_panel({0, 1}, {0, 0}, {1, 0}))
+	testing.expect(t, !predict_selection_allows_panel({0, 2}, {1, 0}, {2, 0}))
+	testing.expect(t, !predict_selection_allows_panel({0, 2}, {0, 1}, {2, 0}))
+	testing.expect(t, !predict_selection_allows_panel({0, 2}, {1, 1}, {2, 0}))
+
+	// Marked range starting above 0: any other selection inside (bounds included) refuses.
+	testing.expect(t, !predict_selection_allows_panel({2, 2}, {2, 0}, {4, 0}))
+	testing.expect(t, !predict_selection_allows_panel({2, 2}, {3, 0}, {4, 0}))
+	testing.expect(t, !predict_selection_allows_panel({2, 2}, {2, 1}, {4, 0}))
+	testing.expect(t, !predict_selection_allows_panel({2, 2}, {3, 1}, {4, 0}))
+
+	// Wholly or partly outside marked range: show.
+	testing.expect(t, predict_selection_allows_panel({0, 2}, {512, 20}, {2, 0}))
+	testing.expect(t, predict_selection_allows_panel({0, 2}, {1, 2}, {2, 0}))
+	testing.expect(t, predict_selection_allows_panel({0, 2}, {0, 3}, {2, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {0, 0}, {8, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {4, 2}, {8, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {7, 2}, {8, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {4, 6}, {8, 0}))
+	testing.expect(t, predict_selection_allows_panel({5, 3}, {512, 20}, {8, 0}))
+}
+
+// Clients that report a fixed selectedRange while composing (e.g. {0, 0} or mouse selection {512, 20})
+// still show predictions in Romaji and Kana and accept on Tab; a selection moved inside marked text
+// starting above 0 still refuses; a selection that changes between showing and Tab still dismisses.
+@(test)
+test_predict_fixed_selected_range_clients_and_cursor_move :: proc(t: ^testing.T) {
+	md := build_predict_imk_dict()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	g_ptm = Predict_Test_Model{prefer_surf = "日本語", high_cert = true, attach_ending = ""}
+	g_pred_clock_ns = 20_000_000_000
+	g_pred_secure = false
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	st.now_mono_ns = pred_clock_hook
+	st.is_secure_input = pred_secure_hook
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = ptm_adapter(), dir = "pred-fixed-sel", rank_deadline_ms = 5000},
+		initial_model_name = "pred-fixed-sel",
+		handoff            = pred_sync_handoff,
+		use_context        = true,
+	}))
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer {
+		wait_predict_idle_and_pump(st)
+		controller_will_close(ctl)
+		release_controller(ctl)
+	}
+	id := controller_session_id(ctl)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	_, wok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, wok)
+
+	// 1. Fixed {0, 0} selectedRange while composing: Romaji and Kana both show and Tab takes it.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                         = "com.example.Terminal",
+			fixed_selected_range_while_marked = true,
+			fixed_selected_range              = UTF16_Range{location = 0, length = 0},
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+
+		// Romaji
+		g_ptm.prefer_surf = "日本語"
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		testing.expect(t, send_ascii_string(ctl, "nihonn"))
+		fire_pause_and_deliver(st)
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 2})
+		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 0, length = 0})
+		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, host_marked_text(&fc), "日本")
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+		testing.expect_value(t, fake_client_text(&fc), "日本語")
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+
+		// Kana (reset buffer so markedRange starts at 0 again)
+		clear(&fc.buf)
+		fc.sel_start_u16 = 0
+		fc.sel_len_u16 = 0
+		g_ptm.prefer_surf = "会議"
+		controller_set_mode(ctl, INPUT_MODE_KANA)
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("t", settings.VK_T, 0))) // か
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("e", settings.VK_E, 0))) // い -> かい
+		fire_pause_and_deliver(st)
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 1})
+		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 0, length = 0})
+		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, host_marked_text(&fc), "貝")
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+		testing.expect_value(t, fake_client_text(&fc), "会議")
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+	}
+
+	// 2. Fixed {512, 20} selectedRange while composing: Romaji and Kana both show and Tab takes it.
+	{
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                         = "com.example.Terminal",
+			fixed_selected_range_while_marked = true,
+			fixed_selected_range              = UTF16_Range{location = 512, length = 20},
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+
+		// Romaji
+		g_ptm.prefer_surf = "日本語"
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		testing.expect(t, send_ascii_string(ctl, "nihonn"))
+		fire_pause_and_deliver(st)
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 2})
+		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 512, length = 20})
+		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, host_marked_text(&fc), "日本")
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+		testing.expect_value(t, fake_client_text(&fc), "日本語")
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+
+		// Kana (reset buffer so markedRange starts at 0 again)
+		clear(&fc.buf)
+		fc.sel_start_u16 = 0
+		fc.sel_len_u16 = 0
+		g_ptm.prefer_surf = "会議"
+		controller_set_mode(ctl, INPUT_MODE_KANA)
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("t", settings.VK_T, 0))) // か
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("e", settings.VK_E, 0))) // い -> かい
+		fire_pause_and_deliver(st)
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.Panel)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+		testing.expect_value(t, entry.predict_expected_marked, UTF16_Range{location = 0, length = 1})
+		testing.expect_value(t, entry.predict_expected_sel, UTF16_Range{location = 512, length = 20})
+		testing.expect(t, !st.calm_timer_armed)
+		testing.expect_value(t, host_marked_text(&fc), "貝")
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event("\t", settings.VK_TAB, 0)))
+		testing.expect_value(t, fake_client_text(&fc), "会議")
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+	}
+
+	// 3. Selection moved inside marked text starting at a location above 0 still refuses to show.
+	moved_offsets := [2]u32{2, 3}
+	for moved_off in moved_offsets {
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "前。", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+
+		g_ptm.prefer_surf = "日本語"
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		testing.expect(t, send_ascii_string(ctl, "nihonn"))
+
+		// Fire calm pause so marked text is drawn at {2, 2},
+		// then move the cursor inside {2, 2} before pumping the main queue to deliver the result.
+		wait_predict_idle_and_pump(st)
+		pub_before := st.predict_requests_published
+		shown_before := st.predict_panel_shown
+		g_pred_clock_ns += (CALM_PAUSE_MS + 10) * 1_000_000
+		session_calm_timer_poll(st)
+		testing.expect_value(t, fc.marked_start_u16, u32(2))
+		testing.expect_value(t, fc.marked_len_u16, u32(2))
+		fake_client_click_inside(&fc, moved_off)
+		wait_predict_idle_and_pump(st)
+		// The request was made (by the poll, or by the ranking result just delivered) and refused.
+		testing.expect_value(t, st.predict_requests_published, pub_before + 1)
+
+		testing.expect(t, !entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect_value(t, st.predict_panel_shown, shown_before)
+		inv_ok, inv_err := session_entry_check_invariant(entry)
+		testing.expect(t, inv_ok)
+		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
+
+		// Tab commits typed "日本" and passes "\t", never accepting the refused prediction.
+		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
+		testing.expect(t, !handled)
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), "前。日本\t")
+	}
+
+	// 4. Selection changing between showing and Tab still dismisses (both {0, 0} -> {512, 20} and back).
+	sel_changes := [2][2]UTF16_Range{
+		{{location = 0, length = 0}, {location = 512, length = 20}},
+		{{location = 512, length = 20}, {location = 0, length = 0}},
+	}
+	for pair in sel_changes {
+		fc: Fake_Client
+		testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+			bundle_id                         = "com.example.Terminal",
+			fixed_selected_range_while_marked = true,
+			fixed_selected_range              = pair[0],
+		}))
+		defer fake_client_destroy(&fc)
+		fc.first_rect = Rect{x = 100, y = 200, w = 10, h = 20}
+		c := fake_client_table(&fc)
+		testing.expect(t, session_set_client_override(st, id, &c))
+		defer _ = session_set_client_override(st, id, nil)
+
+		g_ptm.prefer_surf = "日本語"
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		testing.expect(t, send_ascii_string(ctl, "nihonn"))
+		fire_pause_and_deliver(st)
+		testing.expect(t, entry.sess.predict.visible)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+		testing.expect_value(t, entry.predict_expected_sel, pair[0])
+
+		fc.config.fixed_selected_range = pair[1]
+		handled := send_event_to_real_fake_client(ctl, &fc, make_raw_char_event("\t", settings.VK_TAB, 0), "\t")
+		testing.expect(t, !handled)
+		testing.expect(t, !entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect(t, !fc.has_marked)
+		testing.expect_value(t, fake_client_text(&fc), "日本\t")
+		inv_ok, inv_err := session_entry_check_invariant(entry)
+		testing.expect(t, inv_ok)
+		testing.expect_value(t, inv_err.kind, Session_Host_Invariant_Kind.None)
+	}
+}

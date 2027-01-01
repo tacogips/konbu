@@ -348,6 +348,36 @@ entry_needs_pause_predict :: proc(st: ^Session_Table, entry: ^Session_Entry) -> 
 	return false
 }
 
+// Decide whether the client's `selectedRange` (`sr`) allows opening the prediction window
+// for marked range `mr` and expected selection `exp_sel`.
+// `sr` is evidence that the user moved the cursor only if it can belong to `mr`:
+// - equal to `exp_sel` or to `mr`: show;
+// - inside `mr` (bounds included) but elsewhere: refuse, except the empty selection `{0, 0}`
+//   when `mr` starts at 0 (clients that do not track the composition cursor report `{0, 0}`);
+// - wholly or partly outside `mr`: the client does not report the composition cursor, so show.
+@(private = "package")
+predict_selection_allows_panel :: proc(
+	mr: UTF16_Range,
+	sr: UTF16_Range,
+	exp_sel: UTF16_Range,
+) -> bool {
+	if !range_valid(mr) || mr.length == 0 || !range_valid(sr) {
+		return true
+	}
+	if sr == exp_sel || sr == mr {
+		return true
+	}
+	mr_end := mr.location + mr.length
+	sr_end := sr.location + sr.length
+	if sr.location < mr.location || sr_end > mr_end {
+		return true
+	}
+	if mr.location == 0 && sr.location == 0 && sr.length == 0 {
+		return true
+	}
+	return false
+}
+
 // Show the top prediction as a single line in the candidate window beside the text,
 // with `Tab` as its hint. Never modifies the client's marked text.
 @(private = "file")
@@ -390,7 +420,7 @@ show_predict_panel :: proc(
 			location = mr.location + entry.last_marked_sel.location,
 			length   = entry.last_marked_sel.length,
 		}
-		if sr != exp_sel && sr != mr {
+		if !predict_selection_allows_panel(mr, sr, exp_sel) {
 			return false
 		}
 	}

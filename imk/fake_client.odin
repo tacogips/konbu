@@ -39,9 +39,11 @@ Fake_Call_Kind :: enum u8 {
 
 Fake_Client_Config :: struct {
 	bundle_id:                  string,
-	no_document_access:         bool, // supportsProperty returns false and selectedRange returns NOT_FOUND
-	selected_range_not_found:   bool, // supportsProperty returns true but selectedRange returns NOT_FOUND
-	ignore_replacement_range:   bool, // insertText and setMarkedText ignore replacementRange and use cursor/marked
+	no_document_access:                bool,        // supportsProperty returns false and selectedRange returns NOT_FOUND
+	selected_range_not_found:          bool,        // supportsProperty returns true but selectedRange returns NOT_FOUND
+	fixed_selected_range_while_marked: bool,        // while composing (has_marked), selectedRange returns `fixed_selected_range`
+	fixed_selected_range:              UTF16_Range, // range returned by selectedRange when `fixed_selected_range_while_marked` is set
+	ignore_replacement_range:          bool,        // insertText and setMarkedText ignore replacementRange and use cursor/marked
 	shorter_range_limit:        u32,  // if > 0, cap stringFromRange to at most this many UTF-16 units
 	shorter_keep_tail:          bool, // when capping left-side reads, keep the suffix closest to the cursor
 	throw_past_end:             bool, // stringFromRange returns false (exception) when req extends past doc end
@@ -428,6 +430,9 @@ fake_selected_range :: proc(data: rawptr) -> (r: UTF16_Range, ok: bool) {
 	fake_fire_client_call_hook(fc, .Selected_Range)
 	if fc.config.no_document_access || fc.config.selected_range_not_found {
 		return NOT_FOUND_RANGE, true
+	}
+	if fc.has_marked && fc.config.fixed_selected_range_while_marked {
+		return fc.config.fixed_selected_range, true
 	}
 	return UTF16_Range{location = u64(fc.sel_start_u16), length = u64(fc.sel_len_u16)}, true
 }
