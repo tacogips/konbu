@@ -8,12 +8,12 @@ import "konbu:core/rank"
 import "konbu:core/segs"
 import "konbu:model"
 
-@(private = "file")
+@(private = "package")
 apply_pending_model_to_display :: proc(s: ^Session) -> (applied: bool, err: Error) {
 	if !s.has_pending_model {
 		return false, .None
 	}
-	cand := s.pending_model_cand
+	cand := own_choice_pick(s)
 	m := min(len(cand.segs), int(segs.MAX_SEGMENTS))
 	if m == 0 {
 		clear_pending_model(s)
@@ -191,7 +191,7 @@ restore_pre_list_snapshot :: proc(s: ^Session) -> Error {
 	return .None
 }
 
-@(private = "file")
+@(private = "package")
 cand_compatible_with_other_constraints :: proc(cand: Candidate_Output, constraints: []Constraint, skip_start: u16, skip_end: u16) -> bool {
 	for c in constraints {
 		if c.value == "" do continue
@@ -325,9 +325,13 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 				continue
 			}
 			kind := Seg_Candidate_Kind.Homophone
+			cand_cost: i32 = 0
+			cand_has_cost := false
 			for dc in dict_cands {
 				if dc.surface == proj_surf {
 					kind = dc.kind
+					cand_cost = dc.cost
+					cand_has_cost = dc.has_cost
 					break
 				}
 			}
@@ -339,6 +343,8 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 				first_lid       = flid,
 				last_rid        = lrid,
 				has_proper_noun = pn,
+				cost            = cand_cost,
+				has_cost        = cand_has_cost,
 			}); aerr != .None {
 				delete(cloned, s.allocator)
 				return .Out_Of_Memory
@@ -389,6 +395,9 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 			focus_idx = len(out) - 1
 		}
 		if focus_idx < 0 {
+			focus_idx = 0
+		}
+		if own_choice_order_list_scored(s, out[:], sg.surface, sg.start, sg.end, sg.reading) {
 			focus_idx = 0
 		}
 
@@ -474,6 +483,7 @@ open_current_list :: proc(s: ^Session, inject_typed := true) -> Error {
 			delete(cands, s.allocator)
 			cands = expanded
 		}
+		_ = own_choice_order_list_no_model(s, cands, sg.surface, sg.reading)
 	}
 
 	s.seg_cands = cands
@@ -1027,6 +1037,7 @@ session_choose :: proc(s: ^Session, cand_idx: int) -> (Step_Output, Error) {
 			return build_step_output(s, compose.Effect{keep = s.comp.reading}, false)
 		}
 		sg := &s.display_segs[s.focused_seg]
+		own_choice_note(s, chosen_cand)
 		decided_mixed_remove_overlapping(s, sg.start, sg.end)
 		if err := fix_display_word(s, sg); err != .None do return Step_Output{}, err
 		sg.fixed = true
@@ -1469,6 +1480,7 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 
 	new_len := s.comp.reading
 	s.reading_bytes = int(s.rune_offs[new_len])
+	choice_note_buf_truncate(&s.choice.notes, new_len)
 	decided_mixed_on_backspace(s, new_len)
 	reset(s.eng)
 
@@ -1720,6 +1732,7 @@ handle_escape_key :: proc(s: ^Session) -> (Step_Output, Error) {
 	}
 	clear_constraints(&s.constraints, s.allocator)
 	decided_mixed_clear(s)
+	own_choice_drop_notes(s)
 	clear_pending_model(s)
 	clear_scored_cands(s)
 	clear_session_segs(&s.prev_segs, s.allocator)
@@ -1787,6 +1800,7 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 			// Remove only constraints invalidated by [rr.start, max(old_end, rr.new_end)),
 			// preserving disjoint fixed surfaces and metadata to both the left and right (LT6).
 			touch_end := max(old_end, rr.new_end)
+			choice_note_buf_drop_overlapping(&s.choice.notes, rr.start, touch_end)
 			decided_mixed_remove_overlapping(s, rr.start, touch_end)
 			ci := 0
 			for ci < len(s.constraints) {
@@ -1935,6 +1949,9 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 		out: Step_Output
 		err: Error
 		if eff_kind == .Char {
+			if fresh && !s.comp.secure {
+				own_choice_before_new_comp(s)
+			}
 			out, err = handle_char_key(s, key)
 		} else {
 			out, err = handle_backspace_key(s)
@@ -2082,6 +2099,7 @@ session_undo_done :: proc(s: ^Session, ok: bool) -> (Step_Output, Error) {
 	rd := strings.to_string(s.last_commit_reading)
 	restored_keys := s.last_commit_keys
 	s.left_brackets = s.last_commit_left_brackets
+	own_choice_drop_held(s)
 	clear_active_composition_buffers(s)
 	if len(rd) <= len(s.reading_buf) {
 		copy(s.reading_buf[:len(rd)], transmute([]u8)rd)
@@ -2119,6 +2137,8 @@ record_scored_candidates :: proc(
 	is_extra: bool,
 	params: Rank_Params,
 	merge_existing: bool,
+	is_generated: bool,
+	has_context: bool,
 ) -> Error {
 	n := min(len(cands), len(lp500s))
 	n = min(n, int(rank.MAX_CANDIDATES))
@@ -2126,6 +2146,8 @@ record_scored_candidates :: proc(
 		return .None
 	}
 	rd := active_reading(s)
+	cs_buf: [segs.MAX_SEGMENTS]Constraint
+	eff_cs := effective_session_constraints(s, cs_buf[:])
 	next_list, derr := make([dynamic]Scored_Candidate, 0, len(s.scored_cands) + n, s.allocator)
 	if derr != .None do return .Out_Of_Memory
 	committed := false
@@ -2142,9 +2164,13 @@ record_scored_candidates :: proc(
 			cl, cerr := clone_candidate_output(existing.cand, s.allocator)
 			if cerr != .None do return .Out_Of_Memory
 			if _, aerr := append(&next_list, Scored_Candidate{
-				cand       = cl,
-				score      = existing.score,
-				orig_order = existing.orig_order,
+				cand           = cl,
+				score          = existing.score,
+				mix_plain      = existing.mix_plain,
+				lp500          = existing.lp500,
+				orig_order     = existing.orig_order,
+				generated      = existing.generated,
+				admissible_now = existing.admissible_now,
 			}); aerr != .None {
 				free_candidate_output(&cl, s.allocator)
 				return .Out_Of_Memory
@@ -2162,7 +2188,9 @@ record_scored_candidates :: proc(
 		if !candidate_is_admissible(rd, cands[i].surface, s.constraints[:], cands[i].segs) {
 			continue
 		}
-		eff_score := rank.mix(lp500s[i], cands[i].cost, clamped_lm, clamped_dict)
+		adm_now := candidate_is_admissible(rd, cands[i].surface, eff_cs, cands[i].segs)
+		plain_score := rank.mix(lp500s[i], cands[i].cost, clamped_lm, clamped_dict)
+		eff_score := plain_score
 		replaces_name := false
 		if is_extra {
 			replaces_name = base != nil && candidate_replaces_proper_noun(base^, cands[i])
@@ -2188,6 +2216,10 @@ record_scored_candidates :: proc(
 				free_candidate_output(&next_list[dup_idx].cand, s.allocator)
 				next_list[dup_idx].cand = cl
 				next_list[dup_idx].score = eff_score
+				next_list[dup_idx].mix_plain = plain_score
+				next_list[dup_idx].lp500 = lp500s[i]
+				next_list[dup_idx].generated = is_generated
+				next_list[dup_idx].admissible_now = adm_now
 			}
 			continue
 		}
@@ -2195,9 +2227,13 @@ record_scored_candidates :: proc(
 		cl, cerr := clone_candidate_output(cands[i], s.allocator)
 		if cerr != .None do return .Out_Of_Memory
 		if _, aerr := append(&next_list, Scored_Candidate{
-			cand       = cl,
-			score      = eff_score,
-			orig_order = next_order,
+			cand           = cl,
+			score          = eff_score,
+			mix_plain      = plain_score,
+			lp500          = lp500s[i],
+			orig_order     = next_order,
+			generated      = is_generated,
+			admissible_now = adm_now,
 		}); aerr != .None {
 			free_candidate_output(&cl, s.allocator)
 			return .Out_Of_Memory
@@ -2220,6 +2256,7 @@ record_scored_candidates :: proc(
 	delete(s.scored_cands)
 	s.scored_cands = next_list
 	s.scored_cands_gen = s.comp.gen
+	s.scored_has_context = has_context
 	committed = true
 	return .None
 }
@@ -2510,7 +2547,7 @@ session_add_generated :: proc(
 		eff_params.dict_weight,
 		eff_params.name_margin,
 	)
-	if rerr := record_scored_candidates(s, aligned[:aligned_n], aligned_lp[:aligned_n], base, true, eff_params, true); rerr != .None {
+	if rerr := record_scored_candidates(s, aligned[:aligned_n], aligned_lp[:aligned_n], base, true, eff_params, true, true, has_context_text(left, right, context_range)); rerr != .None {
 		return Step_Output{}, rerr
 	}
 	if ch.found && int(ch.idx) < aligned_n {
@@ -2580,7 +2617,7 @@ session_scores :: proc(
 				eff_params.dict_weight,
 				eff_params.name_margin,
 			)
-			if rerr := record_scored_candidates(s, extra_cands, lp500s, base, true, eff_params, was_held || had_gen); rerr != .None {
+			if rerr := record_scored_candidates(s, extra_cands, lp500s, base, true, eff_params, was_held || had_gen, false, has_context_text(left, right, context_range)); rerr != .None {
 				return Step_Output{}, rerr
 			}
 			if ch.found && int(ch.idx) < len(extra_cands) {
@@ -2604,7 +2641,7 @@ session_scores :: proc(
 				eff_params.dict_weight,
 				eff_params.name_margin,
 			)
-			if rerr := record_scored_candidates(s, s.last_cands, lp500s, base, false, eff_params, was_held || had_gen); rerr != .None {
+			if rerr := record_scored_candidates(s, s.last_cands, lp500s, base, false, eff_params, was_held || had_gen, false, has_context_text(left, right, context_range)); rerr != .None {
 				return Step_Output{}, rerr
 			}
 			if ch.found && int(ch.idx) < len(s.last_cands) {
@@ -2670,6 +2707,8 @@ session_set_live :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 session_set_secure :: proc(s: ^Session, on: bool) -> (Step_Output, Error) {
 	begin_step(s)
 	if on {
+		own_choice_drop_all(s)
+		s.choice_store = nil
 		s.left_brackets = {}
 		agg := compose.Effect{}
 		if ferr := finalize_whole_commit(s, .Secure, &agg); ferr != .None {

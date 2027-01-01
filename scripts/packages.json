@@ -112,6 +112,12 @@
       "test_group": "cli"
     },
     {
+      "path": "core/choice",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
       "path": "core/segs",
       "kind": "core",
       "portable": true,
@@ -182,6 +188,7 @@
         "core/lattice",
         "core/segs",
         "core/rank",
+        "core/choice",
         "core/verify",
         "dictfile",
         "model"
@@ -212,6 +219,7 @@
         "model"
       ],
       "forbid": [
+        "core/choice",
         "core/request",
         "core/compose",
         "core/kana",

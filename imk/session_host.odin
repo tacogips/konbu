@@ -206,6 +206,7 @@ Session_Entry :: struct {
 	// Background model request & round-2 tracking (design 5.3, 9.2).
 	active_ticket:            u32,
 	active_round:             u8,
+	word_round_doc_context:   bool,
 	rank_gen:                 u32,
 	kana_english_attempt_gen: u32,
 	last_failed_gen:          u32,
@@ -313,6 +314,7 @@ Session_Table :: struct {
 	latin_keys:                     settings.Latin_Keys,
 	space_after_english:            bool,
 	predict_enabled:                bool,
+	learn_choices:                  bool,
 	keys:                           settings.Key_Map,
 	settings_broken:                bool,
 	settings_invalid_context_range: bool,
@@ -384,6 +386,14 @@ Session_Table :: struct {
 	inline_predict_owner:         Session_ID,
 	inline_predict_show_override: proc(p: ^panel.Inline_Predict, cocoa_char_rect: panel.Rect, level: i32) -> panel.Error,
 
+	// Own-choice store (main thread only; design-docs/own-choices.md §5, §6).
+	choice_store:               engine.Choice_Store,
+	choice_key_path:            string,
+	choice_file_path:           string,
+	choice_due_ns:              i64,
+	choice_save_err_logged:     bool,
+	choice_io_ops:              u64,
+
 	// Process-wide candidate & findings panel (one Metal pipeline / overlay per process, lazy init).
 	cand_panel:              panel.Panel,
 	panel_initialized:       bool,
@@ -443,9 +453,11 @@ session_table_init :: proc(
 		context_range       = model.default_context_range(),
 		space_after_english = true,
 		predict_enabled     = true,
+		learn_choices       = true,
 		keys                = settings.default_keys(),
 		rank_params         = engine.default_rank_params(),
 	}
+	choice_host_init(st)
 	return true
 }
 
@@ -488,6 +500,7 @@ session_table_destroy :: proc(st: ^Session_Table) {
 		delete(st.model_name, st.allocator)
 		st.model_name = ""
 	}
+	choice_host_on_destroy(st)
 	for _, entry in st.entries {
 		destroy_session_entry(st, entry)
 	}
@@ -813,6 +826,7 @@ clear_entry_undo :: proc(entry: ^Session_Entry) {
 	entry.undo_commit_range = NOT_FOUND_RANGE
 	entry.has_undo_range = false
 	if entry.has_sess && !entry.undo_indeterminate {
+		_ = engine.own_choice_flush_held(&entry.sess)
 		entry.sess.comp.undo = 0
 		entry.sess.comp.undoing = false
 		strings.builder_reset(&entry.sess.last_commit_reading)
@@ -1250,6 +1264,7 @@ session_deactivate_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, clie
 	if entry.has_sess {
 		engine.session_clear_field_context(&entry.sess)
 	}
+	choice_host_on_deactivate(st)
 	sync_calm_timer(st)
 	sync_privacy_timer_after_clear(st)
 }
@@ -1355,6 +1370,9 @@ has_any_pending_privacy :: proc(st: ^Session_Table) -> bool {
 		return false
 	}
 	if st.english_base_count > 0 {
+		return true
+	}
+	if choice_host_waits(st) {
 		return true
 	}
 	for _, entry in st.entries {
@@ -1527,6 +1545,7 @@ destroy_session_entry :: proc(st: ^Session_Table, entry: ^Session_Entry) {
 	clear_entry_own_left(st, entry)
 	clear_entry_indeterminate_undo(st, entry)
 	if entry.has_sess {
+		_ = engine.own_choice_flush_held(&entry.sess)
 		engine.session_destroy(&entry.sess)
 		entry.has_sess = false
 	}
@@ -1597,6 +1616,7 @@ session_table_create :: proc(st: ^Session_Table, controller: rawptr) -> (Session
 		entry.sess.punctuation = st.punctuation_default
 		entry.sess.space_after_english = st.space_after_english
 		engine.session_set_user_dict(&entry.sess, st.user_dict)
+		engine.session_set_choice_store(&entry.sess, &st.choice_store if st.choice_store.enabled else nil)
 		entry.has_sess = true
 	}
 
@@ -1759,6 +1779,14 @@ session_expire_all_privacy :: proc(st: ^Session_Table) -> (next_delay_ns: i64, h
 			}
 		}
 	}
+	if choice_host_waits(st) {
+		rem := st.choice_due_ns - now
+		if rem < 0 do rem = 0
+		if !found_pending || rem < min_rem {
+			min_rem = rem
+			found_pending = true
+		}
+	}
 	return min_rem, found_pending
 }
 
@@ -1777,6 +1805,8 @@ enter_secure_if_needed_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, 
 			calm_clear(st, entry)
 		}
 		if entry != nil && !entry.closed && entry.has_sess {
+			engine.own_choice_drop_all(&entry.sess)
+			engine.session_set_choice_store(&entry.sess, nil)
 			if entry.undo_indeterminate {
 				clear_entry_indeterminate_undo(st, entry)
 				_, _ = engine.session_undo_done(&entry.sess, false)
@@ -1819,6 +1849,7 @@ enter_secure_if_needed_entry :: proc(st: ^Session_Table, entry: ^Session_Entry, 
 	}
 	if entry != nil && !entry.closed && entry.has_sess && entry.sess.comp.secure {
 		_, _ = engine.session_set_secure(&entry.sess, false)
+		engine.session_set_choice_store(&entry.sess, &st.choice_store if st.choice_store.enabled else nil)
 	}
 	return false
 }
@@ -2096,6 +2127,9 @@ flush_pending_commit :: proc(
 		clear_entry_auto_space(entry)
 	}
 	sync_entry_undo(st, entry, status == .Confirmed, committed_range)
+	if status == .Confirmed && engine.own_choice_take_commit_queued(&entry.sess) {
+		choice_arm(st)
+	}
 	return status
 }
 
@@ -2318,6 +2352,7 @@ session_commit_inner :: proc(st: ^Session_Table, entry: ^Session_Entry, client: 
 		if rstat == .Still_Unknown {
 			// Cannot prove mark state at focus loss/commit: drop indeterminate undo without a
 			// destructive clear or speculative duplicate insertion.
+			engine.own_choice_drop_held(&entry.sess)
 			clear_entry_indeterminate_undo(st, entry)
 			_, _ = engine.session_undo_done(&entry.sess, false)
 			clear_entry_undo(entry)

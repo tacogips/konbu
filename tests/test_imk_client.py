@@ -60,6 +60,32 @@ def check_single_selected_range_caller() -> None:
         )
 
 
+CHOICE_ISOLATION_PATTERNS = (
+    (re.compile(r'konbu:core/choice'), "imports konbu:core/choice"),
+    (re.compile(r"\bchoice_(?:store|record|host|arm|tick|due_ns|key_path|file_path|io_ops|save_err_logged)\b", re.I), "references choice store/host"),
+    (re.compile(r"\bown_choice\w*\b", re.I), "references own_choice"),
+    (re.compile(r"\bchoices_(?:file|key)\b"), "references choices paths"),
+    (re.compile(r"\blearn_choices\b"), "references learn_choices"),
+)
+
+
+def check_range_check_choice_isolation() -> None:
+    """Verify design-docs/own-choices.md §2 / REVIEW L4: neither correct/ nor imk/fix_host.odin refers to the choice record."""
+    targets = [ROOT / "imk" / "fix_host.odin"] + sorted(
+        p for p in (ROOT / "correct").glob("*.odin") if not p.name.endswith("_test.odin")
+    )
+    for path in targets:
+        assert path.is_file(), f"expected file not found: {path}"
+        code = strip_comments(path.read_text(encoding="utf-8"))
+        for rx, desc in CHOICE_ISOLATION_PATTERNS:
+            m = rx.search(code)
+            if m:
+                line = code.count("\n", 0, m.start()) + 1
+                raise AssertionError(
+                    f"{path.relative_to(ROOT)}:{line} {desc} (design-docs/own-choices.md §2: range check must not refer to own-choice record)"
+                )
+
+
 def run_build_mode(
     mode: str,
     clang_opt: list[str],
@@ -113,6 +139,7 @@ def run_build_mode(
 def main() -> int:
     check_no_logging()
     check_single_selected_range_caller()
+    check_range_check_choice_isolation()
     # Debug build: clang -O0 -g + Odin -o:none
     run_build_mode("debug", ["-O0", "-g"], odin_flags.base_flags(release=False))
     # Address-sanitizer build: verifies LL2 close-during-client-call and LL3 off-main-thread dealloc safety

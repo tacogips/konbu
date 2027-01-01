@@ -203,7 +203,7 @@ darwin_arm_privacy_timer :: proc(st: ^Session_Table, next_delay_ns: i64, has_pen
 	konbu_privacy_timer_arm(g_privacy_timer, delay, leeway)
 }
 
-@(private = "file")
+@(private = "package")
 darwin_privacy_timer_cb :: proc "c" (ctx: rawptr) {
 	_ = ctx
 	if !on_main() {
@@ -213,7 +213,7 @@ darwin_privacy_timer_cb :: proc "c" (ctx: rawptr) {
 	if !g_session_table.initialized {
 		return
 	}
-	next_delay, has_pending := session_expire_all_privacy(&g_session_table)
+	next_delay, has_pending := session_privacy_timer_tick(&g_session_table)
 	darwin_arm_privacy_timer(&g_session_table, next_delay, has_pending)
 }
 

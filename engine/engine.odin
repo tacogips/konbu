@@ -122,6 +122,8 @@ Seg_Candidate :: struct {
 	first_lid:       u16,
 	last_rid:        u16,
 	has_proper_noun: bool,
+	cost:            i32,
+	has_cost:        bool,
 	whole_comp:      bool,
 	typed_slot:      Typed_Slot,
 	pair_form:       u8, // 0 = non-pair; k >= 1 = enclosing-mark candidate with form_idx = int(k - 1)
@@ -1794,8 +1796,26 @@ segment_candidates :: proc(
 		for c in conv_res.candidates {
 			flid := c.segs[0].first_lid if len(c.segs) > 0 else e.unknown_pos
 			lrid := c.segs[len(c.segs) - 1].last_rid if len(c.segs) > 0 else e.unknown_pos
-			if err := append_unique_seg_cand(&out, c.surface, .Homophone, false, allocator, flid, lrid, c.has_proper_noun); err != .None {
-				return nil, .Out_Of_Memory
+			existing_idx := -1
+			for item, ii in out {
+				if item.surface == c.surface {
+					existing_idx = ii
+					break
+				}
+			}
+			if existing_idx >= 0 {
+				if !out[existing_idx].has_cost || c.cost < out[existing_idx].cost {
+					out[existing_idx].cost = c.cost
+					out[existing_idx].has_cost = true
+				}
+			} else {
+				if err := append_unique_seg_cand(&out, c.surface, .Homophone, false, allocator, flid, lrid, c.has_proper_noun); err != .None {
+					return nil, .Out_Of_Memory
+				}
+				if len(out) > 0 && out[len(out) - 1].surface == c.surface {
+					out[len(out) - 1].cost = c.cost
+					out[len(out) - 1].has_cost = true
+				}
 			}
 		}
 		// In a word column, prefer complete dictionary words by path cost

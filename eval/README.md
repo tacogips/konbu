@@ -20,6 +20,7 @@ All evaluation sets live in `eval/` and are consumed by `cmd/konbu-eval` (design
 | `mixed_typing.tsv` | 565 | Written for konbu | English-inside-Japanese evaluation in both Kana and Romaji modes: 130 mixed sentences (`M`), 150 pure Japanese sentences (`J`, including rare literary kanji), 245 word+particle rows (`P`, 35 each of `に/の/と/も/は/を/で` including multi-morpheme compounds), and 40 words ending in `i/k/s/m/f` (`W`), split 50/50 by FNV-1a hash into tune/test. (`mixed.tsv` remains the canonical 24-row protected-span set for `cmd/konbu-eval`.) |
 | `homophones_context.tsv` | 176 (88 pairs) | Written for konbu | Context- and mixed-span homophone disambiguation in Romaji and Kana modes: 44 rows (22 pairs) each for `(a)` previous line has the other homophone, `(b)` previous line has the same homophone and is needed, `(c)` no previous line, and `(d)` mixed Latin span in the same sentence; deterministic 50/50 tune/test split by `dict.key_hash(pair_id) & 1` (22 tune / 22 test per group). |
 | `english_split.tsv` | 140 | Written for konbu | Joined English word splitting evaluation: 50 two-word joined terms (`joined_2`), 25 three-word joined terms (`joined_3`), 40 known single words (`single_word`), and 25 names/identifiers (`name_id`) that must stay first as typed. |
+| `own_choice.tsv` | 317 | Written for konbu | Hand-authored own-choice preference evaluation across 16 invented users and 146 word groups: 145 `open` (habit should win), 132 `clear` (context must beat opposite habit), and 40 `change` (1-choice and 2-choice habit switches), split deterministically by `dict.key_hash(group) & 1` (164 tune / 153 test). Evaluated through the real `Session` by `konbu-eval own`. |
 
 ## `context.tsv` Format and Split Rules
 
@@ -77,3 +78,11 @@ pair_id	context_side	left	reading	right	expected
 
 - `english_split.tsv` has 3 tab-separated columns: `group<TAB>input<TAB>expected`, where `group` is `joined_2` (50 rows), `joined_3` (25 rows), `single_word` (40 rows), or `name_id` (25 rows).
 - Written before tuning `engine/english_split.odin`. Gates: single words and names stay first in >= 98% of rows; joined terms place the expected split within the first two candidates in >= 80% of rows.
+
+## `own_choice.tsv` Format and Split Rules
+
+- `own_choice.tsv` has 8 tab-separated columns: `user<TAB>group<TAB>kind<TAB>history<TAB>left<TAB>reading<TAB>right<TAB>expected`.
+- `kind` is `open` (user habit should win), `clear` (sentence/document context must beat the opposite habit), or `change` (`expected` gives `after_1|after_2`, testing habit switching after 1 and 2 choices).
+- `history` is a semicolon-separated list of `reading/surface*count` entries (oldest first) replayed for that user alone, including required hard cases (`箸`, `端`, `陰`, `停める`, `下さい`, `出来た`).
+- **Tune / Test split**: Assigned deterministically by `core/dict.key_hash(group) & 1` (`0` = `tune`, `1` = `test`), keeping every word group in a single half (164 tune / 153 test; zero test-group overlap with design prototypes).
+- Evaluated through the real `engine.Session` (`session_key`, `session_score_sync`) by `konbu-eval own`, covering open/clear/change accuracy (text and Space list), empty-record parity, full 2,048-entry hostile + all-histories + per-user gates on `mozc.tsv` and `context.tsv`, pairwise opposite-habit checks on `context.tsv`, `homophones_context.tsv` reporting, timing, and size bounds.

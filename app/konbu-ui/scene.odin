@@ -80,6 +80,10 @@ ID_LATIN_KEYS_US              :: ui.ID(51)
 ID_TOGGLE_SPACE_AFTER_ENGLISH :: ui.ID(52)
 ID_TOGGLE_PREDICT             :: ui.ID(53)
 ID_REVEAL_USER_DICT_FILE      :: ui.ID(54)
+ID_TOGGLE_LEARN_CHOICES       :: ui.ID(55)
+ID_CHOICES_DELETE_ASK         :: ui.ID(56)
+ID_CHOICES_DELETE_CONFIRM     :: ui.ID(57)
+ID_CHOICES_DELETE_CANCEL      :: ui.ID(58)
 ID_MODEL_ACTION_BASE          :: ui.ID(100) // Download / Re-download ONLY (100 .. 100+MAX_MODELS-1)
 ID_MODEL_CANCEL_BASE    :: ui.ID(200) // Cancel ONLY (200 .. 200+MAX_MODELS-1)
 ID_MODEL_DELETE_BASE    :: ui.ID(220) // Request delete of installed model i (220 .. 220+MAX_MODELS-1)
@@ -206,6 +210,8 @@ App :: struct {
 	ext_dl_last_model:  int,
 	// Single-model deletion confirmation state
 	delete_confirm_idx: int,
+	// Own-choice record deletion confirmation state
+	choices_delete_confirm: bool,
 	// Models page cleanup state (S14-model-cleanup)
 	clean_stage:        Clean_UI_Stage,
 	clean_plan:         model_fetch.Clean_Plan,
@@ -1089,6 +1095,27 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 			if !ok {
 				set_status(app, TEXT_STATUS_UD_REVEAL_FAILED)
 			}
+		}
+		app.dirty = true
+	case ID_TOGGLE_LEARN_CHOICES:
+		want := app.cfg
+		want.learn_choices = !want.learn_choices
+		save_settings(app, want, {.Learn_Choices})
+		app.dirty = true
+	case ID_CHOICES_DELETE_ASK:
+		app.choices_delete_confirm = true
+		app.dirty = true
+	case ID_CHOICES_DELETE_CANCEL:
+		app.choices_delete_confirm = false
+		app.dirty = true
+	case ID_CHOICES_DELETE_CONFIRM:
+		app.choices_delete_confirm = false
+		derr := settings.delete_choice_record(app.paths.choices_key, app.paths.choices_file, app.allocator)
+		app.save_error = derr
+		if derr == .None {
+			set_status(app, TEXT_SETTINGS_CHOICES_DELETED)
+		} else {
+			set_status(app, TEXT_SETTINGS_CHOICES_DELETE_FAILED)
 		}
 		app.dirty = true
 	case ID_KEYS_RESET:

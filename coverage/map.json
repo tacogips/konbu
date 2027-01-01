@@ -18,6 +18,12 @@
       "namespace": "Rank",
       "proof": "proofs/RankProofs.lean"
     },
+    "choice": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Choice.lean",
+      "namespace": "Choice",
+      "proof": "proofs/ChoiceProofs.lean"
+    },
     "segs": {
       "kind": "lean",
       "extracted": "proofs/extracted/Segs.lean",
@@ -510,6 +516,121 @@
         "witness": "Rank.should_run_live_generation_ok_witness"
       },
       "proof": "proofs/RankProofs.lean"
+    },
+    "choice.gap_limit": {
+      "lean": ["Choice.gap_limit_spec"],
+      "no_fault": {
+        "theorem": "Choice.gap_limit_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.shift_limit": {
+      "lean": ["Choice.shift_limit_spec"],
+      "no_fault": {
+        "theorem": "Choice.shift_limit_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.qualifies": {
+      "lean": ["Choice.qualifies_spec"],
+      "no_fault": {
+        "theorem": "Choice.qualifies_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.pick": {
+      "lean": ["Choice.pick_spec", "Choice.pick_other_context_bound", "Choice.pick_no_gain_keeps_base"],
+      "no_fault": {
+        "theorem": "Choice.pick_ok",
+        "witness": "Choice.pick_ok_witness"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.qualifies_no_model": {
+      "lean": ["Choice.qualifies_no_model_spec"],
+      "no_fault": {
+        "theorem": "Choice.qualifies_no_model_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.pick_no_model": {
+      "lean": ["Choice.pick_no_model_spec"],
+      "no_fault": {
+        "theorem": "Choice.pick_no_model_ok",
+        "witness": "Choice.pick_no_model_ok_witness"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.boost_weight": {
+      "lean": ["Choice.boost_weight_spec", "Choice.one_choice_leads", "Choice.one_opposite_passes_one", "Choice.two_opposite_passes_any"],
+      "no_fault": {
+        "theorem": "Choice.boost_weight_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.decay_weight": {
+      "lean": ["Choice.decay_weight_spec", "Choice.weight_12_survives_one_wrong"],
+      "no_fault": {
+        "theorem": "Choice.decay_weight_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.advance_clock": {
+      "lean": ["Choice.advance_clock_spec"],
+      "no_fault": {
+        "theorem": "Choice.advance_clock_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.clock_stamp": {
+      "lean": ["Choice.clock_stamp_spec"],
+      "no_fault": {
+        "theorem": "Choice.clock_stamp_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.pack_meta": {
+      "lean": ["Choice.pack_meta_spec", "Choice.unpack_pack_meta"],
+      "no_fault": {
+        "theorem": "Choice.pack_meta_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.unpack_weight": {
+      "lean": ["Choice.unpack_weight_spec", "Choice.unpack_pack_meta"],
+      "no_fault": {
+        "theorem": "Choice.unpack_weight_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.unpack_stamp": {
+      "lean": ["Choice.unpack_stamp_spec", "Choice.unpack_pack_meta"],
+      "no_fault": {
+        "theorem": "Choice.unpack_stamp_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.aged_weight": {
+      "lean": ["Choice.aged_weight_spec", "Choice.aged_weight_monotone"],
+      "no_fault": {
+        "theorem": "Choice.aged_weight_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.evict_pick": {
+      "lean": ["Choice.evict_pick_spec"],
+      "no_fault": {
+        "theorem": "Choice.evict_pick_ok",
+        "witness": "Choice.evict_pick_ok_witness"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
+    },
+    "choice.next_count": {
+      "lean": ["Choice.next_count_spec"],
+      "no_fault": {
+        "theorem": "Choice.next_count_ok"
+      },
+      "proof": "proofs/ChoiceProofs.lean"
     },
     "segs.split_path": {
       "lean": ["Segs.split_partition"],

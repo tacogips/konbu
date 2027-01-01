@@ -4967,55 +4967,56 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake_client_text(&fc), "箸")
 
 	// Shift+3 ('ぁ') while in Choose commits and starts new kana composition with 'ぁ'.
+	// Own-choice learning is on by default, so after choosing 箸 for はし above, はし now proposes 箸.
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
-	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し -> 橋
+	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("d", 0x02))) // し -> 箸
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Space}))
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("#", 0x14, NSEVENT_MOD_SHIFT))) // ぁ
 	testing.expect(t, fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁ")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁ")
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁ")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁ")
 
 	// 2. Non-JIS (ANSI) keyboard fallback without 0x5D/0x5E: Grave (0x32) -> ろ, Shift+Minus (0x1B) -> ー.
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("`", 0x32))) // ろ
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("_", 0x1B, NSEVENT_MOD_SHIFT))) // ー
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろー")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろー")
 
 	// 3. Caps Lock does NOT break JIS kana mapping; Option bypasses JIS table; Command & Control commit and pass.
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("T", 0x11, NSEVENT_MOD_CAPS_LOCK))) // か
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("@", 0x21, NSEVENT_MOD_CAPS_LOCK))) // が
 	testing.expect(t, fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーが")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーが")
 	// Command+C commits "が" and passes through (returns false).
 	testing.expect(t, !controller_send_key_event(ctrl, make_raw_char_event("c", 0x08, NSEVENT_MOD_COMMAND)))
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーが")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーが")
 
 	// Control+A while composing commits and passes through.
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("a", 0x00))) // ち
 	testing.expect(t, !controller_send_key_event(ctrl, make_raw_char_event("a", 0x00, NSEVENT_MOD_CONTROL)))
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち")
 
 	// Option+key bypasses JIS kana table and uses characters (or passes through on dead key "").
 	testing.expect(t, !controller_send_key_event(ctrl, make_raw_char_event("", 0x0E, NSEVENT_MOD_OPTION)))
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("¥", 0x10, NSEVENT_MOD_OPTION)))
 	testing.expect(t, fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥")
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥")
 
 	// 4. Voiced kana commit + Control+Backspace undo restores final voiced reading "が" (not "か゛").
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("t", 0x11))) // か
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("@", 0x21))) // が
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥が")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥が")
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Undo, mods = {.Control}}))
 	testing.expect(t, fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥が")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥が")
 	entry_u, ok_u := session_table_lookup(runtime_table(), id)
 	testing.expect(t, ok_u && entry_u.has_sess)
 	if ok_u && entry_u.has_sess {
@@ -5023,19 +5024,19 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥が")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥が")
 
 	// 5. Mid-composition switch Romaji (with pending 'n') -> Kana commits flushed 'ん', then Kana types normally.
 	controller_set_mode(ctrl, INPUT_MODE_JAPANESE)
 	testing.expect(t, send_ascii_string(ctrl, "kan")) // か + pending 'n'
 	controller_set_mode(ctrl, INPUT_MODE_KANA)
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥がかん")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥がかん")
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("f", 0x03))) // は
 	testing.expect(t, controller_send_key_event(ctrl, make_raw_char_event("[", 0x1E))) // ぱ
 	controller_set_mode(ctrl, INPUT_MODE_ROMAN)
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥がかんぱ")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥がかんぱ")
 	testing.expect(t, !controller_send_key_event(ctrl, make_raw_char_event("t", 0x11)))
 
 	// 6. Secure input in Kana mode commits once and passes keys through without composing.
@@ -5044,7 +5045,7 @@ test_k1_kana_mode_full_matrix :: proc(t: ^testing.T) {
 	g_test_secure = true
 	testing.expect(t, !controller_send_key_event(ctrl, make_raw_char_event("t", 0x11)))
 	testing.expect(t, !fc.has_marked)
-	testing.expect_value(t, fake_client_text(&fc), "箸橋ぁろーがち¥がかんぱか")
+	testing.expect_value(t, fake_client_text(&fc), "箸箸ぁろーがち¥がかんぱか")
 	g_test_secure = false
 
 	// 7. Range-correction findings shortcuts ('a' apply all, 'z' revert) work in Kana mode
@@ -6396,7 +6397,8 @@ test_kana_shift_quote_and_review_fixes :: proc(t: ^testing.T) {
 		testing.expect(t, send_ascii_string(ctrl, "hashi"))
 		fire_calm_pause_for_test(st)
 		testing.expect(t, send_key(ctrl, engine.Key{kind = .Enter}))
-		testing.expect_value(t, fake_client_text(&fc_undo), "橋")
+		// Own-choice learning is on by default; subtest 2 chose 箸 for はし in this session.
+		testing.expect_value(t, fake_client_text(&fc_undo), "箸")
 
 		// First setMarkedText during Undo restores raw reading "はし"; refuse the second
 		// setMarkedText (converting "はし" -> "橋") via mutate_before_call.

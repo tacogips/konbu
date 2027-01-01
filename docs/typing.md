@@ -124,6 +124,25 @@ already settled surfaces keep their first place, and their alternatives can
 change order. Editing a candidate prevents a late score from replacing the
 preview. The remaining candidates stay available in their original order.
 
+### Preferring your own choices
+
+When `learn_choices` is enabled (the default; toggled via **よく選ぶ変換を優先する**
+in **設定…**), words you choose by hand from the candidate list or word columns
+are preferred in later compositions whenever the context does not clearly decide
+otherwise (see [docs/learning.md](learning.md) for the exact gap and shift rules):
+- Only explicit hand picks count (confirmed proposals without a manual pick do not).
+  Undoing a commit (`Control+Backspace`) or typing in a secure field discards the notes.
+- A confirmed hand pick takes effect in the very next composition without changing
+  any open composition, and is saved after a 60-second quiet pause (never on a keystroke).
+- In the Space candidate list (and after background word-round scoring), the shown word
+  stays first with focus, followed by close own choices in priority order, then the rest.
+- Without a model (`model: "none"`), own choices apply to single-segment words of any kind
+  and to names and kanji/kana spelling variants in multi-segment sentences, never overriding
+  other words inside a multi-segment sentence.
+- The record (`choices.bin` + `choices.key`, mode `0600`) stores only 64-bit keyed
+  fingerprints (at most 2,048 entries, <= 24.6 KB) and can be cleared at any time via
+  **設定… → 記録を削除…**.
+
 Language models are never bundled in `Konbu.app` and are downloaded explicitly by the user from Settings (`konbu-ui`) or `mise run model:fetch`:
 
 - **`genmai-90M`** (default) — `subdiox/genmai-90M` (`gpt2` Metal engine with Accelerate/plain CPU fallback; locally converted to 6-bit `Q6_G64` linear layers + 8-bit `Q8_G64` token embeddings, ~76 MB on disk; CC BY-SA 4.0)

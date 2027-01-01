@@ -121,6 +121,10 @@ stage_prefix_text :: proc(
 	}
 
 	if stage_pending {
+		if boundary > 0 && s.comp.mode == .Choose {
+			own_choice_note_choose_preview(s)
+		}
+		own_choice_stage_prefix(s, boundary)
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
 		s.pending_commit_auto_space = false
@@ -549,6 +553,7 @@ commit_prefix_boundary :: proc(s: ^Session, boundary: u16, reset_bos: bool) -> (
 	}
 	s.comp = next_comp
 	s.pending_commit_keys = {}
+	choice_note_buf_shift(&s.choice.notes, cut_n)
 	typed_keys_on_prefix_trim(s, cut_n)
 	decided_mixed_on_trim(s, cut_n)
 	s.step_trim_cut += cut_n

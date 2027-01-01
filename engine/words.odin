@@ -149,6 +149,9 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 
 @(private = "package")
 pin_word :: proc(s: ^Session) -> Error {
+	if s.focused_cand >= 0 && s.focused_cand < len(s.seg_cands) {
+		own_choice_note(s, s.seg_cands[s.focused_cand])
+	}
 	sg := &s.display_segs[s.focused_seg]
 	if err := fix_display_word(s, sg); err != .None do return err
 	decided_mixed_remove_overlapping(s, sg.start, sg.end)
@@ -206,7 +209,7 @@ move_word :: proc(s: ^Session, target: int) -> Error {
 // (including transliterations) stays available in its original order.
 // Typed-letter candidates pinned to a required slot (`typed_slot != .None`) never
 // move out of that slot and never displace the top Japanese candidate.
-apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: []i32) -> bool {
+apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: []i32, doc_context := false) -> bool {
 	if s.comp.mode != .Choose || index < 0 || index >= s.words.count || index >= len(s.display_segs) do return false
 	if index == s.focused_seg && (s.words.preview || s.focused_cand != 0 || s.cand_scroll != 0) do return false
 	list := word_candidates(s, index)
@@ -339,6 +342,17 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 		sorted_n += 1
 	}
 
+	own_choice_reorder_word_round(
+		s,
+		sg.reading,
+		sorted[:sorted_n],
+		keys[:sorted_n],
+		sg.fixed,
+		list[jp_slot],
+		item_scores[jp_slot],
+		doc_context,
+	)
+
 	order: [MAX_CANDIDATES]Seg_Candidate
 	used: [MAX_CANDIDATES]bool
 	for i in 0 ..< n {
@@ -445,6 +459,7 @@ apply_word_scores :: proc(s: ^Session, index: int, surfaces: []string, scores: [
 // particle cannot disappear when the original constraint is replaced.
 @(private)
 fix_display_word :: proc(s: ^Session, sg: ^Session_Segment) -> Error {
+	sg.no_model_choice = false
 	if sg.end > s.settled_end || !s.word_navigation {
 		if err := upsert_constraint(s, sg.start, sg.end, sg.surface, sg.first_lid, sg.last_rid, sg.has_proper_noun); err != .None do return .Out_Of_Memory
 		return .None
@@ -473,6 +488,7 @@ fix_display_word :: proc(s: ^Session, sg: ^Session_Segment) -> Error {
 	}
 	for &part in next {
 		part.fixed = true
+		part.no_model_choice = false
 		if upsert_constraint(&tmp,part.start,part.end,part.surface,part.first_lid,part.last_rid,part.has_proper_noun) != .None do return .Out_Of_Memory
 	}
 	clear_constraints(&s.constraints,s.allocator)

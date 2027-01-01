@@ -333,6 +333,9 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 
 	clear_pending_model(s)
 	clear_scored_cands(s)
+	if s.comp.reading > 0 {
+		choice_note_buf_drop_overlapping(&s.choice.notes, s.comp.reading - 1, s.comp.reading)
+	}
 	s.scores_invalid_gen = 0
 	s.raw_last_seg = false
 	strings.builder_reset(&s.last_commit_reading)

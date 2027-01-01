@@ -982,14 +982,24 @@ test_lp17_small_window_controls_and_disclosure_reachable :: proc(t: ^testing.T) 
 			testing.expect(t, has_sb && f64(sb.left + sb.width) <= w && f64(sb.top + sb.height) <= h, "LP17: scrollbar inside window bounds")
 		}
 
-		// Scroll down with real scroll-wheel events to reach latin_keys & footer status.
-		for _ in 0 ..< 32 {
+		// Scroll down with real scroll-wheel events to reach latin_keys, learn_choices & footer status.
+		saw_latin := false
+		for _ in 0 ..< 48 {
 			app_handle_scroll(&app, window.Scroll{x = w * 0.5, y = h * 0.5, dy = -48.0, precise = true})
+			if lr_btn, has_l := app_control_rect(&app, ID_LATIN_KEYS_US); has_l {
+				if f64(lr_btn.top) >= TOP_BAR_HEIGHT && f64(lr_btn.top + lr_btn.height) <= h && f64(lr_btn.left + lr_btn.width) <= w {
+					saw_latin = true
+				}
+			}
 		}
+		testing.expect(t, saw_latin, "LP17: latin_keys reachable inside viewport during scroll")
 		testing.expect(t, app.scroll_y[.Settings] == app_max_scroll(&app), "LP17: settings reaches exact max scroll")
-		lr_btn, has_l := app_control_rect(&app, ID_LATIN_KEYS_US)
-		testing.expect(t, has_l, "latin_keys control reachable at small size")
-		testing.expect(t, f64(lr_btn.top) >= TOP_BAR_HEIGHT && f64(lr_btn.top + lr_btn.height) <= h && f64(lr_btn.left + lr_btn.width) <= w, "LP17: latin_keys inside viewport")
+		lc_btn, has_lc := app_control_rect(&app, ID_TOGGLE_LEARN_CHOICES)
+		testing.expect(t, has_lc, "learn_choices toggle reachable at small size")
+		testing.expect(t, f64(lc_btn.top) >= TOP_BAR_HEIGHT && f64(lc_btn.top + lc_btn.height) <= h && f64(lc_btn.left + lc_btn.width) <= w, "LP17: learn_choices inside viewport")
+		del_btn, has_del := app_control_rect(&app, ID_CHOICES_DELETE_ASK)
+		testing.expect(t, has_del, "choices delete button reachable at small size")
+		testing.expect(t, f64(del_btn.top) >= TOP_BAR_HEIGHT && f64(del_btn.top + del_btn.height) <= h && f64(del_btn.left + del_btn.width) <= w, "LP17: choices delete inside viewport")
 		// Footer status message must be reachable inside viewport at bottom of Settings.
 		saw_status := false
 		for lbl in app.labels {
@@ -1381,16 +1391,8 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	app.width = MIN_WIDTH
 	app.height = 560.0
 	testing.expect(t, app_rebuild_scene(&app), "rebuild at MIN_WIDTH")
-	lr_btn: ui.Rect
-	has_lr := false
-	for step in 0 ..= 20 {
-		app_set_scroll(&app, app_max_scroll(&app) * f64(step) / 20.0)
-		if r, ok := app_control_rect(&app, ID_CTX_RANGE_LINE); ok {
-			lr_btn = r
-			has_lr = true
-			break
-		}
-	}
+	testing.expect(t, scroll_to_control_visible(&app, ID_CTX_RANGE_LINE), "scroll to Whole line button at MIN_WIDTH")
+	lr_btn, has_lr := app_control_rect(&app, ID_CTX_RANGE_LINE)
 	testing.expect(t, has_lr && f64(lr_btn.left + lr_btn.width) <= MIN_WIDTH, "Whole line button fits in 320px width")
 
 	// 5. Combined retired model + invalid context_range shows both banners once each without overwriting settings.json.
@@ -2084,7 +2086,7 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 
 	// Default space_after_english is true; clicking toggle saves false, clicking again saves true.
 	testing.expect_value(t, app.cfg.space_after_english, true)
-	testing.expect(t, scroll_to_id(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
+	testing.expect(t, scroll_to_control_visible(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
 	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_SPACE_EN_TITLE))
 	testing.expect(t, app_click_control(&app, ID_TOGGLE_SPACE_AFTER_ENGLISH))
 	testing.expect_value(t, app.cfg.space_after_english, false)
@@ -2099,7 +2101,7 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 
 	// Default predict is true; clicking toggle saves false, clicking again saves true.
 	testing.expect_value(t, app.cfg.predict, true)
-	testing.expect(t, scroll_to_id(&app, ID_TOGGLE_PREDICT))
+	testing.expect(t, scroll_to_control_visible(&app, ID_TOGGLE_PREDICT))
 	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_PREDICT_TITLE))
 	testing.expect(t, app_click_control(&app, ID_TOGGLE_PREDICT))
 	testing.expect_value(t, app.cfg.predict, false)
@@ -2180,9 +2182,8 @@ test_settings_space_after_english_and_nine_punctuation_small_windows :: proc(t: 
 	// Verify clicking all 9 punctuation styles saves each to settings.json.
 	app.width = 720
 	app.height = 560
-	testing.expect(t, scroll_to_id(&app, ID_PUNCT_KUTEN_TOUTEN))
 	for pi in 0 ..< 9 {
-		testing.expect(t, scroll_to_id(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi)))
+		testing.expect(t, scroll_to_control_visible(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi)))
 		testing.expect(t, app_click_control(&app, ID_PUNCT_KUTEN_TOUTEN + ui.ID(pi)))
 		loaded := settings.load(sf_path, context.allocator)
 		testing.expect_value(t, loaded.settings.punctuation, settings.Punctuation(pi))
@@ -2641,4 +2642,94 @@ test_settings_user_dict_sources_error_note_and_reveal :: proc(t: ^testing.T) {
 		testing.expect(t, has_label(&app, "未作成"))
 		testing.expect(t, !scroll_to_control(&app, ID_REVEAL_USER_DICT_FILE))
 	}
+}
+
+@(private = "file")
+scroll_to_control_visible :: proc(app: ^App, id: ui.ID) -> bool {
+	max_sc := app_max_scroll(app)
+	for sc := 0.0; sc <= max_sc + 1.0; sc += 32.0 {
+		app_set_scroll(app, min(sc, max_sc))
+		if r, ok := app_control_rect(app, id); ok && r.height >= 20.0 {
+			return true
+		}
+	}
+	app_set_scroll(app, max_sc)
+	if r, ok := app_control_rect(app, id); ok && r.height >= 4.0 {
+		return true
+	}
+	return false
+}
+
+// design-docs/own-choices.md §9 & §11: Settings row for own-choice learning (`learn_choices`) and confirmed record deletion.
+@(test)
+test_settings_learn_choices_and_delete_record :: proc(t: ^testing.T) {
+	fx := setup_tiny_fixture(t)
+	defer teardown_tiny_fixture(&fx)
+
+	guard := set_temp_konbu_home(fx.konbu_home)
+	defer restore_konbu_home(&guard)
+
+	sf_path, _ := filepath.join({fx.konbu_home, "settings.json"}, context.allocator)
+	defer delete(sf_path)
+	key_path, _ := filepath.join({fx.konbu_home, "choices.key"}, context.allocator)
+	defer delete(key_path)
+	bin_path, _ := filepath.join({fx.konbu_home, "choices.bin"}, context.allocator)
+	defer delete(bin_path)
+
+	// Seed a choices.key and choices.bin in temporary KONBU_HOME.
+	old_key := [16]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	testing.expect(t, os.write_entire_file(key_path, old_key[:]) == nil, "seed choices.key")
+	seed_bin := [8]u8{'K', 'O', 'C', '1', 0, 0, 0, 0}
+	testing.expect(t, os.write_entire_file(bin_path, seed_bin[:]) == nil, "seed choices.bin")
+
+	app: App
+	testing.expect(t, app_init(&app, App_Config{
+		initial_page  = .Settings,
+		manifest_path = fx.manifest_ok,
+		unattended    = true,
+	}))
+	defer app_destroy(&app)
+
+	// 1. Default learn_choices is true; toggling saves false, toggling again saves true.
+	testing.expect_value(t, app.cfg.learn_choices, true)
+	testing.expect(t, scroll_to_control_visible(&app, ID_TOGGLE_LEARN_CHOICES))
+	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_CHOICES_TITLE))
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_LEARN_CHOICES))
+	testing.expect_value(t, app.cfg.learn_choices, false)
+	lr := settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr.status, settings.Load_Status.Ok)
+	testing.expect_value(t, lr.settings.learn_choices, false)
+
+	testing.expect(t, app_click_control(&app, ID_TOGGLE_LEARN_CHOICES))
+	testing.expect_value(t, app.cfg.learn_choices, true)
+	lr = settings.load(sf_path, context.allocator)
+	testing.expect_value(t, lr.status, settings.Load_Status.Ok)
+	testing.expect_value(t, lr.settings.learn_choices, true)
+
+	// 2. Ask delete -> confirmation shown, files untouched.
+	testing.expect(t, scroll_to_control_visible(&app, ID_CHOICES_DELETE_ASK))
+	testing.expect(t, app_click_control(&app, ID_CHOICES_DELETE_ASK))
+	testing.expect(t, app.choices_delete_confirm, "confirmation dialog state active")
+	testing.expect(t, os.exists(bin_path), "choices.bin untouched before confirm")
+
+	// 3. Cancel delete -> confirmation cleared, files untouched.
+	testing.expect(t, scroll_to_control_visible(&app, ID_CHOICES_DELETE_CANCEL))
+	testing.expect(t, app_click_control(&app, ID_CHOICES_DELETE_CANCEL))
+	testing.expect(t, !app.choices_delete_confirm, "confirmation cleared on cancel")
+	testing.expect(t, os.exists(bin_path), "choices.bin still exists after cancel")
+	raw_k1, kerr1 := os.read_entire_file_from_path(key_path, context.allocator)
+	testing.expect(t, kerr1 == nil && len(raw_k1) == 16 && string(raw_k1) == string(old_key[:]), "choices.key unchanged after cancel")
+	delete(raw_k1)
+
+	// 4. Ask then Confirm delete -> choices.bin removed and choices.key replaced with new 16-byte random key.
+	testing.expect(t, scroll_to_control_visible(&app, ID_CHOICES_DELETE_ASK))
+	testing.expect(t, app_click_control(&app, ID_CHOICES_DELETE_ASK))
+	testing.expect(t, scroll_to_control_visible(&app, ID_CHOICES_DELETE_CONFIRM))
+	testing.expect(t, app_click_control(&app, ID_CHOICES_DELETE_CONFIRM))
+	testing.expect(t, !app.choices_delete_confirm, "confirmation cleared on confirm")
+	testing.expect(t, !os.exists(bin_path), "choices.bin removed after confirm")
+	raw_k2, kerr2 := os.read_entire_file_from_path(key_path, context.allocator)
+	testing.expect(t, kerr2 == nil && len(raw_k2) == 16, "new 16-byte choices.key written")
+	testing.expect(t, string(raw_k2) != string(old_key[:]), "choices.key replaced with a new random key")
+	delete(raw_k2)
 }

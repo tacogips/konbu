@@ -2247,7 +2247,7 @@ test_gpt2_metal_fused_kkc_self_lm_single_cb_and_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, tr2.total_gpu_cbs, u32(1))
 	}
 
-	// 3. Interleaved score (left=A), score_lm (left=B), score (left=A), self_lm_only (left=A),
+	// 3. Interleaved score (left=A), self_lm_only (left=B), score (left=A), self_lm_only (left=A),
 	//    and wide right-context fused scoring (n_slm_nodes > 48) must stay exact vs CPU with 1 CB.
 	left_a := "alpha-context-0123456789"
 	left_b := "beta-different-987654321"
@@ -2266,14 +2266,14 @@ test_gpt2_metal_fused_kkc_self_lm_single_cb_and_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, tr_w.passes[1].b_prompt, u32(0))
 	}
 
-	// Interleave score_lm with left=B (overwrites lm_cache.last_logits_buf), then repeat score with left=A
+	// Interleave self_lm_only with left=B (overwrites lm_cache.last_logits_buf), then repeat score with left=A
 	// (kkc_cache still has left=A, lm_logits now has left=B -> must recompute 1 prompt token, zero stale logits).
-	lm_out_m, lm_out_a: [2]model.LM_Score
-	lm_req_b := model.LM_Request{left = left_b, candidates = []string{"ab", "cd"}}
-	testing.expect_value(t, adapter().score_lm(hm, lm_req_b, nil, lm_out_m[:]), model.Status.Done)
-	testing.expect_value(t, gpt2.accelerate_adapter().score_lm(ha, lm_req_b, nil, lm_out_a[:]), model.Status.Done)
+	lm_out_m, lm_out_a: [2]model.Score
+	lm_req_b := model.Request{left = left_b, reading = "ab", candidates = []string{"ab", "cd"}, self_lm_only = true}
+	testing.expect_value(t, adapter().score(hm, lm_req_b, nil, lm_out_m[:]), model.Status.Done)
+	testing.expect_value(t, gpt2.accelerate_adapter().score(ha, lm_req_b, nil, lm_out_a[:]), model.Status.Done)
 	for i in 0 ..< 2 {
-		testing.expectf(t, math.abs(lm_out_m[i].cand_log_prob - lm_out_a[i].cand_log_prob) < 3e-3, "score_lm B[%d]", i)
+		testing.expectf(t, math.abs(lm_out_m[i].log_prob - lm_out_a[i].log_prob) < 3e-3, "self_lm_only B[%d]", i)
 	}
 
 	sm_w2: [6]model.Score

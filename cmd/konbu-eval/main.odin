@@ -89,6 +89,7 @@ print_usage :: proc() {
 	fmt.eprintln("  konbu-eval context [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--second-model] [--include-extra-sets] [--measure-120ms] [--tune-only] [--lm-weight N] [--dict-weight N] [--context-dict-weight N] [--no-context-weight] [--all-sets] [--tune-sweep] [--experimental]")
 	fmt.eprintln("  konbu-eval check [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--tune-only] [--tune-sweep] [--verbose] [--experimental]")
 	fmt.eprintln("  konbu-eval long [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--deadline-ms N] [--experimental]")
+	fmt.eprintln("  konbu-eval own [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--tune-only] [--before-only]")
 	fmt.eprintln("  konbu-eval external --dict PATH --tsv PATH --name LABEL [--model-dir DIR] [--adapter gpt2] [--deadline-ms N] [--out PATH]")
 }
 
@@ -387,6 +388,10 @@ main :: proc() {
 	}
 	if args[0] == "long" {
 		run_long_eval(args[1:])
+		return
+	}
+	if args[0] == "own" {
+		run_own_eval(args[1:])
 		return
 	}
 	if args[0] == "external" {

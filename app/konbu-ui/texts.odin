@@ -70,6 +70,14 @@ TEXT_SETTINGS_LATIN_SUB      :: "かな入力で記録する英数字・記号�
 TEXT_SETTINGS_LATIN_EVENT    :: "イベントの文字"
 TEXT_SETTINGS_LATIN_US       :: "US 配列"
 
+TEXT_SETTINGS_CHOICES_TITLE         :: "よく選ぶ変換を優先する"
+TEXT_SETTINGS_CHOICES_SUB           :: "文脈で決まらない同音語や表記で、手動で選んだ変換を優先します（既定: オン）。単語は端末固有の鍵で指紋化し、文章や文脈は保存しません。"
+TEXT_SETTINGS_CHOICES_DELETE_BTN    :: "記録を削除…"
+TEXT_SETTINGS_CHOICES_CONFIRM_MSG   :: "よく選ぶ変換の記録をすべて削除しますか？"
+TEXT_SETTINGS_CHOICES_CONFIRM_BTN   :: "記録を削除"
+TEXT_SETTINGS_CHOICES_DELETED       :: "変換の記録を削除しました"
+TEXT_SETTINGS_CHOICES_DELETE_FAILED :: "変換の記録の削除に失敗しました"
+
 TEXT_STATUS_LOADED           :: "設定を読み込みました"
 TEXT_STATUS_LEGACY_AND_BAD   :: "旧モデルを genmai-90M に置き換え、無効な context_range を 80 に戻しました（未保存）"
 TEXT_STATUS_LEGACY           :: "旧モデルを genmai-90M に置き換えました（未保存）"

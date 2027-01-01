@@ -634,6 +634,34 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	draw_content_button(app, ID_LATIN_KEYS_US, ui.Rect{pad + 24 + lw, r5_btn_y, lw, 30}, TEXT_SETTINGS_LATIN_US, app.cfg.latin_keys == .US, scroll, h)
 	y += r5_h + 12
 
+	// Row 6: Own choices (learn_choices toggle + delete record with confirmation; design-docs/own-choices.md §9)
+	r6_text_w := max(f64(card_w) - 116, 48)
+	r6_sub_h := push_wrapped_content_text(app, TEXT_SETTINGS_CHOICES_SUB, 11.5, COLOR_MUTED, f64(pad) + 16, f64(y) + 38, r6_text_w, 17.0, scroll_f, h_f)
+	r6_act_y := y + 40 + r6_sub_h + 8
+	r6_h: f32
+	if app.choices_delete_confirm {
+		r6_warn_h := push_wrapped_content_text(app, TEXT_SETTINGS_CHOICES_CONFIRM_MSG, 11.5, COLOR_WARN_TEXT, f64(pad) + 16, f64(r6_act_y), f64(card_w) - 32, 17.0, scroll_f, h_f)
+		r6_cfm_y := r6_act_y + r6_warn_h + 6
+		r6_h = (r6_cfm_y - y) + 42
+		add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r6_h + 2}, COLOR_BORDER, scroll, h)
+		add_content_decoration(app, ui.Rect{pad, y, card_w, r6_h}, COLOR_CARD, scroll, h)
+		push_content_label(app, TEXT_SETTINGS_CHOICES_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r6_text_w, 22, scroll_f, h_f)
+		draw_content_button(app, ID_TOGGLE_LEARN_CHOICES, ui.Rect{pad + card_w - 92, y + 20, 76, 32}, TEXT_ON if app.cfg.learn_choices else TEXT_OFF, app.cfg.learn_choices, scroll, h)
+		del_w := min(f32(132), card_w - 32)
+		can_w := min(f32(104), card_w - 32)
+		draw_content_button(app, ID_CHOICES_DELETE_CONFIRM, ui.Rect{pad + 16, r6_cfm_y, del_w, 30}, TEXT_SETTINGS_CHOICES_CONFIRM_BTN, false, scroll, h, danger = true)
+		draw_content_button(app, ID_CHOICES_DELETE_CANCEL, ui.Rect{pad + 24 + del_w, r6_cfm_y, can_w, 30}, TEXT_CANCEL_BTN, false, scroll, h)
+	} else {
+		r6_h = (r6_act_y - y) + 42
+		add_content_decoration(app, ui.Rect{pad - 1, y - 1, card_w + 2, r6_h + 2}, COLOR_BORDER, scroll, h)
+		add_content_decoration(app, ui.Rect{pad, y, card_w, r6_h}, COLOR_CARD, scroll, h)
+		push_content_label(app, TEXT_SETTINGS_CHOICES_TITLE, 14.0, COLOR_TEXT, f64(pad) + 16, f64(y) + 14, r6_text_w, 22, scroll_f, h_f)
+		draw_content_button(app, ID_TOGGLE_LEARN_CHOICES, ui.Rect{pad + card_w - 92, y + 20, 76, 32}, TEXT_ON if app.cfg.learn_choices else TEXT_OFF, app.cfg.learn_choices, scroll, h)
+		del_w := min(f32(148), card_w - 32)
+		draw_content_button(app, ID_CHOICES_DELETE_ASK, ui.Rect{pad + 16, r6_act_y, del_w, 30}, TEXT_SETTINGS_CHOICES_DELETE_BTN, false, scroll, h)
+	}
+	y += r6_h + 12
+
 	// Footer status
 	if len(app.status_msg) > 0 {
 		tint := COLOR_ERR_TEXT if app.save_error != .None else COLOR_MUTED

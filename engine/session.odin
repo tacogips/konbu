@@ -60,9 +60,13 @@ CAND_PAGE_SIZE :: 9
 
 @(private = "package")
 Scored_Candidate :: struct {
-	cand:       Candidate_Output,
-	score:      i64,
-	orig_order: u32,
+	cand:           Candidate_Output,
+	score:          i64,
+	mix_plain:      i64,
+	lp500:          i32,
+	orig_order:     u32,
+	generated:      bool,
+	admissible_now: bool,
 }
 
 Session_Segment :: struct {
@@ -76,6 +80,7 @@ Session_Segment :: struct {
 	fixed:           bool,
 	model_covered:   bool,
 	is_typed_ascii:  bool,
+	no_model_choice: bool,
 	unchanged_count: u8,
 }
 
@@ -142,6 +147,7 @@ Session :: struct {
 	has_pending_model:   bool,
 	scored_cands:        [dynamic]Scored_Candidate,
 	scored_cands_gen:    u32,
+	scored_has_context:  bool,
 	scores_invalid_gen:  u32,
 
 	// Segment-aligned settled prefix boundary (always <= comp.settled and aligned to intact settled segments).
@@ -190,6 +196,10 @@ Session :: struct {
 	// User dictionary snapshot (non-owning; lifetime managed by host) and active prediction state.
 	user_dict:                 ^User_Dict,
 	predict:                   Session_Predict,
+
+	// Own-choice store pointer (nil when off or secure) and per-session notes/batches (design-docs/own-choices.md §5, §6, §7).
+	choice_store:              ^Choice_Store,
+	choice:                    Session_Choice_State,
 
 	// Saved staged commit awaiting client confirmation (synchronized with comp.pending_insert).
 	pending_commit_reading:       strings.Builder,
@@ -262,6 +272,7 @@ clear_scored_cands :: proc(s: ^Session) {
 	}
 	clear(&s.scored_cands)
 	s.scored_cands_gen = 0
+	s.scored_has_context = false
 }
 
 @(private = "package")
@@ -701,7 +712,9 @@ session_reset :: proc(s: ^Session) {
 	clear_pending_model(s)
 	clear_scored_cands(s)
 	clear_seg_cands(s)
+	own_choice_drop_notes(s)
 	session_predict_clear(s)
+	own_choice_drop_all(s)
 	s.settled_end = 0
 	s.scores_invalid_gen = 0
 	s.focused_seg = 0
@@ -876,6 +889,7 @@ session_commit_done :: proc(s: ^Session, status: compose.Commit_Result) -> compo
 		s.last_commit_auto_space = false
 		s.last_commit_left_brackets = {}
 	}
+	own_choice_on_commit_done(s, status)
 	return eff
 }
 
@@ -1128,7 +1142,9 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 		return out, .None
 	}
 
-	top := res.candidates[0]
+	pick := own_choice_pick_no_model(s, res.candidates)
+	base := res.candidates[0]
+	top := res.candidates[pick]
 	m := len(top.segs)
 
 	new_core: [segs.MAX_SEGMENTS]segs.Segment
@@ -1161,6 +1177,17 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 		unchanged: u8 = 0
 		model_cov := false
 		is_typed_ascii := false
+		from_no_model_choice := false
+		if pick != 0 {
+			same_as_base := false
+			for bsg in base.segs {
+				if bsg.start == tsg.start && bsg.end == tsg.end && bsg.surface == tsg.surface {
+					same_as_base = true
+					break
+				}
+			}
+			from_no_model_choice = !same_as_base
+		}
 		fixed := tsg.end <= s.settled_end
 		for c in s.constraints {
 			if c.value != "" && c.start == tsg.start && c.end == tsg.end {
@@ -1181,7 +1208,9 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 			kr := segs.keep_surface(new_core[:m_clamped], u32(m_clamped), prev_core[:pm_clamped], u32(pm_clamped), u32(i))
 			if kr.keep && int(kr.prev_idx) < pm_clamped {
 				prev_sg := s.prev_segs[kr.prev_idx]
-				if !is_decided_mixed || prev_sg.surface == surf {
+				allow_keep := (!is_decided_mixed || prev_sg.surface == surf) &&
+					((!prev_sg.no_model_choice && !from_no_model_choice) || prev_sg.surface == surf)
+				if allow_keep {
 					surf = prev_sg.surface
 					first_lid = prev_sg.first_lid
 					last_rid = prev_sg.last_rid
@@ -1212,6 +1241,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 			fixed           = fixed,
 			model_covered   = model_cov,
 			is_typed_ascii  = is_typed_ascii,
+			no_model_choice = from_no_model_choice,
 			unchanged_count = unchanged,
 		}); aerr != .None {
 			delete(rc, s.allocator)
@@ -1511,6 +1541,7 @@ clear_active_composition_buffers :: proc(s: ^Session) {
 	clear_pending_model(s)
 	clear_scored_cands(s)
 	clear_seg_cands(s)
+	own_choice_drop_notes(s)
 	session_predict_clear(s)
 	s.settled_end = 0
 	s.scores_invalid_gen = 0

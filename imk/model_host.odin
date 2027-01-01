@@ -542,7 +542,11 @@ session_table_configure_model :: proc(st: ^Session_Table, cfg: Model_Host_Config
 	st.latin_keys = st.settings_cur.latin_keys
 	st.space_after_english = st.settings_cur.space_after_english
 	st.predict_enabled = st.settings_cur.predict
+	st.learn_choices = st.settings_cur.learn_choices
 	st.keys = st.settings_cur.keys
+	if len(next.settings_path) > 0 {
+		choice_host_set_paths_from_settings(st, next.settings_path)
+	}
 	ok = true
 	return true
 }
@@ -635,6 +639,7 @@ apply_loaded_settings :: proc(st: ^Session_Table, lr: settings.Load_Result, is_r
 	st.latin_keys = lr.settings.latin_keys
 	st.space_after_english = lr.settings.space_after_english
 	session_table_set_predict_enabled(st, lr.settings.predict)
+	st.learn_choices = lr.settings.learn_choices
 	st.keys = lr.settings.keys
 	punct := engine_punctuation(lr.settings.punctuation)
 	st.punctuation_default = punct
@@ -692,6 +697,7 @@ model_host_on_activate :: proc(st: ^Session_Table) {
 	if st == nil || !st.initialized {
 		return
 	}
+	defer choice_host_on_activate(st)
 	if !st.model_host.enabled {
 		if len(st.model_host.settings_path) > 0 {
 			if !st.settings_loaded {

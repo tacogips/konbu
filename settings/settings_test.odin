@@ -989,3 +989,78 @@ test_paths_dictionary_file_location :: proc(t: ^testing.T) {
 	testing.expect_value(t, p2.dictionary_file, "/tmp/konbu_fake_user/.config/konbu/dictionary.toml")
 	testing.expect_value(t, p2.settings_file, "/tmp/konbu_fake_user/Library/Application Support/konbu/settings.json")
 }
+
+@(test)
+test_learn_choices_setting_paths_and_delete :: proc(t: ^testing.T) {
+	tmp_dir, terr := os.make_directory_temp("", "konbu-settings-choices-*", context.allocator)
+	testing.expect(t, terr == nil, "make temp dir")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
+	defer delete(sf)
+
+	// Default learn_choices is true when file or key is missing.
+	testing.expect_value(t, defaults().learn_choices, true)
+	r_missing := load(sf, context.allocator)
+	testing.expect_value(t, r_missing.status, Load_Status.Not_Found)
+	testing.expect_value(t, r_missing.settings.learn_choices, true)
+
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)string(`{"live": true}`)) == nil)
+	r_default := load(sf, context.allocator)
+	testing.expect_value(t, r_default.status, Load_Status.Ok)
+	testing.expect_value(t, r_default.settings.learn_choices, true)
+
+	// Saving only .Learn_Choices = false preserves unrelated fields.
+	want := r_default.settings
+	want.learn_choices = false
+	want.live = false
+	merged, serr := save_fields(sf, want, {.Learn_Choices}, context.allocator)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, merged.learn_choices, false)
+	testing.expect_value(t, merged.live, true)
+
+	reloaded := load(sf, context.allocator)
+	testing.expect_value(t, reloaded.status, Load_Status.Ok)
+	testing.expect_value(t, reloaded.settings.learn_choices, false)
+	testing.expect_value(t, reloaded.settings.live, true)
+
+	// Paths include choices_file and choices_key alongside settings.json (covered by KONBU_HOME).
+	p, perr := paths_for_dir(tmp_dir, context.allocator)
+	testing.expect_value(t, perr, Error.None)
+	defer destroy_paths(&p, context.allocator)
+	testing.expect(t, strings.has_suffix(p.choices_file, "/choices.bin"))
+	testing.expect(t, strings.has_suffix(p.choices_key, "/choices.key"))
+
+	// Non-boolean learn_choices marks file .Broken and leaves it untouched.
+	bad_json := `{"learn_choices": "no"}`
+	testing.expect(t, os.write_entire_file(sf, transmute([]u8)bad_json) == nil)
+	r_bad := load(sf, context.allocator)
+	testing.expect_value(t, r_bad.status, Load_Status.Broken)
+	testing.expect_value(t, r_bad.settings.learn_choices, true)
+
+	// delete_choice_record: atomically replaces choices.key with a new 16-byte key (0600) and deletes choices.bin.
+	old_key := [16]u8{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6}
+	testing.expect(t, os.write_entire_file(p.choices_key, old_key[:]) == nil)
+	testing.expect(t, os.write_entire_file(p.choices_file, transmute([]u8)string("KOC1dummy")) == nil)
+
+	testing.expect_value(t, delete_choice_record(p.choices_key, p.choices_file, context.allocator), Error.None)
+	testing.expect(t, !os.exists(p.choices_file), "choices.bin unlinked")
+	testing.expect(t, os.exists(p.choices_key), "choices.key exists with new key")
+	new_key, rkerr := os.read_entire_file_from_path(p.choices_key, context.allocator)
+	testing.expect(t, rkerr == nil && len(new_key) == 16, "new key is 16 bytes")
+	testing.expect(t, string(new_key) != string(old_key[:]), "new key differs from old key")
+	delete(new_key)
+
+	// Permissions of choices.key must be 0600.
+	cpath, _ := strings.clone_to_cstring(p.choices_key, context.allocator)
+	defer delete(cpath)
+	st_buf: posix.stat_t
+	testing.expect(t, posix.stat(cpath, &st_buf) == .OK)
+	testing.expect_value(t, u32(transmute(u16)st_buf.st_mode) & 0o777, u32(0o600))
+
+	// Deleting again when choices.bin does not exist still succeeds and rotates key again.
+	testing.expect_value(t, delete_choice_record(p.choices_key, p.choices_file, context.allocator), Error.None)
+	testing.expect(t, !os.exists(p.choices_file))
+}

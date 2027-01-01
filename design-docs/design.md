@@ -63,8 +63,8 @@ the Metal path and ship the one that whole-request measurements show is faster. 
 ## 3. Packages
 
 ```
-core/text      core/kana    core/dict     core/lattice   core/segs   core/rank   core/verify (Lean)
-core/compose   core/request core/fix                                                (Quint)
+core/text      core/kana    core/dict     core/lattice   core/segs   core/rank   core/verify   core/choice (Lean)
+core/compose   core/request core/fix                                                             (Quint)
       │  imported only by the packages below; no core package imports another
 dictfile ─ engine ─ worker ─ imk (darwin) ─ app/konbu
               │        └ model ─ model/gpt2 ─ model/gpt2/metal    model/bpe
@@ -80,6 +80,7 @@ panel (gekko overlay)      app/konbu-ui (gekko window)      cmd/{konbu-dict, kon
 | `core/lattice` | Nodes, Viterbi, N-best, certificates: `add_node`, `relax`, `forward`, `feasible`, `path_ok`, `path_cost`, `heap_push`, `heap_pop`, `next_best` | `raven:spec` |
 | `core/segs` | Segment boundaries, sticky surfaces, settling, long-text chunk boundary selection: `split_path`, `keep_surface`, `settle`, `commit_boundary`, `resize`, `is_protected_codepoint`, `is_sentence_end_codepoint`, `is_closing_quote_codepoint`, `is_clause_punct_codepoint`, `is_safe_chunk_cut`, `find_punctuation_cut`, `choose_segment_cut` | `raven:spec` |
 | `core/rank` | Fixed-point mixing, constraints, effective dictionary weight and generation gating: `mix`, `admissible`, `choose`, `gain`, `effective_dict_weight`, `beam_candidate_cost`, `any_exact_argmax`, `should_run_generation`, `should_run_live_generation` | `raven:spec` |
+| `core/choice` | Pure own-choice preference thresholds, candidate selection, weight boost/decay, clock packing, and eviction: `gap_limit`, `shift_limit`, `qualifies`, `pick`, `qualifies_no_model`, `pick_no_model`, `boost_weight`, `decay_weight`, `advance_clock`, `clock_stamp`, `pack_meta`, `unpack_weight`, `unpack_stamp`, `aged_weight`, `evict_pick`, `next_count` | `raven:spec` |
 | `core/verify` | Pure reading verifier for generated surfaces (kana, dictionary readings with rendaku/sokuonbin, protected ASCII spans, numbers, dates, counters, decimals, and positional-only `ぶんの` fractions): `verify_reading`, `verify_protected_spans`, `match_dict_entry`, `match_japanese_integer`, `parse_arabic_int`, `parse_kanji_numeral`, and character/numeral tables | `raven:spec` |
 | `core/compose` | Composition state machine (section 7.1) | `raven:spec` |
 | `core/request` | Request and model-loading protocol state machine (section 9.1) | `raven:spec` |
@@ -983,3 +984,9 @@ Review of 2026-12-27, [reviews/design-review.md](reviews/design-review.md). All 
 | F11 loose ends | `single_kanji/README.md` was read | No Lean lemmas are planned for the Quint packages, so `ComposeProofs.lean` is gone; candidate choice in `konbu-ui`; reaping without waiting; coordinate conversion with tests (3, 11.1, 11.2, S04, S06, S11) |
 
 Found while checking, and not in the review: a common deadline of 60 ms would have dropped most results of the second model, so the deadline belongs to the adapter (8.2).
+
+## 21. Own-choice preference (`core/choice`, `engine/choice_store.odin`, `engine/own_choice.odin`, `imk/choice_host.odin`)
+
+- **Core rule (`core/choice` + `proofs/ChoiceProofs.lean`)**: `core/rank` and all model scores are untouched. `core/choice` holds the Lean-verified gap/shift thresholds, candidate pickers (with and without a model), weight updates (`1..16`, `+4` boost, `/2` rival decay), saturating `28`-bit clock packing (`stamp = clock >> 4`), and deterministic eviction (`min` of `(aged_weight, stamp, fp)` capped at `2,048` entries).
+- **Entry points & isolation**: Applied on the main thread inside `engine/own_choice.odin` at `apply_pending_model_to_display` (with model), `prepare_conversion` (without model), `open_current_list` (Space list), and `apply_word_scores` (WORD_ROUND, scaling `lp500` differences by `10` to match the `5,000/nat` `core/choice` gap scale). `correct/` and `imk/fix_host.odin` are forbidden from importing `core/choice` and never touch the record.
+- **Storage & privacy**: Keyed 64-bit SipHash-2-4 fingerprints of reduced `(reading, surface)` pairs live in a parallel-array `Choice_Record` (`24,584 B`, keeping 64 sessions + queue at `99,848 B` and with a waiting exchange at `124,432 B < 128 KiB`). Persistence (`KOC1` format, `<= 24,600 B`, mode `0600`, `O_NOFOLLOW` + own-uid reads, atomic temp + `fsync` + `rename`) runs only via `imk/choice_host.odin` on activation, the 60 s privacy timer (`darwin_privacy_timer_cb` -> `session_privacy_timer_tick`), deactivate, and destroy — never inside key handling. Load, setting changes, deletion, and foreign-key adoption use a single deferred exchange that waits until all sessions have no open composition. See [../docs/learning.md](../docs/learning.md) for threshold tables and measured results.

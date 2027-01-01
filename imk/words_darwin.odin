@@ -85,6 +85,7 @@ request_word_scores :: proc(st: ^Session_Table, entry: ^Session_Entry, first: in
 		if ok {
 			entry.active_ticket = ticket
 			entry.active_round = WORD_ROUND
+			entry.word_round_doc_context = st.use_context && entry.has_context && engine.has_context_text(entry.ctx_left, entry.ctx_right, req.context_range)
 			st.model_requests_published += 1
 		}
 		return
@@ -100,7 +101,7 @@ deliver_word_scores :: proc(st: ^Session_Table, entry: ^Session_Entry, gc: ^Clie
 	if res.delivery == .Scores && res.status == .Scores {
 		lp: [model.MAX_CANDIDATES]i32
 		n, ok := engine.quantize_scores(worker.result_scores(res), lp[:])
-		if ok && engine.apply_word_scores(s, index, res.job.candidates, lp[:n]) {
+		if ok && engine.apply_word_scores(s, index, res.job.candidates, lp[:n], entry.word_round_doc_context) {
 			buf: [4096]u8
 			if text, valid := capture_real_marked(entry, buf[:]); valid {
 				mstat, accepted, _ := set_client_marked_combined_ex(st, entry, gc, text)
