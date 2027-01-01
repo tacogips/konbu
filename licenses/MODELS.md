@@ -10,7 +10,7 @@ revisions, byte sizes, and SHA-256 digests.
 - **Source**: <https://huggingface.co/subdiox/genmai-90M>
 - **Pinned revision**: `a82a1eccd66094a394c1922de76df33de2130b8a`
 - **Licence**: Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0) — see [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt)
-- **Base model**: `Miwa-Keita/zenz-v3.2-small-gguf` (Apache-2.0)
+- **Base model**: `Miwa-Keita/zenz-v3.2-small-gguf` (its page says CC BY-SA 4.0, the page of genmai-90M says Apache-2.0; read 2027-01-01)
 - **Tokenizer**: CC BY-SA 4.0 (derived from `ku-nlp/gpt2-small-japanese-char`, Kyoto University NLP group)
 - **Files (SHA-256)**:
   - `model.safetensors` (361,816,704 bytes): `1295ecddd39fd89561dff5619db1151d0140102df29c6476c184a8a04a352bc6`

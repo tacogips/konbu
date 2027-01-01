@@ -70,7 +70,7 @@ kana_list_letters_threshold :: proc() -> f32 {
 	return f32(-KANA_SELF_LM_WEIGHT * math.ln(KANA_JAPANESE_CERTAIN_PROB / (1.0 - KANA_JAPANESE_CERTAIN_PROB)))
 }
 
-@(private = "file")
+@(private = "package")
 is_ascii_letter :: proc "contextless" (c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
@@ -1040,7 +1040,7 @@ apply_whole_comp_choice :: proc(s: ^Session, cand: Seg_Candidate) -> Error {
 }
 
 // Insert or promote one typed / symbol / pair candidate into `s.seg_cands` without creating duplicates.
-@(private = "file")
+@(private = "package")
 place_typed_candidate :: proc(
 	s: ^Session,
 	word: string,
@@ -1279,6 +1279,7 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 			s.seg_cands[1].typed_slot = .Second_Seg
 		}
 		_ = inject_mixed_run_candidates(s, group_end - group_start)
+		_ = inject_letter_case_candidates(s)
 		s.focused_cand = 0
 		s.cand_scroll = 0
 		if perr := preview_focused_candidate(s); perr != .None {
@@ -1331,6 +1332,7 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 	}
 	if s.focused_seg == 0 {
 		_ = inject_mixed_run_candidates(s, group_end - group_start)
+		_ = inject_letter_case_candidates(s)
 		s.focused_cand = 0
 		s.cand_scroll = 0
 		if perr := preview_focused_candidate(s); perr != .None {
@@ -1391,11 +1393,20 @@ ascii_run_to_fullwidth_into :: proc(word: string, buf: []u8) -> (string, bool) {
 	return string(buf[:pos]), pos > 0
 }
 
+// All typed forms of the focused segment: the keys themselves, then other letter cases of a word.
+@(private = "package")
+inject_typed_candidates :: proc(s: ^Session) -> Error {
+	if err := inject_typed_keys(s); err != .None {
+		return err
+	}
+	return inject_letter_case_candidates(s)
+}
+
 // Ensure typed ASCII text (letters, digits, symbols), also of one key, symbol/digit bidirectional
 // counterparts, and enclosing-mark paired candidates are offered in `s.seg_cands` at their
 // required positions in both Kana and Romaji modes, with no duplicates and Half-width first.
-@(private = "package")
-inject_typed_candidates :: proc(s: ^Session) -> Error {
+@(private = "file")
+inject_typed_keys :: proc(s: ^Session) -> Error {
 	if s == nil || len(s.display_segs) == 0 || s.focused_seg < 0 || s.focused_seg >= len(s.display_segs) {
 		return .None
 	}

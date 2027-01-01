@@ -46,6 +46,8 @@ CLI_Parsed :: struct {
 	eval_kana_symbols_mode: bool,
 	eval_mixed_mode:        bool,
 	eval_calm_mode:         bool,
+	eval_rows_arg:          string, // input file of run_rows_eval
+	with_model:             bool,
 	calm_pace_ms:           i64,
 	calm_pause_ms:          i64,
 	calm_full:              bool,
@@ -192,6 +194,13 @@ parse_cli :: proc(args: []string, env: CLI_Env) -> CLI_Parsed {
 			i += 1
 		} else if a == "--eval-mixed" {
 			res.eval_mixed_mode = true
+			i += 1
+		} else if a == "--eval-rows" {
+			if i + 1 >= len(args) { res.mode = .Unknown_Arg; res.unknown_arg = a; return res }
+			res.eval_rows_arg = args[i + 1]
+			i += 2
+		} else if a == "--with-model" {
+			res.with_model = true
 			i += 1
 		} else if a == "--mixed-file" {
 			if i + 1 >= len(args) { res.mode = .Unknown_Arg; res.unknown_arg = a; return res }

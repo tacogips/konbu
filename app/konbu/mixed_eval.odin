@@ -74,7 +74,7 @@ load_mixed_eval_rows :: proc(path: string) -> ([dynamic]Mixed_Eval_Row, []u8, bo
 }
 
 // Convert mixed hiragana+ASCII input into US-keyboard Kana keys.
-@(private = "file")
+@(private = "package")
 mixed_input_to_kana_keys :: proc(input: string, out: ^[dynamic]engine.Key) -> bool {
 	clear(out)
 	kana_to_us_latin :: proc(r: rune) -> (latin: u8, ok: bool) {
@@ -138,7 +138,7 @@ mixed_input_to_kana_keys :: proc(input: string, out: ^[dynamic]engine.Key) -> bo
 }
 
 // Convert mixed hiragana+ASCII input into Romaji keys.
-@(private = "file")
+@(private = "package")
 mixed_input_to_romaji_keys :: proc(input: string, out: ^[dynamic]engine.Key) -> bool {
 	clear(out)
 	hira_sb: strings.Builder

@@ -286,9 +286,12 @@ python -B scripts/bundle.py build --dict "$RAVEN_OUTPUT_DIR"/konbu.dict --out bi
 '''
 
 [tasks."bundle:check"]
-description = "Verify development bin/Konbu.app plist, notices, ad-hoc signature, system-only linkage, selectors, and --self-test"
+description = "Verify development bin/Konbu.app plist, notices, ad-hoc signature, system-only linkage, selectors, --self-test, and about 3,600 typed rows against the recorded ones"
 depends = ["builds:prepare"]
-run = "python -B scripts/bundle.py check --app bin/Konbu.app --typing eval/typing.tsv"
+run = [
+  "python -B scripts/bundle.py check --app bin/Konbu.app --typing eval/typing.tsv",
+  "python -B tests/test_rows.py",
+]
 
 [tasks."bundle:release"]
 description = "Build and ad-hoc sign bin/Konbu.app with the released identity (for explicit install or release packaging only)"

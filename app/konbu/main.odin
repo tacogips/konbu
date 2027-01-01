@@ -108,6 +108,8 @@ main :: proc() {
 				mx_out = ".raven/eval/mixed.json"
 			}
 			ok = run_mixed_eval(dict_path, parsed.eval_dir_arg, parsed.model_dir_arg, mx_out, parsed.mixed_file_arg, parsed.split_arg)
+		} else if len(parsed.eval_rows_arg) > 0 {
+			ok = run_rows_eval(dict_path, parsed.eval_rows_arg, parsed.out_arg, parsed.model_dir_arg, parsed.with_model)
 		} else if parsed.eval_calm_mode {
 			ok = run_calm_eval(dict_path, parsed.eval_dir_arg, parsed.model_dir_arg, parsed.calm_pace_ms, parsed.calm_pause_ms, parsed.calm_full)
 		} else if parsed.soak_mode {
