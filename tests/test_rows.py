@@ -29,6 +29,13 @@ SCRIPTS = 500
 BRACKETS = [f"{before}{o}{inner}{c}{after}" for o, c in ("()", "[]", "{}", "<>", '""', "''", "``")
             for before, inner, after in (("f", "x", ""), ("", "sakura", "desu"), ("namae", "PII", ""), ("", "download", "suru"),
                                          ("kyou", "ame", ""), ("main", "", ""))]
+# Kana input: Japanese and letters typed with Shift, without a bracket, in one and behind one.
+KANA_MIXED = [a + w + b for w in ("NHK", "API", "CSV", "PDF", "AI", "OAuth", "Zoom", "Excel") for a, b in
+              (("きょうの", ""), ("がいぶの", ""), ("けっかを", "で"), ("わたしが", "で"), ("しゅうしょくと", ""), ("ぎじゅつ", ""),
+               ("(", ")"), ("(", ""), ("(", "をつかう)"), ("(", "から"), ("(", "がある"), ("(", "のまま"), ("[", "をみる]"),
+               ("「", "」のがめん"), ("(", ")はべんり"), ("(", ")と(かいぎ)"), ("(かいぎ)と(", ")"))]
+KANA_MIXED += ["(" + w + e for w in ("のりこ", "つくば", "らいしゅう", "きっぷ", "にほんし", "とくにはございません", "42", "2028", "linux",
+                                        "commit", "window") for e in ("", ")")]
 
 
 def table(name: str) -> list[list[str]]:
@@ -60,6 +67,7 @@ def input_rows() -> list[str]:
             rows += [f"split{n:03}\tkeys\t{r[1]}{end}" for end in ("", "␣")]
     for n, text in enumerate(BRACKETS, 1):
         rows.append(f"bracket{n:03}\tkeys\t{text}")
+    rows += [f"kanamix{n:03}\tkana\t{text}" for n, text in enumerate(KANA_MIXED, 1)]
     # Random editing: words, conversion, candidates, moving, deleting, in an order nobody would write down.
     rng = random.Random(20270101)
     words = keys + ["kyou", "toukyou", "download", "github", "(", ")", "[", "1", "2027", ",", ".", "?", "nn", "Apple"]
