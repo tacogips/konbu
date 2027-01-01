@@ -9,14 +9,14 @@ def band(name,title,speed):
     i=Image.new('RGBA',(1920,1080),(0,0,0,0)); d=ImageDraw.Draw(i); d.rectangle((0,0,1920,205),fill=BG+(255,)); d.text((154,92),title,font=f(J,62),fill=G)
     if speed: d.text((1766,150),speed,font=f(J3,26),fill=GR,anchor='rm')
     i.save(name)
-band('b1.png','打つだけで、文章が変換される','1.5倍速'); band('b2.png','同じ読みを、文脈で書き分ける','1.5倍速'); band('b3.png','日本語と英語を、切り替えずに','1.5倍速'); band('b4.png','開いたかっこに合う、閉じかっこ',''); band('b5.png','誤変換を、まとめて直す','1.5倍速・一部省略')
+band('b1.png','打つだけで、文章が変換される','1.5倍速'); band('b2.png','後に続く言葉で、前の単語まで直す','1.5倍速'); band('b3.png','日本語と英語を、切り替えずに','1.5倍速'); band('b4.png','開いたかっこに合う、閉じかっこ',''); band('b5.png','誤変換を、まとめて直す','1.5倍速・一部省略')
 i=Image.new('RGBA',(1920,1080),(0,0,0,0)); d=ImageDraw.Draw(i); d.text((960,890),'打つだけで、文脈に合う漢字に。',font=f(J,64),fill=D,anchor='mm'); d.text((960,985),'Mac 用の日本語 IME「Konbu」',font=f(J,42),fill=G,anchor='mm'); i.save('t-open.png')
 i=Image.new('RGBA',(1920,1080),(0,0,0,0)); d=ImageDraw.Draw(i); x=850
 d.text((x,330),'Konbu',font=f(J,130),fill=G,anchor='lm'); d.text((x,450),'Mac 用の日本語 IME',font=f(J,50),fill=D,anchor='lm')
 d.rounded_rectangle((x,530,x+960,630),20,fill=(255,255,255)); d.text((x+34,580),'brew install --cask tacogips/tap/konbu',font=f(M,38),fill=D,anchor='lm')
 d.text((x,710),'変換はすべて Mac の中で。打った文字は外に送りません。',font=f(J3,34),fill=D,anchor='lm'); d.text((x,770),'Apple シリコン・macOS 27 以降　MIT ライセンス',font=f(J3,30),fill=GR,anchor='lm'); i.save('t-end.png')
 bg='0x%02x%02x%02x'%BG
-inp=['open-c.mp4','t-open.png','clip-live.mov','b1.png','clip-context.mov','b2.png','clip-mixed.mov','b3.png','clip-brackets.mov','b4.png','clip-check.mov','b5.png','end-c.mp4','t-end.png','music.mp3']
+inp=['open-c.mp4','t-open.png','clip-live.mov','b1.png','clip-across.mov','b2.png','clip-mixed.mov','b3.png','clip-brackets.mov','b4.png','clip-check.mov','b5.png','end-c.mp4','t-end.png','music.mp3']
 Z="scale=in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv,"
 def fix(d): return f"fps=60,tpad=stop_mode=clone:stop_duration=6,trim=0:{d:.3f},setpts=PTS-STARTPTS,settb=1/60,format=yuv420p,setsar=1"
 F=[f"[0:v]trim=0.2:3.9,setpts=PTS-STARTPTS,fps=60[m0];[1:v]format=rgba,fade=in:st=0.5:d=0.4:alpha=1[x0];[m0][x0]overlay=0:0:format=rgb,{fix(3.7)}[v0]"]

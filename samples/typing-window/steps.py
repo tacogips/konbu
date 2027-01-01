@@ -84,7 +84,7 @@ CLIPS = {
     + line(romaji("tegamiwokaku"), "letter") + line(romaji("aburaewokaku"), "painting")
     + line(romaji("houchoudeyasaiwokiru"), "cut") + line(romaji("samuinodeko-towokiru"), "wear") + [wait(1.2)],
     # The words after it change a word which is already converted: 橋で -> 箸でご飯を食べる
-    "clip-across": [ROMAJI_MODE, "t\t後に続く言葉を見て、前の単語まで直す"]
+    "clip-across": [ROMAJI_MODE, "t\t後に続く言葉で、前の単語まで直す"]
     + romaji("hashide") + [wait(1.3), log("bridge")] + line(romaji("gohanwotaberu"), "chopsticks", 1.4)
     + romaji("kikaiwo") + [wait(1.3), log("chance")] + line(romaji("shuurisuru"), "machine", 1.4)
     + romaji("seikano") + [wait(1.3), log("birthplace")] + romaji("koukaga") + [wait(0.9), log("result")]
