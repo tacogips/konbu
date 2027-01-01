@@ -808,7 +808,10 @@ refresh_user_dict_prediction :: proc(
 		dismiss_entry_prediction(st, entry, hide_panel = true)
 		return
 	}
-	if !show_predict_display(st, entry, gc, word_disp, m.entry.phrase, is_reposition = was_showing) {
+	// A client call runs the run loop, where a reload can free the dictionary that `m` points into.
+	phrase_buf: [engine.USER_DICT_MAX_PHRASE_BYTES]u8
+	phrase := string(phrase_buf[:copy(phrase_buf[:], m.entry.phrase)])
+	if !show_predict_display(st, entry, gc, word_disp, phrase, is_reposition = was_showing) {
 		dismiss_entry_prediction(st, entry, hide_panel = true)
 	}
 }

@@ -144,10 +144,11 @@ parse_cli :: proc(args: []string, env: CLI_Env) -> CLI_Parsed {
 			res.dict_phrase = args[3]
 		} else {
 			res.mode = .Unknown_Arg
-			res.unknown_arg = args[1] if len(args) > 1 && args[1] != "add" else "dict add needs READING and WORD"
-			if len(args) > 4 && args[1] == "add" {
+			if len(args) > 1 && args[1] != "add" {
+				res.unknown_arg = args[1]
+			} else if len(args) > 4 {
 				res.unknown_arg = args[4]
-			}
+			} // else empty: READING or WORD is missing
 		}
 		return res
 	}

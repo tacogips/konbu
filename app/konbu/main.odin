@@ -60,7 +60,11 @@ main :: proc() {
 		fmt.eprint(KONBU_TERMINAL_HINT)
 		os.exit(2)
 	case .Unknown_Arg:
-		fmt.eprintfln("konbu: unknown argument: %s", parsed.unknown_arg)
+		if len(parsed.unknown_arg) > 0 {
+			fmt.eprintfln("konbu: unknown argument: %s", parsed.unknown_arg)
+		} else {
+			fmt.eprintln("konbu: 'dict add' needs READING and WORD")
+		}
 		fmt.eprintln("Run 'konbu --help' for usage.")
 		os.exit(2)
 	case .Server_Check:

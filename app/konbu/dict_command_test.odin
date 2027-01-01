@@ -70,6 +70,14 @@ test_dict_file_add :: proc(t: ^testing.T) {
 	save, _ = dict_file_add(lost, "a", "b")
 	testing.expect_value(t, save, Dict_Save.Unreadable)
 
+	// Konbu reads only UTF-8, so a word in such a file would never be used.
+	sjis := join(dir, "sjis.toml")
+	sjis_text := "# \x93\xfa\n[words]\n"
+	testing.expect(t, os.write_entire_file(sjis, transmute([]u8)sjis_text) == nil)
+	save, _ = dict_file_add(sjis, "a", "b")
+	testing.expect_value(t, save, Dict_Save.Unreadable)
+	file_is(t, sjis, sjis_text)
+
 	// Words added at the same time all arrive.
 	many := join(dir, "many", "dictionary.toml")
 	adders: [8]Adder

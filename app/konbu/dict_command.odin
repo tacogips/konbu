@@ -11,6 +11,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
+import "core:unicode/utf8"
 import "konbu:dicttoml"
 import "konbu:engine"
 import "konbu:imk"
@@ -119,8 +120,8 @@ dict_file_add :: proc(path, input, phrase: string, lock_wait := DICT_LOCK_WAIT) 
 		mode = st.st_mode & posix.mode_t{.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
 		rerr: os.Error
 		text, rerr = os.read_entire_file(target, context.allocator)
-		if rerr != nil {
-			return .Unreadable, .Cannot_Edit
+		if rerr != nil || !utf8.valid_string(string(text)) {
+			return .Unreadable, .Cannot_Edit // Konbu would not read it either
 		}
 	}
 

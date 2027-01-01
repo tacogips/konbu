@@ -2024,3 +2024,46 @@ test_english_split_imk_romaji_visible_preview_and_kana_no_cutoff :: proc(t: ^tes
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 	}
 }
+
+@(test)
+test_dict_swap_inside_client_call :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator() // malloc, so that ASan sees the frees
+	md := build_user_dict_test_mock()
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	testing.expect(t, session_table_set_user_dict_entries(st, {{input = "よろ", phrase = "よろしくお願いいたします。"}}))
+	@(static) swaps: int
+	swaps = 0
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{
+		bundle_id = "com.apple.TextEdit",
+		on_client_call = proc(fc: ^Fake_Client, kind: Fake_Call_Kind, user: rawptr) {
+			if kind != .First_Rect do return
+			swaps += 1
+			context.allocator = runtime.heap_allocator()
+			_ = session_table_set_user_dict_entries((^Session_Table)(user), {{input = "よろ", phrase = "べつのことばをいれました。"}})
+		},
+		on_client_call_user = st,
+	}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+	c := fake_client_table(&fc)
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
+	controller_activate(ctl)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+	entry, eok := session_table_lookup(st, id)
+	testing.expect(t, eok)
+	testing.expect(t, send_ascii_string(ctl, "yoro"))
+	testing.expectf(t, swaps > 0, "swaps %d", swaps)
+	testing.expect_value(t, predict_shown_surface(entry), "よろしくお願いいたします。")
+}
