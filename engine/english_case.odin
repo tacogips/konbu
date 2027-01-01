@@ -87,9 +87,9 @@ inject_letter_case_candidates :: proc(s: ^Session) -> Error {
 	if base < 0 || !has_letter_cases(word) {
 		return .None
 	}
-	// Several segments of complete kana (`ちりか` for `alt`) count as Japanese, `ぎthub` does not.
-	japanese := is_plausible_japanese(s) if single_seg else (s.kana_mode || romaji_forms_complete_kana(s))
-	english := base == 0 || english_split_candidate_valid(word, s.seg_cands[0].surface) || (single_seg && !japanese)
+	// Keys which are complete kana (`ちりか` for `alt`) can also be Japanese, `ぎthub` cannot.
+	japanese := s.kana_mode || romaji_forms_complete_kana(s)
+	english := base == 0 || english_split_candidate_valid(word, s.seg_cands[0].surface) || (single_seg && !is_plausible_japanese(s))
 	at := len(s.seg_cands)
 	if english {
 		at = skip_same_keys(s, word, base + 1)
@@ -104,7 +104,12 @@ inject_letter_case_candidates :: proc(s: ^Session) -> Error {
 		if err := place_typed_candidate(s, cased, at, .None, whole); err != .None {
 			return err
 		}
-		if at < len(s.seg_cands) && s.seg_cands[at].surface == cased do at += 1
+		for &c, i in s.seg_cands {
+			if c.surface != cased || c.whole_comp != whole do continue
+			c.case_form = true
+			if i == at do at += 1
+			break
+		}
 	}
 	return .None
 }

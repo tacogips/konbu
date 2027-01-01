@@ -41,6 +41,7 @@ Seg_Candidate :: struct {
 	has_cost:        bool,
 	whole_comp:      bool,
 	typed_slot:      Typed_Slot,
+	case_form:       bool, // a typed word in other letter cases (`GITHUB`), see english_case.odin
 	pair_form:       u8, // 0 = non-pair; k >= 1 = enclosing-mark candidate with form_idx = int(k - 1)
 	span_start:      u16, // span_end > span_start: replaces reading [span_start, span_end)
 	span_end:        u16,

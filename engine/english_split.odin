@@ -743,9 +743,10 @@ span_covers_complete_letter_run :: proc(s: ^Session, span_s: u16, span_e: u16) -
 }
 
 // True iff candidate `c` in `s.seg_cands` is split-eligible and covers a complete run of typed letters.
+// Only the word as typed is split, never its other letter cases.
 @(private = "file")
 seg_cand_covers_complete_letter_run :: proc(s: ^Session, c: Seg_Candidate) -> bool {
-	if s == nil || c.pair_form != 0 || !is_english_split_eligible(c.surface) {
+	if s == nil || c.pair_form != 0 || c.case_form || !is_english_split_eligible(c.surface) {
 		return false
 	}
 	if c.whole_comp {

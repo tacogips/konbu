@@ -82,3 +82,30 @@ test_letter_case_candidates :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_of(cands, "MACHI"), n - 2)
 	testing.expect_value(t, index_of(cands, "Machi"), n - 1)
 }
+
+// The split of two words starts from the word as it was typed, not from its capitals.
+@(test)
+test_letter_case_forms_are_not_split :: proc(t: ^testing.T) {
+	md := build_sess_mock_dict([]Sess_Mock_Entry{{"まち", "町", 3, 3, 1800}}, []Sess_Mock_Romaji{{"ma", "ま", ""}, {"i", "い", ""}})
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	for ch in string("machinelearning") {
+		_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+	}
+	session_set_kana_list_decision(&s, s.comp.gen, lead = true)
+	_, _ = session_key(&s, Key{kind = .Space})
+	cands, _ := session_seg_candidates(&s)
+	testing.expect(t, index_of(cands, "MACHINELEARNING") > 0)
+	split := split_english_word("MACHINELEARNING", nil)
+	split.count = 1
+	before := len(cands)
+	_, _ = session_apply_english_splits(&s, &split, allow_reorder = true)
+	after, focused := session_seg_candidates(&s)
+	testing.expect_value(t, len(after), before)
+	testing.expect_value(t, after[focused].surface, "machinelearning")
+}
