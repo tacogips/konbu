@@ -240,9 +240,9 @@ Confirming a word again leaves its note as it is.
 | `.Unknown` | | dropped | |
 | undo succeeded: `session_undo_done(true)` | | | dropped there, before the caller's `clear_entry_undo` |
 | undo refused or `.Confirmed_Closed`: `session_undo_done(false)` | | | untouched there; the `clear_entry_undo` which follows sends it to the queue |
-| `.Still_Unknown` in `session_commit_inner` (`session_host.odin:2285`) | | | `own_choice_drop_held` **before** `session_undo_done(false)` |
+| `.Still_Unknown` in `session_commit_inner` in `imk/session_host_commit.odin` | | | `own_choice_drop_held` **before** `session_undo_done(false)` |
 | `.Char` key on an empty session (§6), undo expires (`clear_entry_undo`), deactivate, destroy | | | to the queue |
-| secure field: `enter_secure_if_needed_entry`, **first** action for the entry, before its `session_undo_done(false)` (`:1748`); also `session_set_secure(true)` | dropped | dropped | dropped |
+| secure field: `enter_secure_if_needed_entry` in `imk/session_host_privacy.odin`, **first** action for the entry, before its `session_undo_done(false)`, or `session_set_secure(true)` | dropped | dropped | dropped |
 | setting off, deletion | dropped | dropped | dropped |
 
 The held batch has one way to the queue, `own_choice_flush_held`, called by `clear_entry_undo` (only if undo is not indeterminate), the `.Char` key,
