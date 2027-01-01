@@ -1,6 +1,6 @@
 {
   "workflowId": "konbu-ime",
-  "description": "Fable 5.2 research, Opus 5.6 design, Neon review, Neon implementation in three lanes with at most two heavy checks, measured Lean and Quint coverage, Neon implementation review",
+  "description": "Fable 5.2 research, Opus 5.6 design, Opus 5.6 review, Opus 5.6 implementation in three lanes with at most two heavy checks, measured Lean and Quint coverage, Opus 5.6 implementation review",
   "defaults": {
     "maxLoopIterations": 300,
     "nodeTimeoutMs": 10800000,
@@ -435,6 +435,6 @@
   "loop": {
     "kind": "design-implement-review",
     "required": false,
-    "description": "Ends as accepted only after the final Neon review approves."
+    "description": "Ends as accepted only after the final Opus 5.6 review approves."
   }
 }

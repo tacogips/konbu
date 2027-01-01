@@ -1,6 +1,6 @@
 {
   "workflowId": "konbu-accuracy",
-  "description": "Neon improves conversion accuracy and speed in measured rounds with self review; sealed questions guard against overfitting",
+  "description": "Opus 5.6 improves conversion accuracy and speed in measured rounds with self review; sealed questions guard against overfitting",
   "defaults": {
     "maxLoopIterations": 200,
     "nodeTimeoutMs": 10800000

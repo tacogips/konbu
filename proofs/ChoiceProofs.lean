@@ -1130,8 +1130,7 @@ theorem aged_weight_ok (weight stamp now_clock : UInt32) :
   obtain ⟨r, hr, _⟩ := aged_weight_spec weight stamp now_clock
   unfold aged_weight_no_fault; rw [hr]; rfl
 
-/-- Aged weight never grows as the clock advances. -/
-theorem aged_weight_monotone (weight stamp clock1 clock2 : UInt32) (h : clock1.toNat ≤ clock2.toNat) :
+theorem specAgedWeight_monotone (weight stamp clock1 clock2 : UInt32) (h : clock1.toNat ≤ clock2.toNat) :
     specAgedWeight weight stamp clock2 ≤ specAgedWeight weight stamp clock1 := by
   unfold specAgedWeight specClockStamp
   have hst : min clock1.toNat MAX_CLOCK.toNat / 16 ≤ min clock2.toNat MAX_CLOCK.toNat / 16 :=
@@ -1157,6 +1156,16 @@ theorem aged_weight_monotone (weight stamp clock1 clock2 : UInt32) (h : clock1.t
                         then min clock2.toNat MAX_CLOCK.toNat / 16 - stamp.toNat else 0) / 256) MAX_AGE_SHIFT.toNat :=
     Nat.pow_le_pow_right (by omega) hsh
   exact Nat.div_le_div_left hpow (Nat.two_pow_pos _)
+
+/-- Aged weight never grows as the clock advances. -/
+theorem aged_weight_monotone (weight stamp clock1 clock2 : UInt32) (h : clock1.toNat ≤ clock2.toNat) :
+    ∃ r1 r2 : UInt32,
+      aged_weight weight stamp clock1 = .ok r1 ∧
+      aged_weight weight stamp clock2 = .ok r2 ∧
+      r2.toNat ≤ r1.toNat := by
+  obtain ⟨r1, h1, v1⟩ := aged_weight_spec weight stamp clock1
+  obtain ⟨r2, h2, v2⟩ := aged_weight_spec weight stamp clock2
+  exact ⟨r1, r2, h1, h2, by rw [v1, v2]; exact specAgedWeight_monotone weight stamp clock1 clock2 h⟩
 
 -- ============================================================================
 -- 7. evict_pick

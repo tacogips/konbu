@@ -225,7 +225,7 @@ unpack_weight :: proc(meta: u32) -> u32 {
 // Unpack 24-bit stamp from packed entry metadata.
 @(raven_checked)
 unpack_stamp :: proc(meta: u32) -> u32 {
-	return meta & MAX_STAMP
+	return meta & 0xFFFFFF // MAX_STAMP: the 24 bits below the weight
 }
 
 // Aged weight for eviction: w >> min((now_stamp - stamp) >> 8, 5).

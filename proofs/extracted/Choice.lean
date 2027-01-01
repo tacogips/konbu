@@ -1,7 +1,7 @@
 -- raven-ir extract-lean (raven-ir/1 lean)
 -- GENERATED from Odin source. Do not edit; regenerate with `raven-ir extract-lean`.
 -- source: core/choice
--- source-file: choice.odin sha256=0dc96fbaab7917ecefd5587c441c3770bba811aed708def26d76a635473d15ce
+-- source-file: choice.odin sha256=fdfb164bc06f0db12d0c3120b7abf7fe519d84873c4f8f2556fe6fc4a9d5f10d
 -- overflow-default: wrap
 -- fragment: advanced
 -- check-invariants: false
