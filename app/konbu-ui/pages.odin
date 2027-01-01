@@ -94,7 +94,7 @@ get_ui_font :: proc(app: ^App, size_pt: f64) -> ^gtext.Font {
 	return &slot.font
 }
 
-@(private = "file")
+@(private)
 measure_ui_text_width :: proc(app: ^App, text: string, size_pt: f64) -> f64 {
 	if len(text) == 0 {
 		return 0
@@ -324,14 +324,18 @@ add_content_decoration :: proc(app: ^App, r_content: ui.Rect, color: ui.Color, s
 }
 
 @(private)
-draw_bar_button :: proc(app: ^App, id: ui.ID, r: ui.Rect, label: string, active: bool) {
+BAR_COMPACT_PT :: 11.5
+
+@(private)
+draw_bar_button :: proc(app: ^App, id: ui.ID, r: ui.Rect, label: string, active: bool, compact: bool) {
 	bg := COLOR_ACCENT if active else (COLOR_BTN_HOVER if app.hover_id == id else COLOR_BTN)
 	fg := COLOR_WHITE if active else COLOR_TEXT
 	_ = ui.add_decoration(&app.scene, ui.Rect{r.left - 1, r.top - 1, r.width + 2, r.height + 2}, .Ordinary, COLOR_BORDER)
 	_ = ui.add_target(&app.scene, id, r, .Ordinary, true, bg)
 	record_control(app, id, r)
-	pad_x := 10.0 if r.width >= 82.0 else 5.0
-	font_pt := 12.5 if r.width >= 82.0 else 11.5
+	font_pt := BAR_COMPACT_PT if compact else 12.5
+	// Centre the label in a compact tab, where the padding is small.
+	pad_x := max((f64(r.width) - measure_ui_text_width(app, label, font_pt)) * 0.5 - 0.5, 4.0) if compact else 10.0
 	pad_y := max((f64(r.height) - 16.0) * 0.5, 2.0)
 	push_label(app, label, font_pt, fg, f64(r.left) + pad_x, f64(r.top) + pad_y, max(f64(r.width) - pad_x * 2, 4.0), f64(r.height) - 4)
 }
@@ -672,6 +676,69 @@ build_settings_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	return f64(y + 12) - TOP_BAR_HEIGHT
 }
 
+// Progress bar and status line of the download of model `idx`, on the モデル and セットアップ
+// pages. Returns the new y; draws nothing when there is no download to report.
+@(private)
+draw_download_progress :: proc(app: ^App, idx: int, x, y, w, scroll, view_h: f32) -> f32 {
+	snap := &app.dl_snap
+	cy := y
+	if snap.model_index != idx || snap.stage == .Idle {
+		return cy
+	}
+	track := ui.Rect{x + 16, cy, w - 32, 10}
+	add_content_decoration(app, track, COLOR_TRACK, scroll, view_h)
+	frac := clamp(snap.fraction, 0.0, 1.0)
+	if frac > 0.0 {
+		fill_color := COLOR_DANGER if snap.stage == .Failed else COLOR_ACCENT
+		if snap.stage == .Done {
+			fill_color = COLOR_OK_TEXT
+		}
+		fill_w := max(f32(f64(track.width) * frac), 2.0)
+		add_content_decoration(app, ui.Rect{track.left, track.top, fill_w, track.height}, fill_color, scroll, view_h)
+	}
+	cy += 16
+
+	msg: string
+	msg_owned := false
+	tint := COLOR_TEXT
+	switch snap.stage {
+	case .Idle:
+		msg = ""
+	case .Done:
+		tint = COLOR_OK_TEXT
+		msg = fmt.aprintf(TEXT_DL_DONE_FMT, snap.stats.file_bytes, snap.stats.total_tensors, allocator = app.allocator)
+		msg_owned = true
+	case .Failed:
+		tint = COLOR_ERR_TEXT
+		err_ja := localize_download_error(snapshot_error(snap), app.allocator)
+		msg = fmt.aprintf(TEXT_DL_ERROR_FMT, err_ja, allocator = app.allocator)
+		delete(err_ja, app.allocator)
+		msg_owned = true
+	case .Cancelled:
+		tint = COLOR_WARN_TEXT
+		msg = TEXT_DL_CANCELLED
+	case .Checking, .Downloading, .Verifying, .Converting, .Installing:
+		pct := int(clamp(snap.fraction, 0.0, 1.0) * 100.0 + 0.5)
+		done_s := format_bytes(snap.bytes_done, app.allocator)
+		tot_s := format_bytes(snap.bytes_total, app.allocator)
+		fname := snapshot_file_name(snap)
+		if len(fname) > 0 && snap.file_count > 0 {
+			idx_1 := min(snap.file_index + 1, snap.file_count)
+			msg = fmt.aprintf("%s %s (%d/%d) — %s / %s (%d%%)", stage_label_ja(snap.stage), fname, idx_1, snap.file_count, done_s, tot_s, pct, allocator = app.allocator)
+		} else {
+			msg = fmt.aprintf("%s (%d%%)", stage_label_ja(snap.stage), pct, allocator = app.allocator)
+		}
+		msg_owned = true
+		delete(done_s, app.allocator)
+		delete(tot_s, app.allocator)
+	}
+	cy += push_wrapped_content_text(app, msg, 11.5, tint, f64(x) + 16, f64(cy), f64(w) - 32, 19.0, f64(scroll), f64(view_h))
+	if msg_owned {
+		delete(msg, app.allocator)
+	}
+	return cy
+}
+
 @(private)
 build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	y := f32(TOP_BAR_HEIGHT) + 16
@@ -767,7 +834,6 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 	for i in 0 ..< app.model_count {
 		mv := &app.models[i]
 		is_this_dl := snap.active && snap.model_index == i
-		has_status := (snap.model_index == i && snap.stage != .Idle)
 		cy := y + 12
 
 		narrow_hdr := card_w < 360
@@ -880,59 +946,7 @@ build_models_page :: proc(app: ^App, w, h: f32, scroll: f32) -> f64 {
 			}
 		}
 
-		if has_status {
-			track := ui.Rect{pad + 16, cy, card_w - 32, 10}
-			add_content_decoration(app, track, COLOR_TRACK, scroll, h)
-			frac := clamp(snap.fraction, 0.0, 1.0)
-			if frac > 0.0 {
-				fill_color := COLOR_DANGER if snap.stage == .Failed else COLOR_ACCENT
-				if snap.stage == .Done {
-					fill_color = COLOR_OK_TEXT
-				}
-				fill_w := max(f32(f64(track.width) * frac), 2.0)
-				add_content_decoration(app, ui.Rect{track.left, track.top, fill_w, track.height}, fill_color, scroll, h)
-			}
-			cy += 16
-
-			msg: string
-			msg_owned := false
-			tint := COLOR_TEXT
-			switch snap.stage {
-			case .Idle:
-				msg = ""
-			case .Done:
-				tint = COLOR_OK_TEXT
-				msg = fmt.aprintf(TEXT_DL_DONE_FMT, snap.stats.file_bytes, snap.stats.total_tensors, allocator = app.allocator)
-				msg_owned = true
-			case .Failed:
-				tint = COLOR_ERR_TEXT
-				err_ja := localize_download_error(snapshot_error(snap), app.allocator)
-				msg = fmt.aprintf(TEXT_DL_ERROR_FMT, err_ja, allocator = app.allocator)
-				delete(err_ja, app.allocator)
-				msg_owned = true
-			case .Cancelled:
-				tint = COLOR_WARN_TEXT
-				msg = TEXT_DL_CANCELLED
-			case .Checking, .Downloading, .Verifying, .Converting, .Installing:
-				pct := int(clamp(snap.fraction, 0.0, 1.0) * 100.0 + 0.5)
-				done_s := format_bytes(snap.bytes_done, app.allocator)
-				tot_s := format_bytes(snap.bytes_total, app.allocator)
-				fname := snapshot_file_name(snap)
-				if len(fname) > 0 && snap.file_count > 0 {
-					idx_1 := min(snap.file_index + 1, snap.file_count)
-					msg = fmt.aprintf("%s %s (%d/%d) — %s / %s (%d%%)", stage_label_ja(snap.stage), fname, idx_1, snap.file_count, done_s, tot_s, pct, allocator = app.allocator)
-				} else {
-					msg = fmt.aprintf("%s (%d%%)", stage_label_ja(snap.stage), pct, allocator = app.allocator)
-				}
-				msg_owned = true
-				delete(done_s, app.allocator)
-				delete(tot_s, app.allocator)
-			}
-			cy += push_wrapped_content_text(app, msg, 11.5, tint, f64(pad) + 16, f64(cy), text_w, 19.0, scroll_f, h_f)
-			if msg_owned {
-				delete(msg, app.allocator)
-			}
-		}
+		cy = draw_download_progress(app, i, pad, cy, card_w, scroll, h)
 
 		add_content_decoration(app, ui.Rect{pad, cy + 6, card_w, 1}, COLOR_BORDER, scroll, h)
 		y = cy + 16

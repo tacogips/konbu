@@ -78,6 +78,19 @@ def main() -> int:
             print(f"FAIL: konbu-ui --page check --smoke failed (rc={r_chk.returncode})\nstdout:\n{r_chk.stdout}\nstderr:\n{r_chk.stderr}", file=sys.stderr)
             return 1
 
+        # Verify --page setup --smoke: unattended runs get no macOS operations, so nothing is read or changed.
+        r_setup = subprocess.run(
+            [str(bin_path), "--page", "setup", "--smoke", "--manifest", str(ROOT / "models/models.json")],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r_setup.returncode != 0 or "konbu-ui smoke ok" not in r_setup.stdout:
+            print(f"FAIL: konbu-ui --page setup --smoke failed (rc={r_setup.returncode})\nstdout:\n{r_setup.stdout}\nstderr:\n{r_setup.stderr}", file=sys.stderr)
+            return 1
+
         # Verify nothing was created under fake_home (including fake_home/Library).
         leftover = list(fake_home.rglob("*"))
         if leftover:

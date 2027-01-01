@@ -42,6 +42,7 @@ FIXED_TARGETS: list[tuple[str, bool]] = [
     ("model/fetch", True),
     ("cmd/konbu-model", False),
     ("settings", True),
+    ("setup", True),
     ("imk", True),
     ("app/konbu", False),
     ("worker", True),

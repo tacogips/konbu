@@ -1632,7 +1632,7 @@ verify_ui_glyphs_present :: proc(t: ^testing.T, sample: string, size_pt: f64) {
 	}
 }
 
-@(private = "file")
+@(private)
 verify_scene_no_overlap_and_no_unellipsized_cut :: proc(t: ^testing.T, app: ^App, max_width: f64, label_ctx: string) {
 	// Verify every control fits horizontally inside [0, max_width].
 	for i in 0 ..< app.control_count {

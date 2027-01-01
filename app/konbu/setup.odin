@@ -1,147 +1,39 @@
 #+build darwin
 package konbu_app
 
-// `konbu setup` orchestration with pure decision helpers and replaceable macOS
-// operations (`Setup_Ops`) so tests exercise every path without touching real
-// TIS input sources, System Settings, ~/Library, or the network.
+// `konbu setup`: the texts and the order of the steps. Decisions, steps and macOS operations
+// (`Setup_Ops`) are in the package `setup`, shared with the settings window.
 
-import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "konbu:imk"
 import "konbu:settings"
+import "konbu:setup"
 
-KONBU_BUNDLE_ID     :: imk.RELEASE_BUNDLE_ID
-KONBU_DEV_BUNDLE_ID :: imk.DEV_BUNDLE_ID
-
-Setup_Identity :: struct {
-	bundle_path: string,
-	bundle_id:   string,
-}
-
-Bundle_Shadow_Status :: enum u8 {
-	Match,
-	Unresolved,
-	Shadowed,
-}
-
-App_Launch_Action :: enum u8 {
-	No_Bundle,
-	Already_Running,
-	Start_With_Open,
-}
-
-// Pure path normalizer stripping trailing slashes (preserving "/").
-normalize_bundle_path :: proc "contextless" (p: string) -> string {
-	s := p
-	for len(s) > 1 && s[len(s) - 1] == '/' {
-		s = s[:len(s) - 1]
-	}
-	return s
-}
-
-// Pure decision: does LaunchServices resolve the released bundle ID to another copy?
-decide_bundle_shadow :: proc "contextless" (own_bundle_path, resolved_release_path: string) -> Bundle_Shadow_Status {
-	own := normalize_bundle_path(own_bundle_path)
-	res := normalize_bundle_path(resolved_release_path)
-	if len(own) == 0 || len(res) == 0 {
-		return .Unresolved
-	}
-	if own == res {
-		return .Match
-	}
-	return .Shadowed
-}
-
-// Pure decision: should `konbu setup` start the installed app via `open`?
-decide_app_launch :: proc "contextless" (own_bundle_path: string, is_running: bool) -> App_Launch_Action {
-	if len(normalize_bundle_path(own_bundle_path)) == 0 {
-		return .No_Bundle
-	}
-	if is_running {
-		return .Already_Running
-	}
-	return .Start_With_Open
-}
-
-// Pure helper returning parent and mode TIS source IDs matching `bundle_id`.
-setup_source_ids :: proc "contextless" (bundle_id: string) -> (parent_id, romaji_id, kana_id: string) {
-	if bundle_id == KONBU_DEV_BUNDLE_ID {
-		return KONBU_DEV_BUNDLE_ID, imk.INPUT_MODE_DEV_JAPANESE, imk.INPUT_MODE_DEV_KANA
-	}
-	return KONBU_BUNDLE_ID, imk.INPUT_MODE_JAPANESE, imk.INPUT_MODE_KANA
-}
-
-TIS_Source_State :: enum u8 {
-	Not_Listed,
-	Disabled,
-	Enabled,
-}
-
-Source_Setup_Action :: enum u8 {
-	Fail_Not_Listed,
-	Request_Enable,
-	Already_Listed_Enabled,
-}
-
-// Pure decision: how should `konbu setup` handle one target input source?
-// Never disables or toggles a source off/on: TISDisableInputSource + TISEnableInputSource
-// does not persist to com.apple.inputsources or change macOS's input menu.
-decide_source_setup :: proc "contextless" (state: TIS_Source_State) -> Source_Setup_Action {
-	switch state {
-	case .Not_Listed:
-		return .Fail_Not_Listed
-	case .Disabled:
-		return .Request_Enable
-	case .Enabled:
-		return .Already_Listed_Enabled
-	}
-	return .Fail_Not_Listed
-}
-
-Setup_Progress_Proc :: #type proc(user: rawptr, stage: string, percent: int)
-
-Setup_Ops :: struct {
-	user: rawptr,
-
-	resolve_app_for_bundle_id:   proc(user: rawptr, bundle_id: string, allocator: runtime.Allocator) -> string,
-	is_app_running:              proc(user: rawptr, bundle_path: string, bundle_id: string) -> bool,
-	open_app:                    proc(user: rawptr, bundle_path: string) -> (ok: bool, err_code: i32),
-	register_bundle:             proc(user: rawptr) -> (ok: bool, err_code: i32),
-	source_state:                proc(user: rawptr, source_id: string) -> TIS_Source_State,
-	enable_source:               proc(user: rawptr, source_id: string) -> (ok: bool, err_code: i32),
-	open_input_sources_settings: proc(user: rawptr) -> bool,
-	model_installed:             proc(user: rawptr, models_dir: string, model_name: string) -> bool,
-	fetch_model: proc(
-		user: rawptr,
-		model_name: string,
-		models_dir: string,
-		manifest_path: string,
-		on_progress: Setup_Progress_Proc,
-		progress_user: rawptr,
-	) -> (exit_code: i32, err_msg: string),
-
-	write_out: proc(user: rawptr, text: string),
-	write_err: proc(user: rawptr, text: string),
-	is_tty:    bool,
-}
+// The settings window cannot import `imk`, so `setup` has its own copy of these.
+#assert(setup.KONBU_BUNDLE_ID == imk.RELEASE_BUNDLE_ID)
+#assert(setup.KONBU_DEV_BUNDLE_ID == imk.DEV_BUNDLE_ID)
+#assert(setup.INPUT_MODE_JAPANESE == imk.INPUT_MODE_JAPANESE)
+#assert(setup.INPUT_MODE_KANA == imk.INPUT_MODE_KANA)
+#assert(setup.INPUT_MODE_DEV_JAPANESE == imk.INPUT_MODE_DEV_JAPANESE)
+#assert(setup.INPUT_MODE_DEV_KANA == imk.INPUT_MODE_DEV_KANA)
 
 @(private = "file")
-setup_out :: proc(ops: Setup_Ops, text: string) {
+setup_out :: proc(ops: setup.Setup_Ops, text: string) {
 	if ops.write_out != nil {
 		ops.write_out(ops.user, text)
 	}
 }
 
 @(private = "file")
-setup_err :: proc(ops: Setup_Ops, text: string) {
+setup_err :: proc(ops: setup.Setup_Ops, text: string) {
 	if ops.write_err != nil {
 		ops.write_err(ops.user, text)
 	}
 }
 
 @(private = "file")
-write_system_settings_guidance :: proc(ops: Setup_Ops, source_label: string) {
+write_system_settings_guidance :: proc(ops: setup.Setup_Ops, source_label: string) {
 	if len(source_label) > 0 {
 		msg := fmt.aprintf(
 			"システム設定 → キーボード → テキスト入力 → 入力ソース → 編集… → ＋ → 日本語 から「%s」を追加してください（すでにあるのにメニューへ出ない場合は「−」で一度削除してから「＋」で追加し直し、一覧に出ない場合はログアウトしてログインし直してください）。\n",
@@ -159,7 +51,7 @@ write_system_settings_guidance :: proc(ops: Setup_Ops, source_label: string) {
 
 @(private = "file")
 Setup_Progress_Ctx :: struct {
-	ops:          Setup_Ops,
+	ops:          setup.Setup_Ops,
 	model_name:   string,
 	last_pct:     int,
 	printed_line: bool,
@@ -229,30 +121,26 @@ run_setup :: proc(
 	cfg: settings.Settings,
 	models_dir: string,
 	manifest_path: string,
-	identity: Setup_Identity,
-	ops: Setup_Ops,
+	identity: setup.Setup_Identity,
+	ops: setup.Setup_Ops,
 ) -> int {
-	parent_id, romaji_id, kana_id := setup_source_ids(identity.bundle_id)
+	_, romaji_id, kana_id := setup.setup_source_ids(identity.bundle_id)
 
 	// Step 0: Check whether LaunchServices resolves the released bundle ID to another path.
-	if ops.resolve_app_for_bundle_id != nil && len(normalize_bundle_path(identity.bundle_path)) > 0 {
-		resolved_release := ops.resolve_app_for_bundle_id(ops.user, KONBU_BUNDLE_ID, context.allocator)
-		defer if len(resolved_release) > 0 { delete(resolved_release) }
-		if decide_bundle_shadow(identity.bundle_path, resolved_release) == .Shadowed {
-			msg := fmt.aprintf(
-				"警告: %s がこのバンドル（%s）ではなく別のパス（%s）を指しています。古いコピーやビルド出力が残っていると macOS が別の Konbu.app を起動することがあります。\n",
-				KONBU_BUNDLE_ID,
-				normalize_bundle_path(identity.bundle_path),
-				normalize_bundle_path(resolved_release),
-			)
-			defer delete(msg)
-			setup_err(ops, msg)
-		}
+	if other := setup.shadowing_copy(ops, identity, context.allocator); len(other) > 0 {
+		defer delete(other)
+		msg := fmt.aprintf(
+			"警告: %s がこのバンドル（%s）ではなく別のパス（%s）を指しています。古いコピーやビルド出力が残っていると macOS が別の Konbu.app を起動することがあります。\n",
+			setup.KONBU_BUNDLE_ID,
+			setup.normalize_bundle_path(identity.bundle_path),
+			setup.normalize_bundle_path(other),
+		)
+		defer delete(msg)
+		setup_err(ops, msg)
 	}
 
 	// Step 1: Ensure the installed Konbu.app is running (start with `open` if not).
-	app_running := ops.is_app_running != nil && ops.is_app_running(ops.user, identity.bundle_path, parent_id)
-	switch decide_app_launch(identity.bundle_path, app_running) {
+	switch setup.decide_app_launch(identity.bundle_path, setup.app_running(ops, identity)) {
 	case .No_Bundle:
 		// Step 2 (register_bundle) reports the missing bundle cleanly.
 	case .Already_Running:
@@ -262,7 +150,9 @@ run_setup :: proc(
 			ops,
 			"Konbu.app を起動します（初回は macOS の「Konbu はインターネットからダウンロードされたアプリケーションです」ダイアログが他のウィンドウの裏に出ることがあります。表示されたら「開く」を選んでください）…\n",
 		)
-		if ops.open_app == nil {
+		start, open_err := setup.open_and_confirm(ops, identity)
+		#partial switch start {
+		case .Unavailable:
 			msg := fmt.aprintf(
 				"konbu setup: Konbu.app を起動できませんでした。次を実行し、初回ダイアログが出たら「開く」を選んでください: open %q\n",
 				identity.bundle_path,
@@ -270,9 +160,7 @@ run_setup :: proc(
 			defer delete(msg)
 			setup_err(ops, msg)
 			return 1
-		}
-		open_ok, open_err := ops.open_app(ops.user, identity.bundle_path)
-		if !open_ok {
+		case .Open_Failed:
 			msg := fmt.aprintf(
 				"konbu setup: open で Konbu.app を起動できませんでした（code=%d）。他のウィンドウの裏に macOS の「インターネットからダウンロードされたアプリケーションです」ダイアログが出ていないか確認し、次を実行してください: open %q\n",
 				open_err,
@@ -281,8 +169,7 @@ run_setup :: proc(
 			defer delete(msg)
 			setup_err(ops, msg)
 			return 1
-		}
-		if ops.is_app_running != nil && !ops.is_app_running(ops.user, identity.bundle_path, parent_id) {
+		case .Not_Seen:
 			msg := fmt.aprintf(
 				"konbu setup: Konbu.app の起動を確認できませんでした。他のウィンドウの裏に macOS の「Konbu はインターネットからダウンロードされたアプリケーションです」ダイアログが表示されている場合は「開く」を選び、必要なら次を実行してください: open %q\n",
 				identity.bundle_path,
@@ -310,16 +197,12 @@ run_setup :: proc(
 	}
 
 	// Step 3: Check parent bundle and requested modes (no off/on toggle, never select).
-	if ops.source_state != nil && ops.enable_source != nil {
-		if ops.source_state(ops.user, parent_id) == .Disabled {
-			if ok_p, err_p := ops.enable_source(ops.user, parent_id); !ok_p {
-				msg := fmt.aprintf("konbu setup: macOS が Konbu 本体の有効化を拒否しました（code=%d）。\n", err_p)
-				defer delete(msg)
-				setup_err(ops, msg)
-				write_system_settings_guidance(ops, "")
-				return 1
-			}
-		}
+	if ok_p, err_p := setup.enable_parent(ops, identity); !ok_p {
+		msg := fmt.aprintf("konbu setup: macOS が Konbu 本体の有効化を拒否しました（code=%d）。\n", err_p)
+		defer delete(msg)
+		setup_err(ops, msg)
+		write_system_settings_guidance(ops, "")
+		return 1
 	}
 
 	Target_Source :: struct {
@@ -336,34 +219,30 @@ run_setup :: proc(
 		if !tgt.enabled {
 			continue
 		}
-		if ops.source_state == nil || ops.enable_source == nil {
+		res, err_code := setup.enable_source_id(ops, tgt.id)
+		#partial switch res {
+		case .Unavailable:
 			setup_err(ops, "konbu setup: TIS enable unavailable\n")
 			write_system_settings_guidance(ops, tgt.label)
 			return 1
-		}
-		st := ops.source_state(ops.user, tgt.id)
-		act := decide_source_setup(st)
-		switch act {
-		case .Fail_Not_Listed:
+		case .Not_Listed:
 			msg := fmt.aprintf("konbu setup: macOS の入力ソース一覧に「%s」が見つかりませんでした。\n", tgt.label)
 			defer delete(msg)
 			setup_err(ops, msg)
 			write_system_settings_guidance(ops, tgt.label)
 			return 1
-		case .Request_Enable:
-			ok_en, err_code := ops.enable_source(ops.user, tgt.id)
-			if !ok_en {
-				msg := fmt.aprintf("konbu setup: macOS が「%s」の有効化を拒否しました（code=%d）。\n", tgt.label, err_code)
-				defer delete(msg)
-				setup_err(ops, msg)
-				write_system_settings_guidance(ops, tgt.label)
-				return 1
-			}
+		case .Refused:
+			msg := fmt.aprintf("konbu setup: macOS が「%s」の有効化を拒否しました（code=%d）。\n", tgt.label, err_code)
+			defer delete(msg)
+			setup_err(ops, msg)
+			write_system_settings_guidance(ops, tgt.label)
+			return 1
+		case .Requested:
 			// Do not claim the menu updated solely because TISEnableInputSource returned 0.
 			line := fmt.aprintf("%s: macOS に有効化を要求しました（メニューへ反映されない場合はシステム設定から追加してください）\n", tgt.label)
 			defer delete(line)
 			setup_out(ops, line)
-		case .Already_Listed_Enabled:
+		case .Already_Enabled:
 			line := fmt.aprintf("%s: macOS 上では有効と報告されています（メニューに出ない場合はシステム設定で「−」で一度削除して「＋」で追加し直してください）\n", tgt.label)
 			defer delete(line)
 			setup_out(ops, line)
@@ -439,4 +318,23 @@ run_setup :: proc(
 		_ = ops.open_input_sources_settings(ops.user)
 	}
 	return 0
+}
+
+// The page `konbu settings` opens: the setup page on request or if something is missing.
+// Reads only.
+settings_start_page :: proc(
+	show_setup: bool,
+	ops: setup.Setup_Ops,
+	identity: setup.Setup_Identity,
+	cfg: settings.Settings,
+	models_dir: string,
+) -> string {
+	if show_setup {
+		return "setup"
+	}
+	st := setup.read_state(ops, identity, context.allocator)
+	defer delete(st.shadow_path)
+	model_missing := cfg.model != .None && ops.model_installed != nil &&
+		!ops.model_installed(ops.user, models_dir, settings.model_name(cfg.model))
+	return "setup" if setup.setup_incomplete(st, model_missing) else "settings"
 }

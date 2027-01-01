@@ -69,6 +69,11 @@
       "threads": 1,
       "mode": "pool"
     },
+    "setup": {
+      "entry": "setup",
+      "all_packages": false,
+      "mode": "pool"
+    },
     "imk": {
       "entry": "imk",
       "runner": "tests/test_imk_client.py",
@@ -484,6 +489,26 @@
       "test_group": "settings"
     },
     {
+      "path": "setup",
+      "kind": "darwin",
+      "require": ["model/gpt2"],
+      "forbid": [
+        "core",
+        "dictfile",
+        "engine",
+        "settings",
+        "worker",
+        "imk",
+        "panel",
+        "model/gpt2/metal",
+        "model/fetch",
+        "vendor/raven",
+        "vendor/gekko"
+      ],
+      "forbid_tests_under": ["setup", "model"],
+      "test_group": "setup"
+    },
+    {
       "path": "imk",
       "kind": "darwin",
       "extra_collections": {
@@ -525,6 +550,7 @@
         "imk",
         "worker",
         "settings",
+        "setup",
         "model",
         "model/gpt2",
         "model/gpt2/metal"
@@ -533,7 +559,7 @@
         "vendor/raven/cli",
         "quint-odin"
       ],
-      "forbid_tests_under": ["core", "dictfile", "engine", "correct", "model", "panel", "settings", "worker", "imk", "app/konbu"],
+      "forbid_tests_under": ["core", "dictfile", "engine", "correct", "model", "panel", "settings", "setup", "worker", "imk", "app/konbu"],
       "test_group": "konbu-app"
     },
     {
@@ -593,6 +619,7 @@
         "correct",
         "worker",
         "settings",
+        "setup",
         "model/fetch",
         "model/gpt2",
         "model/gpt2/metal",
@@ -606,7 +633,7 @@
         "vendor/raven/cli",
         "quint-odin"
       ],
-      "forbid_tests_under": ["app/konbu-ui", "settings", "model", "core", "dictfile", "correct", "worker"],
+      "forbid_tests_under": ["app/konbu-ui", "settings", "setup", "model", "core", "dictfile", "correct", "worker"],
       "test_group": "konbu-ui"
     },
     {

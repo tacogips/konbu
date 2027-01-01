@@ -1,6 +1,6 @@
 package konbu_ui
 
-// All user-facing Japanese UI texts for `konbu-ui` (Settings, Models, and Check pages).
+// All user-facing Japanese UI texts for `konbu-ui` (Settings, Keys, Models, Check, and Setup pages).
 // Terminal/CLI flags and diagnostics in `main.odin` stay English.
 // Product names, model identifiers, licence names, units, and file paths stay as they are.
 
@@ -12,6 +12,7 @@ import "konbu:correct"
 import "konbu:dictfile"
 import model_fetch "konbu:model/fetch"
 import "konbu:settings"
+import "konbu:setup"
 
 // ---- Window & top bar -----------------------------------------------------------------
 
@@ -20,6 +21,7 @@ TEXT_TAB_SETTINGS            :: "設定"
 TEXT_TAB_KEYS                :: "キー"
 TEXT_TAB_MODELS              :: "モデル"
 TEXT_TAB_CHECK               :: "チェック"
+TEXT_TAB_SETUP               :: "セットアップ"
 TEXT_TOP_DOWNLOADING         :: "ダウンロード中…"
 
 // ---- Settings page --------------------------------------------------------------------
@@ -207,6 +209,97 @@ TEXT_CHECK_BADGE_SUGGEST     :: "提案"
 TEXT_CHECK_APPLY_BTN         :: "適用"
 TEXT_CHECK_READING_FMT       :: "読み: %s"
 TEXT_CHECK_FINDING_HDR_FMT   :: "#%d  %s → %s（%s, +%.2f nats, %s）"
+
+// ---- Setup page -----------------------------------------------------------------------
+
+TEXT_SETUP_READING           :: "確認中…"
+TEXT_SETUP_UNKNOWN           :: "状態を確認できませんでした"
+TEXT_SETUP_NO_THREAD         :: "処理を開始できませんでした。設定ウィンドウを閉じて、もう一度開いてください。"
+
+TEXT_SETUP_APP_TITLE         :: "Konbu 本体"
+TEXT_SETUP_APP_RUNNING       :: "起動しています"
+TEXT_SETUP_APP_STOPPED       :: "起動していません"
+TEXT_SETUP_APP_NO_BUNDLE     :: "この設定ウィンドウは Konbu.app の中から開かれていません。インストールした Konbu の「konbu settings」で開き直してください。"
+TEXT_SETUP_START_BTN         :: "起動"
+TEXT_SETUP_APP_NOTE          :: "初めて起動するとき、macOS が一度だけ確認することがあります。確認の画面はほかのウィンドウの裏に出ることもあります。「開く」を選んでください。"
+TEXT_SETUP_SHADOW_FMT        :: "別の場所にも Konbu.app があり、macOS がそちらを起動することがあります: %s　使わないほうを削除してください。"
+
+TEXT_SETUP_SOURCES_TITLE     :: "入力ソース"
+TEXT_SETUP_SOURCES_SUB       :: "使うものだけ追加してください。片方だけで使えます。"
+TEXT_SETUP_ROMAJI            :: "Konbu romaji（ローマ字入力）"
+TEXT_SETUP_KANA              :: "Konbu kana（かな入力）"
+TEXT_SETUP_SOURCE_NOT_LISTED :: "未登録"
+TEXT_SETUP_SOURCE_DISABLED   :: "登録済み・無効"
+TEXT_SETUP_SOURCE_ENABLED    :: "有効（macOS の報告）"
+TEXT_SETUP_SOURCE_UNKNOWN_NEXT :: "設定ウィンドウを閉じて、もう一度開いてください。"
+TEXT_SETUP_ADD_BTN           :: "追加"
+TEXT_SETUP_MENU_NOTE         :: "「有効」でも、メニューバーの入力メニューに出ないことがあります。そのときは次の手順で追加してください。"
+TEXT_SETUP_MENU_STEP_1       :: "1. システム設定 → キーボード → テキスト入力 → 入力ソースの「編集…」を開く"
+TEXT_SETUP_MENU_STEP_2       :: "2.「＋」→ 日本語 から、使う Konbu を追加する"
+TEXT_SETUP_MENU_STEP_3       :: "3. すでに一覧にあるときは「−」で削除してから「＋」で追加し直す。「＋」の一覧にないときは、ログアウトしてログインし直す"
+TEXT_SETUP_OPEN_BTN          :: "システム設定を開く"
+TEXT_SETUP_SETTINGS_FAILED   :: "システム設定を開けませんでした。アップルメニューの「システム設定…」から開いてください。"
+
+TEXT_SETUP_MODEL_FMT         :: "モデル: %s"
+TEXT_SETUP_MODEL_NOTE        :: "ダウンロードが終わるまでは辞書だけで変換します。ほかのモデルは「設定」タブで選べます。"
+TEXT_SETUP_MODEL_OTHER       :: "別のモデルをダウンロードしています。終わってからもう一度押してください。"
+TEXT_SETUP_MODEL_NONE        :: "モデル: なし"
+TEXT_SETUP_MODEL_NONE_STATE  :: "このままで使えます（辞書だけで変換します）"
+TEXT_SETUP_MODEL_UNKNOWN     :: "モデル一覧にありません。Konbu を入れ直すか、「設定」タブで別のモデルを選んでください。"
+
+TEXT_SETUP_DL_RETRY          :: "インターネット接続と空き容量を確認して、もう一度「ダウンロード」を押してください。"
+TEXT_SETUP_DL_WAIT           :: "そのダウンロードが終わるまで待ってください。終わっても未導入なら、もう一度「ダウンロード」を押してください。"
+TEXT_SETUP_DL_REINSTALL      :: "Konbu を入れ直してから、もう一度「ダウンロード」を押してください。"
+
+// What to do after a failed download. `err` is the text of `model_fetch`.
+@(private)
+setup_download_next_step_ja :: proc(err: string) -> string {
+	if err == "another download is already in progress" {
+		return TEXT_SETUP_DL_WAIT
+	}
+	if err == "failed to start download thread" {
+		return TEXT_SETUP_NO_THREAD
+	}
+	// The model list of this Konbu does not fit its program.
+	for prefix in ([?]string{"model ", "unsupported adapter ", "manifest missing required "}) {
+		if strings.has_prefix(err, prefix) {
+			return TEXT_SETUP_DL_REINSTALL
+		}
+	}
+	return TEXT_SETUP_DL_RETRY
+}
+
+// Why 起動 did not work, and the next step. Caller owns the result.
+@(private)
+setup_start_error_ja :: proc(res: setup.Start_Result, code: i32, allocator: runtime.Allocator) -> string {
+	switch res {
+	case .Open_Failed:
+		return fmt.aprintf("起動できませんでした（コード %d）。ほかのウィンドウの裏に macOS の確認が出ていないか見て、もう一度「起動」を押してください。", code, allocator = allocator)
+	case .No_Bundle:
+		return strings.clone(TEXT_SETUP_APP_NO_BUNDLE, allocator)
+	case .Unavailable:
+		return strings.clone("起動できませんでした。Finder で「ホーム → ライブラリ → Input Methods」の Konbu.app を開いてください。", allocator)
+	case .Started, .Already_Running, .Not_Seen:
+	}
+	return strings.clone("起動を確認できませんでした。ほかのウィンドウの裏に macOS の確認が出ていたら「開く」を選び、もう一度「起動」を押してください。", allocator)
+}
+
+// Why an input source is not enabled after 追加, and the next step. Caller owns the result.
+@(private)
+setup_source_error_ja :: proc(res: setup.Source_Result, code: i32, allocator: runtime.Allocator) -> string {
+	switch res {
+	case .Register_Failed:
+		return fmt.aprintf("macOS に登録できませんでした（コード %d）。Konbu.app が「ホーム → ライブラリ → Input Methods」にあるか確認し、ログインし直してからもう一度「追加」を押してください。", code, allocator = allocator)
+	case .Not_Listed:
+		return strings.clone("登録しましたが、macOS の一覧にまだ出ていません。ログアウトしてログインし直し、もう一度「追加」を押してください。", allocator)
+	case .Parent_Refused, .Refused:
+		return fmt.aprintf("macOS が有効にすることを拒否しました（コード %d）。下の手順でシステム設定から追加してください。", code, allocator = allocator)
+	case .Unavailable:
+		return strings.clone("追加できませんでした。下の手順でシステム設定から追加してください。", allocator)
+	case .Requested, .Already_Enabled:
+	}
+	return strings.clone("macOS に頼みましたが、まだ有効になっていません。変わらなければ、下の手順でシステム設定から追加してください。", allocator)
+}
 
 @(private)
 stage_label_ja :: proc "contextless" (st: model_fetch.Stage) -> string {

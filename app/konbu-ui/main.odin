@@ -11,6 +11,9 @@ import paint "gekko:scene_paint"
 import tf "gekko:text_field"
 import window "gekko:window"
 
+import "konbu:settings"
+import "konbu:setup"
+
 @(private = "file")
 CHECK_DEADLINE_POLL_S :: 0.25
 @(private = "file")
@@ -27,6 +30,7 @@ on_waker :: proc(k: ^window.Waker, user: rawptr) {
 	}
 	_ = app_poll_download(app)
 	_ = app_poll_check(app)
+	_ = app_poll_setup(app)
 }
 
 @(private = "file")
@@ -36,15 +40,16 @@ on_poll_timer :: proc(timer: ^window.Service_Timer, user: rawptr) {
 	if app == nil {
 		return
 	}
-	if !app.waker_active || app.page == .Models || app.ext_dl_was_active {
+	if !app.waker_active || app.page == .Models || app.page == .Setup || app.ext_dl_was_active {
 		_ = app_poll_download(app)
 	}
 	_ = app_poll_check(app)
+	_ = app_poll_setup(app)
 	app_sync_check_timer(app)
 }
 
 // Runs the service timer while a range check or external model download is active (or
-// gently on the Models page to notice background downloads); parks it while idle elsewhere.
+// gently on the Models and Setup pages to notice background downloads); parks it while idle elsewhere.
 @(private)
 app_sync_check_timer :: proc(app: ^App) {
 	if app == nil || app.config.unattended || app.win == nil || !app.waker_active {
@@ -53,7 +58,7 @@ app_sync_check_timer :: proc(app: ^App) {
 	delay := PARKED_TIMER_DELAY_S
 	if app.check.fix.phase == .Checking || (app.dl_snap.external && app.dl_snap.active) {
 		delay = CHECK_DEADLINE_POLL_S
-	} else if app.page == .Models {
+	} else if app.page == .Models || app.page == .Setup {
 		delay = EXT_DL_WATCH_POLL_S
 	}
 	if delay < PARKED_TIMER_DELAY_S {
@@ -87,11 +92,13 @@ on_host_init :: proc(h: ^paint.Host, w: ^window.Window) -> bool {
 			app.waker_active = true
 			download_set_waker(&app.downloads, &app.waker)
 			check_set_waker(&app.check, &app.waker)
+			setup_set_waker(app, &app.waker)
 			app_sync_check_timer(app)
 		} else if window.timer_start(&app.poll_timer, 0.05, on_poll_timer, app, common_modes = true) == .None {
 			app.poll_timer_active = true
 		}
 	}
+	app_setup_refresh(app)
 	return true
 }
 
@@ -136,6 +143,7 @@ on_host_close :: proc(h: ^paint.Host, w: ^window.Window, reason: window.Reason) 
 	}
 	download_set_waker(&app.downloads, nil)
 	check_set_waker(&app.check, nil)
+	setup_set_waker(app, nil)
 	if app.poll_timer_active {
 		_ = window.timer_release(&app.poll_timer)
 		app.poll_timer_active = false
@@ -216,6 +224,16 @@ on_key :: proc(w: ^window.Window, user: rawptr, e: window.Key) -> bool {
 }
 
 @(private = "file")
+on_focus :: proc(w: ^window.Window, user: rawptr, active: bool) {
+	_ = w
+	h := (^paint.Host)(user)
+	if h == nil || h.user == nil {
+		return
+	}
+	app_handle_focus((^App)(h.user), active)
+}
+
+@(private = "file")
 on_quiesce :: proc(user: rawptr, reason: window.Reason) {
 	_ = reason
 	h := (^paint.Host)(user)
@@ -250,8 +268,13 @@ run_smoke_step :: proc(app: ^App, w: ^window.Window) {
 		}
 	case 3:
 		if app.draws >= 4 && snap.finished >= 4 {
-			window.request_close(w)
+			_ = app_click_control(app, ID_TAB_SETUP)
 			app.smoke_stage = 4
+		}
+	case 4:
+		if app.draws >= 5 && snap.finished >= 5 {
+			window.request_close(w)
+			app.smoke_stage = 5
 		}
 	}
 }
@@ -265,6 +288,7 @@ on_unattended_service :: proc(w: ^window.Window, user: rawptr) {
 	app := (^App)(h.user)
 	_ = app_poll_download(app)
 	_ = app_poll_check(app)
+	_ = app_poll_setup(app)
 	if app.config.unattended_step != nil {
 		app.config.unattended_step(app, w)
 	} else if app.config.smoke {
@@ -315,6 +339,7 @@ run_ui :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> (w
 	hooks.pointer = on_pointer
 	hooks.scroll = on_scroll
 	hooks.key = on_key
+	hooks.focus = on_focus
 	hooks.quiesce = on_quiesce
 	hooks.close_request = on_close_request
 	if cfg.unattended {
@@ -342,6 +367,10 @@ main :: proc() {
 		manifest_path = "models/models.json",
 	}
 	args := os.args[1:]
+	if len(args) > 0 && args[0] == setup.TIS_HELPER_FLAG {
+		// Short helper process of an open window: one input source call, then the end.
+		os.exit(setup.tis_helper_main(args[1:]))
+	}
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
 		case "--page":
@@ -359,6 +388,8 @@ main :: proc() {
 				cfg.initial_page = .Models
 			case "check":
 				cfg.initial_page = .Check
+			case "setup":
+				cfg.initial_page = .Setup
 			case:
 				fmt.eprintf("unknown page: %s\n", args[i])
 				os.exit(2)
@@ -404,8 +435,35 @@ main :: proc() {
 
 	cfg.read_system_user_dict = !cfg.unattended
 
+	lock := Window_Lock{fd = -1}
+	setup_ctx: setup.Darwin_Setup_Ctx
+	if !cfg.unattended {
+		paths, perr := settings.resolve_paths(context.allocator)
+		if perr == .None {
+			res: Window_Lock_Result
+			pid: i32
+			lock, res, pid = window_lock_take(paths.data_dir)
+			settings.destroy_paths(&paths, context.allocator)
+			if res == .Taken {
+				_ = setup.activate_process(pid)
+				os.exit(0)
+			}
+		}
+
+		// These live until the process ends; a worker of the Setup page may still use them then.
+		cfg.setup_identity = setup.own_identity(context.allocator)
+		exe, _ := setup.real_executable_path(context.allocator)
+		setup_ctx = setup.Darwin_Setup_Ctx{own_bundle_id = cfg.setup_identity.bundle_id, tis_helper = exe}
+		cfg.setup_ops = setup.window_setup_ops(&setup_ctx)
+		cfg.has_setup_ops = true
+	}
+
 	app: App
 	res, ok := run_ui(&app, cfg)
+
+	// The window is gone. Ending below can still wait for a worker, and a start in that time must
+	// open a new window. Nothing below writes settings.
+	window_lock_release(&lock)
 
 	exit_code := 0
 	if !ok || !window.result_ok(res) {

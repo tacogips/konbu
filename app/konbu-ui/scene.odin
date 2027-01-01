@@ -21,6 +21,7 @@ import "konbu:engine"
 import "konbu:model"
 import model_fetch "konbu:model/fetch"
 import "konbu:settings"
+import "konbu:setup"
 
 DEFAULT_WIDTH  :: 720.0
 DEFAULT_HEIGHT :: 560.0
@@ -44,6 +45,7 @@ Page :: enum u8 {
 	Keys,
 	Models,
 	Check,
+	Setup,
 }
 
 // Stable window-local control IDs for ui hit-testing and effect routing.
@@ -52,6 +54,7 @@ ID_TAB_SETTINGS         :: ui.ID(1)
 ID_TAB_MODELS           :: ui.ID(2)
 ID_TAB_CHECK            :: ui.ID(3)
 ID_TAB_KEYS             :: ui.ID(4)
+ID_TAB_SETUP            :: ui.ID(5)
 ID_TOGGLE_LIVE          :: ui.ID(10)
 ID_MODEL_GENMAI_90M     :: ui.ID(20)
 ID_MODEL_GENMAI_310M    :: ui.ID(21)
@@ -94,6 +97,10 @@ ID_MODEL_CLEAN_SCAN     :: ui.ID(260) // Scan & show unused model files (deletes
 ID_MODEL_CLEAN_CONFIRM  :: ui.ID(261) // Confirm deletion of the shown cleanup list
 ID_MODEL_CLEAN_CANCEL   :: ui.ID(262) // Dismiss cleanup preview without deleting
 ID_SCROLLBAR_TRACK      :: ui.ID(300)
+ID_SETUP_START_APP      :: ui.ID(310)
+ID_SETUP_ADD_ROMAJI     :: ui.ID(311)
+ID_SETUP_ADD_KANA       :: ui.ID(312)
+ID_SETUP_OPEN_SETTINGS  :: ui.ID(313)
 ID_CHECK_PASTE          :: ui.ID(400)
 ID_CHECK_RUN            :: ui.ID(401)
 ID_CHECK_CANCEL         :: ui.ID(402)
@@ -173,6 +180,10 @@ App_Config :: struct {
 	user_dict_reader_override:     engine.User_Dict_TOML_Reader,
 	reveal_in_finder_hook:         proc(path: string, user: rawptr) -> bool,
 	reveal_in_finder_user:         rawptr,
+	// macOS operations of the Setup page; fakes in tests. Borrowed until the process ends.
+	has_setup_ops:                 bool,
+	setup_ops:                     setup.Setup_Ops,
+	setup_identity:                setup.Setup_Identity,
 }
 
 App :: struct {
@@ -219,6 +230,7 @@ App :: struct {
 	clean_has_plan:     bool,
 	clean_msg:          string,
 	clean_is_error:     bool,
+	setup:              Setup_Page_State,
 	// Check page state & gekko text_field
 	check:              Check_State,
 	check_clipboard:    tf.Clipboard,
@@ -526,6 +538,10 @@ app_init :: proc(app: ^App, cfg: App_Config, allocator := context.allocator) -> 
 		return false
 	}
 
+	if cfg.has_setup_ops && !setup_page_init(app, cfg.setup_ops, cfg.setup_identity) {
+		return false
+	}
+
 	app.check_clipboard = cfg.clipboard if cfg.has_clipboard else tf.system_clipboard()
 	tf_cfg := tf.Config{
 		multiline   = true,
@@ -674,6 +690,7 @@ app_destroy :: proc(app: ^App) {
 		app.check_slot_ready = false
 	}
 	check_destroy(&app.check)
+	setup_page_destroy(app)
 	if app.check_field_ready {
 		_ = tf.destroy(&app.check_field)
 		app.check_field_ready = false
@@ -712,6 +729,44 @@ app_destroy :: proc(app: ^App) {
 	app^ = {}
 }
 
+// Tabs of one width while they fit, otherwise as wide as their labels need. Returns the right edge.
+@(private = "file")
+draw_tabs :: proc(app: ^App, w: f32) -> f32 {
+	Tab :: struct {
+		id:    ui.ID,
+		page:  Page,
+		label: string,
+	}
+	tabs := [?]Tab{
+		{ID_TAB_SETTINGS, .Settings, TEXT_TAB_SETTINGS},
+		{ID_TAB_KEYS, .Keys, TEXT_TAB_KEYS},
+		{ID_TAB_MODELS, .Models, TEXT_TAB_MODELS},
+		{ID_TAB_CHECK, .Check, TEXT_TAB_CHECK},
+		{ID_TAB_SETUP, .Setup, TEXT_TAB_SETUP},
+	}
+	n := f32(len(tabs))
+	pad, gap, tab_w := f32(16), f32(8), f32(96)
+	compact := pad * 2 + gap * (n - 1) + tab_w * n > w
+	extra: f32
+	if compact {
+		pad, gap = 12, 6
+		labels_w: f32
+		for tab in tabs {
+			labels_w += f32(measure_ui_text_width(app, tab.label, BAR_COMPACT_PT))
+		}
+		extra = max((w - pad * 2 - gap * (n - 1) - labels_w) / n, 11)
+	}
+	x := pad
+	for tab in tabs {
+		if compact {
+			tab_w = f32(measure_ui_text_width(app, tab.label, BAR_COMPACT_PT)) + min(extra, 40)
+		}
+		draw_bar_button(app, tab.id, ui.Rect{x, 9, tab_w, 30}, tab.label, app.page == tab.page, compact)
+		x += tab_w + gap
+	}
+	return x - gap
+}
+
 @(private = "file")
 rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
 	w := f32(max(app.width, 1.0))
@@ -736,6 +791,8 @@ rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
 		content_h = build_models_page(app, w, h, scroll)
 	case .Check:
 		content_h = build_check_page(app, w, h, scroll)
+	case .Setup:
+		content_h = build_setup_page(app, w, h, scroll)
 	}
 	app.content_height[app.page] = content_h
 
@@ -745,19 +802,8 @@ rebuild_scene_pass :: proc(app: ^App) -> (content_h: f64, ok: bool) {
 	_ = ui.add_decoration(&app.scene, ui.Rect{0, 0, w, f32(TOP_BAR_HEIGHT)}, .Ordinary, COLOR_BAR)
 	_ = ui.add_decoration(&app.scene, ui.Rect{0, f32(TOP_BAR_HEIGHT) - 1, w, 1}, .Ordinary, COLOR_BORDER)
 
-	bar_pad := f32(12 if w < 460 else 16)
-	bar_gap := f32(6 if w < 460 else 8)
-	tab_w := min(f32(80 if w < 460 else 96), max((w - bar_pad * 2 - bar_gap * 3) / 4.0, 48))
-	tab_settings := ui.Rect{bar_pad, 9, tab_w, 30}
-	tab_keys     := ui.Rect{bar_pad + (tab_w + bar_gap) * 1, 9, tab_w, 30}
-	tab_models   := ui.Rect{bar_pad + (tab_w + bar_gap) * 2, 9, tab_w, 30}
-	tab_check    := ui.Rect{bar_pad + (tab_w + bar_gap) * 3, 9, tab_w, 30}
-	draw_bar_button(app, ID_TAB_SETTINGS, tab_settings, TEXT_TAB_SETTINGS, app.page == .Settings)
-	draw_bar_button(app, ID_TAB_KEYS,     tab_keys,     TEXT_TAB_KEYS,     app.page == .Keys)
-	draw_bar_button(app, ID_TAB_MODELS,   tab_models,   TEXT_TAB_MODELS,   app.page == .Models)
-	draw_bar_button(app, ID_TAB_CHECK,    tab_check,    TEXT_TAB_CHECK,    app.page == .Check)
-
-	if app.dl_snap.active && w >= 600 {
+	tabs_right := draw_tabs(app, w)
+	if app.dl_snap.active && w - 150 >= tabs_right + 12 {
 		push_label(app, TEXT_TOP_DOWNLOADING, 11.5, COLOR_ACCENT, f64(w) - 150, 16, 138, 20)
 	}
 
@@ -837,7 +883,7 @@ is_delete_model_id :: proc "contextless" (id: ui.ID, model_count: int) -> (int, 
 	return -1, false
 }
 
-@(private = "file")
+@(private)
 find_model_index_by_name :: proc(app: ^App, name: string) -> int {
 	if app == nil || len(name) == 0 {
 		return -1
@@ -848,6 +894,15 @@ find_model_index_by_name :: proc(app: ^App, name: string) -> int {
 		}
 	}
 	return -1
+}
+
+// Looks at the files and at downloads of other processes again.
+@(private)
+app_reread_models :: proc(app: ^App) {
+	refresh_installed_flags(app)
+	if !app.dl_snap.active || app.dl_snap.external {
+		_ = sync_external_download(app)
+	}
 }
 
 @(private = "file")
@@ -999,12 +1054,24 @@ activate_control :: proc(app: ^App, id: ui.ID) {
 		keys_cancel_recording(app, show_note = false)
 		app.page = .Models
 		sync_check_slot(app)
-		refresh_installed_flags(app)
-		if !app.dl_snap.active || app.dl_snap.external {
-			_ = sync_external_download(app)
-		}
+		app_reread_models(app)
 		app_sync_check_timer(app)
 		app.dirty = true
+	case ID_TAB_SETUP:
+		keys_cancel_recording(app, show_note = false)
+		app.delete_confirm_idx = -1
+		app.page = .Setup
+		sync_check_slot(app)
+		app_setup_refresh(app)
+		app_sync_check_timer(app)
+	case ID_SETUP_START_APP:
+		app_setup_begin(app, .Start_App)
+	case ID_SETUP_ADD_ROMAJI:
+		app_setup_begin(app, .Add_Romaji)
+	case ID_SETUP_ADD_KANA:
+		app_setup_begin(app, .Add_Kana)
+	case ID_SETUP_OPEN_SETTINGS:
+		app_setup_begin(app, .Open_Settings)
 	case ID_TAB_CHECK:
 		keys_cancel_recording(app, show_note = false)
 		app.delete_confirm_idx = -1
@@ -1424,6 +1491,8 @@ app_handle_key :: proc(app: ^App, e: window.Key) -> bool {
 		activate_control(app, ID_TAB_MODELS)
 	case window.KEY_4:
 		activate_control(app, ID_TAB_CHECK)
+	case window.KEY_5:
+		activate_control(app, ID_TAB_SETUP)
 	case window.KEY_DOWN:
 		if app.page == .Check && app.check.fix.phase == .Showing && app.check.fix.count > 0 {
 			_ = fix.move(&app.check.fix, .Next)

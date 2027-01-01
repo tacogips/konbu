@@ -1,5 +1,5 @@
 #+build darwin
-package konbu_app
+package setup
 
 // Symlink-resolving executable and NSBundle discovery for macOS.
 // When Homebrew Cask links `/opt/homebrew/bin/konbu` -> `.../Konbu.app/Contents/MacOS/konbu`,
@@ -11,7 +11,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import NS "core:sys/darwin/Foundation"
-import "core:sys/posix"
 
 foreign import bundle_system_lib "system:System.framework"
 
@@ -142,7 +141,7 @@ resolved_bundle_path :: proc(allocator := context.allocator) -> (string, bool) {
 	return cloned, true
 }
 
-@(private = "file")
+// Read a string of the Info.plist of the resolved bundle. Caller owns the result.
 resolved_info_string :: proc(key_name: string, fallback: string, allocator := context.allocator) -> string {
 	pool := NS.AutoreleasePool.alloc()->init()
 	defer pool->drain()
@@ -169,11 +168,6 @@ resolved_info_string :: proc(key_name: string, fallback: string, allocator := co
 	return strings.clone(fallback, allocator)
 }
 
-// Read CFBundleShortVersionString from the resolved bundle (falling back to KONBU_VERSION).
-resolved_version_string :: proc(allocator := context.allocator) -> string {
-	return resolved_info_string("CFBundleShortVersionString", KONBU_VERSION, allocator)
-}
-
 // Read CFBundleIdentifier from the resolved bundle (falling back to KONBU_BUNDLE_ID).
 resolved_bundle_id :: proc(allocator := context.allocator) -> string {
 	pool := NS.AutoreleasePool.alloc()->init()
@@ -193,18 +187,11 @@ resolved_bundle_id :: proc(allocator := context.allocator) -> string {
 	return strings.clone(KONBU_BUNDLE_ID, allocator)
 }
 
-// Read InputMethodConnectionName from the resolved bundle (falling back to CONNECTION_NAME).
-resolved_connection_name :: proc(allocator := context.allocator) -> string {
-	return resolved_info_string("InputMethodConnectionName", CONNECTION_NAME, allocator)
-}
-
-detect_cli_env :: proc() -> CLI_Env {
-	is_tty := bool(posix.isatty(posix.STDIN_FILENO)) ||
-		bool(posix.isatty(posix.STDOUT_FILENO)) ||
-		bool(posix.isatty(posix.STDERR_FILENO))
-	parent_is_launchd := (posix.getppid() == 1)
-	return CLI_Env{
-		is_tty            = is_tty,
-		parent_is_launchd = parent_is_launchd,
+// Bundle path ("" outside a bundle) and bundle ID of this program. Caller owns both strings.
+own_identity :: proc(allocator := context.allocator) -> Setup_Identity {
+	path, ok := resolved_bundle_path(allocator)
+	return Setup_Identity{
+		bundle_path = path if ok else "",
+		bundle_id   = resolved_bundle_id(allocator),
 	}
 }

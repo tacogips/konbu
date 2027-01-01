@@ -10,6 +10,7 @@ import "core:sys/posix"
 import "core:testing"
 import "konbu:imk"
 import "konbu:settings"
+import "konbu:setup"
 
 @(test)
 test_cli_argument_table :: proc(t: ^testing.T) {
@@ -44,6 +45,13 @@ test_cli_argument_table :: proc(t: ^testing.T) {
 		{"setup_kana_no_model", {"setup", "--kana", "--no-model"}, terminal_env, .Setup, {enable_romaji = false, enable_kana = true, download_model = false}},
 		{"setup_help", {"setup", "--help"}, terminal_env, .Help, {}},
 		{"setup_unknown_flag", {"setup", "--bogus"}, terminal_env, .Unknown_Arg, {}},
+		{"settings", {"settings"}, terminal_env, .Settings, {}},
+		{"settings_no_terminal", {"settings"}, pipe_env, .Settings, {}},
+		{"settings_setup", {"settings", "--setup"}, terminal_env, .Settings, {}},
+		{"settings_help", {"settings", "--help"}, terminal_env, .Help, {}},
+		{"settings_setup_help", {"settings", "--setup", "-h"}, terminal_env, .Help, {}},
+		{"settings_unknown_flag", {"settings", "--kana"}, terminal_env, .Unknown_Arg, {}},
+		{"settings_unknown_word", {"settings", "setup"}, terminal_env, .Unknown_Arg, {}},
 		{"dict_add", {"dict", "add", "よろ", "よろしく"}, terminal_env, .Dict_Add, {}},
 		{"dict_add_dash_word", {"dict", "add", "->", "→"}, pipe_env, .Dict_Add, {}},
 		{"dict_help", {"dict", "--help"}, terminal_env, .Help, {}},
@@ -70,6 +78,46 @@ test_cli_argument_table :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_cli_settings_page :: proc(t: ^testing.T) {
+	env := CLI_Env{is_tty = true}
+	testing.expect(t, !parse_cli({"settings"}, env).show_setup)
+	testing.expect(t, parse_cli({"settings", "--setup"}, env).show_setup)
+	testing.expect_value(t, parse_cli({"settings", "--kana"}, env).unknown_arg, "--kana")
+	testing.expect(t, strings.contains(KONBU_HELP_TEXT, "settings [--setup]"))
+
+	// Without the flag: the setup page only if something is missing. Nothing is changed.
+	identity := setup.Setup_Identity{"/Users/alice/Library/Input Methods/Konbu.app", setup.KONBU_BUNDLE_ID}
+	Case :: struct {
+		name:       string,
+		show_setup: bool,
+		running:    bool,
+		romaji:     setup.TIS_Source_State,
+		installed:  bool,
+		no_model:   bool,
+		want:       string,
+	}
+	cases := [?]Case{
+		{"complete with one source", false, true, .Enabled, true, false, "settings"},
+		{"complete without a model", false, true, .Enabled, false, true, "settings"},
+		{"asked for", true, true, .Enabled, true, false, "setup"},
+		{"not running", false, false, .Enabled, true, false, "setup"},
+		{"no source", false, true, .Disabled, true, false, "setup"},
+		{"model missing", false, true, .Enabled, false, false, "setup"},
+	}
+	for c in cases {
+		fake := Fake_Setup_Env{app_running = c.running, romaji_state = c.romaji, installed = c.installed}
+		defer destroy_fake_setup(&fake)
+		cfg := settings.defaults()
+		if c.no_model {
+			cfg.model = .None
+		}
+		got := settings_start_page(c.show_setup, make_fake_setup_ops(&fake), identity, cfg, "/fake/models")
+		testing.expectf(t, got == c.want, "%s: got %s, want %s", c.name, got, c.want)
+		testing.expect_value(t, fake.open_calls + fake.register_calls + len(fake.ops_log) + fake.fetch_calls + fake.open_settings_calls, 0)
+	}
+}
+
+@(test)
 test_bundle_root_and_symlink_resolution :: proc(t: ^testing.T) {
 	// Pure bundle_root_from_exe_path table.
 	Case :: struct {
@@ -85,7 +133,7 @@ test_bundle_root_and_symlink_resolution :: proc(t: ^testing.T) {
 		{"konbu", "", false},
 	}
 	for c in cases {
-		got, ok := bundle_root_from_exe_path(c.path)
+		got, ok := setup.bundle_root_from_exe_path(c.path)
 		testing.expect_value(t, ok, c.ok)
 		testing.expect_value(t, got, c.want)
 	}
@@ -107,12 +155,12 @@ test_bundle_root_and_symlink_resolution :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file(dict_file, transmute([]u8)string("dict")) == nil)
 	testing.expect(t, os.write_entire_file(model_exe, transmute([]u8)string("bin")) == nil)
 
-	got_dict, own_d := resolve_bundle_file_from_exe_dir(macos_dir, {"..", "Resources", "konbu.dict"}, "fallback", context.allocator)
+	got_dict, own_d := setup.resolve_bundle_file_from_exe_dir(macos_dir, {"..", "Resources", "konbu.dict"}, "fallback", context.allocator)
 	defer if own_d { delete(got_dict) }
 	testing.expect(t, own_d)
 	testing.expect_value(t, got_dict, dict_file)
 
-	got_model, own_m := resolve_bundle_file_from_exe_dir(macos_dir, {"konbu-model"}, "", context.allocator)
+	got_model, own_m := setup.resolve_bundle_file_from_exe_dir(macos_dir, {"konbu-model"}, "", context.allocator)
 	defer if own_m { delete(got_model) }
 	testing.expect(t, own_m)
 	testing.expect_value(t, got_model, model_exe)
@@ -121,8 +169,8 @@ test_bundle_root_and_symlink_resolution :: proc(t: ^testing.T) {
 @(test)
 test_source_setup_decision_table :: proc(t: ^testing.T) {
 	Dec_Case :: struct {
-		state: TIS_Source_State,
-		want:  Source_Setup_Action,
+		state: setup.TIS_Source_State,
+		want:  setup.Source_Setup_Action,
 	}
 	dec_cases := [?]Dec_Case{
 		{.Not_Listed, .Fail_Not_Listed},
@@ -130,13 +178,13 @@ test_source_setup_decision_table :: proc(t: ^testing.T) {
 		{.Enabled, .Already_Listed_Enabled},
 	}
 	for c in dec_cases {
-		testing.expect_value(t, decide_source_setup(c.state), c.want)
+		testing.expect_value(t, setup.decide_source_setup(c.state), c.want)
 	}
 
 	Shadow_Case :: struct {
 		own:      string,
 		resolved: string,
-		want:     Bundle_Shadow_Status,
+		want:     setup.Bundle_Shadow_Status,
 	}
 	shadow_cases := [?]Shadow_Case{
 		{"/Users/alice/Library/Input Methods/Konbu.app", "/Users/alice/Library/Input Methods/Konbu.app", .Match},
@@ -146,13 +194,13 @@ test_source_setup_decision_table :: proc(t: ^testing.T) {
 		{"", "/Users/alice/Library/Input Methods/Konbu.app", .Unresolved},
 	}
 	for c in shadow_cases {
-		testing.expect_value(t, decide_bundle_shadow(c.own, c.resolved), c.want)
+		testing.expect_value(t, setup.decide_bundle_shadow(c.own, c.resolved), c.want)
 	}
 
 	Launch_Case :: struct {
 		bundle_path: string,
 		is_running:  bool,
-		want:        App_Launch_Action,
+		want:        setup.App_Launch_Action,
 	}
 	launch_cases := [?]Launch_Case{
 		{"", false, .No_Bundle},
@@ -161,16 +209,16 @@ test_source_setup_decision_table :: proc(t: ^testing.T) {
 		{"/Users/alice/Library/Input Methods/Konbu.app", false, .Start_With_Open},
 	}
 	for c in launch_cases {
-		testing.expect_value(t, decide_app_launch(c.bundle_path, c.is_running), c.want)
+		testing.expect_value(t, setup.decide_app_launch(c.bundle_path, c.is_running), c.want)
 	}
 
-	p_rel, r_rel, k_rel := setup_source_ids(KONBU_BUNDLE_ID)
-	testing.expect_value(t, p_rel, KONBU_BUNDLE_ID)
+	p_rel, r_rel, k_rel := setup.setup_source_ids(setup.KONBU_BUNDLE_ID)
+	testing.expect_value(t, p_rel, setup.KONBU_BUNDLE_ID)
 	testing.expect_value(t, r_rel, imk.INPUT_MODE_JAPANESE)
 	testing.expect_value(t, k_rel, imk.INPUT_MODE_KANA)
 
-	p_dev, r_dev, k_dev := setup_source_ids(KONBU_DEV_BUNDLE_ID)
-	testing.expect_value(t, p_dev, KONBU_DEV_BUNDLE_ID)
+	p_dev, r_dev, k_dev := setup.setup_source_ids(setup.KONBU_DEV_BUNDLE_ID)
+	testing.expect_value(t, p_dev, setup.KONBU_DEV_BUNDLE_ID)
 	testing.expect_value(t, r_dev, imk.INPUT_MODE_DEV_JAPANESE)
 	testing.expect_value(t, k_dev, imk.INPUT_MODE_DEV_KANA)
 }
@@ -189,9 +237,9 @@ Fake_Setup_Env :: struct {
 	register_err:          i32,
 	register_calls:        int,
 
-	parent_state:          TIS_Source_State,
-	romaji_state:          TIS_Source_State,
-	kana_state:            TIS_Source_State,
+	parent_state:          setup.TIS_Source_State,
+	romaji_state:          setup.TIS_Source_State,
+	kana_state:            setup.TIS_Source_State,
 	enable_fail_id:        string,
 	tis_err:               i32,
 	ops_log:               [dynamic]string,
@@ -221,8 +269,8 @@ destroy_fake_setup :: proc(e: ^Fake_Setup_Env) {
 }
 
 @(private = "file")
-make_fake_setup_ops :: proc(e: ^Fake_Setup_Env) -> Setup_Ops {
-	return Setup_Ops{
+make_fake_setup_ops :: proc(e: ^Fake_Setup_Env) -> setup.Setup_Ops {
+	return setup.Setup_Ops{
 		user = rawptr(e),
 		resolve_app_for_bundle_id = proc(user: rawptr, bundle_id: string, allocator: runtime.Allocator) -> string {
 			_ = bundle_id
@@ -257,10 +305,10 @@ make_fake_setup_ops :: proc(e: ^Fake_Setup_Env) -> Setup_Ops {
 			env.register_calls += 1
 			return env.register_ok, env.register_err
 		},
-		source_state = proc(user: rawptr, source_id: string) -> TIS_Source_State {
+		source_state = proc(user: rawptr, source_id: string) -> setup.TIS_Source_State {
 			env := (^Fake_Setup_Env)(user)
 			switch source_id {
-			case KONBU_BUNDLE_ID, KONBU_DEV_BUNDLE_ID:
+			case setup.KONBU_BUNDLE_ID, setup.KONBU_DEV_BUNDLE_ID:
 				return env.parent_state
 			case imk.INPUT_MODE_JAPANESE, imk.INPUT_MODE_DEV_JAPANESE:
 				return env.romaji_state
@@ -290,7 +338,7 @@ make_fake_setup_ops :: proc(e: ^Fake_Setup_Env) -> Setup_Ops {
 		fetch_model = proc(
 			user: rawptr,
 			model_name, models_dir, manifest_path: string,
-			on_progress: Setup_Progress_Proc,
+			on_progress: setup.Setup_Progress_Proc,
 			progress_user: rawptr,
 		) -> (i32, string) {
 			_ = models_dir; _ = manifest_path
@@ -317,9 +365,9 @@ make_fake_setup_ops :: proc(e: ^Fake_Setup_Env) -> Setup_Ops {
 
 @(test)
 test_konbu_setup_scenarios :: proc(t: ^testing.T) {
-	installed_id := Setup_Identity{
+	installed_id := setup.Setup_Identity{
 		bundle_path = "/Users/alice/Library/Input Methods/Konbu.app",
-		bundle_id   = KONBU_BUNDLE_ID,
+		bundle_id   = setup.KONBU_BUNDLE_ID,
 	}
 
 	// 1. Fresh default setup when app is NOT running:
@@ -347,7 +395,7 @@ test_konbu_setup_scenarios :: proc(t: ^testing.T) {
 		testing.expect_value(t, env.opened_path, installed_id.bundle_path)
 		testing.expect_value(t, env.register_calls, 1)
 		testing.expect_value(t, len(env.ops_log), 3)
-		testing.expect_value(t, env.ops_log[0], "enable:" + KONBU_BUNDLE_ID)
+		testing.expect_value(t, env.ops_log[0], "enable:" + setup.KONBU_BUNDLE_ID)
 		testing.expect_value(t, env.ops_log[1], "enable:" + imk.INPUT_MODE_JAPANESE)
 		testing.expect_value(t, env.ops_log[2], "enable:" + imk.INPUT_MODE_KANA)
 		testing.expect_value(t, env.fetch_calls, 1)
@@ -528,7 +576,7 @@ test_konbu_setup_scenarios :: proc(t: ^testing.T) {
 		rc := run_setup(opts, settings.defaults(), "/fake/models", "/fake/models.json", installed_id, make_fake_setup_ops(&env))
 		testing.expect_value(t, rc, 0)
 		err_out := strings.to_string(env.err_buf)
-		testing.expect(t, strings.contains(err_out, KONBU_BUNDLE_ID), "warning must name released bundle id")
+		testing.expect(t, strings.contains(err_out, setup.KONBU_BUNDLE_ID), "warning must name released bundle id")
 		testing.expect(t, strings.contains(err_out, stale_copy), "warning must name shadowed path")
 		testing.expect(t, strings.contains(err_out, installed_id.bundle_path), "warning must name own bundle path")
 	}
@@ -575,9 +623,9 @@ test_konbu_setup_scenarios :: proc(t: ^testing.T) {
 
 	// 12. `.dev` bundle identity targets `.dev` TIS IDs, not released ones.
 	{
-		dev_id := Setup_Identity{
+		dev_id := setup.Setup_Identity{
 			bundle_path = "/Users/alice/gits/konbu/bin/Konbu.app",
-			bundle_id   = KONBU_DEV_BUNDLE_ID,
+			bundle_id   = setup.KONBU_DEV_BUNDLE_ID,
 		}
 		env := Fake_Setup_Env{
 			resolved_release_path = installed_id.bundle_path,
@@ -593,7 +641,7 @@ test_konbu_setup_scenarios :: proc(t: ^testing.T) {
 		rc := run_setup(opts, settings.defaults(), "/fake/models", "/fake/models.json", dev_id, make_fake_setup_ops(&env))
 		testing.expect_value(t, rc, 0)
 		testing.expect_value(t, len(env.ops_log), 3)
-		testing.expect_value(t, env.ops_log[0], "enable:" + KONBU_DEV_BUNDLE_ID)
+		testing.expect_value(t, env.ops_log[0], "enable:" + setup.KONBU_DEV_BUNDLE_ID)
 		testing.expect_value(t, env.ops_log[1], "enable:" + imk.INPUT_MODE_DEV_JAPANESE)
 		testing.expect_value(t, env.ops_log[2], "enable:" + imk.INPUT_MODE_DEV_KANA)
 	}
@@ -616,9 +664,9 @@ test_darwin_fetch_model_keeps_stdin_stderr_open :: proc(t: ^testing.T) {
 	defer delete(cscript)
 	testing.expect(t, posix.chmod(cscript, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
 
-	ctx := Darwin_Setup_Ctx{model_exe_path = script_path}
+	ctx := setup.Darwin_Setup_Ctx{model_exe_path = script_path}
 	saw_pct := 0
-	rc, err_msg := darwin_fetch_model(
+	rc, err_msg := setup.darwin_fetch_model(
 		&ctx,
 		"genmai-90M",
 		tmp_dir,

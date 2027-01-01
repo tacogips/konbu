@@ -3,8 +3,6 @@ package konbu_app
 
 // Pure CLI argument parsing and bundle path helpers (zero macOS/TIS calls; table-tested).
 
-import "core:os"
-import "core:path/filepath"
 import "core:strconv"
 
 KONBU_VERSION :: "0.1.5"
@@ -12,6 +10,7 @@ KONBU_VERSION :: "0.1.5"
 CLI_Mode :: enum u8 {
 	Run_IMK_Server,
 	Setup,
+	Settings,
 	Register,
 	Dict_Add,
 	Help,
@@ -36,6 +35,7 @@ Setup_Options :: struct {
 CLI_Parsed :: struct {
 	mode:                   CLI_Mode,
 	setup:                  Setup_Options,
+	show_setup:             bool, // `konbu settings --setup`
 	dict_input:             string,
 	dict_phrase:            string,
 	unknown_arg:            string,
@@ -185,6 +185,24 @@ parse_cli :: proc(args: []string, env: CLI_Env) -> CLI_Parsed {
 		return res
 	}
 
+	if first == "settings" {
+		for a in args[1:] {
+			switch a {
+			case "--setup":
+				res.show_setup = true
+			case "--help", "-h":
+				res.mode = .Help
+				return res
+			case:
+				res.mode = .Unknown_Arg
+				res.unknown_arg = a
+				return res
+			}
+		}
+		res.mode = .Settings
+		return res
+	}
+
 	// Self-test / eval / bench / soak flags.
 	self_test := false
 	i := 0
@@ -297,70 +315,6 @@ parse_cli :: proc(args: []string, env: CLI_Env) -> CLI_Parsed {
 	return res
 }
 
-// Pure helper: given a symlink-resolved executable path `.../Konbu.app/Contents/MacOS/konbu`,
-// returns the `.app` bundle root path (borrowed slice of `real_exe_path`).
-bundle_root_from_exe_path :: proc "contextless" (real_exe_path: string) -> (bundle_dir: string, ok: bool) {
-	p := real_exe_path
-	for len(p) > 1 && p[len(p) - 1] == '/' {
-		p = p[:len(p) - 1]
-	}
-	// Strip executable name -> .../Contents/MacOS
-	idx1 := last_slash(p)
-	if idx1 <= 0 {
-		return "", false
-	}
-	macos_dir := p[:idx1]
-	idx2 := last_slash(macos_dir)
-	if idx2 <= 0 || macos_dir[idx2 + 1:] != "MacOS" {
-		return "", false
-	}
-	contents_dir := macos_dir[:idx2]
-	idx3 := last_slash(contents_dir)
-	if idx3 <= 0 || contents_dir[idx3 + 1:] != "Contents" {
-		return "", false
-	}
-	root := contents_dir[:idx3]
-	if len(root) <= 4 || root[len(root) - 4:] != ".app" {
-		return "", false
-	}
-	return root, true
-}
-
-@(private = "file")
-last_slash :: proc "contextless" (s: string) -> int {
-	for i := len(s) - 1; i >= 0; i -= 1 {
-		if s[i] == '/' {
-			return i
-		}
-	}
-	return -1
-}
-
-// Pure helper: join `exe_dir` with `rel_parts` and return the candidate if it exists.
-resolve_bundle_file_from_exe_dir :: proc(
-	exe_dir: string,
-	rel_parts: []string,
-	fallback: string,
-	allocator := context.allocator,
-) -> (path: string, owned: bool) {
-	if len(exe_dir) > 0 {
-		parts, perr := make([]string, len(rel_parts) + 1, allocator)
-		if perr == nil && parts != nil {
-			defer delete(parts, allocator)
-			parts[0] = exe_dir
-			copy(parts[1:], rel_parts)
-			cand, join_err := filepath.join(parts, allocator)
-			if join_err == .None {
-				if os.exists(cand) {
-					return cand, true
-				}
-				delete(cand, allocator)
-			}
-		}
-	}
-	return fallback, false
-}
-
 KONBU_HELP_TEXT :: `Usage: konbu <command> [options]
 
 Commands:
@@ -372,6 +326,12 @@ Commands:
       --romaji     Target only Konbu romaji
       --kana       Target only Konbu kana
       --no-model   Skip downloading the language model
+
+  settings [--setup]
+      Open the settings window, also when Konbu is not in the input menu yet. It
+      starts on the setup page if something is missing. If the window is already
+      open, bring it to the front.
+      --setup      Start on the setup page
 
   dict add READING WORD
       Add WORD for READING to the user dictionary file (dictionary.toml). The

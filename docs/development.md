@@ -38,7 +38,7 @@ See [docs/install.md](install.md) for the owner-run commands to copy `bin/Konbu.
 - `mise run verify:safety` — runs static memory/thread safety checks and strict `odin check` across all packages.
 - `mise run verify:sanitizers` — runs sanitizer test suites across `worker` (ASan + TSan), `engine` (ASan), `imk` (debug + ASan + release), and `panel` (ASan).
 - `mise run verify:gekko` — tests the Gekko packages Konbu relies on most (`overlay`, `native_menu`, `popup`, `window`) at the pinned revision.
-- `mise run verify:ui` — tests `settings`, `model/fetch`, and `app/konbu-ui` (Settings, Keys, Models, Check pages) in gekko unattended mode without showing a window or writing to `~/Library`.
+- `mise run verify:ui` — tests `settings`, `model/fetch`, and `app/konbu-ui` (Settings, Keys, Models, Check, Setup pages) in gekko unattended mode without showing a window or writing to `~/Library`.
 - `mise run coverage` / `mise run coverage:full` — runs `bin/raven verify` (extractions, Lean proofs, Quint models, exhaustive Veil checks for all 10 invariants, all 35 witnesses, vectors, and replay) and adds core mapping, Lean theorem/obligation audits, fault probes, branch-instrumented replay, and mutants (`scripts/coverage.py`; `coverage:full` passes `--no-cache` and `raven verify --fresh`), writing `coverage/report.json` in the Raven output directory.
 - `bin/raven verify` — runs the project's formal verification plan from `raven.json` directly with content-addressed reuse.
 

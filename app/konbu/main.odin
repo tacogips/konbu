@@ -10,6 +10,7 @@ import "konbu:engine"
 import "konbu:imk"
 import "konbu:model"
 import "konbu:settings"
+import "konbu:setup"
 
 // InputMethodKit connection name matching Info.plist InputMethodConnectionName (design 12).
 CONNECTION_NAME :: "dev.tacogips.inputmethod.konbu_Connection"
@@ -19,7 +20,7 @@ resolve_dict_path :: proc(explicit: string) -> (path: string, owned: bool) {
 	if len(explicit) > 0 {
 		return explicit, false
 	}
-	return resolve_bundle_file({"..", "Resources", "konbu.dict"}, ".raven/konbu.dict")
+	return setup.resolve_bundle_file({"..", "Resources", "konbu.dict"}, ".raven/konbu.dict")
 }
 
 main :: proc() {
@@ -45,6 +46,12 @@ main :: proc() {
 		return
 	case .Setup:
 		rc := run_setup_darwin(parsed.setup)
+		if rc != 0 {
+			os.exit(rc)
+		}
+		return
+	case .Settings:
+		rc := run_settings_darwin(parsed.show_setup)
 		if rc != 0 {
 			os.exit(rc)
 		}
@@ -181,11 +188,11 @@ main :: proc() {
 	_ = imk.session_table_enable_system_user_dict(imk.runtime_table())
 	_ = imk.session_table_enable_system_spell_checker(imk.runtime_table())
 
-	ui_exe, ui_exe_owned := resolve_bundle_file({"konbu-ui"}, "")
+	ui_exe, ui_exe_owned := setup.resolve_bundle_file({"konbu-ui"}, "")
 	defer if ui_exe_owned { delete(ui_exe) }
-	model_exe, model_exe_owned := resolve_bundle_file({"konbu-model"}, "")
+	model_exe, model_exe_owned := setup.resolve_bundle_file({"konbu-model"}, "")
 	defer if model_exe_owned { delete(model_exe) }
-	manifest_path, manifest_owned := resolve_bundle_file({"..", "Resources", "models.json"}, "models/models.json")
+	manifest_path, manifest_owned := setup.resolve_bundle_file({"..", "Resources", "models.json"}, "models/models.json")
 	defer if manifest_owned { delete(manifest_path) }
 
 	// Configure background model host and settings watching; worker and optional auto-download
@@ -223,7 +230,7 @@ main :: proc() {
 		})
 	}
 
-	bundle_id := resolved_bundle_id(context.allocator)
+	bundle_id := setup.resolved_bundle_id(context.allocator)
 	defer delete(bundle_id)
 	imk.session_table_set_bundle_id(imk.runtime_table(), bundle_id)
 
