@@ -876,6 +876,12 @@ test_user_dict_toml_file_imk_activation_menu_and_priority :: proc(t: ^testing.T)
 	st.is_secure_input = f_sec_fn
 
 	testing.expect(t, session_table_set_user_dict_provider(st, macos_provider, nil, load_sync = false))
+	// Let this background load end before the file is configured: the steps below count loads.
+	dl_first := time.tick_add(time.tick_now(), 2 * time.Second)
+	for st.user_dict_reloads == 0 && time.tick_diff(time.tick_now(), dl_first) > 0 {
+		pump_main_runloop(0.005)
+	}
+	testing.expect(t, st.user_dict_reloads == 1)
 	testing.expect(t, session_table_configure_user_dict_file(st, dict_path, fake_toml_reader, load_sync = true))
 
 	fc: Fake_Client
@@ -1589,7 +1595,7 @@ split_mock_model_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, 
 		}
 		lp := f32(-14.0)
 		switch cand {
-		case "machinelearning", "helloworld", "pullrequest", "javascript", "laptop":
+		case "machinelearning", "machinelea", "helloworld", "pullrequest", "javascript", "laptop":
 			lp = -7.0 // d = +3.0 > 0.5 -> live English preview visible & letters lead
 		}
 		out[i] = model.Score{log_prob = lp, kkc_log_prob = 0, has_kkc_log_prob = true}
@@ -1938,7 +1944,9 @@ test_english_split_imk_romaji_visible_preview_and_kana_no_cutoff :: proc(t: ^tes
 	// E. Kana mode `machinelearning` + Space: segmented into [0..10) (`machinelea`) + [10..15) (`rning`);
 	//    complete run `machinelearning` splits and leads, while cut-off `machinelea` produces NO splits
 	//    (`machine lea` / `machine-lea` never appear in the list).
-	{
+	//    The same after a stop inside the word, and after the calm pause has shown the whole composition as English, while the
+	//    Japanese segments are still there behind it.
+	for after_pause in ([2]bool{false, true}) {
 		spell_host_clear_cache(st)
 		controller_set_mode(ctl, INPUT_MODE_KANA)
 
@@ -1951,11 +1959,23 @@ test_english_split_imk_romaji_visible_preview_and_kana_no_cutoff :: proc(t: ^tes
 			{"e", settings.VK_E}, {"a", settings.VK_A}, {"r", settings.VK_R}, {"n", settings.VK_N},
 			{"i", settings.VK_I}, {"n", settings.VK_N}, {"g", settings.VK_G},
 		}
-		for k in kana_seq {
+		for k, i in kana_seq {
 			testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(k.ch, k.vk, 0)))
+			if after_pause && i == 9 {
+				// A short stop inside the word: `machinelea` alone is shown as English.
+				testing.expect(t, wait_idle(entry, 2 * time.Second))
+				session_fire_pause_now(st, id)
+				testing.expect(t, wait_idle(entry, 2 * time.Second))
+				testing.expect_value(t, host_marked_text(&fc), "machinelea")
+			}
 		}
 		testing.expect(t, wait_idle(entry, 2 * time.Second))
 		testing.expect_value(t, len(entry.sess.display_segs), 2)
+		if after_pause {
+			session_fire_pause_now(st, id)
+			testing.expect(t, wait_idle(entry, 2 * time.Second))
+			testing.expect_value(t, host_marked_text(&fc), "machinelearning")
+		}
 
 		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
 		pump_main_runloop(0.05)

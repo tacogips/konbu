@@ -657,6 +657,40 @@ test_english_split_kana_no_cutoff_parts_complete_run_only :: proc(t: ^testing.T)
 		testing.expect(t, !ch_rn && !pch_rn)
 	}
 
+	// 1b. Slow typing: a stop after `machinelea` has decided `machinelea | すみにみき`, then the whole
+	//     composition is found to be English and leads. `machinelea` is a cut-off part all the same.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+		for kk in kana_keys {
+			_, _ = session_key(&s, Key{kind = .Char, r = kk.r, latin = kk.lat, jis_kana = true})
+		}
+		if !testing.expect_value(t, len(s.display_segs), 2) do return
+		delete(s.display_segs[0].surface, s.allocator)
+		s.display_segs[0].surface = strings.clone("machinelea", s.allocator)
+		s.display_segs[0].is_typed_ascii = true
+		session_set_kana_list_decision(&s, s.comp.gen, true)
+		_, _ = session_key(&s, Key{kind = .Space})
+		before, _ := session_seg_candidates(&s)
+		testing.expect_value(t, before[0].surface, "machinelearning")
+
+		r_full := split_english_word("machinelearning", &sc)
+		_, _ = session_apply_english_splits(&s, &r_full, allow_reorder = true)
+		r_cut := split_english_word("machinelea", &sc)
+		ch_cut, pch_cut := session_apply_english_splits(&s, &r_cut, allow_reorder = true)
+		testing.expect(t, !ch_cut && !pch_cut)
+		cands, foc := session_seg_candidates(&s)
+		testing.expect_value(t, foc, 0)
+		testing.expect_value(t, cands[0].surface, "machine learning")
+		for c in cands {
+			testing.expect(t, c.surface != "machine lea")
+			testing.expect(t, c.surface != "machine-lea")
+		}
+	}
+
 	// 2. When `machinelea` IS a complete run bordered by composition start and Japanese `の`
 	//    in the shown conversion (`machinelea | の`), it IS split cleanly.
 	{

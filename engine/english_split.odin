@@ -751,6 +751,11 @@ seg_cand_covers_complete_letter_run :: proc(s: ^Session, c: Seg_Candidate) -> bo
 	if c.whole_comp {
 		return true
 	}
+	// The whole composition is shown as one word of letters: every other span is a part of it, also
+	// when Japanese segments from before that decision are still behind it.
+	if len(s.seg_cands) > 0 && s.seg_cands[0].whole_comp && is_shown_english_letters(s.seg_cands[0].surface) {
+		return false
+	}
 	if c.span_end > c.span_start {
 		if c.span_split > 0 {
 			return false
