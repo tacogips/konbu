@@ -23,9 +23,17 @@ Session_Invariant_Error :: enum u8 {
 
 // True iff `sp` lies inside `[0, s.comp.reading)` and, when it is an ASCII mixed span,
 // matches the exact typed printable ASCII keys at `[sp.start, sp.end)` without crossing a
-// voicing key. Non-ASCII synthetic particle spans (`を`/`に`/`の`/`は`) require only valid bounds.
+// voicing key (or, in Romaji mode, forms a coupled `<stem> + <synthetic particle>` pair
+// with an adjacent non-ASCII particle span in `siblings` whose combined `[sp.start, sp2.end)`
+// matches `sp.surf + synthetic_particle_romaji(sp2.surf)`). Non-ASCII synthetic particle spans
+// (`を`/`に`/`の`/`は`/`と`) require only valid bounds.
 @(private = "package")
-session_mixed_span_matches_typed :: proc(s: ^Session, bm: ^Key_Boundary_Map, sp: ^Mixed_Span) -> bool {
+session_mixed_span_matches_typed :: proc(
+	s: ^Session,
+	bm: ^Key_Boundary_Map,
+	sp: ^Mixed_Span,
+	siblings: []Mixed_Span = nil,
+) -> bool {
 	if s == nil || sp == nil {
 		return false
 	}
@@ -43,10 +51,30 @@ session_mixed_span_matches_typed :: proc(s: ^Session, bm: ^Key_Boundary_Map, sp:
 	seg_surf, _, has_voicing, _, ok := extract_span_typed(
 		s, bm, sp.start, sp.end, sbuf[:], fbuf[:], sp.has_trailing_pend,
 	)
-	if !ok || has_voicing {
-		return false
+	if ok && !has_voicing && seg_surf == string(sp.surf_buf[:sp.surf_len]) {
+		return true
 	}
-	return seg_surf == string(sp.surf_buf[:sp.surf_len])
+	if !s.kana_mode && !sp.has_trailing_pend && len(siblings) > 0 {
+		sp_surf := string(sp.surf_buf[:sp.surf_len])
+		for i in 0 ..< len(siblings) {
+			sp2 := siblings[i]
+			if sp2.start != sp.end || sp2.end <= sp2.start || sp2.end > s.comp.reading || is_ascii_mixed_span(&sp2) {
+				continue
+			}
+			p_romaji, p_ok := synthetic_particle_romaji(string(sp2.surf_buf[:sp2.surf_len]))
+			if !p_ok {
+				continue
+			}
+			comb_surf, _, comb_hv, _, comb_ok := extract_span_typed(
+				s, bm, sp.start, sp2.end, sbuf[:], fbuf[:], false,
+			)
+			if comb_ok && !comb_hv && len(comb_surf) == len(sp_surf) + len(p_romaji) &&
+			   comb_surf[:len(sp_surf)] == sp_surf && comb_surf[len(sp_surf):] == p_romaji {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Remove any `s.decided_mixed` span that is out of bounds, overlaps an earlier kept span,
@@ -64,11 +92,12 @@ decided_mixed_prune_invalid :: proc(s: ^Session) -> bool {
 	bm_ptr: ^Key_Boundary_Map = &bm if bm_ok else nil
 
 	n := min(s.decided_mixed_count, MAX_DECIDED_MIXED)
+	orig := s.decided_mixed
 	w := 0
 	removed := (s.decided_mixed_count != n)
 	for i in 0 ..< n {
-		sp := s.decided_mixed[i]
-		if !session_mixed_span_matches_typed(s, bm_ptr, &sp) {
+		sp := orig[i]
+		if !session_mixed_span_matches_typed(s, bm_ptr, &sp, orig[:n]) {
 			removed = true
 			continue
 		}
@@ -85,6 +114,21 @@ decided_mixed_prune_invalid :: proc(s: ^Session) -> bool {
 		}
 		s.decided_mixed[w] = sp
 		w += 1
+	}
+	// If any non-ASCII synthetic particle span was dropped due to overlap/bounds,
+	// ensure no surviving coupled ASCII stem remains without its particle partner.
+	if removed && w > 0 {
+		w2 := 0
+		kept := s.decided_mixed
+		for i in 0 ..< w {
+			sp := kept[i]
+			if !session_mixed_span_matches_typed(s, bm_ptr, &sp, kept[:w]) {
+				continue
+			}
+			s.decided_mixed[w2] = sp
+			w2 += 1
+		}
+		w = w2
 	}
 	for i in w ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
 		s.decided_mixed[i] = {}
@@ -157,7 +201,7 @@ session_check_invariant :: proc(s: ^Session) -> (ok: bool, err: Session_Invarian
 					return false, .Decided_Mixed_Overlap
 				}
 			}
-			if !session_mixed_span_matches_typed(s, bm_ptr, &sp) {
+			if !session_mixed_span_matches_typed(s, bm_ptr, &sp, s.decided_mixed[:s.decided_mixed_count]) {
 				return false, .Decided_Mixed_Key_Mismatch
 			}
 		}

@@ -41,6 +41,33 @@ MIXED_KANA_LATIN_MAX_NLL    :: f32(3.60) // character trigram NLL threshold for 
 MIXED_KANA_LATIN_STRONG_NLL :: f32(3.25) // strong Latin trigram NLL even over moderate Japanese cost
 MIXED_ROMAJI_JP_COST_BAD    :: i32(4200) // Romaji complete-kana poor Japanese cost threshold
 
+// Romaji fused-particle and long multi-node complete-kana skip-gate thresholds:
+// - Strong fusions (`*ぉ`, `lwお/xwお`, `wwo->っを`, `tha/dha/wha/zha`, `lto/xto`) virtually never
+//   occur in native Japanese, so a 4-trigram English stem with moderate cost or a single-rune spike suffices.
+MIXED_ROMAJI_FUSED_STRONG_MIN_STEM :: 4         // >= 4 stem trigrams excludes 2-3 char typos
+MIXED_ROMAJI_FUSED_STRONG_MAX_NLL  :: f32(3.30) // stem Latin NLL ceiling (just above STRONG_NLL 3.25)
+MIXED_ROMAJI_FUSED_STRONG_AVG_COST :: i32(2000) // mean JP cost below clean JP (2200) catches partial JP hits
+MIXED_ROMAJI_FUSED_STRONG_MAX_COST :: i32(3500) // single-rune spike catches interior JP word + fused tail
+// - Weak fusions (`nni/nno/xni/xno -> んい/んお`, `sha/cha -> しゃ/ちゃ`) can appear in native Japanese
+//   (`本意`, `感謝`), so they require multi-node Japanese, a longer stem (>= 6), and tighter (cost, NLL) pairs.
+MIXED_ROMAJI_FUSED_WEAK_MIN_STEM   :: 6         // excludes short native words ending in んい/んお/しゃ/ちゃ
+MIXED_ROMAJI_FUSED_WEAK_COST_MOD   :: i32(1900) // moderate JP cost paired with tight stem NLL
+MIXED_ROMAJI_FUSED_WEAK_NLL_TIGHT  :: f32(2.65) // strong English stem NLL for moderate JP cost tier
+MIXED_ROMAJI_FUSED_WEAK_COST_HIGH  :: i32(2800) // poor JP cost tier midway to JP_COST_BAD (4200)
+MIXED_ROMAJI_FUSED_WEAK_NLL_MOD    :: f32(3.15) // looser stem NLL allowed when JP cost is poor
+// - Long multi-node complete-kana English spans (e.g. `recommendation`, `database`) use a 3-step
+//   cost/NLL staircase bridging clean JP (2200) up to MIXED_ROMAJI_JP_COST_BAD (4200 / 3.60).
+MIXED_ROMAJI_LONG_MIN_KEYS         :: 8         // >= 8 letters separates long English from 2-morpheme JP phrases
+MIXED_ROMAJI_LONG_COST_LOW         :: i32(1900) // step 1: moderate JP cost, very strong English NLL
+MIXED_ROMAJI_LONG_NLL_TIGHT        :: f32(2.40) // step 1 NLL ceiling
+MIXED_ROMAJI_LONG_COST_MID         :: i32(2600) // step 2: +700 cost, +0.45 NLL
+MIXED_ROMAJI_LONG_NLL_MID          :: f32(2.85) // step 2 NLL ceiling
+MIXED_ROMAJI_LONG_COST_HIGH        :: i32(3400) // step 3: +800 cost, +0.45 NLL (next step is 4200 / 3.60)
+MIXED_ROMAJI_LONG_NLL_LOOSE        :: f32(3.30) // step 3 NLL ceiling
+// Cap fallback direct-synthesized single spans strictly below Pass B (15.2..16.8) and Pass B2 (17.1)
+// so unbounded `ev.evidence` on incomplete-Romaji fragments never blocks particle recovery.
+MIXED_DIRECT_SYNTH_MAX_SCORE       :: f32(14.5)
+
 Mixed_Span :: struct {
 	start:             u16,
 	end:               u16,
@@ -130,6 +157,10 @@ decided_mixed_on_backspace :: proc(s: ^Session, new_len: u16) {
 		if sp.end <= new_len && !(sp.end == new_len && sp.has_trailing_pend) {
 			s.decided_mixed[w] = sp
 			w += 1
+		} else if !is_ascii_mixed_span(&sp) && w > 0 &&
+		          s.decided_mixed[w - 1].end == sp.start && is_ascii_mixed_span(&s.decided_mixed[w - 1]) {
+			// Dropping a synthetic Romaji particle span also invalidates its coupled stem.
+			w -= 1
 		}
 	}
 	for i in w ..< s.decided_mixed_count {
@@ -173,6 +204,10 @@ decided_mixed_remove_overlapping :: proc(s: ^Session, start: u16, end: u16) {
 	for i in 0 ..< s.decided_mixed_count {
 		sp := s.decided_mixed[i]
 		if sp.start < end && start < sp.end {
+			if !is_ascii_mixed_span(&sp) && w > 0 &&
+			   s.decided_mixed[w - 1].end == sp.start && is_ascii_mixed_span(&s.decided_mixed[w - 1]) {
+				w -= 1
+			}
 			continue
 		}
 		s.decided_mixed[w] = sp
@@ -292,13 +327,15 @@ effective_session_constraints :: proc(s: ^Session, dst: []Constraint, include_de
 			bm_ptr = &bm
 		}
 	}
-	for i in 0 ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
+	dec_n := min(s.decided_mixed_count, MAX_DECIDED_MIXED)
+	dec_slice := s.decided_mixed[:dec_n]
+	for i in 0 ..< dec_n {
 		if n >= len(dst) do break
 		sp := &s.decided_mixed[i]
 		if sp.start >= sp.end || sp.end > s.comp.reading || sp.surf_len == 0 || int(sp.surf_len) > len(sp.surf_buf) {
 			continue
 		}
-		if typed_synced && !session_mixed_span_matches_typed(s, bm_ptr, sp) {
+		if typed_synced && !session_mixed_span_matches_typed(s, bm_ptr, sp, dec_slice) {
 			continue
 		}
 		overlaps := false
@@ -746,6 +783,79 @@ Span_Eval :: struct {
 	passes_skip:       bool,
 }
 
+// Romaji spelling of a synthetic Japanese particle span produced by Pass B2 recovery.
+@(private = "package")
+synthetic_particle_romaji :: proc "contextless" (part: string) -> (romaji: string, ok: bool) {
+	switch part {
+	case "を": return "wo", true
+	case "に": return "ni", true
+	case "の": return "no", true
+	case "は": return "ha", true
+	case "と": return "to", true
+	}
+	return "", false
+}
+
+// Detect a Romaji consonant + Japanese particle fusion at the right end of `[start, end)`:
+//   - `<k/g/t/d/s/z/h> + wo -> *ぉ`, `<l/x> + wo -> *wお`, `w + wo -> っを`  (`を`)
+//   - `<n/x> + ni/no -> んい/んお`                                        (`に`/`の`)
+//   - `<t/d/s/c/w> + ha -> てゃ/でゃ/しゃ/ちゃ/うぁ`, `z + ha -> ←あ`      (`は`)
+//   - `<l/x> + to -> ltお/xtお`                                           (`と`)
+// `strong` is true when the resulting kana/symbol sequence is virtually never native Japanese.
+@(private = "file")
+romaji_fused_particle_suffix :: proc(
+	bm: ^Key_Boundary_Map,
+	start: u16,
+	end: u16,
+	osurf: string,
+) -> (stem_len: int, split_rune: u16, particle: string, strong: bool, ok: bool) {
+	if bm == nil || end < start + 3 || len(osurf) < 4 || end > bm.n_runes {
+		return 0, 0, "", false, false
+	}
+	r_prev := bm.runes[end - 2]
+	r_last := bm.runes[end - 1]
+	// 1. `<C> + wo` (`を`)
+	if strings.has_suffix(osurf, "wo") {
+		if r_last == 'ぉ' {
+			return len(osurf) - 2, end - 1, "を", true, true
+		}
+		if r_last == 'お' && r_prev == 'w' {
+			return len(osurf) - 2, end - 2, "を", true, true
+		}
+		if strings.has_suffix(osurf, "wwo") && r_prev == 'っ' && r_last == 'を' {
+			return len(osurf) - 2, end - 1, "を", true, true
+		}
+	}
+	// 2. `<n/x> + ni/no` (`に`/`の`)
+	if r_prev == 'ん' {
+		if (strings.has_suffix(osurf, "nni") || strings.has_suffix(osurf, "xni")) && r_last == 'い' {
+			return len(osurf) - 2, end - 1, "に", false, true
+		}
+		if (strings.has_suffix(osurf, "nno") || strings.has_suffix(osurf, "xno")) && r_last == 'お' {
+			return len(osurf) - 2, end - 1, "の", false, true
+		}
+	}
+	// 3. `<t/d/s/c/w/z> + ha` (`は`)
+	if strings.has_suffix(osurf, "ha") {
+		if (strings.has_suffix(osurf, "tha") && r_prev == 'て' && r_last == 'ゃ') ||
+		   (strings.has_suffix(osurf, "dha") && r_prev == 'で' && r_last == 'ゃ') ||
+		   (strings.has_suffix(osurf, "wha") && r_prev == 'う' && r_last == 'ぁ') ||
+		   (strings.has_suffix(osurf, "zha") && r_prev == '←' && r_last == 'あ') {
+			return len(osurf) - 2, end - 1, "は", true, true
+		}
+		if (strings.has_suffix(osurf, "sha") && r_prev == 'し' && r_last == 'ゃ') ||
+		   (strings.has_suffix(osurf, "cha") && r_prev == 'ち' && r_last == 'ゃ') {
+			return len(osurf) - 2, end - 1, "は", false, true
+		}
+	}
+	// 4. `<l/x> + to` (`と`)
+	if (strings.has_suffix(osurf, "lto") || strings.has_suffix(osurf, "xto")) &&
+	   r_prev == 't' && r_last == 'お' {
+		return len(osurf) - 2, end - 2, "と", true, true
+	}
+	return 0, 0, "", false, false
+}
+
 @(private = "file")
 span_has_incomplete_romaji :: proc(s: ^Session, bm: ^Key_Boundary_Map, start: u16, end: u16, has_trail: bool) -> bool {
 	if s.kana_mode {
@@ -891,10 +1001,31 @@ evaluate_typed_span :: proc(
 	frag_frac := f32(n_single) / f32(max(runes_n, 1))
 	lat_nll, lat_cnt := latin_word_nll(full_surf)
 	incomp_romaji := span_has_incomplete_romaji(s, bm, start, end, has_trail)
+	fused_stem_len := 0
+	fused_strong := false
+	has_fused := false
+	if !s.kana_mode && !has_trail {
+		fsl, _, _, fst, fok := romaji_fused_particle_suffix(bm, start, end, full_surf)
+		if fok {
+			fused_stem_len = fsl
+			fused_strong = fst
+			has_fused = true
+		}
+	}
+	stem_nll := lat_nll
+	stem_cnt := lat_cnt
+	if has_fused && fused_stem_len >= MIN_MIXED_SPAN_KEYS {
+		stem_nll, stem_cnt = latin_word_nll(full_surf[:fused_stem_len])
+	}
+	is_single_jp_node := int(prof.node_len[start]) >= runes_n
 	romaji_complete := !s.kana_mode && !incomp_romaji && n_upper == 0 && n_digits == 0 && n_inner == 0 && n_sec == 0
 
 	// Boundary alignment features.
 	left_aligned := prof.seg_boundary[start] || prof.node_bound[start] || start == bm.tail_start
+	after_particle := !s.kana_mode && start > 0 && is_trailing_kana_particle(bm.runes[start - 1]) && bm.bound_key[start] >= 0
+	if after_particle {
+		left_aligned = true
+	}
 	right_aligned := prof.seg_boundary[end] || prof.node_bound[end] || end == bm.n_runes
 	before_particle := end < bm.n_runes && (is_trailing_kana_particle(bm.runes[end]) || bm.voiced_rune[end])
 	if before_particle {
@@ -979,8 +1110,18 @@ evaluate_typed_span :: proc(
 		}
 	} else {
 		// Romaji mode: letters are normal Japanese input!
-		// Trigger on incomplete Romaji, capitals, digits, inner symbols, or clearly poor Japanese.
+		// Trigger on incomplete Romaji, capitals, digits, inner symbols, fused Romaji
+		// consonant+particle merges, clearly poor Japanese, or long multi-node English runs.
+		fused_right_ok := right_aligned || (has_fused && end > start + 1 && prof.node_bound[end - 1])
 		if incomp_romaji || (n_upper > 0 && !swallows_clean_tail && !swallows_clean_head) || n_digits > 0 || n_inner > 0 || n_sec > 0 {
+			passes_skip = true
+		} else if fused_strong && left_aligned && fused_right_ok && stem_cnt >= MIXED_ROMAJI_FUSED_STRONG_MIN_STEM && stem_nll <= MIXED_ROMAJI_FUSED_STRONG_MAX_NLL && (avg_jp_cost >= MIXED_ROMAJI_FUSED_STRONG_AVG_COST || max_jp_cost >= MIXED_ROMAJI_FUSED_STRONG_MAX_COST) {
+			passes_skip = true
+		} else if has_fused && !is_single_jp_node && left_aligned && fused_right_ok && stem_cnt >= MIXED_ROMAJI_FUSED_WEAK_MIN_STEM &&
+		          ((avg_jp_cost >= MIXED_ROMAJI_FUSED_WEAK_COST_MOD && stem_nll <= MIXED_ROMAJI_FUSED_WEAK_NLL_TIGHT) || (avg_jp_cost >= MIXED_ROMAJI_FUSED_WEAK_COST_HIGH && stem_nll <= MIXED_ROMAJI_FUSED_WEAK_NLL_MOD)) {
+			passes_skip = true
+		} else if !is_single_jp_node && left_aligned && right_aligned && n_letters == L && L >= MIXED_ROMAJI_LONG_MIN_KEYS &&
+		          ((avg_jp_cost >= MIXED_ROMAJI_LONG_COST_LOW && lat_nll <= MIXED_ROMAJI_LONG_NLL_TIGHT) || (avg_jp_cost >= MIXED_ROMAJI_LONG_COST_MID && lat_nll <= MIXED_ROMAJI_LONG_NLL_MID) || (avg_jp_cost >= MIXED_ROMAJI_LONG_COST_HIGH && lat_nll <= MIXED_ROMAJI_LONG_NLL_LOOSE)) {
 			passes_skip = true
 		} else if (avg_jp_cost >= MIXED_ROMAJI_JP_COST_BAD || has_fb) && left_aligned && right_aligned && lat_cnt >= 3 && lat_nll <= MIXED_KANA_LATIN_MAX_NLL {
 			passes_skip = true
@@ -1107,7 +1248,7 @@ Typed_Lattice_Edge :: struct {
 @(private = "file")
 NODE_FLAG_TYPED_MIXED :: lattice.NODE_FLAG_FIXED // marks typed edges in mixed lattice
 
-@(private = "file")
+@(private = "package")
 particle_pos_id :: proc(e: ^Engine, particle: string) -> (lid: u16, rid: u16) {
 	if e == nil || !dict_loaded(e.dict) || len(particle) == 0 {
 		return 0, 0
@@ -1124,6 +1265,10 @@ particle_pos_id :: proc(e: ^Engine, particle: string) -> (lid: u16, rid: u16) {
 		return 0, 0
 	}
 	val_buf: [dictfile.MAX_COMPACT_STR_BYTES]u8
+	best_lid := u16(0)
+	best_rid := u16(0)
+	best_score := max(i32)
+	has_best := false
 	for ti := sp.start; ti < sp.start + sp.count; ti += 1 {
 		tok, tok_ok := dictfile.token_at(v, ti)
 		if !tok_ok || u32(tok.lid) >= v.pos_count || u32(tok.rid) >= v.pos_count {
@@ -1131,10 +1276,16 @@ particle_pos_id :: proc(e: ^Engine, particle: string) -> (lid: u16, rid: u16) {
 		}
 		val_str, val_ok := dictfile.read_value(v, tok.value_idx, val_buf[:])
 		if val_ok && val_str == particle {
-			return tok.lid, tok.rid
+			sc := i32(tok.cost) + i32(dictfile.edge_cost(v, e.unknown_pos, tok.lid))
+			if !has_best || sc < best_score {
+				best_score = sc
+				best_lid = tok.lid
+				best_rid = tok.rid
+				has_best = true
+			}
 		}
 	}
-	return 0, 0
+	return best_lid, best_rid
 }
 
 // Run `Engine`'s Viterbi + backward A* lattice search with extra `typed_edges` added alongside
@@ -1395,9 +1546,11 @@ session_model_reading :: proc(s: ^Session, buf: []u8) -> string {
 	bm_ptr: ^Key_Boundary_Map = &bm if bm_ok else nil
 	spans: [MAX_DECIDED_MIXED]Mixed_Span
 	sn := 0
-	for i in 0 ..< min(s.decided_mixed_count, MAX_DECIDED_MIXED) {
+	dec_n := min(s.decided_mixed_count, MAX_DECIDED_MIXED)
+	dec_slice := s.decided_mixed[:dec_n]
+	for i in 0 ..< dec_n {
 		sp := s.decided_mixed[i]
-		if session_mixed_span_matches_typed(s, bm_ptr, &sp) {
+		if session_mixed_span_matches_typed(s, bm_ptr, &sp, dec_slice) {
 			spans[sn] = sp
 			sn += 1
 		}
@@ -2507,7 +2660,7 @@ build_mixed_candidates :: proc(
 		if !span_cache_record(&seen_spans, {sp}) {
 			continue
 		}
-		mc, mok, merr := build_mixed_cand_from_spans(s, {sp}, ev.evidence, allocator)
+		mc, mok, merr := build_mixed_cand_from_spans(s, {sp}, min(ev.evidence, MIXED_DIRECT_SYNTH_MAX_SCORE), allocator)
 		if merr != .None { return {}, merr }
 		if mok {
 			_, added := append_mixed_cand_unique(&set, &mc)
@@ -3061,11 +3214,12 @@ build_mixed_candidates :: proc(
 		}
 	}
 
-	// Pass B2 (Romaji mode only): recover Romaji particle merges across all candidates currently
-	// in `set` (including whole-composition spans from Guarantee #3):
-	//   2c. `<consonant> + wo` (`を`)
-	//   2d. `<word ending in n> + ni/no` (`に`/`の`)
-	//   2e. `<word ending in t/d/s/c/w> + ha` (`てゃ`/`でゃ`/`しゃ`/`ちゃ`/`うぁ` -> stem + `は`)
+	// Pass B2 (Romaji mode only): recover all Romaji consonant+particle merges across all
+	// candidates currently in `set` (including whole-composition spans from Guarantee #3):
+	//   2c. `<C> + wo` (`を`: `*ぉ`, `lwお/xwお`, `wwo -> っを`)
+	//   2d. `<n/x> + ni/no` (`に`/`の`: `んい`/`んお`, both fused and across boundary)
+	//   2e. `<t/d/s/c/w/z> + ha` (`は`: `てゃ/でゃ/しゃ/ちゃ/うぁ/←あ`)
+	//   2f. `<l/x> + to` (`と`: `ltお/xtお`)
 	if !s.kana_mode {
 		n_before_romaji_part := set.count
 		for ci in 0 ..< n_before_romaji_part {
@@ -3075,165 +3229,77 @@ build_mixed_candidates :: proc(
 			}
 			for si in 0 ..< c_spans_n {
 				orig_sp := set.cands[ci].spans[si]
-				if !is_ascii_mixed_span(&orig_sp) {
+				if !is_ascii_mixed_span(&orig_sp) || orig_sp.surf_len < 3 {
 					continue
 				}
-				// 2c. Romaji `<consonant> + wo` particle recovery: handles BOTH `kwo/gwo/two/swo -> くぉ/ぐぉ/とぉ/すぉ`
-				//     AND `lwo/xwo -> lwお/xwお` while preserving any other spans in the candidate!
-				if orig_sp.end >= orig_sp.start + 3 && orig_sp.surf_len >= 4 {
-					osurf := string(orig_sp.surf_buf[:orig_sp.surf_len])
-					if strings.has_suffix(osurf, "wo") {
-						wo_start := u16(0)
-						if bm.runes[orig_sp.end - 1] == 'ぉ' {
-							wo_start = orig_sp.end - 1
-						} else if bm.runes[orig_sp.end - 1] == 'お' && orig_sp.end >= orig_sp.start + 3 && bm.runes[orig_sp.end - 2] == 'w' {
-							wo_start = orig_sp.end - 2
-						}
-						if wo_start > orig_sp.start {
-							stem := osurf[:len(osurf) - 2]
-							if len(stem) >= MIN_MIXED_SPAN_KEYS {
-								wo_lid, wo_rid := particle_pos_id(s.eng, "を")
-								alt_spans: [MAX_MIXED_SPANS_PER_CAND]Mixed_Span
-								an := 0
-								for k in 0 ..< c_spans_n {
-									if k == si {
-										p := s.eng.number_pos if is_all_digits_surface(stem) else s.eng.unknown_pos
-										sp_stem := Mixed_Span{start = orig_sp.start, end = wo_start, surf_len = u8(len(stem)), lid = p, rid = p}
-										copy(sp_stem.surf_buf[:len(stem)], transmute([]u8)stem)
-										alt_spans[an] = sp_stem
-										an += 1
-										sp_wo := Mixed_Span{start = wo_start, end = orig_sp.end, surf_len = u8(len("を")), lid = wo_lid, rid = wo_rid}
-										copy(sp_wo.surf_buf[:len("を")], transmute([]u8)string("を"))
-										alt_spans[an] = sp_wo
-										an += 1
-									} else {
-										alt_spans[an] = set.cands[ci].spans[k]
-										an += 1
-									}
-								}
-								gscore := f32(17.1)
-								if !promote_existing_span_set(&set, &guaranteed_protected, alt_spans[:an], gscore, true) &&
-								   find_replace_slot(&set, &guaranteed_protected, gscore) >= 0 && span_cache_record(&seen_spans, alt_spans[:an]) {
-									mc, mok, merr := build_mixed_cand_from_spans(s, alt_spans[:an], gscore, allocator, &bm)
-									if merr != .None { return {}, merr }
-									if mok { add_guaranteed(&set, &mc, &guaranteed_protected, &seen_spans, true) }
-								}
-							}
-						}
-					}
-				}
-				// 2d. Romaji `<word ending in n> + ni/no` particle recovery: `pythonni -> pytほんい`,
-				//     `pythonno -> pytほんお` where `nn -> ん` consumed the word's trailing `n` together
-				//     with the particle's initial `n`.
-				if orig_sp.surf_len >= 3 {
-					osurf := string(orig_sp.surf_buf[:orig_sp.surf_len])
-					stem := ""
-					part_str := ""
-					stem_end := u16(0)
-					part_end := u16(0)
-					if orig_sp.end >= orig_sp.start + 3 && len(osurf) >= 4 && bm.runes[orig_sp.end - 2] == 'ん' {
-						if strings.has_suffix(osurf, "nni") && bm.runes[orig_sp.end - 1] == 'い' {
-							stem = osurf[:len(osurf) - 2]
+				osurf := string(orig_sp.surf_buf[:orig_sp.surf_len])
+				stem := ""
+				part_str := ""
+				stem_end := u16(0)
+				part_end := u16(0)
+
+				if fsl, split_r, part_s, _, fok := romaji_fused_particle_suffix(&bm, orig_sp.start, orig_sp.end, osurf); fok {
+					stem = osurf[:fsl]
+					part_str = part_s
+					stem_end = split_r
+					part_end = orig_sp.end
+				} else if orig_sp.end < bm.n_runes && orig_sp.end >= orig_sp.start + 2 && bm.bound_key[orig_sp.end + 1] >= 0 {
+					overlaps_next := (si + 1 < c_spans_n && set.cands[ci].spans[si + 1].start < orig_sp.end + 1)
+					if !overlaps_next && strings.has_suffix(osurf, "nn") && bm.runes[orig_sp.end - 1] == 'ん' {
+						if bm.runes[orig_sp.end] == 'い' {
+							stem = osurf[:len(osurf) - 1]
 							part_str = "に"
-							stem_end = orig_sp.end - 1
-							part_end = orig_sp.end
-						} else if strings.has_suffix(osurf, "nno") && bm.runes[orig_sp.end - 1] == 'お' {
-							stem = osurf[:len(osurf) - 2]
+							stem_end = orig_sp.end
+							part_end = orig_sp.end + 1
+						} else if bm.runes[orig_sp.end] == 'お' {
+							stem = osurf[:len(osurf) - 1]
 							part_str = "の"
-							stem_end = orig_sp.end - 1
-							part_end = orig_sp.end
-						}
-					} else if orig_sp.end < bm.n_runes && orig_sp.end >= orig_sp.start + 2 &&
-					          strings.has_suffix(osurf, "nn") && bm.runes[orig_sp.end - 1] == 'ん' &&
-					          bm.bound_key[orig_sp.end + 1] >= 0 {
-						overlaps_next := (si + 1 < c_spans_n && set.cands[ci].spans[si + 1].start < orig_sp.end + 1)
-						if !overlaps_next {
-							if bm.runes[orig_sp.end] == 'い' {
-								stem = osurf[:len(osurf) - 1]
-								part_str = "に"
-								stem_end = orig_sp.end
-								part_end = orig_sp.end + 1
-							} else if bm.runes[orig_sp.end] == 'お' {
-								stem = osurf[:len(osurf) - 1]
-								part_str = "の"
-								stem_end = orig_sp.end
-								part_end = orig_sp.end + 1
-							}
-						}
-					}
-					if len(stem) >= MIN_MIXED_SPAN_KEYS && len(part_str) > 0 && stem_end > orig_sp.start && part_end > stem_end {
-						p_lid, p_rid := particle_pos_id(s.eng, part_str)
-						alt_spans: [MAX_MIXED_SPANS_PER_CAND]Mixed_Span
-						an := 0
-						for k in 0 ..< c_spans_n {
-							if k == si {
-								p := s.eng.number_pos if is_all_digits_surface(stem) else s.eng.unknown_pos
-								sp_stem := Mixed_Span{start = orig_sp.start, end = stem_end, surf_len = u8(len(stem)), lid = p, rid = p}
-								copy(sp_stem.surf_buf[:len(stem)], transmute([]u8)stem)
-								alt_spans[an] = sp_stem
-								an += 1
-								sp_p := Mixed_Span{start = stem_end, end = part_end, surf_len = u8(len(part_str)), lid = p_lid, rid = p_rid}
-								copy(sp_p.surf_buf[:len(part_str)], transmute([]u8)part_str)
-								alt_spans[an] = sp_p
-								an += 1
-							} else {
-								alt_spans[an] = set.cands[ci].spans[k]
-								an += 1
-							}
-						}
-						gscore := f32(17.1)
-						if !promote_existing_span_set(&set, &guaranteed_protected, alt_spans[:an], gscore, true) &&
-						   find_replace_slot(&set, &guaranteed_protected, gscore) >= 0 && span_cache_record(&seen_spans, alt_spans[:an]) {
-							mc, mok, merr := build_mixed_cand_from_spans(s, alt_spans[:an], gscore, allocator, &bm)
-							if merr != .None { return {}, merr }
-							if mok { add_guaranteed(&set, &mc, &guaranteed_protected, &seen_spans, true) }
+							stem_end = orig_sp.end
+							part_end = orig_sp.end + 1
 						}
 					}
 				}
-				// 2e. Romaji `<word ending in t/d/s/c/w> + ha` (`は`) particle recovery:
-				//     `tha -> てゃ`, `dha -> でゃ`, `sha -> しゃ`, `cha -> ちゃ`, `wha -> うぁ`
-				//     fuse the final consonant with `ha` with no key boundary between them.
-				if orig_sp.end >= orig_sp.start + 3 && orig_sp.surf_len >= 4 {
-					osurf := string(orig_sp.surf_buf[:orig_sp.surf_len])
-					r_prev := bm.runes[orig_sp.end - 2]
-					r_last := bm.runes[orig_sp.end - 1]
-					matched_ha :=
-						(strings.has_suffix(osurf, "tha") && r_prev == 'て' && r_last == 'ゃ') ||
-						(strings.has_suffix(osurf, "dha") && r_prev == 'で' && r_last == 'ゃ') ||
-						(strings.has_suffix(osurf, "sha") && r_prev == 'し' && r_last == 'ゃ') ||
-						(strings.has_suffix(osurf, "cha") && r_prev == 'ち' && r_last == 'ゃ') ||
-						(strings.has_suffix(osurf, "wha") && r_prev == 'う' && r_last == 'ぁ')
-					if matched_ha {
-						stem := osurf[:len(osurf) - 2]
-						ha_start := orig_sp.end - 1
-						if len(stem) >= MIN_MIXED_SPAN_KEYS && ha_start > orig_sp.start {
-							ha_lid, ha_rid := particle_pos_id(s.eng, "は")
-							alt_spans: [MAX_MIXED_SPANS_PER_CAND]Mixed_Span
-							an := 0
-							for k in 0 ..< c_spans_n {
-								if k == si {
-									p := s.eng.number_pos if is_all_digits_surface(stem) else s.eng.unknown_pos
-									sp_stem := Mixed_Span{start = orig_sp.start, end = ha_start, surf_len = u8(len(stem)), lid = p, rid = p}
-									copy(sp_stem.surf_buf[:len(stem)], transmute([]u8)stem)
-									alt_spans[an] = sp_stem
-									an += 1
-									sp_ha := Mixed_Span{start = ha_start, end = orig_sp.end, surf_len = u8(len("は")), lid = ha_lid, rid = ha_rid}
-									copy(sp_ha.surf_buf[:len("は")], transmute([]u8)string("は"))
-									alt_spans[an] = sp_ha
-									an += 1
-								} else {
-									alt_spans[an] = set.cands[ci].spans[k]
-									an += 1
-								}
+
+				if len(stem) >= MIN_MIXED_SPAN_KEYS && len(part_str) > 0 && stem_end > orig_sp.start && part_end > stem_end {
+					p_lid, p_rid := particle_pos_id(s.eng, part_str)
+					alt_spans: [MAX_MIXED_SPANS_PER_CAND]Mixed_Span
+					an := 0
+					for k in 0 ..< c_spans_n {
+						if k == si {
+							p := s.eng.number_pos if is_all_digits_surface(stem) else s.eng.unknown_pos
+							sp_stem := Mixed_Span{
+								start           = orig_sp.start,
+								end             = stem_end,
+								surf_len        = u8(len(stem)),
+								lid             = p,
+								rid             = p,
+								romaji_complete = orig_sp.romaji_complete,
 							}
-							gscore := f32(17.1)
-							if !promote_existing_span_set(&set, &guaranteed_protected, alt_spans[:an], gscore, true) &&
-							   find_replace_slot(&set, &guaranteed_protected, gscore) >= 0 && span_cache_record(&seen_spans, alt_spans[:an]) {
-								mc, mok, merr := build_mixed_cand_from_spans(s, alt_spans[:an], gscore, allocator, &bm)
-								if merr != .None { return {}, merr }
-								if mok { add_guaranteed(&set, &mc, &guaranteed_protected, &seen_spans, true) }
+							copy(sp_stem.surf_buf[:len(stem)], transmute([]u8)stem)
+							alt_spans[an] = sp_stem
+							an += 1
+							sp_p := Mixed_Span{
+								start           = stem_end,
+								end             = part_end,
+								surf_len        = u8(len(part_str)),
+								lid             = p_lid,
+								rid             = p_rid,
+								romaji_complete = orig_sp.romaji_complete,
 							}
+							copy(sp_p.surf_buf[:len(part_str)], transmute([]u8)part_str)
+							alt_spans[an] = sp_p
+							an += 1
+						} else {
+							alt_spans[an] = set.cands[ci].spans[k]
+							an += 1
 						}
+					}
+					gscore := f32(17.1)
+					if !promote_existing_span_set(&set, &guaranteed_protected, alt_spans[:an], gscore, true) &&
+					   find_replace_slot(&set, &guaranteed_protected, gscore) >= 0 && span_cache_record(&seen_spans, alt_spans[:an]) {
+						mc, mok, merr := build_mixed_cand_from_spans(s, alt_spans[:an], gscore, allocator, &bm)
+						if merr != .None { return {}, merr }
+						if mok { add_guaranteed(&set, &mc, &guaranteed_protected, &seen_spans, true) }
 					}
 				}
 			}
@@ -3673,6 +3739,20 @@ candidate_keeps_word_whole :: proc(
 				   !is_ascii_mixed_span(&shorter.spans[si + 1]) {
 					continue
 				}
+				// Leading particle guard (Romaji mode): NEVER override when the ONLY difference is
+				// swallowing 1 leading kana particle at `sp_l.start` after preceding Japanese
+				// (`にcodereview` vs `に`+`codereview`, `todatabase` vs `と`+`database`).
+				// Restricted to Romaji mode because in Kana mode `s/f/i/k/m` are ordinary English letters.
+				if !s.kana_mode && use_particle_guard && sp_l.start > 0 && sp_l.start + 1 == sp_s.start && sp_l.end == sp_s.end {
+					b0 := int(s.rune_offs[sp_l.start])
+					b1 := int(s.rune_offs[sp_l.start + 1])
+					if b0 >= 0 && b1 > b0 && b1 <= len(rd) {
+						first_r, _ := utf8.decode_rune_in_string(rd[b0:b1])
+						if is_trailing_kana_particle(first_r) {
+							continue
+						}
+					}
+				}
 				// Particle guard (Point 4): NEVER override when the ONLY difference is
 				// swallowing 1 trailing rune at `sp_s.end` that is a kana particle, unless
 				// `sp_l` itself is immediately followed by a trailing Japanese particle (not
@@ -3948,9 +4028,10 @@ session_apply_mixed_decision :: proc(
 	bm, bm_ok := extract_key_boundaries(s, s.settled_end)
 	bm_ptr: ^Key_Boundary_Map = &bm if bm_ok else nil
 	span_n := min(win.span_count, MAX_DECIDED_MIXED)
+	win_slice := win.spans[:span_n]
 	for i in 0 ..< span_n {
 		sp := win.spans[i]
-		if !session_mixed_span_matches_typed(s, bm_ptr, &sp) {
+		if !session_mixed_span_matches_typed(s, bm_ptr, &sp, win_slice) {
 			return false, .None
 		}
 		for j in i + 1 ..< span_n {

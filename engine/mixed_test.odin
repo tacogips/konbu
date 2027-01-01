@@ -26,6 +26,11 @@ build_mixed_test_dict :: proc() -> Sess_Mock_Dict {
 		{"うごく", "動く", 3, 3, 1200},
 		{"かえる", "変える", 3, 3, 1200},
 		{"つかう", "使う", 3, 3, 1200},
+		{"つかう", "つかう", 3, 3, 1250},
+		{"つかう", "遣う", 3, 3, 1300},
+		{"つかう", "仕う", 3, 3, 1350},
+		{"この", "子の", 3, 3, 950},
+		{"この", "此の", 3, 3, 1000},
 		{"きょう", "今日", 3, 3, 1000},
 		{"てんき", "天気", 3, 3, 1100},
 		{"いい", "いい", 3, 3, 900},
@@ -1697,4 +1702,467 @@ test_mixed_homophone_preservation_pass_d_and_model_reading :: proc(t: ^testing.T
 	}
 	dec2 := decide_mixed_candidate(&s, &set2, scores2[:set2.count + 1], "", "")
 	testing.expect(t, dec2.accept && dec2.winner_idx == idx2_chop)
+}
+
+@(test)
+test_mixed_romaji_long_words_and_fused_particles :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		// Natural Japanese words & particles
+		{"この", "この", 3, 3, 900},
+		{"これ", "これ", 3, 3, 900},
+		{"ともだち", "友達", 3, 3, 900},
+		{"さだまさし", "貞昌氏", 3, 3, 800},
+		{"さだまさし", "さだまさし", 3, 3, 1800},
+		{"とも", "友", 3, 3, 1000},
+		{"にとりんぐ", "ニトリング", 3, 3, 2500},
+		{"は", "は", 5, 5, 600},
+		{"が", "が", 5, 5, 600},
+		{"を", "を", 5, 5, 600},
+		{"に", "に", 5, 5, 600},
+		{"の", "の", 5, 5, 600},
+		{"と", "と", 5, 5, 600},
+		{"も", "も", 5, 5, 600},
+		{"で", "で", 5, 5, 600},
+		{"つかう", "使う", 3, 3, 1200},
+		{"つかう", "つかう", 3, 3, 1250},
+		{"つかう", "遣う", 3, 3, 1300},
+		{"つかう", "仕う", 3, 3, 1350},
+		{"この", "子の", 3, 3, 950},
+		{"この", "此の", 3, 3, 1000},
+		{"みる", "見る", 3, 3, 1200},
+		{"せつめい", "説明", 3, 3, 1200},
+		{"おせつめい", "お説明", 3, 3, 1400},
+		{"まとめる", "まとめる", 3, 3, 1100},
+		{"はやい", "速い", 3, 3, 1200},
+		{"です", "です", 5, 5, 800},
+		// Single-node long Japanese word with poor-but-below-4200 per-rune cost (21000/6 = 3500 >= 3400, < 4200)
+		// and English-like Romaji trigrams: must stay spared ONLY because `!is_single_jp_node`.
+		{"もにたりんぐ", "モニタリング", 3, 3, 21000},
+		// Multi-node moderate per-rune cost fragments (< MIXED_ROMAJI_JP_COST_BAD = 4200) for:
+		// - `debugwo` (`でぶぐぉ`, L=7 < 8, stem_cnt=5 < 6, per-rune cost 5600/2 = 2800): tests strong-fused gate alone.
+		{"でぶ", "デブ", 1, 1, 5600},
+		{"ぐぉ", "ぐぉ", 1, 1, 5600},
+		// - `seasonno` (`せあそんお` + `せつめい`, stem `season` has 6 letters so `seasonn` L=7 < 8
+		//   misses longgate, and `おせつめい` clears `right_aligned` at `end` so ONLY weakfused passes):
+		{"せあ", "セア", 1, 1, 5600},
+		{"そん", "損", 1, 1, 5600},
+		// - `recommendation` (`れこっめんだちおん`, per-rune cost 2800 < 4200): tests long-word
+		//   multi-node gate (`recommendation`+`を`) and weak-fused gate (`recommendation`+`の`).
+		{"れこ", "レコ", 1, 1, 5600},
+		{"っ", "っ", 1, 1, 2800},
+		{"めん", "麺", 1, 1, 5600},
+		{"だち", "立ち", 1, 1, 5600},
+		{"おん", "音", 1, 1, 5600},
+		// - `ともだちとdatabase` (`と`+`だ` fused into 2-rune `戸田` so `node_bound` at `だ` is false;
+		//   per-rune avg on `だたばせ` = (1200+3200+3200+3200)/4 = 2700 < 4200): tests `after_particle`.
+		{"とだ", "戸田", 3, 3, 2400},
+		{"たば", "束", 1, 1, 6400},
+		{"せ", "背", 1, 1, 3200},
+	}
+	rom := make([dynamic]Sess_Mock_Romaji, 0, len(STANDARD_TEST_ROMAJI) + 18)
+	defer delete(rom)
+	for r in STANDARD_TEST_ROMAJI {
+		append(&rom, r)
+	}
+	append(&rom, Sess_Mock_Romaji{"gwo", "ぐぉ", ""})
+	append(&rom, Sess_Mock_Romaji{"two", "とぉ", ""})
+	append(&rom, Sess_Mock_Romaji{"kwo", "くぉ", ""})
+	append(&rom, Sess_Mock_Romaji{"ww", "っ", "w"})
+	append(&rom, Sess_Mock_Romaji{"www", "w", "ww"})
+	append(&rom, Sess_Mock_Romaji{"xn", "ん", ""})
+	append(&rom, Sess_Mock_Romaji{"ltu", "っ", ""})
+	append(&rom, Sess_Mock_Romaji{"xtu", "っ", ""})
+	append(&rom, Sess_Mock_Romaji{"le", "ぇ", ""})
+	append(&rom, Sess_Mock_Romaji{"zh", "←", ""})
+	append(&rom, Sess_Mock_Romaji{"tha", "てゃ", ""})
+	append(&rom, Sess_Mock_Romaji{"dha", "でゃ", ""})
+	append(&rom, Sess_Mock_Romaji{"wha", "うぁ", ""})
+	append(&rom, Sess_Mock_Romaji{"vi", "ゔぃ", ""})
+	append(&rom, Sess_Mock_Romaji{"di", "でぃ", ""})
+	append(&rom, Sess_Mock_Romaji{"-", "ー", ""})
+
+	md := build_sess_mock_dict(entries[:], rom[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	testing.expect_value(t, eerr, runtime.Allocator_Error.None)
+	defer destroy(&eng)
+
+	// 1. All Romaji consonant+particle fusions recover, apply cleanly through
+	//    `session_apply_mixed_decision`, preserve `session_check_invariant`, keep working
+	//    when typing continues, and prune cleanly on Backspace.
+	for tc in ([?][3]string{
+		{"konotrainingwotukau", "このtrainingを使う", "このtrainingをつかう"},
+		{"konocodereviewwotukau", "このcodereviewを使う", "このcodereviewをつかう"},
+		{"konoappendixnimatomeru", "このappendixにまとめる", "このappendixにまとめる"},
+		{"konocheckboxnosetumei", "このcheckboxの説明", "このcheckboxのせつめい"},
+		{"konographvizhahayai", "このgraphvizは速い", "このgraphvizははやい"},
+		{"konoprotocoltomiru", "このprotocolと見る", "このprotocolとみる"},
+		{"konocheckboxtomiru", "このcheckboxと見る", "このcheckboxとみる"},
+		{"konorusthahayai", "このrustは速い", "このrustははやい"},
+		{"konopythonnosetumei", "このpythonの説明", "このpythonのせつめい"},
+	}) {
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+
+		for ch in tc[0] {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		testing.expectf(t, !set.skipped, "must not skip %s", tc[0])
+
+		win_i := -1
+		for i in 0 ..< set.count {
+			if set.cands[i].surface == tc[1] {
+				win_i = i
+				break
+			}
+		}
+		testing.expectf(t, win_i >= 0, "expected %s in candidates for %s", tc[1], tc[0])
+		if win_i >= 0 {
+			changed, aerr := session_apply_mixed_decision(&s, &set, Mixed_Decision{accept = true, winner_idx = win_i})
+			testing.expect_value(t, aerr, Error.None)
+			testing.expectf(t, changed, "session_apply_mixed_decision must accept coupled pair for %s", tc[0])
+			testing.expect_value(t, s.decided_mixed_count, 2)
+
+			inv_ok, inv_err := session_check_invariant(&s)
+			testing.expectf(t, inv_ok, "invariant failed after apply for %s: %v", tc[0], inv_err)
+
+			rd_buf: [256]u8
+			testing.expect_value(t, session_model_reading(&s, rd_buf[:]), tc[2])
+
+			// Typing more Japanese after the coupled span preserves it and stays invariant-valid.
+			for ch in string("desu") {
+				_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+			}
+			inv_ok2, inv_err2 := session_check_invariant(&s)
+			testing.expectf(t, inv_ok2, "invariant failed after continuation for %s: %v", tc[0], inv_err2)
+			testing.expect_value(t, s.decided_mixed_count, 2)
+
+			// Backspacing all the way back past the recovered particle keeps invariant valid.
+			for _ in 0 ..< 10 {
+				_, _ = session_key(&s, Key{kind = .Backspace})
+				inv_ok3, inv_err3 := session_check_invariant(&s)
+				testing.expectf(t, inv_ok3, "invariant failed after backspace for %s: %v", tc[0], inv_err3)
+			}
+		}
+	}
+
+	// 2. Negative check: a forged ASCII stem paired with a synthetic particle MUST be rejected.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("konotrainingwotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		bm, bm_ok := extract_key_boundaries(&s, s.settled_end)
+		testing.expect(t, bm_ok)
+		fake_stem := Mixed_Span{start = 2, end = 8, surf_len = 8}
+		copy(fake_stem.surf_buf[:8], transmute([]u8)string("forgedxx"))
+		part_wo := Mixed_Span{start = 8, end = 9, surf_len = u8(len("を"))}
+		copy(part_wo.surf_buf[:len("を")], transmute([]u8)string("を"))
+		pair := [2]Mixed_Span{fake_stem, part_wo}
+		testing.expect(t, !session_mixed_span_matches_typed(&s, &bm, &pair[0], pair[:]))
+	}
+
+	// 3a. Strong fused-particle skip gate alone: `debugwo` (`でぶぐぉ`, L=7 < 8, stem_cnt=5 < 6,
+	//     avg_jp_cost=2800 < 4200) can ONLY pass via the strong-fused gate. Because `でぶぐぉ`
+	//     is complete-kana Romaji, Pass B2 preserves `romaji_complete = true` on both recovered
+	//     spans so `decide_mixed_candidate` enforces `MIXED_ROMAJI_COMPLETE_MARGIN` (1.5).
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("konodebugwotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		testing.expect(t, !set.skipped)
+		found_idx := -1
+		for i in 0 ..< set.count {
+			if set.cands[i].surface == "このdebugを使う" {
+				found_idx = i
+				break
+			}
+		}
+		testing.expect(t, found_idx >= 0)
+		if found_idx >= 0 {
+			testing.expect(t, set.cands[found_idx].romaji_complete)
+			scores: [len(set.cands) + 1]model.Score
+			scores[0] = model.Score{log_prob = -10.0, has_kkc_log_prob = true}
+			for i in 0 ..< set.count {
+				lp := f32(-20.0)
+				if i == found_idx { lp = -9.0 } // +1.0 > INCOMP(0.5), <= COMPLETE(1.5)
+				scores[i + 1] = model.Score{log_prob = lp, has_kkc_log_prob = true}
+			}
+			dec_low := decide_mixed_candidate(&s, &set, scores[:set.count + 1], "", "")
+			testing.expect(t, !dec_low.accept)
+			scores[found_idx + 1] = model.Score{log_prob = -8.0, has_kkc_log_prob = true} // +2.0 > 1.5
+			dec_hi := decide_mixed_candidate(&s, &set, scores[:set.count + 1], "", "")
+			testing.expect(t, dec_hi.accept && dec_hi.winner_idx == found_idx)
+		}
+	}
+
+	// 3b. Weak fused-particle skip gate alone: `seasonnosetumei` (`せあそん` + `おせつめい`, where
+	//     `seasonn` has L=7 < 8 so it misses the long-word gate, `おせつめい` clears `right_aligned`
+	//     at `end` while `fused_right_ok` is true via `node_bound[end-1]`, and avg_jp_cost < 4200)
+	//     can ONLY pass via the weak-fused gate.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("seasonnosetumei") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		testing.expect(t, !set.skipped)
+		found := false
+		for i in 0 ..< set.count {
+			if set.cands[i].surface == "seasonの説明" {
+				found = true
+				break
+			}
+		}
+		testing.expect(t, found)
+	}
+
+	// 3c. Long multi-node complete-kana skip gate alone: `recommendation`+`を` (no fusion,
+	//     avg_jp_cost=2800 < 4200, L=14 >= 8) can ONLY pass via the long-word gate.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("konorecommendationwotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		testing.expect(t, !set.skipped)
+		found := false
+		for i in 0 ..< set.count {
+			if set.cands[i].surface == "このrecommendationを使う" {
+				found = true
+				break
+			}
+		}
+		testing.expect(t, found)
+	}
+
+	// 3d. Single-node Japanese protection (`!is_single_jp_node`): `もにたりんぐ` (`モニタリング`)
+	//     has L=11 >= 8, low English trigram NLL, and moderate cost 2800 >= 2600; it MUST stay
+	//     spared solely because it is a single dictionary node.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("konomonitaringuwotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		testing.expect(t, set.skipped)
+	}
+
+	// 4. `particle_pos_id` picks the noun-following particle POS minimizing `cost + edge_cost(unknown_pos, lid)`,
+	//    even when a higher-connection-cost entry for the same particle appears earlier in the dictionary.
+	{
+		p_entries := [?]Sess_Mock_Entry{
+			{"の", "の", 1, 1, 0},   // bad POS first (same cost=0, bad conn from unknown_pos=3)
+			{"の", "の", 5, 5, 0},   // good particle POS second (low conn from unknown_pos=3)
+		}
+		pmd := build_sess_mock_dict(p_entries[:], rom[:])
+		defer sess_mock_destroy(&pmd)
+		pos_cnt := pmd.view.pos_count
+		pmd.view.connections[u32(3) * pos_cnt + u32(1)] = 9000
+		pmd.view.connections[u32(3) * pos_cnt + u32(5)] = 200
+		peng, peerr := init(pmd.view)
+		testing.expect_value(t, peerr, runtime.Allocator_Error.None)
+		defer destroy(&peng)
+		peng.unknown_pos = 3
+		plid, prid := particle_pos_id(&peng, "の")
+		testing.expect_value(t, plid, u16(5))
+		testing.expect_value(t, prid, u16(5))
+	}
+
+	// 5. Model-chosen word before `と` + English stays pinned even when `と` was part of a
+	//    straddled display segment (`とも` = `友` split by `monitoring`): `さだまさし` must not
+	//    revert to dictionary top-1 `貞昌氏`.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("sadamasashitomonitaringuwomiru") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		s.comp.has_result = true
+		clear_session_segs(&s.display_segs, s.allocator)
+		mk_seg :: proc(a: runtime.Allocator, st, en: u16, rd, sf: string) -> Session_Segment {
+			r, _ := strings.clone(rd, a)
+			v, _ := strings.clone(sf, a)
+			return Session_Segment{start = st, end = en, reading = r, surface = v, first_lid = 3, last_rid = 3}
+		}
+		// Reading: さだまさし[0,5) と[5,6) も[6,7) にたりんぐ[7,12) を[12,13) みる[13,15)
+		append(&s.display_segs, mk_seg(s.allocator, 0, 5, "さだまさし", "さだまさし"))
+		append(&s.display_segs, mk_seg(s.allocator, 5, 7, "とも", "友"))
+		append(&s.display_segs, mk_seg(s.allocator, 7, 12, "にたりんぐ", "にたりんぐ"))
+		append(&s.display_segs, mk_seg(s.allocator, 12, 13, "を", "を"))
+		append(&s.display_segs, mk_seg(s.allocator, 13, 15, "みる", "見る"))
+
+		sp_en := Mixed_Span{start = 6, end = 12, surf_len = 10, lid = eng.unknown_pos, rid = eng.unknown_pos}
+		copy(sp_en.surf_buf[:10], transmute([]u8)string("monitoring"))
+		mc, mok, merr := build_mixed_cand_from_spans(&s, {sp_en}, 17.1, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		testing.expect(t, mok)
+		defer free_single_mixed_cand(&mc, context.allocator)
+		testing.expect_value(t, mc.surface, "さだまさしとmonitoringを見る")
+	}
+
+	// 6. Fallback direct-synthesis score cap (`MIXED_DIRECT_SYNTH_MAX_SCORE`): when incomplete-Romaji
+	//    fragments (`deeplearningwo`) have raw `ev.evidence > 17.1` and fill slots 2..5, capping
+	//    them at 14.5 ensures Pass B2 (`17.1`) can still replace a slot to propose `このdeeplearningを使う`.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("konodeeplearningwotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		found := false
+		for i in 0 ..< set.count {
+			if set.cands[i].surface == "このdeeplearningを使う" {
+				found = true
+				break
+			}
+		}
+		testing.expect(t, found)
+	}
+
+	// 7. Coupled stem lifecycle: dropping the synthetic particle partner via
+	//    `decided_mixed_on_backspace`, `decided_mixed_remove_overlapping`, or pass 2 of
+	//    `decided_mixed_prune_invalid` MUST also drop its coupled ASCII stem.
+	{
+		setup_coupled_training :: proc(t: ^testing.T, eng: ^Engine) -> Session {
+			s, serr := session_init(eng, live = true, model_off = false)
+			testing.expect_value(t, serr, runtime.Allocator_Error.None)
+			s.kana_mode = false
+			for ch in string("konotrainingwotukau") {
+				_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+			}
+			set, merr := build_mixed_candidates(&s, context.allocator)
+			testing.expect_value(t, merr, Error.None)
+			defer free_mixed_candidate_set(&set)
+			win_i := -1
+			for i in 0 ..< set.count {
+				if set.cands[i].surface == "このtrainingを使う" {
+					win_i = i
+					break
+				}
+			}
+			testing.expect(t, win_i >= 0)
+			changed, aerr := session_apply_mixed_decision(&s, &set, Mixed_Decision{accept = true, winner_idx = win_i})
+			testing.expect_value(t, aerr, Error.None)
+			testing.expect(t, changed)
+			testing.expect_value(t, s.decided_mixed_count, 2)
+			return s
+		}
+
+		// 7a. Direct `decided_mixed_on_backspace` at `stem.end` drops both particle and stem.
+		s1 := setup_coupled_training(t, &eng)
+		defer session_destroy(&s1)
+		stem_end := s1.decided_mixed[0].end
+		decided_mixed_on_backspace(&s1, stem_end)
+		testing.expect_value(t, s1.decided_mixed_count, 0)
+
+		// 7b. Direct `decided_mixed_remove_overlapping` hitting only the particle drops stem too.
+		s2 := setup_coupled_training(t, &eng)
+		defer session_destroy(&s2)
+		p_start := s2.decided_mixed[1].start
+		p_end := s2.decided_mixed[1].end
+		decided_mixed_remove_overlapping(&s2, p_start, p_end)
+		testing.expect_value(t, s2.decided_mixed_count, 0)
+
+		// 7c. Pass 2 of `decided_mixed_prune_invalid`: if an overlapping span drops the particle
+		//     after pass 1 already accepted the stem against `orig`, pass 2 drops the orphaned stem.
+		s3 := setup_coupled_training(t, &eng)
+		defer session_destroy(&s3)
+		part_sp := s3.decided_mixed[1]
+		blocker := part_sp
+		blocker.end = part_sp.end + 1 // overlaps `part_sp`, does not match `trainingwo`
+		s3.decided_mixed[1] = blocker
+		s3.decided_mixed[2] = part_sp
+		s3.decided_mixed_count = 3
+		pruned := decided_mixed_prune_invalid(&s3)
+		testing.expect(t, pruned)
+		testing.expect_value(t, s3.decided_mixed_count, 1)
+		testing.expect_value(t, s3.decided_mixed[0].start, blocker.start)
+		bm3, bm3_ok := extract_key_boundaries(&s3, s3.settled_end)
+		testing.expect(t, bm3_ok)
+		testing.expect(t, session_mixed_span_matches_typed(&s3, &bm3, &s3.decided_mixed[0], s3.decided_mixed[:s3.decided_mixed_count]))
+	}
+
+	// 8a. `after_particle` left alignment: when Mozc merges a preceding particle with the first
+	//     kana of a complete-kana English word (`ともだち` + `とだ`=`戸田` + `たば` + `せ`),
+	//     `database` still gets `left_aligned = true` and proposes `友達とdatabaseを使う`.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("tomodachitodatabasewotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		set, merr := build_mixed_candidates(&s, context.allocator)
+		testing.expect_value(t, merr, Error.None)
+		defer free_mixed_candidate_set(&set)
+		testing.expect(t, !set.skipped)
+		found := false
+		for i in 0 ..< set.count {
+			if set.cands[i].surface == "友達とdatabaseを使う" {
+				found = true
+				break
+			}
+		}
+		testing.expect(t, found)
+	}
+
+	// 8b. Leading-particle guard in `candidate_keeps_word_whole`: `todatabase` (`[4,9)`) must NOT
+	//     override `と` + `database` (`[5,9)`) when the only extra rune is a leading particle.
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		testing.expect_value(t, serr, runtime.Allocator_Error.None)
+		defer session_destroy(&s)
+		s.kana_mode = false
+		for ch in string("tomodachitodatabasewotukau") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		sp_short := Mixed_Span{start = 5, end = 9, surf_len = 8}
+		copy(sp_short.surf_buf[:8], transmute([]u8)string("database"))
+		sp_long := Mixed_Span{start = 4, end = 9, surf_len = 10}
+		copy(sp_long.surf_buf[:10], transmute([]u8)string("todatabase"))
+		cand_short := Mixed_Sentence_Cand{surface = "友達とdatabaseを使う", span_count = 1}
+		cand_short.spans[0] = sp_short
+		cand_long := Mixed_Sentence_Cand{surface = "友達todatabaseを使う", span_count = 1}
+		cand_long.spans[0] = sp_long
+		testing.expect(t, !candidate_keeps_word_whole(&s, &cand_short, &cand_long, true))
+	}
 }
