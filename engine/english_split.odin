@@ -659,6 +659,128 @@ split_english_word :: proc(word: string, checker: ^Spell_Checker) -> English_Spl
 	return res
 }
 
+// Surface of `s.display_segs[seg_idx]` in the shown conversion before `.Choose` previewing.
+@(private = "file")
+shown_seg_surface :: proc(s: ^Session, seg_idx: int) -> string {
+	if s.comp.mode == .Choose && s.pre_list_valid && s.pre_list_seg_idx == seg_idx {
+		return s.pre_list_surface
+	}
+	return s.display_segs[seg_idx].surface
+}
+
+// True iff `surf` in the shown conversion consists of ASCII English letters (optionally
+// already split by spaces or hyphens), as opposed to Japanese text or non-letter symbols.
+@(private = "file")
+is_shown_english_letters :: proc "contextless" (surf: string) -> bool {
+	if len(surf) == 0 {
+		return false
+	}
+	has_letter := false
+	for i in 0 ..< len(surf) {
+		c := surf[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			has_letter = true
+		} else if c != ' ' && c != '-' {
+			return false
+		}
+	}
+	return has_letter
+}
+
+// True iff reading span `[span_s, span_e)` covers a complete run of typed letters:
+// each end is either an end of the composition (`0` / `s.comp.reading`) or a border
+// between letters (inside the span) and Japanese/non-letters (outside the span) in the
+// shown conversion. Never returns true for a cut-off part of a longer run of letters.
+@(private = "file")
+span_covers_complete_letter_run :: proc(s: ^Session, span_s: u16, span_e: u16) -> bool {
+	if s == nil || s.comp.reading == 0 || span_s >= span_e || span_e > s.comp.reading {
+		return false
+	}
+	if span_s == 0 && span_e == s.comp.reading {
+		return true
+	}
+	if len(s.display_segs) == 0 {
+		return false
+	}
+	left_ok := (span_s == 0)
+	if !left_ok {
+		prev_i := -1
+		next_i := -1
+		for sg, i in s.display_segs {
+			if sg.end == span_s {
+				prev_i = i
+			}
+			if sg.start == span_s {
+				next_i = i
+			}
+		}
+		if prev_i >= 0 && next_i >= 0 {
+			left_ok = !is_shown_english_letters(shown_seg_surface(s, prev_i)) &&
+				is_shown_english_letters(shown_seg_surface(s, next_i))
+		}
+	}
+	if !left_ok {
+		return false
+	}
+	right_ok := (span_e == s.comp.reading)
+	if !right_ok {
+		prev_i := -1
+		next_i := -1
+		for sg, i in s.display_segs {
+			if sg.end == span_e {
+				prev_i = i
+			}
+			if sg.start == span_e {
+				next_i = i
+			}
+		}
+		if prev_i >= 0 && next_i >= 0 {
+			right_ok = is_shown_english_letters(shown_seg_surface(s, prev_i)) &&
+				!is_shown_english_letters(shown_seg_surface(s, next_i))
+		}
+	}
+	return right_ok
+}
+
+// True iff candidate `c` in `s.seg_cands` is split-eligible and covers a complete run of typed letters.
+@(private = "file")
+seg_cand_covers_complete_letter_run :: proc(s: ^Session, c: Seg_Candidate) -> bool {
+	if s == nil || c.pair_form != 0 || !is_english_split_eligible(c.surface) {
+		return false
+	}
+	if c.whole_comp {
+		return true
+	}
+	if c.span_end > c.span_start {
+		if c.span_split > 0 {
+			return false
+		}
+		return span_covers_complete_letter_run(s, c.span_start, c.span_end)
+	}
+	if s.focused_seg < 0 || s.focused_seg >= len(s.display_segs) {
+		return false
+	}
+	sg := s.display_segs[s.focused_seg]
+	return span_covers_complete_letter_run(s, sg.start, sg.end)
+}
+
+// Every typed key of the composition as one ASCII word, also while the last romaji letters are
+// not kana yet (`machinelearnin` + pending `g`): the word that Space will offer.
+@(private = "file")
+typed_keys_whole :: proc(s: ^Session, buf: []u8) -> (word: string, ok: bool) {
+	if s.typed.overflowed || s.typed.count < ENGLISH_SPLIT_MIN_LEN || s.typed.count > len(buf) {
+		return "", false
+	}
+	for i in 0 ..< s.typed.count {
+		c := s.typed.entries[i].latin
+		if !is_printable_ascii(c) {
+			return "", false
+		}
+		buf[i] = c
+	}
+	return string(buf[:s.typed.count]), true
+}
+
 // Collect unique split-eligible ASCII words present in the current composition (for calm-pause
 // prefetch or Space lookup). Never returns anything in secure fields.
 session_collect_split_targets :: proc(
@@ -692,15 +814,15 @@ session_collect_split_targets :: proc(
 		count^ += 1
 	}
 
-	// 1. In Choose mode, inspect the active candidate list first (covers whole-comp, focused segment,
-	//    and mixed English spans inside Japanese in both Kana and Romaji modes, including decided
-	//    is_typed_ascii segments whose seg_cands[0] has kind == .Homophone).
+	// 1. In Choose mode, inspect only candidates in the active list that cover a complete run
+	//    of typed letters (never cut-off parts of a longer run).
 	if s.comp.mode == .Choose {
 		for c in s.seg_cands {
-			if c.pair_form == 0 && is_english_split_eligible(c.surface) {
+			if seg_cand_covers_complete_letter_run(s, c) {
 				push_word(out_bufs, out_lens, &count, cap_n, c.surface)
 			}
 		}
+		return count
 	}
 
 	// 2. Whole-composition typed ASCII word (including trailing pending romaji during Edit calm pause).
@@ -709,53 +831,15 @@ session_collect_split_targets :: proc(
 		if aw := typed_ascii_word(s); len(aw) >= ENGLISH_SPLIT_MIN_LEN {
 			push_word(out_bufs, out_lens, &count, cap_n, aw)
 		}
-		if tw, _, tok := typed_keys_span(s, 0, s.comp.reading, tbuf[:], min_len = ENGLISH_SPLIT_MIN_LEN); tok {
+		if tw, tok := typed_keys_whole(s, tbuf[:]); tok {
 			push_word(out_bufs, out_lens, &count, cap_n, tw)
 		}
 	}
 
-	// 3. Individual display segments (typed ASCII segments and segment typed spans).
+	// 3. Individual display segments that already show a complete run of letters.
 	for sg in s.display_segs {
-		if sg.is_typed_ascii || is_english_split_eligible(sg.surface) {
+		if is_english_split_eligible(sg.surface) && span_covers_complete_letter_run(s, sg.start, sg.end) {
 			push_word(out_bufs, out_lens, &count, cap_n, sg.surface)
-		}
-		if sw, _, sok := typed_keys_span(s, sg.start, sg.end, tbuf[:], min_len = ENGLISH_SPLIT_MIN_LEN); sok {
-			push_word(out_bufs, out_lens, &count, cap_n, sw)
-		}
-	}
-
-	// 4. Unbroken typed ASCII letter runs inside Japanese (e.g. `このmachinelearningのmodel` during Edit calm pause).
-	if !s.typed.overflowed && s.typed.count >= ENGLISH_SPLIT_MIN_LEN {
-		if bm, bok := extract_key_boundaries(s, s.settled_end); bok {
-			// Check each maximal contiguous run of non-Japanese/raw-ASCII or segment spans.
-			for i := 0; i < len(s.display_segs); i += 1 {
-				sg := s.display_segs[i]
-				if sg.start < s.settled_end {
-					continue
-				}
-				// Extend across adjacent segments while they form a pure ASCII letter run.
-				sbuf: [ENGLISH_SPLIT_MAX_LEN]u8
-				fbuf: [ENGLISH_SPLIT_MAX_LEN]u8
-				best_w := ""
-				best_buf: [ENGLISH_SPLIT_MAX_LEN]u8
-				for j := i; j < len(s.display_segs); j += 1 {
-					end_r := s.display_segs[j].end
-					if end_r <= sg.start {
-						break
-					}
-					w, _, hv, _, wok := extract_span_typed(s, &bm, sg.start, end_r, sbuf[:], fbuf[:], false)
-					if !wok || hv || len(w) > ENGLISH_SPLIT_MAX_LEN {
-						break
-					}
-					if is_english_split_eligible(w) && len(w) > len(best_w) {
-						n := copy(best_buf[:], transmute([]u8)w)
-						best_w = string(best_buf[:n])
-					}
-				}
-				if len(best_w) >= ENGLISH_SPLIT_MIN_LEN {
-					push_word(out_bufs, out_lens, &count, cap_n, best_w)
-				}
-			}
 		}
 	}
 
@@ -808,10 +892,11 @@ session_apply_english_splits :: proc(
 	}
 
 	// Find the matching base candidate in `s.seg_cands` (including decided `is_typed_ascii`
-	// segment candidates whose `kind` is `.Homophone` and `typed_slot == .None`).
+	// segment candidates whose `kind` is `.Homophone` and `typed_slot == .None`),
+	// only when it covers a complete run of typed letters.
 	base_idx := -1
 	for c, i in s.seg_cands {
-		if c.surface == target && c.pair_form == 0 && is_english_split_eligible(c.surface) {
+		if c.surface == target && seg_cand_covers_complete_letter_run(s, c) {
 			base_idx = i
 			break
 		}

@@ -15,8 +15,10 @@ import NS "core:sys/darwin/Foundation"
 import "base:intrinsics"
 import "konbu:core/compose"
 import "konbu:engine"
+import "konbu:model"
 import "konbu:panel"
 import "konbu:settings"
+import "konbu:worker"
 
 @(private = "file")
 build_user_dict_test_mock :: proc() -> Test_Mock_Dict {
@@ -1531,5 +1533,447 @@ test_predict_comp_start_loc_cap_trim_and_own_left_fallback :: proc(t: ^testing.T
 		testing.expect(t, entry.has_context)
 		testing.expect(t, !entry.has_comp_start_loc)
 		testing.expect(t, !entry.comp_start_loc_queried)
+	}
+}
+
+@(private = "file")
+Split_Mock_Model_State :: struct {
+	mu:            sync.Mutex,
+	self_lm_calls: int,
+}
+
+@(private = "file")
+g_split_mock_model: Split_Mock_Model_State
+
+@(private = "file")
+split_mock_model_open :: proc(dir: string, allocator: runtime.Allocator) -> (model.Handle, model.Error) {
+	_ = dir; _ = allocator
+	return model.Handle(&g_split_mock_model), .None
+}
+
+@(private = "file")
+split_mock_model_close :: proc(h: model.Handle) {
+	_ = h
+}
+
+@(private = "file")
+split_mock_model_info :: proc(h: model.Handle) -> model.Info {
+	_ = h
+	return model.Info{name = "split-mock", backend = "mock", max_tokens = 256, rank_deadline_ms = 200}
+}
+
+@(private = "file")
+split_mock_model_score :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []model.Score) -> model.Status {
+	_ = h; _ = cancel
+	st := &g_split_mock_model
+	if !r.self_lm_only {
+		for i in 0 ..< len(r.candidates) {
+			out[i] = model.Score{
+				log_prob         = -5.0 - f32(i),
+				kkc_log_prob     = -5.0 - f32(i),
+				has_kkc_log_prob = true,
+			}
+		}
+		return .Done
+	}
+
+	sync.mutex_lock(&st.mu)
+	st.self_lm_calls += 1
+	sync.mutex_unlock(&st.mu)
+
+	out[0] = model.Score{log_prob = -10.0, kkc_log_prob = 0, has_kkc_log_prob = true}
+	for i in 1 ..< len(r.candidates) {
+		cand := r.candidates[i]
+		if strings.has_suffix(cand, "。") {
+			cand = cand[:len(cand) - len("。")]
+		}
+		lp := f32(-14.0)
+		switch cand {
+		case "machinelearning", "helloworld", "pullrequest", "javascript", "laptop":
+			lp = -7.0 // d = +3.0 > 0.5 -> live English preview visible & letters lead
+		}
+		out[i] = model.Score{log_prob = lp, kkc_log_prob = 0, has_kkc_log_prob = true}
+	}
+	return .Done
+}
+
+@(private = "file")
+split_mock_model_adapter :: proc() -> model.Adapter {
+	return model.Adapter{
+		open  = split_mock_model_open,
+		close = split_mock_model_close,
+		info  = split_mock_model_info,
+		score = split_mock_model_score,
+	}
+}
+
+// 11. IMK key-path regression for the two real-window English splitting faults:
+//     (1) Romaji live mode with `s.english.visible == true` (`machinelearning`, `helloworld`,
+//         `pullrequest`), known words in that state (`javascript`, `laptop`), a late spell
+//         answer (> 30 ms) in that state, and Romaji classic mode with an active model;
+//     (2) Kana mode `machinelearning` + Space offers no splits for cut-off parts (`machine lea`, `machine-lea`).
+@(test)
+test_english_split_imk_romaji_visible_preview_and_kana_no_cutoff :: proc(t: ^testing.T) {
+	extra_entries := [?]Test_Dict_Entry{
+		{"もちそくにみいりいち", "もちそくにみいりいち", 3, 3, 1200}, // `machinelea` (10 JIS kana)
+		{"すみにみき", "すみにみき", 3, 3, 1200},                     // `rning` (5 JIS kana)
+	}
+	extra_romaji := [?]Test_Romaji_Rule{
+		{"ma", "ま", ""}, {"chi", "ち", ""}, {"ne", "ね", ""},
+		{"he", "へ", ""}, {"lo", "ろ", ""}, {"pu", "ぷ", ""},
+		{"qu", "く", ""}, {"ja", "じゃ", ""}, {"va", "ゔぁ", ""},
+		{"to", "と", ""}, {"pe", "ぺ", ""}, {"ce", "せ", ""},
+		{"ga", "が", ""}, {"da", "だ", ""}, {"pa", "ぱ", ""},
+	}
+	md := build_test_mock_dict(extra_entries[:], extra_romaji[:])
+	defer test_mock_dict_destroy(&md)
+	eng, eerr := engine.init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer engine.destroy(&eng)
+
+	g_split_mock_model = {}
+
+	Spell_Key_Mock :: struct {
+		mu:            sync.Mutex,
+		cond:          sync.Cond,
+		block:         bool,
+		guesses_calls: int,
+	}
+	@(static) sm: Spell_Key_Mock
+	sm = {}
+
+	mock_check :: proc(ctx: rawptr, word: string) -> (bool, bool) {
+		m := (^Spell_Key_Mock)(ctx)
+		sync.mutex_lock(&m.mu)
+		for m.block {
+			_ = sync.cond_wait_with_timeout(&m.cond, &m.mu, 5 * time.Millisecond)
+		}
+		sync.mutex_unlock(&m.mu)
+		switch word {
+		case "machine", "learning", "lea", "hello", "world", "pull", "request",
+		     "java", "script", "javascript", "lap", "top", "laptop", "rn", "ing":
+			return true, true
+		}
+		return false, true
+	}
+	mock_guesses :: proc(ctx: rawptr, word: string, out_bufs: [][]u8, out_lens: []int) -> (int, bool) {
+		m := (^Spell_Key_Mock)(ctx)
+		sync.mutex_lock(&m.mu)
+		for m.block {
+			_ = sync.cond_wait_with_timeout(&m.cond, &m.mu, 5 * time.Millisecond)
+		}
+		m.guesses_calls += 1
+		sync.mutex_unlock(&m.mu)
+		switch {
+		case strings.equal_fold(word, "machinelearning"):
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("machine learning"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("machine-learning"))
+			return 2, true
+		case strings.equal_fold(word, "machinelea"):
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("machine lea"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("machine-lea"))
+			return 2, true
+		case strings.equal_fold(word, "helloworld"):
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("hello world"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("hello-world"))
+			return 2, true
+		case strings.equal_fold(word, "pullrequest"):
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("pull request"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("pull-request"))
+			return 2, true
+		case strings.equal_fold(word, "javascript"):
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("JavaScript"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("java script"))
+			return 2, true
+		case strings.equal_fold(word, "laptop"):
+			out_lens[0] = copy(out_bufs[0], transmute([]u8)string("laptop"))
+			out_lens[1] = copy(out_bufs[1], transmute([]u8)string("lap top"))
+			return 2, true
+		}
+		return 0, true
+	}
+
+	testing.expect(t, runtime_init(&eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true))
+	defer runtime_destroy()
+	st := runtime_table()
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = split_mock_model_adapter(), dir = "split-mock", rank_deadline_ms = 200},
+		initial_model_name = "split-mock",
+		use_context        = true,
+		context_range      = model.default_context_range(),
+	}))
+	testing.expect(t, session_table_set_spell_checker(st, engine.Spell_Checker{
+		ctx        = &sm,
+		check_word = mock_check,
+		guesses    = mock_guesses,
+	}, space_wait_ms = 30))
+
+	fc: Fake_Client
+	testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
+	defer fake_client_destroy(&fc)
+	fc.first_rect = Rect{x = 200, y = 400, w = 14, h = 22}
+	c := fake_client_table(&fc)
+
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer { controller_will_close(ctl); release_controller(ctl) }
+	id := controller_session_id(ctl)
+	testing.expect(t, session_set_client_override(st, id, &c))
+	defer _ = session_set_client_override(st, id, nil)
+	controller_activate(ctl)
+	entry, eok := session_table_lookup(st, id)
+	if !testing.expect(t, eok) do return
+	_, rok := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+	testing.expect(t, rok)
+	sync_model_status_from_worker(st)
+	controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+
+	wait_idle :: proc(entry: ^Session_Entry, timeout: time.Duration) -> bool {
+		dl := time.tick_add(time.tick_now(), timeout)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			if entry.active_ticket == 0 && !entry.has_mixed_pending {
+				return true
+			}
+			pump_main_runloop(0.005)
+		}
+		return false
+	}
+
+	wait_guesses_advance :: proc(m: ^Spell_Key_Mock, prev: int, timeout: time.Duration) -> bool {
+		dl := time.tick_add(time.tick_now(), timeout)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			sync.mutex_lock(&m.mu)
+			cur := m.guesses_calls
+			sync.mutex_unlock(&m.mu)
+			if cur > prev {
+				time.sleep(15 * time.Millisecond)
+				return true
+			}
+			time.sleep(2 * time.Millisecond)
+		}
+		return false
+	}
+
+	// A. Romaji live conversion with English preview visible (`s.english.visible == true`),
+	//    prefetched answer already in cache: split leads and stays focused even after model pump.
+	for tc in ([?][3]string{
+		{"machinelearning", "machine learning", "machine-learning"},
+		{"helloworld", "hello world", "hello-world"},
+		{"pullrequest", "pull request", "pull-request"},
+	}) {
+		spell_host_clear_cache(st)
+		sync.mutex_lock(&sm.mu)
+		g_before := sm.guesses_calls
+		sync.mutex_unlock(&sm.mu)
+
+		testing.expect(t, send_ascii_string(ctl, tc[0]))
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		session_fire_pause_now(st, id)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		testing.expect(t, wait_guesses_advance(&sm, g_before, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), tc[0])
+
+		sync.mutex_lock(&st.spell_host.mu)
+		hits_before := st.spell_host.cache_hits
+		sync.mutex_unlock(&st.spell_host.mu)
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		pump_main_runloop(0.05)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+
+		sync.mutex_lock(&st.spell_host.mu)
+		hits_after := st.spell_host.cache_hits
+		sync.mutex_unlock(&st.spell_host.mu)
+		testing.expect(t, hits_after > hits_before)
+
+		cands, foc := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, tc[1])
+		testing.expect_value(t, cands[1].surface, tc[0])
+		testing.expect_value(t, cands[2].surface, tc[2])
+		testing.expect_value(t, host_marked_text(&fc), tc[1])
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// B. Known words (`javascript`, `laptop`) in that exact `s.english.visible == true` state
+	//    stay first and focused on Space, with splits placed after.
+	for tc in ([?][2]string{
+		{"javascript", "java script"},
+		{"laptop", "lap top"},
+	}) {
+		spell_host_clear_cache(st)
+		sync.mutex_lock(&sm.mu)
+		g_before := sm.guesses_calls
+		sync.mutex_unlock(&sm.mu)
+
+		testing.expect(t, send_ascii_string(ctl, tc[0]))
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		session_fire_pause_now(st, id)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		testing.expect(t, wait_guesses_advance(&sm, g_before, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), tc[0])
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		pump_main_runloop(0.05)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+
+		cands, foc := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 2)
+		testing.expect_value(t, cands[0].surface, tc[0])
+		testing.expect_value(t, cands[1].surface, tc[1])
+		testing.expect_value(t, host_marked_text(&fc), tc[0])
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// C. Late spell answer (> 30 ms) in that exact `s.english.visible == true` state:
+	//    Space opens focused on `machinelearning`; late answer inserts splits after it without
+	//    moving the focused row or preview.
+	{
+		spell_host_clear_cache(st)
+		sync.mutex_lock(&st.spell_host.mu)
+		late_before := st.spell_host.late_applied
+		sync.mutex_unlock(&st.spell_host.mu)
+
+		sync.mutex_lock(&sm.mu)
+		sm.block = true
+		sync.mutex_unlock(&sm.mu)
+		defer {
+			sync.mutex_lock(&sm.mu)
+			sm.block = false
+			sync.cond_broadcast(&sm.cond)
+			sync.mutex_unlock(&sm.mu)
+		}
+
+		testing.expect(t, send_ascii_string(ctl, "machinelearning"))
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		session_fire_pause_now(st, id)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		testing.expect(t, entry.sess.english.visible)
+		testing.expect_value(t, host_marked_text(&fc), "machinelearning")
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		cands_pre, foc_pre := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, foc_pre, 0)
+		testing.expect_value(t, cands_pre[0].surface, "machinelearning")
+		testing.expect_value(t, host_marked_text(&fc), "machinelearning")
+
+		sync.mutex_lock(&sm.mu)
+		sm.block = false
+		sync.cond_broadcast(&sm.cond)
+		sync.mutex_unlock(&sm.mu)
+
+		late_arrived := false
+		dl := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), dl) > 0 {
+			pump_main_runloop(0.005)
+			sync.mutex_lock(&st.spell_host.mu)
+			applied := st.spell_host.late_applied
+			sync.mutex_unlock(&st.spell_host.mu)
+			if applied > late_before {
+				late_arrived = true
+				break
+			}
+		}
+		testing.expect(t, late_arrived)
+
+		cands_post, foc_post := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, foc_post, 0)
+		testing.expect_value(t, cands_post[0].surface, "machinelearning")
+		testing.expect_value(t, host_marked_text(&fc), "machinelearning")
+		testing.expect(t, len(cands_post) >= 3)
+		testing.expect_value(t, cands_post[1].surface, "machine learning")
+		testing.expect_value(t, cands_post[2].surface, "machine-learning")
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	}
+
+	// D. Romaji classic mode (`live = false`) with active model: `machinelearning` + Space + Space
+	//    must keep `machine learning` first and focused after the model finishes.
+	{
+		spell_host_clear_cache(st)
+		st.live_default = false
+		entry.sess.comp.live = false
+		sync.mutex_lock(&sm.mu)
+		g_before := sm.guesses_calls
+		sync.mutex_unlock(&sm.mu)
+
+		testing.expect(t, send_ascii_string(ctl, "machinelearning"))
+		testing.expect(t, !entry.sess.english.visible)
+		session_fire_pause_now(st, id)
+		testing.expect(t, wait_guesses_advance(&sm, g_before, 2 * time.Second))
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space})) // Convert
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space})) // Choose
+		pump_main_runloop(0.05)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+
+		cands, foc := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, "machine learning")
+		testing.expect_value(t, cands[1].surface, "machinelearning")
+		testing.expect_value(t, cands[2].surface, "machine-learning")
+		testing.expect_value(t, host_marked_text(&fc), "machine learning")
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		st.live_default = true
+		entry.sess.comp.live = true
+	}
+
+	// E. Kana mode `machinelearning` + Space: segmented into [0..10) (`machinelea`) + [10..15) (`rning`);
+	//    complete run `machinelearning` splits and leads, while cut-off `machinelea` produces NO splits
+	//    (`machine lea` / `machine-lea` never appear in the list).
+	{
+		spell_host_clear_cache(st)
+		controller_set_mode(ctl, INPUT_MODE_KANA)
+
+		kana_seq := [?]struct {
+			ch: string,
+			vk: u16,
+		}{
+			{"m", settings.VK_M}, {"a", settings.VK_A}, {"c", settings.VK_C}, {"h", settings.VK_H},
+			{"i", settings.VK_I}, {"n", settings.VK_N}, {"e", settings.VK_E}, {"l", settings.VK_L},
+			{"e", settings.VK_E}, {"a", settings.VK_A}, {"r", settings.VK_R}, {"n", settings.VK_N},
+			{"i", settings.VK_I}, {"n", settings.VK_N}, {"g", settings.VK_G},
+		}
+		for k in kana_seq {
+			testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(k.ch, k.vk, 0)))
+		}
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+		testing.expect_value(t, len(entry.sess.display_segs), 2)
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+		pump_main_runloop(0.05)
+		testing.expect(t, wait_idle(entry, 2 * time.Second))
+
+		cands, foc := engine.session_seg_candidates(&entry.sess)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, "machine learning")
+		testing.expect_value(t, cands[1].surface, "machinelearning")
+		testing.expect_value(t, cands[2].surface, "machine-learning")
+		for cd in cands {
+			testing.expect(t, cd.surface != "machine lea")
+			testing.expect(t, cd.surface != "machine-lea")
+		}
+
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 	}
 }

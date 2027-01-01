@@ -897,7 +897,8 @@ publish_pause_english_decision :: proc(
 	has_ascii := false
 	romaji_complete := false
 	if for_choose {
-		if w, wok := engine.kana_list_english_candidate(&entry.sess, ascii_buf[:]); wok && len(w) >= 2 && w != jp_surf {
+		if w, wok := engine.kana_list_english_candidate(&entry.sess, ascii_buf[:]); wok && len(w) >= 2 &&
+		   w != jp_surf && !engine.english_split_candidate_valid(w, jp_surf) {
 			ascii_word = w
 			has_ascii = true
 			romaji_complete = !entry.sess.kana_mode && entry.sess.english.romaji_complete

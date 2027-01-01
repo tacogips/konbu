@@ -1569,11 +1569,17 @@ handle_space_key :: proc(s: ^Session, by_word := false) -> (Step_Output, Error) 
 		s.english.visible = false
 		s.english.pair_visible = false
 	}
+	pre_flush_gen := s.comp.gen
+	pre_flush_kana_decided := s.kana_list_decided && s.kana_list_gen == pre_flush_gen &&
+		(was_english_visible || !(s.kana_state.pending_len == 1 && s.kana_state.pending[0] == 'n'))
 	if s.kana_state.pending_len > 0 {
 		if ferr := flush_pending_into_compose(s, &agg); ferr != .None do return Step_Output{}, ferr
 		if s.english.count > 0 {
 			s.english.reading[s.english.count - 1] = s.comp.reading
 			s.english.pending[s.english.count - 1] = s.kana_state.pending_len
+		}
+		if agg.insert == 0 && pre_flush_kana_decided {
+			s.kana_list_gen = s.comp.gen
 		}
 	}
 	if s.comp.mode == .Empty {

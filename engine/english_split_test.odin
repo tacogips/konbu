@@ -363,3 +363,331 @@ test_english_split_titlecase_product_names_and_mixed_spans_both_modes :: proc(t:
 		testing.expect_value(t, s.display_segs[1].surface, "machine learning")
 	}
 }
+
+@(test)
+test_english_split_romaji_visible_preview_reorder_known_and_late :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"この", "この", 3, 3, 1100},
+		{"の", "の", 5, 5, 700},
+		{"まち", "町", 3, 3, 1800},
+	}
+	rom := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], rom[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+
+	known := [?]string{
+		"machine", "learning", "hello", "world", "pull", "request",
+		"java", "script", "javascript", "lap", "top", "laptop",
+	}
+	g_ml := [?]string{"machine learning", "machine-learning"}
+	g_hw := [?]string{"hello world", "hello-world"}
+	g_pr := [?]string{"pull request", "pull-request"}
+	g_js := [?]string{"JavaScript", "java script"}
+	g_lp := [?]string{"laptop", "lap top"}
+	g_keys := [?]string{"machinelearning", "helloworld", "pullrequest", "javascript", "laptop"}
+	g_vals := [?][]string{g_ml[:], g_hw[:], g_pr[:], g_js[:], g_lp[:]}
+	st := Fake_Spell_State{known = known[:], guess_keys = g_keys[:], guess_vals = g_vals[:]}
+	sc := Spell_Checker{ctx = &st, check_word = fake_spell_check, guesses = fake_spell_guesses}
+
+	install_visible_mixed_preview :: proc(s: ^Session, eng: ^Engine, word: string, with_decided_mixed: bool) {
+		if with_decided_mixed {
+			pend := int(s.kana_state.pending_len)
+			seg_len := len(word) - pend
+			sp := Mixed_Span{
+				start             = 0,
+				end               = s.comp.reading,
+				surf_len          = u8(seg_len),
+				lid               = eng.unknown_pos,
+				rid               = eng.unknown_pos,
+				has_trailing_pend = pend > 0,
+			}
+			copy(sp.surf_buf[:seg_len], transmute([]u8)word[:seg_len])
+			s.decided_mixed = {}
+			s.decided_mixed[0] = sp
+			s.decided_mixed_count = 1
+		}
+		s.english.pair_visible = false
+		s.english.visible = true
+		session_set_kana_list_decision(s, s.comp.gen, true, false)
+	}
+
+	// 1. Romaji live mode with `s.english.visible == true` (after pause) and trailing pending
+	//    consonant (`machinelearning`, `helloworld`, `pullrequest`): Space flushes pending while
+	//    preserving `kana_list_gen`, applies splits with split at [0] focused, and a late
+	//    `session_reorder_kana_letters_first` MUST NOT move the joined word back ahead of its split!
+	for tc in ([?][3]string{
+		{"machinelearning", "machine learning", "machine-learning"},
+		{"helloworld", "hello world", "hello-world"},
+		{"pullrequest", "pull request", "pull-request"},
+	}) {
+		s, serr := session_init(&eng, live = true, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+
+		for ch in tc[0] {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		testing.expect_value(t, s.kana_state.pending_len, u8(1))
+		install_visible_mixed_preview(&s, &eng, tc[0], with_decided_mixed = true)
+
+		_, sperr := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, sperr, Error.None)
+		testing.expect_value(t, s.kana_list_gen, s.comp.gen)
+
+		r := split_english_word(tc[0], &sc)
+		ch, pch := session_apply_english_splits(&s, &r, allow_reorder = true)
+		testing.expect(t, ch && pch)
+
+		// Even if an ENGLISH_ROUND result arrives in Choose, reorder must never displace the split.
+		testing.expect(t, !session_reorder_kana_letters_first(&s))
+
+		cands, foc := session_seg_candidates(&s)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, tc[1])
+		testing.expect_value(t, cands[1].surface, tc[0])
+		testing.expect_value(t, cands[2].surface, tc[2])
+	}
+
+	// 2. Known words (`javascript` via MIXED_ROUND, `laptop` via ENGLISH_ROUND with decided_mixed=0)
+	//    with `s.english.visible == true`: stay first and focused on Space, splits follow.
+	for tc in ([?]struct {
+		word:       string,
+		split:      string,
+		with_mixed: bool,
+	}{
+		{"javascript", "java script", true},
+		{"laptop", "lap top", false},
+	}) {
+		s, serr := session_init(&eng, live = true, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+
+		for ch in tc.word {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		testing.expect_value(t, s.kana_state.pending_len, u8(1))
+		install_visible_mixed_preview(&s, &eng, tc.word, with_decided_mixed = tc.with_mixed)
+
+		_, sperr := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, sperr, Error.None)
+		testing.expect_value(t, s.kana_list_gen, s.comp.gen)
+
+		r := split_english_word(tc.word, &sc)
+		testing.expect(t, r.joined_is_known)
+		ch, pch := session_apply_english_splits(&s, &r, allow_reorder = true)
+		testing.expect(t, ch && !pch)
+		testing.expect(t, !session_reorder_kana_letters_first(&s))
+
+		cands, foc := session_seg_candidates(&s)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 2)
+		testing.expect_value(t, cands[0].surface, tc.word)
+		testing.expect_value(t, cands[1].surface, tc.split)
+	}
+
+	// 3. Late answer (`allow_reorder = false`) with `s.english.visible == true`:
+	//    does not move the focused row (`machinelearning` stays focused at 0; splits added after).
+	{
+		s, serr := session_init(&eng, live = true, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+
+		for ch in string("machinelearning") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		install_visible_mixed_preview(&s, &eng, "machinelearning", with_decided_mixed = true)
+		_, sperr := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, sperr, Error.None)
+
+		cands_pre, foc_pre := session_seg_candidates(&s)
+		testing.expect_value(t, foc_pre, 0)
+		testing.expect_value(t, cands_pre[0].surface, "machinelearning")
+
+		r := split_english_word("machinelearning", &sc)
+		ch, pch := session_apply_english_splits(&s, &r, allow_reorder = false)
+		testing.expect(t, ch && !pch)
+
+		cands_post, foc_post := session_seg_candidates(&s)
+		testing.expect_value(t, foc_post, 0)
+		testing.expect_value(t, cands_post[0].surface, "machinelearning")
+		testing.expect(t, len(cands_post) >= 3)
+		testing.expect_value(t, cands_post[1].surface, "machine learning")
+		testing.expect_value(t, cands_post[2].surface, "machine-learning")
+	}
+
+	// 4. Classic mode (`live = false`, active model): Space -> Space opens Choose, split leads,
+	//    and a subsequent `session_reorder_kana_letters_first` must not move `machinelearning` back to 0.
+	{
+		s, serr := session_init(&eng, live = false, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+
+		for ch in string("machinelearning") {
+			_, _ = session_key(&s, Key{kind = .Char, r = ch, latin = u8(ch)})
+		}
+		testing.expect(t, !s.english.visible)
+		_, _ = session_key(&s, Key{kind = .Space}) // Convert
+		_, _ = session_key(&s, Key{kind = .Space}) // Choose
+
+		r := split_english_word("machinelearning", &sc)
+		ch, pch := session_apply_english_splits(&s, &r, allow_reorder = true)
+		testing.expect(t, ch && pch)
+
+		session_set_kana_list_decision(&s, s.comp.gen, true, false)
+		testing.expect(t, !session_reorder_kana_letters_first(&s))
+
+		cands, foc := session_seg_candidates(&s)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, "machine learning")
+		testing.expect_value(t, cands[1].surface, "machinelearning")
+		testing.expect_value(t, cands[2].surface, "machine-learning")
+	}
+}
+
+@(test)
+test_english_split_kana_no_cutoff_parts_complete_run_only :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"もちそくにみいりいち", "もちそくにみいりいち", 3, 3, 1200}, // `machinelea` (10 JIS kana)
+		{"すみにみき", "すみにみき", 3, 3, 1200},                     // `rning` (5 JIS kana)
+		{"の", "の", 5, 5, 700},
+	}
+	md := build_sess_mock_dict(entries[:], nil)
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+
+	known := [?]string{"machine", "learning", "lea", "rn", "ing"}
+	g_ml := [?]string{"machine learning", "machine-learning"}
+	g_mlea := [?]string{"machine lea", "machine-lea"}
+	g_rn := [?]string{"rn ing", "rn-ing"}
+	g_keys := [?]string{"machinelearning", "machinelea", "rning"}
+	g_vals := [?][]string{g_ml[:], g_mlea[:], g_rn[:]}
+	st := Fake_Spell_State{known = known[:], guess_keys = g_keys[:], guess_vals = g_vals[:]}
+	sc := Spell_Checker{ctx = &st, check_word = fake_spell_check, guesses = fake_spell_guesses}
+
+	kana_keys := [?]struct {
+		r:   rune,
+		lat: u8,
+	}{
+		{'も', 'm'}, {'ち', 'a'}, {'そ', 'c'}, {'く', 'h'}, {'に', 'i'},
+		{'み', 'n'}, {'い', 'e'}, {'り', 'l'}, {'い', 'e'}, {'ち', 'a'},
+		{'す', 'r'}, {'み', 'n'}, {'に', 'i'}, {'み', 'n'}, {'き', 'g'},
+	}
+
+	// 1. Kana mode `machinelearning` segmented into [0..10) (`machinelea`) + [10..15) (`rning`):
+	//    Space must split ONLY the complete run `machinelearning`, never the cut-off `machinelea`
+	//    or `rning`.
+	{
+		s, serr := session_init(&eng, live = true, model_off = true)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+		s.word_navigation = true
+
+		for kk in kana_keys {
+			_, _ = session_key(&s, Key{kind = .Char, r = kk.r, latin = kk.lat, jis_kana = true})
+		}
+		testing.expect_value(t, len(s.display_segs), 2)
+		testing.expect_value(t, s.display_segs[0].start, u16(0))
+		testing.expect_value(t, s.display_segs[0].end, u16(10))
+		testing.expect_value(t, s.display_segs[1].start, u16(10))
+		testing.expect_value(t, s.display_segs[1].end, u16(15))
+
+		// Edit calm-pause target collection must NOT include cut-off segment spans `machinelea` / `rning`.
+		edit_bufs: [4][ENGLISH_SPLIT_MAX_LEN]u8
+		edit_lens: [4]int
+		n_edit := session_collect_split_targets(&s, edit_bufs[:], edit_lens[:])
+		testing.expect_value(t, n_edit, 1)
+		testing.expect_value(t, string(edit_bufs[0][:edit_lens[0]]), "machinelearning")
+
+		_, sperr := session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, sperr, Error.None)
+
+		// Choose target collection must include ONLY `machinelearning`, NEVER `machinelea`!
+		bufs: [4][ENGLISH_SPLIT_MAX_LEN]u8
+		lens: [4]int
+		n_t := session_collect_split_targets(&s, bufs[:], lens[:])
+		found_full := false
+		found_cut := false
+		for ti in 0 ..< n_t {
+			w := string(bufs[ti][:lens[ti]])
+			if w == "machinelearning" { found_full = true }
+			if w == "machinelea" || w == "rning" { found_cut = true }
+		}
+		testing.expect(t, found_full)
+		testing.expect(t, !found_cut)
+
+		// Complete run `machinelearning` splits and leads.
+		r_full := split_english_word("machinelearning", &sc)
+		ch_full, pch_full := session_apply_english_splits(&s, &r_full, allow_reorder = true)
+		testing.expect(t, ch_full && pch_full)
+
+		// Cut-off candidate `machinelea` must be refused even when applied directly.
+		r_cut := split_english_word("machinelea", &sc)
+		testing.expect(t, r_cut.count >= 2)
+		ch_cut, pch_cut := session_apply_english_splits(&s, &r_cut, allow_reorder = true)
+		testing.expect(t, !ch_cut && !pch_cut)
+
+		cands, foc := session_seg_candidates(&s)
+		testing.expect_value(t, foc, 0)
+		testing.expect(t, len(cands) >= 3)
+		testing.expect_value(t, cands[0].surface, "machine learning")
+		testing.expect_value(t, cands[1].surface, "machinelearning")
+		testing.expect_value(t, cands[2].surface, "machine-learning")
+		for c in cands {
+			testing.expect(t, c.surface != "machine lea")
+			testing.expect(t, c.surface != "machine-lea")
+		}
+
+		// Moving Right to segment 1 (`rning`, [10..15)): cut-off `rning` must not split either.
+		_, _ = session_key(&s, Key{kind = .Right})
+		testing.expect_value(t, s.focused_seg, 1)
+		n_t1 := session_collect_split_targets(&s, bufs[:], lens[:])
+		for ti in 0 ..< n_t1 {
+			testing.expect(t, string(bufs[ti][:lens[ti]]) != "rning")
+		}
+		r_rn := split_english_word("rning", &sc)
+		ch_rn, pch_rn := session_apply_english_splits(&s, &r_rn, allow_reorder = true)
+		testing.expect(t, !ch_rn && !pch_rn)
+	}
+
+	// 2. When `machinelea` IS a complete run bordered by composition start and Japanese `の`
+	//    in the shown conversion (`machinelea | の`), it IS split cleanly.
+	{
+		s, serr := session_init(&eng, live = true, model_off = true)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+
+		for kk in kana_keys[:10] {
+			_, _ = session_key(&s, Key{kind = .Char, r = kk.r, latin = kk.lat, jis_kana = true})
+		}
+		_, _ = session_key(&s, Key{kind = .Char, r = 'の', latin = 'k', jis_kana = true})
+		// Show `machinelea | の` before the list opens, as the live conversion does.
+		for &sg in s.display_segs {
+			if sg.surface != "" do delete(sg.surface, s.allocator)
+			if sg.reading != "" do delete(sg.reading, s.allocator)
+		}
+		clear(&s.display_segs)
+		_, _ = append(&s.display_segs, Session_Segment{start = 0, end = 10, reading = strings.clone("もちそくにみいりいち", s.allocator), surface = strings.clone("machinelea", s.allocator), is_typed_ascii = true})
+		_, _ = append(&s.display_segs, Session_Segment{start = 10, end = 11, reading = strings.clone("の", s.allocator), surface = strings.clone("の", s.allocator)})
+		_, _ = session_key(&s, Key{kind = .Space})
+		testing.expect_value(t, len(s.display_segs), 2)
+		testing.expect_value(t, s.focused_seg, 0)
+
+		r_mlea := split_english_word("machinelea", &sc)
+		ch, pch := session_apply_english_splits(&s, &r_mlea, allow_reorder = true)
+		testing.expect(t, ch && pch)
+		cands, foc := session_seg_candidates(&s)
+		testing.expect_value(t, foc, 0)
+		testing.expect_value(t, cands[0].surface, "machine lea")
+		testing.expect_value(t, cands[1].surface, "machinelea")
+		testing.expect_value(t, cands[2].surface, "machine-lea")
+	}
+}

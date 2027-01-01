@@ -1162,6 +1162,24 @@ place_typed_candidate :: proc(
 	return .None
 }
 
+// Rotate contiguous slice elements `list[start:end]` to index 0, preserving relative order.
+@(private = "file")
+promote_cand_group_to_zero :: proc(list: []Seg_Candidate, start: int, end: int) {
+	if start <= 0 || end <= start || end > len(list) {
+		return
+	}
+	group_n := end - start
+	tmp: [ENGLISH_SPLIT_MAX_CANDS + 1]Seg_Candidate
+	if group_n > len(tmp) {
+		return
+	}
+	copy(tmp[:group_n], list[start:end])
+	for j := start - 1; j >= 0; j -= 1 {
+		list[j + group_n] = list[j]
+	}
+	copy(list[:group_n], tmp[:group_n])
+}
+
 // Reorder an already-open Choose list ONCE when late English/pair scores arrive with
 // `lead == true` (or `pair_lead == true`) while the user has not moved, chosen, or scrolled.
 session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
@@ -1241,13 +1259,26 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 			s.kana_list_reordered = true
 			return false
 		}
-		item := s.seg_cands[idx]
-		item.typed_slot = .First_Seg
-		for j := idx; j > 0; j -= 1 {
-			s.seg_cands[j] = s.seg_cands[j - 1]
+		if s.seg_cands[0].pair_form == 0 && english_split_candidate_valid(word, s.seg_cands[0].surface) {
+			s.kana_list_reordered = true
+			return false
 		}
-		s.seg_cands[0] = item
-		_ = inject_mixed_run_candidates(s, 1)
+		has_lead_split := s.seg_cands[idx - 1].pair_form == 0 &&
+			english_split_candidate_valid(word, s.seg_cands[idx - 1].surface)
+		group_start := idx - 1 if has_lead_split else idx
+		group_end := idx + 1
+		for group_end < len(s.seg_cands) &&
+		    group_end - group_start <= ENGLISH_SPLIT_MAX_CANDS &&
+		    s.seg_cands[group_end].pair_form == 0 &&
+		    english_split_candidate_valid(word, s.seg_cands[group_end].surface) {
+			group_end += 1
+		}
+		promote_cand_group_to_zero(s.seg_cands, group_start, group_end)
+		s.seg_cands[0].typed_slot = .First_Seg
+		if has_lead_split {
+			s.seg_cands[1].typed_slot = .Second_Seg
+		}
+		_ = inject_mixed_run_candidates(s, group_end - group_start)
 		s.focused_cand = 0
 		s.cand_scroll = 0
 		if perr := preview_focused_candidate(s); perr != .None {
@@ -1278,14 +1309,28 @@ session_reorder_kana_letters_first :: proc(s: ^Session) -> bool {
 		s.kana_list_reordered = true
 		return false
 	}
-	item := list[idx]
-	item.typed_slot = .First_Whole
-	for j := idx; j > 0; j -= 1 {
-		list[j] = list[j - 1]
+	if list[0].whole_comp && list[0].pair_form == 0 && english_split_candidate_valid(word, list[0].surface) {
+		s.kana_list_reordered = true
+		return false
 	}
-	list[0] = item
+	has_lead_split := list[idx - 1].whole_comp && list[idx - 1].pair_form == 0 &&
+		english_split_candidate_valid(word, list[idx - 1].surface)
+	group_start := idx - 1 if has_lead_split else idx
+	group_end := idx + 1
+	for group_end < len(list) &&
+	    group_end - group_start <= ENGLISH_SPLIT_MAX_CANDS &&
+	    list[group_end].whole_comp &&
+	    list[group_end].pair_form == 0 &&
+	    english_split_candidate_valid(word, list[group_end].surface) {
+		group_end += 1
+	}
+	promote_cand_group_to_zero(list, group_start, group_end)
+	list[0].typed_slot = .First_Whole
+	if has_lead_split {
+		list[1].typed_slot = .Second_Whole
+	}
 	if s.focused_seg == 0 {
-		_ = inject_mixed_run_candidates(s, 1)
+		_ = inject_mixed_run_candidates(s, group_end - group_start)
 		s.focused_cand = 0
 		s.cand_scroll = 0
 		if perr := preview_focused_candidate(s); perr != .None {
