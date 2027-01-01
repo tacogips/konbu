@@ -12,11 +12,16 @@ import "konbu:engine"
 //   path (on background queue, then installs immutable `engine.User_Dict` snapshot on main thread).
 // - Watches `NSSpellCheckerDidChangeAutomaticTextReplacementNotification` so edits in macOS
 //   System Settings take effect without restarting Konbu.
+// - Listens for `DICTIONARY_CHANGED_NOTIFICATION`, which `konbu dict add` posts after writing
+//   `dictionary.toml`. It carries no text. Both use the same reload.
 // - Never reads or exposes user dictionary in secure fields.
 // - Disabled by default in tests/evals; tests inject invented entries via
 //   `session_table_set_user_dict_entries` or `session_table_set_user_dict_provider`.
 // - Never reads the real user dictionary of this Mac unless `session_table_enable_system_user_dict`
 //   is explicitly called (production IMK server only).
+
+// Darwin notification (notify(3)), posted without content.
+DICTIONARY_CHANGED_NOTIFICATION :: "dev.tacogips.inputmethod.konbu.dictionary-changed"
 
 @(private = "file")
 User_Dict_Pair_C :: struct {
@@ -36,7 +41,7 @@ foreign {
 		max_phrase_bytes: c.size_t,
 	) -> bool ---
 	konbu_user_dict_free_pairs :: proc(pairs: [^]User_Dict_Pair_C, count: c.size_t) ---
-	konbu_user_dict_watch_create :: proc(handler: proc "c" (ctx: rawptr), ctx: rawptr) -> rawptr ---
+	konbu_user_dict_watch_create :: proc(notification: cstring, handler: proc "c" (ctx: rawptr), ctx: rawptr) -> rawptr ---
 	konbu_user_dict_watch_destroy :: proc(watch: rawptr) ---
 	konbu_spell_dispatch_bg :: proc(fn: proc "c" (ctx: rawptr), ctx: rawptr) ---
 	konbu_dispatch_main_f :: proc(fn: proc "c" (ctx: rawptr), ctx: rawptr) ---
@@ -371,6 +376,13 @@ ensure_user_dict_host :: proc(st: ^Session_Table) -> ^User_Dict_Host {
 	return h
 }
 
+@(private = "package")
+watch_user_dict :: proc(h: ^User_Dict_Host, notification: cstring) {
+	if h.watch == nil {
+		h.watch = konbu_user_dict_watch_create(notification, user_dict_on_system_change, h)
+	}
+}
+
 // Enable reading the macOS user dictionary (`NSSpellChecker.userReplacementsDictionary`)
 // and observing `NSSpellCheckerDidChangeAutomaticTextReplacementNotification`.
 // Called ONLY in production IMK server startup (never in tests or evals).
@@ -381,11 +393,8 @@ session_table_enable_system_user_dict :: proc(st: ^Session_Table) -> bool {
 	}
 	sync.mutex_lock(&h.mu)
 	h.system_enabled = true
-	need_watch := h.watch == nil
 	sync.mutex_unlock(&h.mu)
-	if need_watch {
-		h.watch = konbu_user_dict_watch_create(user_dict_on_system_change, h)
-	}
+	watch_user_dict(h, DICTIONARY_CHANGED_NOTIFICATION)
 	st.user_dict_dirty = true
 	return true
 }

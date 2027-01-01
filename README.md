@@ -110,7 +110,15 @@ brew install --cask tacogips/tap/konbu && konbu setup
 
 ## ユーザ辞書ファイル（`dictionary.toml`）
 
-macOS のユーザ辞書に加えて、`~/.config/konbu/dictionary.toml` に書いた語も予測や変換候補として使えます（dotfiles 管理用のシンボリックリンクも読み込めます）。Konbu がこのファイルを書き換えたり削除したりすることはありません。
+macOS のユーザ辞書に加えて、`~/.config/konbu/dictionary.toml` に書いた語も予測や変換候補として使えます（dotfiles 管理用のシンボリックリンクも読み込めます）。
+
+端末から語を追加できます。起動中の Konbu にすぐ反映されます。
+
+```sh
+konbu dict add よろ よろしくお願いいたします。
+```
+
+Konbu がこのファイルを書き換えるのは、このコマンドを実行したときだけです。コメントやほかの項目はそのまま残ります。手で編集した内容は、次に Konbu が有効になったときに反映されます。
 
 ```toml
 [words]
@@ -141,7 +149,7 @@ Konbu が配置・保存するファイルは次のとおりです。
 | 内蔵辞書（アプリ同梱・ダウンロード不要・Mozc データから生成・編集不可） | `Konbu.app/Contents/Resources/konbu.dict` | 約 22 MB（本体に含む） | 置き換わる | 削除 | 削除 |
 | ライセンス表記 | `Konbu.app/Contents/Resources/licenses/` | 約 31 KB（本体に含む） | 置き換わる | 削除 | 削除 |
 | 設定ファイル | `~/Library/Application Support/konbu/settings.json` | 1 KB 未満 | 残る | 残る | 削除 |
-| ユーザ辞書ファイル（任意・手動作成） | `~/.config/konbu/dictionary.toml` | 任意（上限 1 MiB） | 残る | 残る | 残る |
+| ユーザ辞書ファイル（任意。手で作るか `konbu dict add` で作成） | `~/.config/konbu/dictionary.toml` | 任意（上限 1 MiB） | 残る | 残る | 残る |
 | よく選ぶ変換の記録と鍵 | `~/Library/Application Support/konbu/choices.bin`、`choices.key` | 最大 24.6 KB＋16 B（権限 `0600`） | 残る | 残る | 削除 |
 | 言語モデル | `~/Library/Application Support/konbu/models/<モデル名>/` | `genmai-90M`: 約 76 MB（元ファイル 約 362 MB）／`genmai-310M`: 約 336 MB（元ファイル 約 336 MB） | 残る | 残る | 削除 |
 

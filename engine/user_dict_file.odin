@@ -8,7 +8,7 @@ import "core:unicode/utf8"
 // (TASK.md Section 2b).
 //
 // Rules enforced:
-// - Konbu NEVER writes, creates, or deletes `dictionary.toml`.
+// - This loader never writes, creates, or deletes `dictionary.toml`; only `konbu dict add` does.
 // - Follows symbolic links to regular files via `stat(2)` + `open(O_RDONLY | O_NONBLOCK)` + `fstat(2)`.
 // - Rejects non-regular files (directories, devices, FIFOs, sockets), files > 1 MiB,
 //   unreadable files, dangling symlinks, and non-UTF-8 files with a privacy-safe note and 0 entries.

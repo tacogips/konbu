@@ -73,7 +73,7 @@ All configurable actions live in one table (`settings/keys.odin`) and can be edi
 
 ## User Dictionary File (`~/.config/konbu/dictionary.toml`)
 
-In addition to the macOS user dictionary (入力メニュー「ユーザ辞書を編集…」), Konbu reads hand-written entries from `~/.config/konbu/dictionary.toml` (or `$KONBU_HOME/dictionary.toml` when `KONBU_HOME` is set). Symbolic links to regular files are followed for reading so the file can live in a dotfiles repository.
+In addition to the macOS user dictionary (入力メニュー「ユーザ辞書を編集…」), Konbu reads entries from `~/.config/konbu/dictionary.toml` (or `$KONBU_HOME/dictionary.toml` when `KONBU_HOME` is set). Symbolic links to regular files are followed for reading so the file can live in a dotfiles repository.
 
 ```toml
 [words]
@@ -83,8 +83,9 @@ In addition to the macOS user dictionary (入力メニュー「ユーザ辞書�
 
 - **Format**: one table `[words]`, where each key is the input reading/letters and each value is a string or an array of strings. Unknown tables and keys are ignored with a note.
 - **Combined order**: for the same input, entries from `dictionary.toml` come first in file order, followed by entries from the macOS user dictionary, without duplicates. Both sources share the same bounds (up to 2,048 entries total; input <= 128 bytes; phrase <= 512 bytes; phrases with line breaks are not predicted).
-- **Read-only & bounded**: Konbu never writes, creates, or deletes `dictionary.toml` (it is also kept across `brew uninstall` and `brew uninstall --zap`). Maximum file size is 1 MiB. Directories, devices, unreadable files, dangling symlinks, and non-UTF-8 files produce a note and zero entries.
-- **Reload timing**: checked only at activation (`activateServer:`) via `stat(2)` (modification time, size, and inode—catching edits, atomic renames by editors, and changes through a symlink), never on a key press and never in secure fields.
+- **Adding a word**: `konbu dict add READING WORD` adds one word and creates the file if it is missing. It inserts the word and leaves comments, order and all other text as they are; a second word for a reading turns its value into an array. A lock on the directory keeps words that are added at the same time, the file is replaced in one step, and a symbolic link stays a link. A file written in a form the command cannot extend (an inline `words = { … }` table or dotted keys) is left alone with a message. Exit code `0`: added or already there, `1`: not added, `2`: wrong usage.
+- **Written only on request & bounded**: apart from `konbu dict add`, Konbu never writes, creates, or deletes `dictionary.toml` (it is also kept across `brew uninstall` and `brew uninstall --zap`). Maximum file size is 1 MiB. Directories, devices, unreadable files, dangling symlinks, and non-UTF-8 files produce a note and zero entries.
+- **Reload timing**: at once after `konbu dict add`, which posts the macOS notification `dev.tacogips.inputmethod.konbu.dictionary-changed` (it carries no text); in a secure field the reload waits until the field is left. Edits by hand are checked only at activation (`activateServer:`) via `stat(2)` (modification time, size, and inode—catching edits, atomic renames by editors, and changes through a symlink), never on a key press and never in secure fields.
 - **Errors & privacy**: an invalid entry skips only that entry while keeping all valid entries; the input menu and Settings window show `dictionary.toml: <N>行目に誤り` with no text from the file. Settings displays both sources, their entry counts, the file path, and a **Finder で表示** button when the file exists (no built-in editor).
 
 ## Unused Model Cleanup

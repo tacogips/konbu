@@ -3,6 +3,7 @@
 package imk
 
 import "base:runtime"
+import "core:fmt"
 import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
@@ -19,6 +20,13 @@ import "konbu:model"
 import "konbu:panel"
 import "konbu:settings"
 import "konbu:worker"
+
+foreign import notify_system_lib "system:System"
+
+@(private = "file", default_calling_convention = "c")
+foreign notify_system_lib {
+	notify_post :: proc(name: cstring) -> u32 ---
+}
 
 @(private = "file")
 build_user_dict_test_mock :: proc() -> Test_Mock_Dict {
@@ -975,6 +983,25 @@ test_user_dict_toml_file_imk_activation_menu_and_priority :: proc(t: ^testing.T)
 	testing.expect_value(t, st.user_dict_file_status.note_kind, engine.User_Dict_File_Note_Kind.None)
 	testing.expect(t, send_ascii_string(ctl, "yoro"))
 	testing.expect_value(t, entry.sess.predict.phrase, "改訂版フレーズ！")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
+
+	// 3b. `konbu dict add` posts a notification: the word is there without a new activation, also
+	// while a composition is open.
+	note_name := fmt.ctprintf("dev.tacogips.konbu.test.%d", posix.getpid())
+	watch_user_dict(st.user_dict_host, note_name)
+	testing.expect(t, send_ascii_string(ctl, "yo"))
+	testing.expect(t, os.write_entire_file(tmp_new, transmute([]u8)string("[words]\nよろ=追加した語\n")) == nil)
+	testing.expect(t, posix.rename(c_new, c_dst) == 0)
+	reloads_before = st.user_dict_reloads
+	testing.expect_value(t, notify_post(note_name), u32(0))
+	dl = time.tick_add(time.tick_now(), 2 * time.Second)
+	for st.user_dict_reloads == reloads_before && time.tick_diff(time.tick_now(), dl) > 0 {
+		pump_main_runloop(0.005)
+	}
+	testing.expect(t, st.user_dict_reloads > reloads_before)
+	testing.expect(t, send_ascii_string(ctl, "ro"))
+	testing.expect_value(t, entry.sess.predict.phrase, "追加した語")
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 	testing.expect(t, send_key(ctl, engine.Key{kind = .Escape}))
 

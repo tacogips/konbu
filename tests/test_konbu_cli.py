@@ -91,6 +91,31 @@ def run_bundle_identity_checks() -> None:
     assert f'"{bundle_script.RELEASE_BUNDLE_ID}.Japanese"' not in en_dev
 
 
+def run_dict_add_checks(exe: Path, home: Path) -> None:
+    """Real processes: words added at the same time all arrive, and the file keeps its comment."""
+    env = {"HOME": str(home), "KONBU_HOME": str(home), "PATH": "/usr/bin:/bin"}
+    home.mkdir()
+    toml = home / "dictionary.toml"
+    toml.write_text("# mine\n[words]\n", encoding="utf-8")
+    procs = [
+        subprocess.Popen([str(exe), "dict", "add", "よろ", f"語{i}"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for i in range(12)
+    ]
+    for p in procs:
+        _, err = p.communicate(timeout=30)
+        assert p.returncode == 0, err.decode()
+    text = toml.read_text(encoding="utf-8")
+    assert text.startswith("# mine\n[words]\n"), text
+    assert all(f'"語{i}"' in text for i in range(12)), text
+    assert [p.name for p in home.iterdir()] == ["dictionary.toml"]
+
+    again = subprocess.run([str(exe), "dict", "add", "よろ", "語1"], env=env, capture_output=True, text=True, timeout=30)
+    assert again.returncode == 0 and "すでに" in again.stdout
+    assert toml.read_text(encoding="utf-8") == text
+    usage = subprocess.run([str(exe), "dict", "add", "よろ"], env=env, capture_output=True, text=True, timeout=30)
+    assert usage.returncode == 2
+
+
 def run_symlinked_bundle_cli_checks() -> None:
     app_path = ROOT / "bin" / "Konbu.app"
     exe = app_path / "Contents" / "MacOS" / "konbu"
@@ -118,6 +143,7 @@ def run_symlinked_bundle_cli_checks() -> None:
             konbu_home = tmp_p / "konbu_home"
             link_dir = tmp_p / "brew_bin"
             fake_home.mkdir()
+            run_dict_add_checks(exe, tmp_p / "dict_home")
             konbu_home.mkdir()
             link_dir.mkdir()
             sym = link_dir / "konbu"

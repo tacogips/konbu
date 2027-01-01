@@ -38,6 +38,11 @@ main :: proc() {
 			os.exit(1)
 		}
 		return
+	case .Dict_Add:
+		if rc := run_dict_add(parsed.dict_input, parsed.dict_phrase); rc != 0 {
+			os.exit(rc)
+		}
+		return
 	case .Setup:
 		rc := run_setup_darwin(parsed.setup)
 		if rc != 0 {

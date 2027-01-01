@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Carbon/Carbon.h>
 #import <Network/Network.h>
+#include <notify.h>
 
 #include <errno.h>
 #include <stdbool.h>
@@ -1057,12 +1058,15 @@ bool konbu_user_dict_copy_entries(
 @property (nonatomic, assign) void (*handler)(void *ctx);
 @property (nonatomic, assign) void *ctx;
 @property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, assign) int notifyToken;
 @end
 
 @implementation KonbuUserDictWatch
 @end
 
-void *konbu_user_dict_watch_create(void (*handler)(void *ctx), void *ctx) {
+// Calls `handler` on the main queue when the macOS user dictionary changes, or when a process
+// posts the Darwin notification `notification`.
+void *konbu_user_dict_watch_create(const char *notification, void (*handler)(void *ctx), void *ctx) {
 	if (!handler) {
 		return NULL;
 	}
@@ -1091,6 +1095,20 @@ void *konbu_user_dict_watch_create(void (*handler)(void *ctx), void *ctx) {
 			return NULL;
 		}
 		w.observer = obs;
+		int token = NOTIFY_TOKEN_INVALID;
+		if (notification) {
+			// Without this registration the file is still checked at the next activation.
+			uint32_t status = notify_register_dispatch(notification, &token, dispatch_get_main_queue(), ^(int t) {
+				(void)t;
+				if (!w.cancelled && w.handler) {
+					w.handler(w.ctx);
+				}
+			});
+			if (status != NOTIFY_STATUS_OK) {
+				token = NOTIFY_TOKEN_INVALID;
+			}
+		}
+		w.notifyToken = token;
 		return (void *)CFBridgingRetain(w);
 	}
 }
@@ -1104,6 +1122,10 @@ void konbu_user_dict_watch_destroy(void *watch) {
 		w.cancelled = YES;
 		w.handler = NULL;
 		w.ctx = NULL;
+		if (w.notifyToken != NOTIFY_TOKEN_INVALID) {
+			notify_cancel(w.notifyToken);
+			w.notifyToken = NOTIFY_TOKEN_INVALID;
+		}
 		if (w.observer) {
 			[[NSNotificationCenter defaultCenter] removeObserver:w.observer];
 			w.observer = nil;

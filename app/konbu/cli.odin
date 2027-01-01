@@ -13,6 +13,7 @@ CLI_Mode :: enum u8 {
 	Run_IMK_Server,
 	Setup,
 	Register,
+	Dict_Add,
 	Help,
 	Version,
 	Self_Test,
@@ -35,6 +36,8 @@ Setup_Options :: struct {
 CLI_Parsed :: struct {
 	mode:                   CLI_Mode,
 	setup:                  Setup_Options,
+	dict_input:             string,
+	dict_phrase:            string,
 	unknown_arg:            string,
 
 	// Self-test / eval / bench / soak options
@@ -129,6 +132,22 @@ parse_cli :: proc(args: []string, env: CLI_Env) -> CLI_Parsed {
 		} else {
 			res.mode = .Unknown_Arg
 			res.unknown_arg = args[1]
+		}
+		return res
+	}
+	if first == "dict" {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			res.mode = .Help
+		} else if len(args) == 4 && args[1] == "add" {
+			res.mode = .Dict_Add
+			res.dict_input = args[2]
+			res.dict_phrase = args[3]
+		} else {
+			res.mode = .Unknown_Arg
+			res.unknown_arg = args[1] if len(args) > 1 && args[1] != "add" else "dict add needs READING and WORD"
+			if len(args) > 4 && args[1] == "add" {
+				res.unknown_arg = args[4]
+			}
 		}
 		return res
 	}
@@ -353,6 +372,11 @@ Commands:
       --romaji     Target only Konbu romaji
       --kana       Target only Konbu kana
       --no-model   Skip downloading the language model
+
+  dict add READING WORD
+      Add WORD for READING to the user dictionary file (dictionary.toml). The
+      running Konbu uses it at once. Quote a text with spaces.
+      Example: konbu dict add よろ よろしくお願いいたします。
 
 Options:
   --register       Register Konbu.app with macOS Text Input Sources
