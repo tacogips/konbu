@@ -409,16 +409,58 @@ encode_gpt2_layers :: proc(
 	}
 }
 
+@(private)
+tokens_equal :: proc(a, b: []u32) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+lm_logits_matches :: proc(eng: ^Metal_Engine, prompt: []u32) -> bool {
+	return eng.lm_logits_valid && eng.lm_logits_len == len(prompt) &&
+		tokens_equal(eng.lm_logits_tokens[:eng.lm_logits_len], prompt)
+}
+
+@(private)
+set_lm_logits :: proc(eng: ^Metal_Engine, prompt: []u32) {
+	if len(prompt) > len(eng.lm_logits_tokens) {
+		eng.lm_logits_len = 0
+		eng.lm_logits_valid = false
+		return
+	}
+	copy(eng.lm_logits_tokens[:len(prompt)], prompt)
+	eng.lm_logits_len = len(prompt)
+	eng.lm_logits_valid = true
+}
+
+@(private)
+invalidate_lm_logits :: proc(eng: ^Metal_Engine) {
+	eng.lm_logits_len = 0
+	eng.lm_logits_valid = false
+}
+
 // Maximum combined batch rows (KKC + Self-LM) and Self-LM trie nodes for fused
-// single-weight-read scoring. Keeping B_total <= 128 matches SHRINK_BATCH_CAP (zero
-// peak memory growth), and capping unpruned Self-LM trie nodes at 48 ensures very
-// wide candidate tries still benefit from KKC-margin pruning to keep p95 low.
-FUSED_MAX_B         :: 128
+// single-weight-read scoring when lexical right context is absent (so wide candidate
+// tries without right context still benefit from KKC-margin pruning).
+// Keeping FUSED_MAX_B <= SHRINK_BATCH_TRIGGER (192) allows 80-char left prompts with
+// shared KKC prefix KV to fuse in one command buffer without steady-state memory growth.
+// When lexical right context is present, KKC-margin pruning never drops any candidate,
+// so KKC and Self-LM fuse regardless of trie size to avoid a duplicate full weight read.
+FUSED_MAX_B         :: 192
 FUSED_MAX_SLM_NODES :: 48
 
 // Encode all L transformer layers simultaneously for KKC rows [0 .. B_k) and Self-LM rows
 // [B_k .. B_k + B_l), sharing every weight read (c_attn, c_proj, mlp_fc, mlp_proj) across both
 // passes while keeping their prompt KV caches and single-layer trie KV slices completely disjoint.
+// When `share_kkc_kv` is true, `b_l_prompt == 0` and Self-LM trie rows attend directly to
+// `eng.kkc_cache[0 ..< prompt_l_len]` (exact prefix of `kkc_prompt`, zero left-context recompute).
 @(private = "file")
 encode_gpt2_layers_fused :: proc(
 	eng: ^Metal_Engine,
@@ -432,6 +474,7 @@ encode_gpt2_layers_fused :: proc(
 	b_l_prompt: int,
 	start_l: int,
 	prompt_l_len: int,
+	share_kkc_kv: bool = false,
 ) {
 	B_total := B_k + B_l
 	if B_total == 0 {
@@ -588,6 +631,9 @@ encode_gpt2_layers_fused :: proc(
 		}
 
 		if B_l > 0 {
+			lm_kv_cache := &eng.kkc_cache if share_kkc_kv else &eng.lm_cache
+			lm_p_off := kp_off if share_kkc_kv else lp_off
+			lm_ps_off := kps_off if share_kkc_kv else lps_off
 			ap_l := Attn_Params{
 				B                      = u32(B_l),
 				nh                     = u32(nh),
@@ -595,10 +641,10 @@ encode_gpt2_layers_fused :: proc(
 				b_prompt               = u32(b_l_prompt),
 				start_pos              = u32(start_l),
 				prompt_len             = u32(prompt_l_len),
-				prompt_cap             = u32(eng.lm_cache.cap),
+				prompt_cap             = u32(lm_kv_cache.cap),
 				trie_cap               = u32(eff_trie_cap),
-				prompt_layer_off       = lp_off,
-				prompt_scale_layer_off = lps_off,
+				prompt_layer_off       = lm_p_off,
+				prompt_scale_layer_off = lm_ps_off,
 				trie_layer_off         = 0,
 				trie_scale_layer_off   = 0,
 				trie_node_offset       = u32(n_kkc_nodes),
@@ -606,9 +652,9 @@ encode_gpt2_layers_fused :: proc(
 			}
 			enc->setComputePipelineState(eng.pso_attention)
 			enc->setBuffer_offset_atIndex(eng.scratch_buf, slm_qkv_byte_off, 0)
-			enc->setBuffer_offset_atIndex(eng.lm_cache.k_buf, 0, 1)
-			enc->setBuffer_offset_atIndex(eng.lm_cache.v_buf, 0, 2)
-			enc->setBuffer_offset_atIndex(eng.lm_cache.kv_scales_buf, 0, 3)
+			enc->setBuffer_offset_atIndex(lm_kv_cache.k_buf, 0, 1)
+			enc->setBuffer_offset_atIndex(lm_kv_cache.v_buf, 0, 2)
+			enc->setBuffer_offset_atIndex(lm_kv_cache.kv_scales_buf, 0, 3)
 			enc->setBuffer_offset_atIndex(eng.trie_k_buf, 0, 4)
 			enc->setBuffer_offset_atIndex(eng.trie_v_buf, 0, 5)
 			enc->setBuffer_offset_atIndex(eng.trie_kv_scales_buf, 0, 6)
@@ -801,6 +847,21 @@ score_trie_pass :: proc(
 		start_pos = len(prompt_tokens) - 1
 	}
 	B_prompt := 0 if exact_prompt else (len(prompt_tokens) - start_pos)
+	kv_cache := cache
+	shared_kkc_kv := false
+	if cache == &eng.lm_cache && !exact_prompt &&
+	   eng.kkc_cache.len >= len(prompt_tokens) &&
+	   tokens_equal(eng.kkc_cache.tokens[:len(prompt_tokens)], prompt_tokens) {
+		kv_cache = &eng.kkc_cache
+		shared_kkc_kv = true
+		if lm_logits_matches(eng, prompt_tokens) {
+			start_pos = len(prompt_tokens)
+			B_prompt = 0
+		} else {
+			start_pos = len(prompt_tokens) - 1
+			B_prompt = 1
+		}
+	}
 	tr_b_prompt = u32(B_prompt)
 	B_total := B_prompt + n_nodes
 
@@ -936,7 +997,7 @@ score_trie_pass :: proc(
 		enc := cb->computeCommandEncoder()
 		if enc == nil { return .Failed }
 
-		encode_gpt2_layers(eng, enc, cache, B_total, B_prompt, start_pos, len(prompt_tokens), 0, true)
+		encode_gpt2_layers(eng, enc, kv_cache, B_total, B_prompt, start_pos, len(prompt_tokens), 0, true)
 
 		need_prompt := B_prompt > 0
 		fused_prompt := need_prompt && n_nodes > 0 && n_nodes < HEAD_CHUNK_ROWS
@@ -990,8 +1051,16 @@ score_trie_pass :: proc(
 		}
 
 		if need_prompt {
-			cache.len = start_pos
-			cache.last_logits_valid = false
+			if shared_kkc_kv {
+				cache.last_logits_valid = false
+				invalidate_lm_logits(eng)
+			} else {
+				cache.len = start_pos
+				cache.last_logits_valid = false
+				if cache == &eng.lm_cache {
+					invalidate_lm_logits(eng)
+				}
+			}
 		}
 		sync.atomic_add_explicit(&eng.command_buffers_submitted, 1, .Acq_Rel)
 		eng.last_request_cbs += 1
@@ -1005,6 +1074,13 @@ score_trie_pass :: proc(
 		if cb->status() != .Completed || consume_gpu_error_injection(eng) {
 			cache.len = 0
 			cache.last_logits_valid = false
+			if cache == &eng.lm_cache {
+				invalidate_lm_logits(eng)
+			}
+			if shared_kkc_kv {
+				eng.kkc_cache.len = 0
+				eng.kkc_cache.last_logits_valid = false
+			}
 			return .Failed
 		}
 		gpu_s := cb->GPUEndTime() - cb->GPUStartTime()
@@ -1022,9 +1098,16 @@ score_trie_pass :: proc(
 				src_c := mem.slice_ptr((^f32)(eng.level_logits_buf->contents()), V)
 				copy(dst_c, src_c)
 			}
-			copy(cache.tokens[:len(prompt_tokens)], prompt_tokens)
-			cache.len = len(prompt_tokens)
-			cache.last_logits_valid = true
+			if shared_kkc_kv {
+				set_lm_logits(eng, prompt_tokens)
+			} else {
+				copy(cache.tokens[:len(prompt_tokens)], prompt_tokens)
+				cache.len = len(prompt_tokens)
+				cache.last_logits_valid = true
+				if cache == &eng.lm_cache {
+					set_lm_logits(eng, prompt_tokens)
+				}
+			}
 		}
 		if eng.on_gpu_complete != nil {
 			eng.on_gpu_complete(eng.on_gpu_complete_data)
@@ -1040,6 +1123,9 @@ score_trie_pass :: proc(
 	if math.is_nan(prompt_lse) || math.is_inf(prompt_lse, 0) {
 		cache.len = 0
 		cache.last_logits_valid = false
+		if cache == &eng.lm_cache {
+			invalidate_lm_logits(eng)
+		}
 		return .Failed
 	}
 	summaries: []Logit_Summary
@@ -1174,13 +1260,39 @@ try_score_fused_kkc_and_lm :: proc(
 	}
 	B_l_prompt := 0 if exact_l else (n_lm - start_l)
 
+	// When `lm_prompt` is an exact prefix of `kkc_prompt`, Self-LM can reuse `kkc_cache`
+	// prompt KV directly (`B_l_prompt = 0`), getting initial logits either from cached
+	// `lm_logits` or a single-row head projection on KKC's hidden state at `n_lm - 1`.
+	share_kkc_kv := false
+	need_lm_head_from_kkc := false
+	lm_head_row := 0
+	if !exact_l && n_lm <= n_kkc && tokens_equal(kkc_prompt[:n_lm], lm_prompt) {
+		if lm_logits_matches(eng, lm_prompt) {
+			share_kkc_kv = true
+			start_l = 0
+			B_l_prompt = 0
+		} else if B_k_prompt > 0 && n_lm - 1 >= start_k {
+			share_kkc_kv = true
+			need_lm_head_from_kkc = true
+			lm_head_row = (n_lm - 1) - start_k
+			start_l = 0
+			B_l_prompt = 0
+		} else if B_l_prompt > 1 {
+			// KKC already has 0..n_lm KV cached from an earlier call, so two-pass Self-LM
+			// needs only 1 prompt token instead of recomputing B_l_prompt tokens in lm_cache.
+			return .Done, false
+		}
+	}
+
 	B_k := B_k_prompt + n_kkc_nodes
 	B_l := B_l_prompt + n_slm_nodes
 	B_total := B_k + B_l
 	total_nodes := n_kkc_nodes + n_slm_nodes
 
-	// Only fuse when both passes have GPU work and fit within FUSED_MAX_B / FUSED_MAX_SLM_NODES.
-	if B_k == 0 || B_l == 0 || B_total > FUSED_MAX_B || n_slm_nodes > FUSED_MAX_SLM_NODES {
+	if B_k == 0 || (B_l == 0 && !(share_kkc_kv && need_lm_head_from_kkc)) {
+		return .Done, false
+	}
+	if !has_lex_right && (B_total > FUSED_MAX_B || n_slm_nodes > FUSED_MAX_SLM_NODES) {
 		return .Done, false
 	}
 
@@ -1299,7 +1411,7 @@ try_score_fused_kkc_and_lm :: proc(
 	fused_kkc_tail := !fused_head && B_k_prompt > 0 && n_kkc_nodes > 0 && n_kkc_nodes < HEAD_CHUNK_ROWS
 
 	// Build gather queries (KKC queries in [0..kkc_queries), SLM queries in [kkc_queries..total_queries)).
-	MAX_FUSED_CHUNKS :: 4
+	MAX_FUSED_CHUNKS :: 128
 	kkc_n_chunks := (n_kkc_nodes + HEAD_CHUNK_ROWS - 1) / HEAD_CHUNK_ROWS if n_kkc_nodes > 0 else 0
 	slm_n_chunks := (n_slm_nodes + HEAD_CHUNK_ROWS - 1) / HEAD_CHUNK_ROWS if n_slm_nodes > 0 else 0
 	if kkc_n_chunks > MAX_FUSED_CHUNKS || slm_n_chunks > MAX_FUSED_CHUNKS {
@@ -1414,7 +1526,11 @@ try_score_fused_kkc_and_lm :: proc(
 	enc := cb->computeCommandEncoder()
 	if enc == nil { return .Failed, true }
 
-	encode_gpt2_layers_fused(eng, enc, B_k, B_k_prompt, start_k, n_kkc, n_kkc_nodes, B_l, B_l_prompt, start_l, n_lm)
+	encode_gpt2_layers_fused(eng, enc, B_k, B_k_prompt, start_k, n_kkc, n_kkc_nodes, B_l, B_l_prompt, start_l, n_lm, share_kkc_kv)
+
+	if need_lm_head_from_kkc {
+		encode_final_head(eng, enc, lm_head_row, 1, eng.lm_cache.last_logits_buf)
+	}
 
 	if fused_head {
 		encode_final_head(eng, enc, first_head_row, head_span, eng.level_logits_buf)
@@ -1534,6 +1650,10 @@ try_score_fused_kkc_and_lm :: proc(
 	if B_l_prompt > 0 {
 		eng.lm_cache.len = start_l
 		eng.lm_cache.last_logits_valid = false
+		invalidate_lm_logits(eng)
+	} else if need_lm_head_from_kkc {
+		eng.lm_cache.last_logits_valid = false
+		invalidate_lm_logits(eng)
 	}
 	sync.atomic_add_explicit(&eng.command_buffers_submitted, 1, .Acq_Rel)
 	eng.last_request_cbs += 1
@@ -1546,6 +1666,7 @@ try_score_fused_kkc_and_lm :: proc(
 		eng.kkc_cache.last_logits_valid = false
 		eng.lm_cache.len = 0
 		eng.lm_cache.last_logits_valid = false
+		invalidate_lm_logits(eng)
 		return .Failed, true
 	}
 	tr_gpu_exec := i64(0)
@@ -1581,6 +1702,9 @@ try_score_fused_kkc_and_lm :: proc(
 		copy(eng.lm_cache.tokens[:n_lm], lm_prompt)
 		eng.lm_cache.len = n_lm
 		eng.lm_cache.last_logits_valid = true
+		set_lm_logits(eng, lm_prompt)
+	} else if need_lm_head_from_kkc {
+		set_lm_logits(eng, lm_prompt)
 	}
 
 	if st := check_stop(cancel, r.deadline); st != .Done {
@@ -1661,6 +1785,7 @@ try_score_fused_kkc_and_lm :: proc(
 		if math.is_nan(lm_lse) || math.is_inf(lm_lse, 0) {
 			eng.lm_cache.len = 0
 			eng.lm_cache.last_logits_valid = false
+			invalidate_lm_logits(eng)
 			return .Failed, true
 		}
 		lm_scores: [model.MAX_CANDIDATES]model.Score
@@ -1832,9 +1957,10 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 			cand_trie_nodes = len(eng.trie_nodes)
 
 			// Fast path: fuse KKC + Self-LM into ONE GPU forward pass (one weight read, one CB)
-			// when both passes are active, on_gpu_complete hook is unset, and combined batch <= FUSED_MAX_B.
+			// when both passes are active, on_gpu_complete hook is unset, and either lexical right
+			// context is present (no KKC pruning) or combined batch fits within FUSED_MAX_B.
 			has_lex_right_f := eng.self_lm_right_weight > 0 && model.has_lexical_right_context(r.right, r.context_range) && min_cand_tokens > 0
-			if eng.on_gpu_complete == nil && n_cands > 1 && (eng.self_lm_weight > 0 || has_lex_right_f) && cand_trie_nodes <= FUSED_MAX_B {
+			if eng.on_gpu_complete == nil && n_cands > 1 && (eng.self_lm_weight > 0 || has_lex_right_f) && (has_lex_right_f || cand_trie_nodes <= FUSED_MAX_B) {
 				lm_prompt_buf: [gpt2.MAX_LM_PROMPT]u32
 				n_lm, lm_ok := gpt2.build_self_lm_prompt(
 					&eng.w.tok, r.left, max_cand_runes, max_cand_tokens, eng.lm_cache.cap, total_cap, lm_prompt_buf[:],
@@ -1862,35 +1988,36 @@ score_handle :: proc(h: model.Handle, r: model.Request, cancel: ^u32, out: []mod
 						}
 					}
 					if eng.self_lm_weight > 0 || r_tok_len > 0 {
-						kkc_nodes_buf: [FUSED_MAX_B]gpt2.Trie_Node
-						copy(kkc_nodes_buf[:cand_trie_nodes], eng.trie_nodes[:cand_trie_nodes])
+						if rerr := resize(&eng.kkc_trie_nodes, cand_trie_nodes); rerr == nil {
+							copy(eng.kkc_trie_nodes[:cand_trie_nodes], eng.trie_nodes[:cand_trie_nodes])
 
-						lm_cands: [model.MAX_CANDIDATES]gpt2.Candidate_Tokens
-						for k in 0 ..< n_cands {
-							lm_cands[k] = cands[k]
-						}
-						cand_lens: [model.MAX_CANDIDATES]int
-						gpt2.append_right_tokens_to_cands(lm_cands[:n_cands], right_toks[:r_tok_len], cand_lens[:n_cands])
-						if _, slm_trie_ok := gpt2.build_candidate_trie(lm_cands[:n_cands], &eng.trie_nodes, false); slm_trie_ok {
-							fused_st, handled := try_score_fused_kkc_and_lm(
-								eng, r,
-								kkc_prompt_buf[:n_kkc], cands[:n_cands], kkc_nodes_buf[:cand_trie_nodes],
-								lm_prompt_buf[:n_lm], lm_cands[:n_cands], cand_lens[:n_cands], eng.trie_nodes[:],
-								has_lex_right_f, cancel, out[:n_cands], t_kkc,
-							)
-							if handled {
-								if fused_st != .Done {
-									return fused_st
-								}
-								if st := check_stop(cancel, r.deadline); st != .Done {
-									return st
-								}
-								return .Done
+							lm_cands: [model.MAX_CANDIDATES]gpt2.Candidate_Tokens
+							for k in 0 ..< n_cands {
+								lm_cands[k] = cands[k]
 							}
+							cand_lens: [model.MAX_CANDIDATES]int
+							gpt2.append_right_tokens_to_cands(lm_cands[:n_cands], right_toks[:r_tok_len], cand_lens[:n_cands])
+							if _, slm_trie_ok := gpt2.build_candidate_trie(lm_cands[:n_cands], &eng.trie_nodes, false); slm_trie_ok {
+								fused_st, handled := try_score_fused_kkc_and_lm(
+									eng, r,
+									kkc_prompt_buf[:n_kkc], cands[:n_cands], eng.kkc_trie_nodes[:cand_trie_nodes],
+									lm_prompt_buf[:n_lm], lm_cands[:n_cands], cand_lens[:n_cands], eng.trie_nodes[:],
+									has_lex_right_f, cancel, out[:n_cands], t_kkc,
+								)
+								if handled {
+									if fused_st != .Done {
+										return fused_st
+									}
+									if st := check_stop(cancel, r.deadline); st != .Done {
+										return st
+									}
+									return .Done
+								}
+							}
+							// Fall back to two-pass path: restore KKC trie into eng.trie_nodes.
+							resize(&eng.trie_nodes, cand_trie_nodes)
+							copy(eng.trie_nodes[:cand_trie_nodes], eng.kkc_trie_nodes[:cand_trie_nodes])
 						}
-						// Fall back to two-pass path: restore KKC trie into eng.trie_nodes.
-						resize(&eng.trie_nodes, cand_trie_nodes)
-						copy(eng.trie_nodes[:cand_trie_nodes], kkc_nodes_buf[:cand_trie_nodes])
 					}
 				}
 			}

@@ -118,6 +118,11 @@ Metal_Engine :: struct {
 	// Separate KKC and Self-LM prompt KV caches.
 	kkc_cache:                 Metal_Prompt_Cache,
 	lm_cache:                  Metal_Prompt_Cache,
+	// Exact token sequence whose final-token logits are currently held in `lm_cache.last_logits_buf`.
+	// Tracked separately from `lm_cache.len` so Self-LM can reuse `kkc_cache` KV prefix directly.
+	lm_logits_tokens:          []u32,
+	lm_logits_len:             int,
+	lm_logits_valid:           bool,
 
 	// Candidate trie KV buffers (per-head Q16) and metadata.
 	// `trie_kv_cap` is per-layer capacity for multi-layer beam decode; single-layer scoring
@@ -153,6 +158,7 @@ Metal_Engine :: struct {
 
 	// Reusable CPU-side trie structures.
 	trie_nodes:                [dynamic]gpt2.Trie_Node,
+	kkc_trie_nodes:            [dynamic]gpt2.Trie_Node,
 
 	// Optional GPU keep-awake worker for benchmarking (design 8.6).
 	ka_enabled:                bool,
@@ -797,7 +803,15 @@ open_with_options :: proc(dir: string, opts: Open_Options, allocator := context.
 	}
 
 	tn_err: runtime.Allocator_Error
+	eng.lm_logits_tokens, tn_err = make([]u32, eng.lm_cache.cap, allocator)
+	if tn_err != nil {
+		return nil, .Memory
+	}
 	eng.trie_nodes, tn_err = make([dynamic]gpt2.Trie_Node, 0, 256, allocator)
+	if tn_err != nil {
+		return nil, .Memory
+	}
+	eng.kkc_trie_nodes, tn_err = make([dynamic]gpt2.Trie_Node, 0, 256, allocator)
 	if tn_err != nil {
 		return nil, .Memory
 	}
@@ -907,6 +921,13 @@ destroy_engine :: proc(eng: ^Metal_Engine) {
 	if eng.queue != nil { eng.queue->release(); eng.queue = nil }
 	if eng.device != nil { eng.device->release(); eng.device = nil }
 
+	if eng.lm_logits_tokens != nil {
+		delete(eng.lm_logits_tokens, a)
+		eng.lm_logits_tokens = nil
+	}
+	eng.lm_logits_len = 0
+	eng.lm_logits_valid = false
+	delete(eng.kkc_trie_nodes)
 	delete(eng.trie_nodes)
 	gpt2.close_weights(&eng.w)
 	free(eng, a)

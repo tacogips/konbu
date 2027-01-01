@@ -387,7 +387,9 @@ measure_footprint_with_real_model :: proc(
 	eng: ^engine.Engine,
 	keys: []engine.Key,
 	model_dir: string,
+	context_range: model.Context_Range = {},
 ) -> (res: Real_Model_Bench) {
+	ctx_range := model.resolve_context_range(context_range)
 	if len(model_dir) == 0 {
 		return {}
 	}
@@ -419,6 +421,7 @@ measure_footprint_with_real_model :: proc(
 		},
 		initial_model_name = base_name,
 		use_context        = true,
+		context_range      = ctx_range,
 	}) {
 		return {}
 	}
@@ -565,6 +568,7 @@ measure_footprint_with_real_model :: proc(
 			0,
 			check_feas = false,
 			live = true,
+			context_range = ctx_range,
 		)
 		if werr == .None {
 			engine.free_convert_and_rank_result(&warm_res)
@@ -592,6 +596,7 @@ measure_footprint_with_real_model :: proc(
 				0,
 				check_feas = false,
 				live = false,
+				context_range = ctx_range,
 			)
 			pdt := time.duration_nanoseconds(time.tick_since(tp0))
 			if perr == .None {
@@ -624,6 +629,7 @@ measure_footprint_with_real_model :: proc(
 						0,
 						check_feas = false,
 						live = true,
+						context_range = ctx_range,
 					)
 					ldt := time.duration_nanoseconds(time.tick_since(tl0))
 					if lerr == .None {
@@ -678,7 +684,13 @@ percentiles_ms :: proc(latencies_ns: []i64) -> (p50_ms, p95_ms, p99_ms, mean_ms:
 // Run `konbu --self-test --bench` (design 16, S08-context acceptance #3).
 // Measures 300 key events in alternating runs with no model vs an adapter that never returns,
 // plus process footprint/RSS without and with the default model, and writes JSON to `out_path`.
-run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string, out_path: string) -> bool {
+run_keys_bench :: proc(
+	dict_path: string,
+	typing_path: string,
+	model_dir: string,
+	out_path: string,
+	context_range: model.Context_Range = {},
+) -> bool {
 	ensure_self_test_app()
 
 	sel_ok, bad_sel := imk.verify_controller_selectors()
@@ -777,7 +789,7 @@ run_keys_bench :: proc(dict_path: string, typing_path: string, model_dir: string
 
 	// Read process memory and whole-request times (typed keys & pause) with real model loaded when `model_dir` is specified.
 	// Per design 16 / P4, if `model_dir` is non-empty and loading or measuring fails, the gate fails.
-	rm_bench := measure_footprint_with_real_model(eng, keys[:], model_dir)
+	rm_bench := measure_footprint_with_real_model(eng, keys[:], model_dir, context_range)
 	defer {
 		delete(rm_bench.model_name)
 		delete(rm_bench.backend)

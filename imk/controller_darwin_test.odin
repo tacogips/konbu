@@ -15,6 +15,7 @@ import ObjC "core:sys/darwin/ObjectiveC"
 import "konbu:core/dict"
 import "konbu:dictfile"
 import "konbu:engine"
+import "konbu:model"
 import "konbu:panel"
 
 // ---------------------------------------------------------------------------
@@ -958,12 +959,12 @@ test_controller_scenarios_undo_secure_focus_two_sessions_and_office :: proc(t: ^
 
 	// 7. Shorter range, range past end (clamped & throwing), unwritten actualRange, and surrogate pairs at both limits.
 	{
-		// Place emoji right across BOTH 40-UTF-16-unit context limits (L1):
-		//   left_side:  "a" [0,1) + "😀" [1,3) + 39*'a' [3,42) -> cursor at 42, cursor-40 = 2 splits "😀"!
-		//   right_side: 39*'c' [42,81) + "😀" [81,83) + "z" [83,84) -> cursor+40 = 82 splits "😀"!
-		rep_a := strings.repeat("a", 39)
+		// Place emoji right across BOTH default (80-UTF-16-unit) context limits (L1):
+		//   left_side:  "a" [0,1) + "😀" [1,3) + 79*'a' [3,82) -> cursor at 82, cursor-80 = 2 splits "😀"!
+		//   right_side: 79*'c' [82,161) + "😀" [161,163) + "z" [163,164) -> cursor+80 = 162 splits "😀"!
+		rep_a := strings.repeat("a", model.DEFAULT_CONTEXT_RANGE - 1)
 		defer delete(rep_a)
-		rep_c := strings.repeat("c", 39)
+		rep_c := strings.repeat("c", model.DEFAULT_CONTEXT_RANGE - 1)
 		defer delete(rep_c)
 		left_side := strings.concatenate({"a😀", rep_a})
 		defer delete(left_side)

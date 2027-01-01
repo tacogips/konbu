@@ -435,24 +435,25 @@ test_s08c_context_range_parsing_validation_and_note :: proc(t: ^testing.T) {
 	sf, _ := filepath.join({tmp_dir, "settings.json"}, context.allocator)
 	defer delete(sf)
 
-	// 1. Missing context_range defaults to 40 with no note.
+	// 1. Missing context_range defaults to 80 with no note.
 	missing_raw := `{"live": false, "model": "genmai-310M", "context": true, "punctuation": "kuten_touten"}`
 	testing.expect(t, os.write_entire_file(sf, transmute([]u8)missing_raw) == nil)
 	lr0 := load(sf, context.allocator)
 	testing.expect_value(t, lr0.status, Load_Status.Ok)
 	testing.expect_value(t, lr0.invalid_context_range, false)
 	testing.expect_value(t, lr0.settings.context_range, default_context_range())
+	testing.expect_value(t, lr0.settings.context_range, Context_Range{kind = .Chars, chars = 80})
 	testing.expect_value(t, lr0.settings.live, false)
 	testing.expect_value(t, lr0.settings.model, Model_Choice.Genmai_310M)
 
-	// 2. Valid boundary values (1, 40, 200, "line").
+	// 2. Valid boundary values (1, explicit 40 preserved, 80 default, 200, "line").
 	valid_cases := [?]struct {
 		raw:  string,
 		want: Context_Range,
 	}{
 		{`{"context_range": 1}`, Context_Range{kind = .Chars, chars = 1}},
-		{`{"context_range": 40}`, default_context_range()},
-		{`{"context_range": 80}`, Context_Range{kind = .Chars, chars = 80}},
+		{`{"context_range": 40}`, Context_Range{kind = .Chars, chars = 40}},
+		{`{"context_range": 80}`, default_context_range()},
 		{`{"context_range": 200}`, Context_Range{kind = .Chars, chars = 200}},
 		{`{"context_range": "line"}`, context_range_line()},
 	}
@@ -464,7 +465,7 @@ test_s08c_context_range_parsing_validation_and_note :: proc(t: ^testing.T) {
 		testing.expect_value(t, lr.settings.context_range, vc.want)
 	}
 
-	// 3. Invalid context_range gives 40 and a note, keeps other valid fields, and does NOT overwrite the file.
+	// 3. Invalid context_range gives 80 and a note, keeps other valid fields, and does NOT overwrite the file.
 	bad_values := [?]string{
 		`0`, `-1`, `201`, `40.5`, `40.0`, `1e2`, `"40"`, `"LINE"`, `"paragraph"`, `true`, `null`, `[]`, `{}`,
 	}

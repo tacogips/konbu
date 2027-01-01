@@ -4,7 +4,8 @@ import "core:unicode"
 
 // Single canonical definition of context-range defaults and bounds shared across
 // the input method, worker, prompt builder, and range correction check (design 8.3, 10.4).
-DEFAULT_CONTEXT_RANGE   :: 40
+DEFAULT_CONTEXT_RANGE   :: 80
+LEGACY_CONTEXT_RANGE_40 :: 40
 MIN_CONTEXT_RANGE       :: 1
 MAX_CONTEXT_RANGE       :: 200
 // Fixed upper bound per side when reading or sanitizing "line" mode so client reads
@@ -17,7 +18,7 @@ COMPOSITION_RESERVE_TOKENS :: u16(112)
 IDEOGRAPHIC_SPACE :: rune(0x3000)
 
 Context_Range_Kind :: enum u8 {
-	Default, // zero value -> behaves identically to Chars(DEFAULT_CONTEXT_RANGE = 40)
+	Default, // zero value -> behaves identically to Chars(DEFAULT_CONTEXT_RANGE = 80)
 	Chars,   // explicit character count per side in [MIN_CONTEXT_RANGE, MAX_CONTEXT_RANGE]
 	Line,    // whole line on both sides to '\n'/'\r', capped at LINE_MAX_CONTEXT_RUNES
 }
@@ -71,9 +72,9 @@ context_range_is_line :: proc "contextless" (cr: Context_Range) -> bool {
 	return cr.kind == .Line
 }
 
-context_range_is_default_40 :: proc "contextless" (cr: Context_Range) -> bool {
+context_range_is_legacy_40 :: proc "contextless" (cr: Context_Range) -> bool {
 	r := resolve_context_range(cr)
-	return r.kind == .Chars && r.chars == DEFAULT_CONTEXT_RANGE
+	return r.kind == .Chars && r.chars == LEGACY_CONTEXT_RANGE_40
 }
 
 context_range_limit :: proc "contextless" (cr: Context_Range) -> int {

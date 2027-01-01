@@ -2041,3 +2041,55 @@ test_q6_pack_unpack_and_linear_parity :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_context_range_default_80_and_explicit_40_prompt_behavior :: proc(t: ^testing.T) {
+	// Trie budget: <= 40 keeps 512 (legacy explicit-40 parity); default 80 and > 40 / "line" use 2048.
+	cr20, _ := model.context_range_chars(20)
+	cr40, _ := model.context_range_chars(40)
+	cr41, _ := model.context_range_chars(41)
+	cr80, _ := model.context_range_chars(80)
+	testing.expect_value(t, self_lm_trie_node_budget(cr20), MAX_SELF_LM_TRIE_NODES)
+	testing.expect_value(t, self_lm_trie_node_budget(cr40), MAX_SELF_LM_TRIE_NODES)
+	testing.expect_value(t, self_lm_trie_node_budget(cr41), MAX_SELF_LM_TRIE_NODES_EXTENDED)
+	testing.expect_value(t, self_lm_trie_node_budget(cr80), MAX_SELF_LM_TRIE_NODES_EXTENDED)
+	testing.expect_value(t, self_lm_trie_node_budget(model.Context_Range{}), MAX_SELF_LM_TRIE_NODES_EXTENDED)
+	testing.expect_value(t, self_lm_trie_node_budget(model.context_range_line()), MAX_SELF_LM_TRIE_NODES_EXTENDED)
+
+	tok_blob, tok_ok := make_byte_vocab_blob()
+	testing.expect(t, tok_ok, "make vocab")
+	defer delete(tok_blob)
+	tok, open_ok := bpe.open_from_bytes(tok_blob)
+	testing.expect(t, open_ok, "open bpe")
+
+	left_90 := strings.repeat("a", 90)
+	defer delete(left_90)
+
+	// Explicit 40 with reserve == 0 keeps max(0, 40 - max_cand_runes) runes (exact legacy 40 behavior).
+	p40: [MAX_ACTIVE_PROMPT]u32
+	n40, ok40 := build_self_lm_prompt(&tok, left_90, 5, 5, MAX_ACTIVE_PROMPT, 256, p40[:], "", cr40, 0)
+	testing.expect(t, ok40, "build_self_lm_prompt cr=40")
+	// 1 BOS + 1 TAG_LEFT (3 UTF-8 bytes in byte vocab) + 35 'a' bytes = 39 tokens.
+	tag_ids: [4]u32
+	tag_len, _ := bpe.encode(&tok, TAG_LEFT, tag_ids[:])
+	testing.expect_value(t, n40, 1 + tag_len + 35)
+
+	// Default 80 (and explicit 80) keeps full 80 runes regardless of max_cand_runes,
+	// matching the KKC prompt left prefix so KV prefix sharing applies.
+	p80_def: [MAX_ACTIVE_PROMPT]u32
+	n80_def, ok80_def := build_self_lm_prompt(&tok, left_90, 5, 5, MAX_ACTIVE_PROMPT, 256, p80_def[:], "", model.Context_Range{}, 0)
+	testing.expect(t, ok80_def, "build_self_lm_prompt default 80")
+	testing.expect_value(t, n80_def, 1 + tag_len + 80)
+
+	p80_exp: [MAX_ACTIVE_PROMPT]u32
+	n80_exp, ok80_exp := build_self_lm_prompt(&tok, left_90, 5, 5, MAX_ACTIVE_PROMPT, 256, p80_exp[:], "", cr80, 0)
+	testing.expect(t, ok80_exp, "build_self_lm_prompt explicit 80")
+	testing.expect_value(t, n80_exp, n80_def)
+
+	kkc80: [MAX_ACTIVE_PROMPT]u32
+	n_kkc80, ok_kkc80 := build_kkc_prompt(&tok, left_90, "xy", 5, MAX_ACTIVE_PROMPT, 256, kkc80[:], "", cr80, 0)
+	testing.expect(t, ok_kkc80 && n_kkc80 > n80_exp, "kkc prompt longer than lm prompt")
+	for i in 0 ..< n80_exp {
+		testing.expect_value(t, kkc80[i], p80_exp[i])
+	}
+}

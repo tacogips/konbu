@@ -96,7 +96,7 @@ brew install --cask tacogips/tap/konbu && konbu setup
 
 ```json
 {
-  "context_range": 80,
+  "context_range": 120,
   "predict": false,
   "space_after_english": false,
   "keys": {

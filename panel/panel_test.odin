@@ -1073,7 +1073,7 @@ test_u1_panel_widths_truncation_3digit_counts_and_glyphs :: proc(t: ^testing.T) 
 		"Konbu",
 		"辞書を読み込めません（かな入力のみ）",
 		"設定ファイルが破損（既定値を使用）",
-		"設定の context_range が無効（40を使用）",
+		"設定の context_range が無効（80を使用）",
 		"日本語 – ローマ字",
 		"日本語 – かな",
 		"英数",

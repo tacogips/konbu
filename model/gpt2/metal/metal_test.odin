@@ -355,8 +355,20 @@ test_gpt2_metal_prompt_cache_invalidation_after_cancel_or_truncation :: proc(t: 
 	testing.expect_value(t, adapter().score(hm_tested, req_left_b_dl, nil, s_abort[:]), model.Status.Deadline)
 
 	// 3. Verify Metal_Prompt_Cache truncated-prefix state (len == empty_lm_len, last_logits_valid == false,
-	// while last_logits_buf still holds stale logits from "alpha-left") never hits exact_prompt.
+	// while last_logits_buf still holds stale logits from "gamma-left") never hits exact_prompt.
+	// Warm `lm_cache` directly with a distinct left context not cached in `kkc_cache`.
 	if !eng.using_fallback {
+		req_lm_warm := model.Request{
+			left         = "gamma-left",
+			right        = "",
+			reading      = "test-reading",
+			candidates   = cands,
+			deadline     = far_deadline,
+			self_lm_only = true,
+		}
+		s_lm_warm: [3]model.Score
+		testing.expect_value(t, adapter().score(hm_tested, req_lm_warm, nil, s_lm_warm[:]), model.Status.Done)
+
 		lm_prompt_empty: [gpt2.MAX_LM_PROMPT]u32
 		empty_lm_len, empty_ok := gpt2.build_self_lm_prompt(
 			&eng.w.tok, "", 10, 16, eng.lm_cache.cap, int(cfg.max_seq), lm_prompt_empty[:],
@@ -781,7 +793,7 @@ test_gpt2_metal_q8_g64_parity_and_beam :: proc(t: ^testing.T) {
 	testing.expect_value(t, tr_m.passes[0].kind, model.Trace_Pass_Kind.GPT2_KKC)
 	testing.expect_value(t, tr_m.passes[1].kind, model.Trace_Pass_Kind.GPT2_Self_LM)
 	if !(^Metal_Engine)(hm).using_fallback {
-		testing.expect_value(t, tr_m.total_gpu_cbs, u32(2))
+		testing.expect_value(t, tr_m.total_gpu_cbs, u32(1))
 		testing.expect(t, tr_m.total_gpu_wait > 0, "metal trace records gpu_wait_ns")
 	}
 
@@ -1935,7 +1947,7 @@ test_s08c_metal_long_line_prompt_cache_reuse_and_parity :: proc(t: ^testing.T) {
 		}
 		if step == 1 {
 			testing.expect(t, kkc_bp >= 60, "Metal key 1 computes initial long-line KKC prompt")
-			testing.expect(t, lm_bp >= 60, "Metal key 1 computes initial long-line Self-LM prompt")
+			testing.expectf(t, lm_bp == 0, "Metal key 1 reuses KKC left-context KV without recomputing Self-LM prompt (got %d)", lm_bp)
 		} else {
 			testing.expectf(t, kkc_bp <= 4, "Metal step %d recomputed %d KKC prompt tokens", step, kkc_bp)
 			testing.expectf(t, lm_bp == 0, "Metal step %d recomputed %d Self-LM prompt tokens", step, lm_bp)
@@ -2233,5 +2245,48 @@ test_gpt2_metal_fused_kkc_self_lm_single_cb_and_parity :: proc(t: ^testing.T) {
 	}
 	if !(^Metal_Engine)(hm).using_fallback {
 		testing.expect_value(t, tr2.total_gpu_cbs, u32(1))
+	}
+
+	// 3. Interleaved score (left=A), score_lm (left=B), score (left=A), self_lm_only (left=A),
+	//    and wide right-context fused scoring (n_slm_nodes > 48) must stay exact vs CPU with 1 CB.
+	left_a := "alpha-context-0123456789"
+	left_b := "beta-different-987654321"
+	right_w := "right-context-tail-abcdefghij"
+	cands_w := []string{"ab", "cd", "ef", "gh", "ij", "kl"}
+	tr_w: model.Trace
+	sm_w, sa_w: [6]model.Score
+	req_w := model.Request{left = left_a, right = right_w, reading = "ab", candidates = cands_w, trace = &tr_w}
+	testing.expect_value(t, adapter().score(hm, req_w, nil, sm_w[:]), model.Status.Done)
+	testing.expect_value(t, gpt2.accelerate_adapter().score(ha, model.Request{left = left_a, right = right_w, reading = "ab", candidates = cands_w}, nil, sa_w[:]), model.Status.Done)
+	for i in 0 ..< len(cands_w) {
+		testing.expectf(t, math.abs(sm_w[i].log_prob - sa_w[i].log_prob) < 3e-3, "wide right cand %d metal=%f accel=%f", i, sm_w[i].log_prob, sa_w[i].log_prob)
+	}
+	if !(^Metal_Engine)(hm).using_fallback {
+		testing.expect_value(t, tr_w.total_gpu_cbs, u32(1))
+		testing.expect_value(t, tr_w.passes[1].b_prompt, u32(0))
+	}
+
+	// Interleave score_lm with left=B (overwrites lm_cache.last_logits_buf), then repeat score with left=A
+	// (kkc_cache still has left=A, lm_logits now has left=B -> must recompute 1 prompt token, zero stale logits).
+	lm_out_m, lm_out_a: [2]model.LM_Score
+	lm_req_b := model.LM_Request{left = left_b, candidates = []string{"ab", "cd"}}
+	testing.expect_value(t, adapter().score_lm(hm, lm_req_b, nil, lm_out_m[:]), model.Status.Done)
+	testing.expect_value(t, gpt2.accelerate_adapter().score_lm(ha, lm_req_b, nil, lm_out_a[:]), model.Status.Done)
+	for i in 0 ..< 2 {
+		testing.expectf(t, math.abs(lm_out_m[i].cand_log_prob - lm_out_a[i].cand_log_prob) < 3e-3, "score_lm B[%d]", i)
+	}
+
+	sm_w2: [6]model.Score
+	testing.expect_value(t, adapter().score(hm, model.Request{left = left_a, right = right_w, reading = "ab", candidates = cands_w}, nil, sm_w2[:]), model.Status.Done)
+	for i in 0 ..< len(cands_w) {
+		testing.expectf(t, math.abs(sm_w2[i].log_prob - sa_w[i].log_prob) < 3e-3, "interleaved score A[%d] metal=%f accel=%f", i, sm_w2[i].log_prob, sa_w[i].log_prob)
+	}
+
+	// self_lm_only with left=A reuses kkc_cache KV + lm_logits cleanly.
+	sm_only, sa_only: [6]model.Score
+	testing.expect_value(t, adapter().score(hm, model.Request{left = left_a, right = right_w, reading = "ab", candidates = cands_w, self_lm_only = true}, nil, sm_only[:]), model.Status.Done)
+	testing.expect_value(t, gpt2.accelerate_adapter().score(ha, model.Request{left = left_a, right = right_w, reading = "ab", candidates = cands_w, self_lm_only = true}, nil, sa_only[:]), model.Status.Done)
+	for i in 0 ..< len(cands_w) {
+		testing.expectf(t, math.abs(sm_only[i].log_prob - sa_only[i].log_prob) < 3e-3, "self_lm_only A[%d] metal=%f accel=%f", i, sm_only[i].log_prob, sa_only[i].log_prob)
 	}
 }

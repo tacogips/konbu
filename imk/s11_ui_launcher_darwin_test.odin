@@ -229,7 +229,16 @@ test_s11_settings_all_four_fields_applied_on_next_activation :: proc(t: ^testing
 	testing.expect_value(t, runtime_table().context_range, model.Context_Range{kind = .Chars, chars = 80})
 	testing.expect(t, !runtime_table().settings_invalid_context_range)
 
-	// Invalid context_range in settings.json falls back to 40 with a menu note without overwriting the file.
+	// Explicit user-written 40 in settings.json is preserved without warning.
+	explicit_40 := `{"live": false, "model": "none", "context": true, "context_range": 40, "punctuation": "comma_period"}`
+	testing.expect(t, os.write_entire_file(settings_path, transmute([]u8)explicit_40) == nil)
+	s11_bump_mtime(settings_path)
+	controller_deactivate(ctrl)
+	controller_activate(ctrl)
+	testing.expect_value(t, runtime_table().context_range, model.Context_Range{kind = .Chars, chars = 40})
+	testing.expect(t, !runtime_table().settings_invalid_context_range, "explicit 40 is valid")
+
+	// Invalid context_range in settings.json falls back to 80 with a menu note without overwriting the file.
 	bad_json := `{"live": false, "model": "none", "context": true, "context_range": 999, "punctuation": "comma_period"}`
 	testing.expect(t, os.write_entire_file(settings_path, transmute([]u8)bad_json) == nil)
 	s11_bump_mtime(settings_path)

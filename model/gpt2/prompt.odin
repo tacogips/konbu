@@ -348,10 +348,11 @@ request_fits :: proc(tok: ^bpe.Table, max_prompt: int, max_seq: int, r: model.Re
 // build_self_lm_prompt builds the genmai Self-LM reranking prompt:
 // <s> EE02 {kept left context}
 // Candidates (and optional right context) are scored immediately after this prompt.
-// At default context_range = 40 (with reserve == 0), keeps `max(0, 40 - max_cand_runes)`
-// runes so every prompt and score at 40 is identical to before. For other ranges or
-// composition-reserved calls, keeps the exact farthest-first trimmed left context so the
-// Self-LM prompt prefix stays cached across keystrokes.
+// For an explicit legacy context_range = 40 (with reserve == 0), keeps
+// `max(0, 40 - max_cand_runes)` runes so every prompt and score at 40 is identical to
+// the original fixed-40 behavior. For the default 80, other ranges, or composition-reserved
+// calls, keeps the exact farthest-first trimmed left context so the Self-LM prompt prefix
+// stays cached across keystrokes and shares KKC's left-context prefix KV.
 build_self_lm_prompt :: proc(
 	tok: ^bpe.Table,
 	left: string,
@@ -384,8 +385,8 @@ build_self_lm_prompt :: proc(
 		return 0, false
 	}
 	left_slice := sel.left_runes[:sel.left_len]
-	if model.context_range_is_default_40(cr) && context_reserve_tokens == 0 {
-		keep := max(0, model.DEFAULT_CONTEXT_RANGE - max_cand_runes)
+	if model.context_range_is_legacy_40(cr) && context_reserve_tokens == 0 {
+		keep := max(0, model.LEGACY_CONTEXT_RANGE_40 - max_cand_runes)
 		if len(left_slice) > keep {
 			left_slice = left_slice[len(left_slice) - keep:]
 		}
@@ -513,7 +514,7 @@ choose_right_token_count :: proc(
 }
 
 self_lm_trie_node_budget :: proc "contextless" (cr: model.Context_Range) -> int {
-	if model.context_range_limit(cr) > model.DEFAULT_CONTEXT_RANGE {
+	if model.context_range_limit(cr) > model.LEGACY_CONTEXT_RANGE_40 {
 		return MAX_SELF_LM_TRIE_NODES_EXTENDED
 	}
 	return MAX_SELF_LM_TRIE_NODES

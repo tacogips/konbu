@@ -56,7 +56,7 @@ Latin_Keys :: enum u8 {
 	US,    // "us" (key code and Shift read as a US keyboard)
 }
 
-DEFAULT_CONTEXT_RANGE :: u16(40)
+DEFAULT_CONTEXT_RANGE :: u16(80)
 MIN_CONTEXT_RANGE     :: u16(1)
 MAX_CONTEXT_RANGE     :: u16(200)
 
@@ -543,7 +543,7 @@ parse_settings_members :: proc(members: []Raw_Member, strict: bool, allocator: r
 		case "context_range":
 			cr, ok := parse_context_range_raw(m.raw_value, allocator)
 			if !ok {
-				// Wrong context_range falls back to 40 with a note and is not overwritten until save.
+				// Wrong context_range falls back to default (80) with a note and is not overwritten until save.
 				cfg.context_range = default_context_range()
 				invalid_ctx_range = true
 				continue

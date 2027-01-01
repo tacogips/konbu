@@ -374,7 +374,14 @@ classify_diff_reason :: proc(
 }
 
 @(private = "package")
-run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string, out_path: string) -> bool {
+run_app_path_eval :: proc(
+	dict_path: string,
+	eval_dir: string,
+	model_dir: string,
+	out_path: string,
+	context_range: model.Context_Range = {},
+) -> bool {
+	ctx_range := model.resolve_context_range(context_range)
 	ensure_self_test_app()
 
 	mozc_path, _ := filepath.join({eval_dir, "mozc.tsv"}, context.allocator)
@@ -494,7 +501,7 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 			initial_model      = worker.Model_Config{adapter = gpt2_metal.adapter(), dir = model_dir},
 			initial_model_name = "genmai-90M",
 			use_context        = true,
-			context_range      = model.default_context_range(),
+			context_range      = ctx_range,
 		}) {
 			fmt.eprintln("eval:app FAIL: session_table_configure_model failed")
 			return false
@@ -590,7 +597,6 @@ run_app_path_eval :: proc(dict_path: string, eval_dir: string, model_dir: string
 	defer adp.close(handle)
 
 	params := engine.default_rank_params()
-	ctx_range := model.default_context_range()
 	dl_ms := adp.rank_deadline_ms // 200 ms
 
 	diffs := make([dynamic]App_Diff_Entry, 0, 64)

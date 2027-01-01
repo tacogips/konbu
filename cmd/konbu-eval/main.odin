@@ -88,7 +88,7 @@ print_usage :: proc() {
 	fmt.eprintln("  konbu-eval typing [--dict PATH] [--eval-dir DIR] [--out PATH] [--experimental]")
 	fmt.eprintln("  konbu-eval context [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--second-model] [--include-extra-sets] [--measure-120ms] [--tune-only] [--lm-weight N] [--dict-weight N] [--context-dict-weight N] [--no-context-weight] [--all-sets] [--tune-sweep] [--experimental]")
 	fmt.eprintln("  konbu-eval check [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--tune-only] [--tune-sweep] [--verbose] [--experimental]")
-	fmt.eprintln("  konbu-eval long [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--deadline-ms N] [--experimental]")
+	fmt.eprintln("  konbu-eval long [--dict PATH] [--model-dir DIR] [--adapter gpt2] [--eval-dir DIR] [--out PATH] [--context-range N|line] [--deadline-ms N] [--experimental]")
 	fmt.eprintln("  konbu-eval predict [--dict PATH] [--model-dir DIR] [--eval-dir DIR] [--out PATH] [--tune-only] [--tune-sweep] [--no-continue] [--threshold F] [--experimental]")
 	fmt.eprintln("  konbu-eval external --dict PATH --tsv PATH --name LABEL [--model-dir DIR] [--adapter gpt2] [--deadline-ms N] [--out PATH]")
 }

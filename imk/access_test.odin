@@ -229,12 +229,12 @@ test_shorter_returned_range :: proc(t: ^testing.T) {
 
 @(test)
 test_range_past_end_clamped_and_exception :: proc(t: ^testing.T) {
-	prefix := make_repeated("あ", 50)
+	prefix := make_repeated("あ", 90)
 	defer delete(prefix)
 	doc := strings.concatenate({prefix, "末尾五文字"})
 	defer delete(doc)
 
-	// 1. Clamped past-end: right context gets the 5 remaining units, left gets 40.
+	// 1. Clamped past-end: right context gets the 5 remaining units, left gets default 80.
 	fc_clamp: Fake_Client
 	testing.expect(
 		t,
@@ -247,9 +247,9 @@ test_range_past_end_clamped_and_exception :: proc(t: ^testing.T) {
 	defer fake_client_destroy(&fc_clamp)
 	c_clamp := fake_client_table(&fc_clamp)
 
-	fake_client_set_cursor_u16(&fc_clamp, 50)
+	fake_client_set_cursor_u16(&fc_clamp, 90)
 	ctx := read_context(&c_clamp)
-	expected_left := make_repeated("あ", 40)
+	expected_left := make_repeated("あ", model.DEFAULT_CONTEXT_RANGE)
 	defer delete(expected_left)
 	testing.expect(t, ctx.supported)
 	testing.expect_value(t, ctx.left, expected_left)
@@ -257,7 +257,7 @@ test_range_past_end_clamped_and_exception :: proc(t: ^testing.T) {
 	destroy_context_result(&ctx)
 
 	// Exact replacement asking past end is rejected when clamped (actual != requested); doc unchanged.
-	rep := replace_exact(&c_clamp, UTF16_Range{50, 8}, "末尾五文字XYZ", "変更")
+	rep := replace_exact(&c_clamp, UTF16_Range{90, 8}, "末尾五文字XYZ", "変更")
 	testing.expect_value(t, rep.status, Replace_Status.Pre_Read_Failed)
 	testing.expect_value(t, fc_clamp.insert_text_calls, 0)
 	testing.expect_value(t, fake_client_text(&fc_clamp), doc)
@@ -275,14 +275,14 @@ test_range_past_end_clamped_and_exception :: proc(t: ^testing.T) {
 	defer fake_client_destroy(&fc_throw)
 	c_throw := fake_client_table(&fc_throw)
 
-	fake_client_set_cursor_u16(&fc_throw, 50)
+	fake_client_set_cursor_u16(&fc_throw, 90)
 	ctx = read_context(&c_throw)
 	testing.expect(t, ctx.supported)
 	testing.expect_value(t, ctx.left, expected_left)
 	testing.expect_value(t, ctx.right, "")
 	destroy_context_result(&ctx)
 
-	// Move cursor back so right request [10, 50) fits inside doc (55 units): both sides work!
+	// Move cursor back so right request [10, 90) fits inside doc (95 units): both sides work!
 	fake_client_set_cursor_u16(&fc_throw, 10)
 	ctx = read_context(&c_throw)
 	ten_a := make_repeated("あ", 10)
@@ -293,7 +293,7 @@ test_range_past_end_clamped_and_exception :: proc(t: ^testing.T) {
 	destroy_context_result(&ctx)
 
 	// Exact replacement past end raises -> rejected cleanly, doc unchanged.
-	rep = replace_exact(&c_throw, UTF16_Range{50, 8}, "末尾五文字XYZ", "変更")
+	rep = replace_exact(&c_throw, UTF16_Range{90, 8}, "末尾五文字XYZ", "変更")
 	testing.expect_value(t, rep.status, Replace_Status.Pre_Read_Failed)
 	testing.expect_value(t, fc_throw.insert_text_calls, 0)
 	testing.expect_value(t, fake_client_text(&fc_throw), doc)
@@ -355,24 +355,25 @@ test_unwritten_actual_range :: proc(t: ^testing.T) {
 
 @(test)
 test_surrogate_pair_at_both_context_limits :: proc(t: ^testing.T) {
-	// Layout:
-	//   [0, 1):   "あ"
-	//   [1, 3):   "😀" (2 UTF-16 units)  <-- left limit cursor-40 = 2 splits 😀!
-	//   [3, 42):  39 x "い"
-	//   cursor = 42
-	//   [42, 81): 39 x "う"
-	//   [81, 83): "🎉" (2 UTF-16 units)  <-- right limit cursor+40 = 82 splits 🎉!
-	//   [83, 84): "え"
-	left_body := make_repeated("い", 39)
+	// Layout (default context range = 80):
+	//   [0, 1):    "あ"
+	//   [1, 3):    "😀" (2 UTF-16 units)  <-- left limit cursor-80 = 2 splits 😀!
+	//   [3, 82):   79 x "い"
+	//   cursor = 82
+	//   [82, 161): 79 x "う"
+	//   [161, 163): "🎉" (2 UTF-16 units) <-- right limit cursor+80 = 162 splits 🎉!
+	//   [163, 164): "え"
+	lim := model.DEFAULT_CONTEXT_RANGE
+	left_body := make_repeated("い", lim - 1)
 	defer delete(left_body)
-	right_body := make_repeated("う", 39)
+	right_body := make_repeated("う", lim - 1)
 	defer delete(right_body)
 	doc := strings.concatenate({"あ😀", left_body, right_body, "🎉え"})
 	defer delete(doc)
 
 	cursor_byte := u32(len("あ😀") + len(left_body))
 	cursor_u16 := text.utf16_of_byte(transmute([]u8)doc, cursor_byte)
-	testing.expect_value(t, cursor_u16, u32(42))
+	testing.expect_value(t, cursor_u16, u32(lim + 2))
 
 	// Mode 1: Expand (client expands actualRange by 1 unit on each side to include full emoji).
 	{
@@ -439,20 +440,20 @@ test_surrogate_pair_at_both_context_limits :: proc(t: ^testing.T) {
 		fake_client_set_cursor_byte(&fc, cursor_byte)
 
 		// Verify Fake_Client genuinely emits broken half surrogates at those ranges.
-		raw_left, lok := c.string_from_range(c.data, UTF16_Range{2, 40}, context.allocator)
+		raw_left, lok := c.string_from_range(c.data, UTF16_Range{2, u64(lim)}, context.allocator)
 		testing.expect(t, lok)
-		testing.expect_value(t, len(raw_left.units), 40)
+		testing.expect_value(t, len(raw_left.units), lim)
 		testing.expect(t, raw_left.units[0] >= 0xDC00 && raw_left.units[0] <= 0xDFFF)
 		destroy_string_result(&raw_left)
 
-		raw_right, rok := c.string_from_range(c.data, UTF16_Range{42, 40}, context.allocator)
+		raw_right, rok := c.string_from_range(c.data, UTF16_Range{u64(lim + 2), u64(lim)}, context.allocator)
 		testing.expect(t, rok)
-		testing.expect_value(t, len(raw_right.units), 40)
-		testing.expect(t, raw_right.units[39] >= 0xD800 && raw_right.units[39] <= 0xDBFF)
+		testing.expect_value(t, len(raw_right.units), lim)
+		testing.expect(t, raw_right.units[lim - 1] >= 0xD800 && raw_right.units[lim - 1] <= 0xDBFF)
 		destroy_string_result(&raw_right)
 
 		// Exact read must REJECT a broken half surrogate.
-		_, ex_st := read_range_exact(&c, UTF16_Range{2, 40})
+		_, ex_st := read_range_exact(&c, UTF16_Range{2, u64(lim)})
 		testing.expect_value(t, ex_st, Exact_Status.Invalid_UTF16)
 
 		// Context read trims both broken half surrogates and yields valid UTF-8.
@@ -1529,7 +1530,7 @@ test_lp5_replace_exact_ignored_range_guards :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_lp11_context_adjacency_and_40_chars :: proc(t: ^testing.T) {
+test_lp11_context_adjacency_and_default_chars :: proc(t: ^testing.T) {
 	// LP11 Case 1: Left one-character gap without surrogate pair ("甲乙丙|丁戊", limit=2, keep_tail=false).
 	// Client returns "甲乙" [0,2) while cursor is at 3; "丙" at [2,3) is BMP, not a split surrogate -> reject left.
 	{
@@ -1648,26 +1649,38 @@ test_lp11_context_adjacency_and_40_chars :: proc(t: ^testing.T) {
 		destroy_context_result(&ctx)
 	}
 
-	// LP11 Case 5: 40 supplementary characters (80 UTF-16 units) on each side, with extra text beyond 40 chars.
+	// LP11 Case 5: default (80) supplementary characters (160 UTF-16 units) on each side, with extra text beyond 80 chars,
+	// and explicit 40 supplementary characters (80 UTF-16 units) preserved when context_range=40.
 	{
-		forty_left := make_repeated("😀", 40)
-		defer delete(forty_left)
-		forty_right := make_repeated("🎉", 40)
-		defer delete(forty_right)
-		doc := strings.concatenate({"頭", forty_left, forty_right, "尾"})
+		def_left := make_repeated("😀", model.DEFAULT_CONTEXT_RANGE)
+		defer delete(def_left)
+		def_right := make_repeated("🎉", model.DEFAULT_CONTEXT_RANGE)
+		defer delete(def_right)
+		doc := strings.concatenate({"頭", def_left, def_right, "尾"})
 		defer delete(doc)
 
 		fc: Fake_Client
 		testing.expect(t, fake_client_init(&fc, doc, Fake_Client_Config{bundle_id = "com.apple.TextEdit"}))
 		defer fake_client_destroy(&fc)
-		fake_client_set_cursor_byte(&fc, u32(len("頭") + len(forty_left)))
+		fake_client_set_cursor_byte(&fc, u32(len("頭") + len(def_left)))
 		c := fake_client_table(&fc)
 
 		ctx := read_context(&c)
 		testing.expect(t, ctx.supported)
-		testing.expect_value(t, ctx.left, forty_left)
-		testing.expect_value(t, ctx.right, forty_right)
+		testing.expect_value(t, ctx.left, def_left)
+		testing.expect_value(t, ctx.right, def_right)
 		destroy_context_result(&ctx)
+
+		cr40, _ := model.context_range_chars(40)
+		ctx40 := read_context(&c, context.allocator, cr40)
+		forty_left := make_repeated("😀", 40)
+		defer delete(forty_left)
+		forty_right := make_repeated("🎉", 40)
+		defer delete(forty_right)
+		testing.expect(t, ctx40.supported)
+		testing.expect_value(t, ctx40.left, forty_left)
+		testing.expect_value(t, ctx40.right, forty_right)
+		destroy_context_result(&ctx40)
 	}
 
 	// LP11 Case 6: Genuine cursor-inside-surrogate shrink IS accepted, while non-surrogate +/-1 expansion IS refused.

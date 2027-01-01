@@ -57,6 +57,7 @@ CLI_Parsed :: struct {
 	mixed_file_arg:         string,
 	split_arg:              string,
 	model_dir_arg:          string,
+	context_range_arg:      string,
 	out_arg:                string,
 }
 
@@ -243,6 +244,10 @@ parse_cli :: proc(args: []string, env: CLI_Env) -> CLI_Parsed {
 		} else if a == "--model-dir" {
 			if i + 1 >= len(args) { res.mode = .Unknown_Arg; res.unknown_arg = a; return res }
 			res.model_dir_arg = args[i + 1]
+			i += 2
+		} else if a == "--context-range" {
+			if i + 1 >= len(args) { res.mode = .Unknown_Arg; res.unknown_arg = a; return res }
+			res.context_range_arg = args[i + 1]
 			i += 2
 		} else if a == "--out" {
 			if i + 1 >= len(args) { res.mode = .Unknown_Arg; res.unknown_arg = a; return res }

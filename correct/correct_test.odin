@@ -983,7 +983,7 @@ test_lt16_linear_utf16_and_left_context_work :: proc(t: ^testing.T) {
 	u16_2000, lctx_2000, bytes_2000 := measure_dots(md.view, 2000)
 
 	// Linear bound: each byte of selection is visited at most twice (once for parts, once for segments),
-	// and left context reads at most MAX_CONTEXT_RUNES (40) runes per part.
+	// and left context reads at most DEFAULT_CONTEXT_RANGE (80) runes per part.
 	testing.expect(t, u16_500 <= u64(bytes_500) * 2, "500 parts UTF-16 work linear")
 	testing.expect(t, u16_1000 <= u64(bytes_1000) * 2, "1000 parts UTF-16 work linear")
 	testing.expect(t, u16_2000 <= u64(bytes_2000) * 2, "2000 parts UTF-16 work linear")

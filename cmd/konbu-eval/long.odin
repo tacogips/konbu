@@ -144,12 +144,13 @@ run_one_long_stress_case :: proc(
 	target_len: int,
 	punct: bool,
 	deadline_ms: u16,
+	context_range: model.Context_Range = {},
 ) -> Long_Stress_Case {
 	rd := build_synthetic_long_reading(target_len, punct)
 	defer delete(rd)
 	engine.reset(eng)
 	t0 := time.tick_now()
-	res, cerr := engine.convert_and_rank(eng, adp, handle, "", "", rd, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, false)
+	res, cerr := engine.convert_and_rank(eng, adp, handle, "", "", rd, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, false, context_range)
 	dt_ms := f64(time.duration_nanoseconds(time.tick_since(t0))) / 1e6
 	sc := Long_Stress_Case{
 		name        = fmt.aprintf("%d_%s", target_len, "punct" if punct else "unpunct"),
@@ -213,6 +214,7 @@ run_long_eval :: proc(args: []string) {
 	eval_dir := "eval"
 	out_path := ".raven/eval/long.json"
 	deadline_ms: u16 = 0
+	context_range := model.default_context_range()
 	experimental := false
 
 	i := 0
@@ -250,6 +252,15 @@ run_long_eval :: proc(args: []string) {
 				os.exit(2)
 			}
 			deadline_ms = u16(v)
+			i += 2
+		case "--context-range":
+			if i + 1 >= len(args) { print_usage(); os.exit(2) }
+			cr, cr_ok := model.parse_context_range(args[i + 1])
+			if !cr_ok {
+				fmt.eprintf("error: --context-range must be 1..200 or line, got %q\n", args[i + 1])
+				os.exit(2)
+			}
+			context_range = cr
 			i += 2
 		case "--experimental":
 			experimental = true
@@ -301,7 +312,7 @@ run_long_eval :: proc(args: []string) {
 		// Warm up once before timing.
 		warm_cands := [1]string{"今日"}
 		warm_scores: [1]model.Score
-		_ = adp.score(handle, model.Request{reading = "きょう", candidates = warm_cands[:]}, nil, warm_scores[:])
+		_ = adp.score(handle, model.Request{reading = "きょう", candidates = warm_cands[:], context_range = context_range}, nil, warm_scores[:])
 	}
 	defer if handle != nil && adp.close != nil {
 		adp.close(handle)
@@ -316,7 +327,7 @@ run_long_eval :: proc(args: []string) {
 	ci := 0
 	for target_len in lengths {
 		for punct in ([2]bool{true, false}) {
-			sc := run_one_long_stress_case(&eng_full, adp, handle, params, target_len, punct, deadline_ms)
+			sc := run_one_long_stress_case(&eng_full, adp, handle, params, target_len, punct, deadline_ms, context_range)
 			if !long_stress_case_ok(sc) {
 				stress_all_ok = false
 			}
@@ -343,8 +354,8 @@ run_long_eval :: proc(args: []string) {
 		cmp_2000.budget_120ms.punct = stress_cases[6]
 		cmp_2000.budget_120ms.unpunct = stress_cases[7]
 	} else {
-		sc_p := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, true, PRODUCT_LONG_BUDGET_MS)
-		sc_u := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, false, PRODUCT_LONG_BUDGET_MS)
+		sc_p := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, true, PRODUCT_LONG_BUDGET_MS, context_range)
+		sc_u := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, false, PRODUCT_LONG_BUDGET_MS, context_range)
 		extra_2000_owned[extra_2000_n] = sc_p.name; extra_2000_n += 1
 		extra_2000_owned[extra_2000_n] = sc_u.name; extra_2000_n += 1
 		cmp_2000.budget_120ms.punct = sc_p
@@ -354,8 +365,8 @@ run_long_eval :: proc(args: []string) {
 		cmp_2000.unlimited.punct = stress_cases[6]
 		cmp_2000.unlimited.unpunct = stress_cases[7]
 	} else {
-		sc_p := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, true, 0)
-		sc_u := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, false, 0)
+		sc_p := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, true, 0, context_range)
+		sc_u := run_one_long_stress_case(&eng_full, adp, handle, params, 2000, false, 0, context_range)
 		extra_2000_owned[extra_2000_n] = sc_p.name; extra_2000_n += 1
 		extra_2000_owned[extra_2000_n] = sc_u.name; extra_2000_n += 1
 		cmp_2000.unlimited.punct = sc_p
@@ -412,7 +423,7 @@ run_long_eval :: proc(args: []string) {
 
 		// (a) At-once full
 		engine.reset(&eng_full)
-		r_full, err_f := engine.convert_and_rank(&eng_full, adp, handle, "", "", row.reading, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, false)
+		r_full, err_f := engine.convert_and_rank(&eng_full, adp, handle, "", "", row.reading, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, false, context_range)
 		if err_f != .None || len(r_full.candidates) == 0 {
 			path_ok_err += 1
 			continue
@@ -425,7 +436,7 @@ run_long_eval :: proc(args: []string) {
 
 		// (b) At-once live
 		engine.reset(&eng_full)
-		r_live, err_l := engine.convert_and_rank(&eng_full, adp, handle, "", "", row.reading, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, true)
+		r_live, err_l := engine.convert_and_rank(&eng_full, adp, handle, "", "", row.reading, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, true, context_range)
 		if err_l != .None || len(r_live.candidates) == 0 {
 			path_ok_err += 1
 			continue
@@ -452,7 +463,7 @@ run_long_eval :: proc(args: []string) {
 			}
 			pos += w
 			prefix := row.reading[:pos]
-			r_step, err_s := engine.convert_and_rank(&eng_inc, adp, handle, "", "", prefix, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, true)
+			r_step, err_s := engine.convert_and_rank(&eng_inc, adp, handle, "", "", prefix, engine.MAX_CANDIDATES, params, deadline_ms, true, context.allocator, true, context_range)
 			if err_s != .None || len(r_step.candidates) == 0 {
 				inc_ok = false
 				path_ok_err += 1

@@ -7,6 +7,7 @@ import "core:strings"
 import "konbu:dictfile"
 import "konbu:engine"
 import "konbu:imk"
+import "konbu:model"
 import "konbu:settings"
 
 // InputMethodKit connection name matching Info.plist InputMethodConnectionName (design 12).
@@ -66,13 +67,22 @@ main :: proc() {
 		defer if dict_owned {
 			delete(dict_path)
 		}
+		ctx_range := model.default_context_range()
+		if len(parsed.context_range_arg) > 0 {
+			cr, cr_ok := model.parse_context_range(parsed.context_range_arg)
+			if !cr_ok {
+				fmt.eprintfln("konbu: --context-range must be 1..200 or line, got %q", parsed.context_range_arg)
+				os.exit(2)
+			}
+			ctx_range = cr
+		}
 		ok: bool
 		if parsed.eval_app_mode {
 			app_out := parsed.out_arg
 			if app_out == ".raven/eval/keys.json" {
 				app_out = ".raven/eval/app.json"
 			}
-			ok = run_app_path_eval(dict_path, parsed.eval_dir_arg, parsed.model_dir_arg, app_out)
+			ok = run_app_path_eval(dict_path, parsed.eval_dir_arg, parsed.model_dir_arg, app_out, ctx_range)
 		} else if parsed.eval_english_mode {
 			en_out := parsed.out_arg
 			if en_out == ".raven/eval/keys.json" {
@@ -106,7 +116,7 @@ main :: proc() {
 			}
 			ok = run_soak_test(dict_path, parsed.typing_arg, parsed.model_dir_arg, soak_out, parsed.soak_keys)
 		} else if parsed.bench_mode {
-			ok = run_keys_bench(dict_path, parsed.typing_arg, parsed.model_dir_arg, parsed.out_arg)
+			ok = run_keys_bench(dict_path, parsed.typing_arg, parsed.model_dir_arg, parsed.out_arg, ctx_range)
 		} else {
 			ok = run_self_test(dict_path, parsed.typing_arg, parsed.model_dir_arg)
 		}

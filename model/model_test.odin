@@ -120,6 +120,16 @@ test_sanitize_context :: proc(t: ^testing.T) {
 	testing.expect_value(t, n_rhw, 4)
 	testing.expect_value(t, buf[3], rune('｡'))
 
+	// Default context range is 80; explicit 40 is distinguished as legacy 40.
+	testing.expect_value(t, DEFAULT_CONTEXT_RANGE, 80)
+	testing.expect_value(t, context_range_limit(Context_Range{}), 80)
+	testing.expect_value(t, context_range_limit(default_context_range()), 80)
+	testing.expect(t, !context_range_is_legacy_40(Context_Range{}), "default is 80, not legacy 40")
+	testing.expect(t, !context_range_is_legacy_40(default_context_range()), "default 80 is not legacy 40")
+	cr40, ok40 := context_range_chars(40)
+	testing.expect(t, ok40 && context_range_is_legacy_40(cr40), "explicit 40 is legacy 40")
+	testing.expect_value(t, context_range_limit(cr40), 40)
+
 	// Numeric range honors explicit 1..200 limits on both sides.
 	cr5, ok5 := context_range_chars(5)
 	testing.expect(t, ok5)

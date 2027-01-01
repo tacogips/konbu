@@ -32,7 +32,7 @@ Model_Host_Config :: struct {
 	handoff:            worker.Handoff_Proc, // nil -> worker.dispatch_to_main_queue
 	rank_params:        engine.Rank_Params,  // zero -> engine.default_rank_params()
 	use_context:        bool,                // initial context flag (default true unless overridden by settings)
-	context_range:      model.Context_Range, // initial context range (zero -> default 40 chars)
+	context_range:      model.Context_Range, // initial context range (zero -> default 80 chars)
 }
 
 #assert(int(settings.DEFAULT_CONTEXT_RANGE) == model.DEFAULT_CONTEXT_RANGE)

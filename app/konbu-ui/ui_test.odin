@@ -1320,7 +1320,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	sf_path, _ := filepath.join({fx.konbu_home, "settings.json"}, context.allocator)
 	defer delete(sf_path)
 
-	// 1. Seed invalid context_range -> defaults to 40 with a single note banner; file is NOT overwritten until save.
+	// 1. Seed invalid context_range -> defaults to 80 with a single note banner; file is NOT overwritten until save.
 	seed := `{"live": true, "model": "genmai-90M", "context": true, "context_range": "paragraph", "punctuation": "kuten_touten"}`
 	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed) == nil, "seed invalid context_range")
 
@@ -1330,7 +1330,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 
 	testing.expect_value(t, app.load_status, settings.Load_Status.Ok)
 	testing.expect_value(t, app.invalid_context_range, true)
-	testing.expect_value(t, app.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 40})
+	testing.expect_value(t, app.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 80})
 	testing.expect_value(t, count_labels_containing(&app, "context_range が無効"), 1)
 	testing.expect(t, app_has_label_containing(&app, TEXT_SETTINGS_CTX_RNG_TITLE), "Settings shows Context range card")
 	testing.expect(t, app_has_label_containing(&app, "改行まで参照"), "Settings explains line break vs window wrap")
@@ -1393,7 +1393,7 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	testing.expect_value(t, app_both.legacy_model, settings.Legacy_Model.Zenz_V3_5_XSmall)
 	testing.expect_value(t, app_both.invalid_context_range, true)
 	testing.expect_value(t, app_both.cfg.model, settings.Model_Choice.Genmai_90M)
-	testing.expect_value(t, app_both.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 40})
+	testing.expect_value(t, app_both.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 80})
 	testing.expect_value(t, count_labels_containing(&app_both, "zenz-v3.5-xsmall"), 1)
 	testing.expect_value(t, count_labels_containing(&app_both, "context_range が無効"), 1)
 
@@ -1414,8 +1414,18 @@ test_s08c_settings_context_range_controls_and_invalid_note :: proc(t: ^testing.T
 	defer delete(raw_both_saved)
 	saved_both_str := string(raw_both_saved)
 	testing.expect(t, strings.contains(saved_both_str, `"genmai-90M"`), "saved model is genmai-90M")
-	testing.expect(t, strings.contains(saved_both_str, `"context_range": 40`), "saved context_range is 40")
+	testing.expect(t, strings.contains(saved_both_str, `"context_range": 80`), "saved context_range is 80")
 	testing.expect(t, strings.contains(saved_both_str, `"keep_both": true`), "unknown key kept")
+
+	// 6. An explicit user-written 40 in settings.json is preserved without warning.
+	seed_40 := `{"live": true, "model": "genmai-90M", "context": true, "context_range": 40, "punctuation": "kuten_touten"}`
+	testing.expect(t, os.write_entire_file(sf_path, transmute([]u8)seed_40) == nil, "seed explicit 40")
+	app_40: App
+	testing.expect(t, app_init(&app_40, App_Config{initial_page = .Settings, manifest_path = fx.manifest_ok}), "app_init explicit 40")
+	defer app_destroy(&app_40)
+	testing.expect_value(t, app_40.load_status, settings.Load_Status.Ok)
+	testing.expect_value(t, app_40.invalid_context_range, false)
+	testing.expect_value(t, app_40.cfg.context_range, settings.Context_Range{kind = .Chars, chars = 40})
 }
 
 // S14: Models page cleanup action previews the exact `model_fetch.plan_clean` list,

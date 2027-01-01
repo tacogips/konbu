@@ -133,6 +133,7 @@ ensure_lm_prompt_cached_metal :: proc(
 
 	cache.len = start_pos
 	cache.last_logits_valid = false
+	invalidate_lm_logits(eng)
 	sync.atomic_add_explicit(&eng.command_buffers_submitted, 1, .Acq_Rel)
 	eng.last_request_cbs += 1
 	cb->commit()
@@ -140,6 +141,7 @@ ensure_lm_prompt_cached_metal :: proc(
 	if cb->status() != .Completed || consume_gpu_error_injection(eng) {
 		cache.len = 0
 		cache.last_logits_valid = false
+		invalidate_lm_logits(eng)
 		return .Failed
 	}
 	gpu_s := cb->GPUEndTime() - cb->GPUStartTime()
@@ -152,11 +154,13 @@ ensure_lm_prompt_cached_metal :: proc(
 	if math.is_nan(prompt_lse) || math.is_inf(prompt_lse, 0) {
 		cache.len = 0
 		cache.last_logits_valid = false
+		invalidate_lm_logits(eng)
 		return .Failed
 	}
 	copy(cache.tokens[:len(prompt_tokens)], prompt_tokens)
 	cache.len = len(prompt_tokens)
 	cache.last_logits_valid = true
+	set_lm_logits(eng, prompt_tokens)
 	return .Done
 }
 
