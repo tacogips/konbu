@@ -31,6 +31,8 @@ for c in live across context mixed brackets check; do
 done
 ```
 
+前の版の動画は、見た目と変換結果が変わっていなければ使い回せます。録画なし（`-`）で台本を実行し、記録を比べて確かめます。0.1.6 の動画では `clip-live`、`clip-mixed`、`clip-brackets`（0.1.1）と `clip-check`（0.1.3）を使い回し、`clip-across` だけを撮ります。
+
 元の動画は消さず、版ごとに `~/Movies/Konbu/raw-<版>/` に残します。映すのは試験用ウィンドウだけです。文章は作ったものを使い、デスクトップ、名前、実際に打った文章は映しません。
 
 ## 3. 依頼文（プロンプト）
