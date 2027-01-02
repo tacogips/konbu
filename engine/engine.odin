@@ -52,6 +52,8 @@ Engine :: struct {
 	unknown_pos:        u16,
 	number_pos:         u16,
 	kanji_number_pos:   u16,
+	numeral_mask:       u64,
+	counter_mask:       u64,
 	proper_noun_mask:   u64,
 	suggest_only_mask:  u64,
 	isolated_word_mask: u64,
@@ -184,14 +186,18 @@ init :: proc(v: dictfile.View, allocator := context.allocator) -> (Engine, runti
 				has_unknown = true
 			}
 		case "Number":
+			e.numeral_mask |= bit
 			if u32(first_id) < v.pos_count {
 				e.number_pos = first_id
 				has_number = true
 			}
 		case "KanjiNumber":
+			e.numeral_mask |= bit
 			if u32(first_id) < v.pos_count {
 				e.kanji_number_pos = first_id
 			}
+		case "CounterSuffixWord":
+			e.counter_mask |= bit
 		case "FirstName", "LastName", "UniqueNoun":
 			e.proper_noun_mask |= bit
 		case "SuggestOnlyWord":

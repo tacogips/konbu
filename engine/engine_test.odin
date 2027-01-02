@@ -140,6 +140,7 @@ build_mock_dict :: proc(
 	entries: []Mock_Entry,
 	symbols: []Mock_Extra = nil,
 	single_kanji: []Mock_Extra = nil,
+	with_counter_rules := false,
 ) -> Mock_Dict {
 	m := Mock_Dict{}
 	// POS IDs: 0=BOS/EOS, 1=Unknown, 2=Number, 3=GeneralNoun, 4=FirstName, 5=Particle, 6=SuggestOnly
@@ -309,6 +310,10 @@ build_mock_dict :: proc(
 	add_rule(&m, "GeneralNoun", 3, 3)
 	add_rule(&m, "FirstName", 4, 4)
 	add_rule(&m, "SuggestOnlyWord", 6, 6)
+	if with_counter_rules {
+		add_rule(&m, "KanjiNumber", 7, 7)
+		add_rule(&m, "CounterSuffixWord", 8, 8)
+	}
 
 	sym_view := build_extras(symbols, &m.sym_key_offsets, &m.sym_key_items, &m.sym_item_offsets, &m.sym_key_bytes, &m.sym_item_bytes)
 	sk_view := build_extras(single_kanji, &m.sk_key_offsets, &m.sk_key_items, &m.sk_item_offsets, &m.sk_key_bytes, &m.sk_item_bytes)

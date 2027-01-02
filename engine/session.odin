@@ -1381,29 +1381,7 @@ try_settle :: proc(s: ^Session) -> Error {
 	if !can_settle_reading(s.comp, len(s.display_segs)) {
 		return .None
 	}
-	m := min(len(s.display_segs), int(segs.MAX_SEGMENTS))
-	core_arr: [segs.MAX_SEGMENTS]segs.Segment
-	unchanged_mask: u64 = 0
-	model_cov_mask: u64 = 0
-	for i in 0 ..< m {
-		sg := s.display_segs[i]
-		core_arr[i] = segs.Segment{start = sg.start, end = sg.end}
-		if sg.unchanged_count >= 1 {
-			unchanged_mask |= (u64(1) << u64(i))
-		}
-		if sg.model_covered {
-			model_cov_mask |= (u64(1) << u64(i))
-		}
-	}
-	new_settled := segs.settle(
-		core_arr[:m],
-		u32(m),
-		s.comp.reading,
-		s.settled_end,
-		unchanged_mask,
-		model_cov_mask,
-		s.model_off,
-	)
+	new_settled := session_settle_boundary(s, s.display_segs[:], s.last_cands, s.last_lattice_epoch)
 	if new_settled > s.settled_end {
 		next_settled, serr := make([dynamic]Session_Segment, 0, len(s.display_segs), s.allocator)
 		if serr != .None {

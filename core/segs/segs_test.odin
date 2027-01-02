@@ -54,8 +54,8 @@ test_can_settle_reading_and_limit :: proc(t: ^testing.T) {
 		{start = 14, end = 24, node_start = 2, node_end = 3},
 	}
 	// At or below 24 kana, settle never advances prev_settled even with large tail and unchanged+covered bits.
-	testing.expect_value(t, settle(short_segs[:], 3, 24, 0, 0b0111, 0b0111, true), u16(0))
-	testing.expect_value(t, settle(short_segs[:], 3, 24, 6, 0b0111, 0b0111, true), u16(6))
+	testing.expect_value(t, settle(short_segs[:], 3, 24, 0, 0b0111, 0b0111, 0, true), u16(0))
+	testing.expect_value(t, settle(short_segs[:], 3, 24, 6, 0b0111, 0b0111, 0, true), u16(6))
 
 	// At 25 kana (above 24), normal settling rules apply.
 	long_segs := [3]Segment{
@@ -63,7 +63,10 @@ test_can_settle_reading_and_limit :: proc(t: ^testing.T) {
 		{start = 6, end = 14, node_start = 1, node_end = 2},
 		{start = 14, end = 25, node_start = 2, node_end = 3},
 	}
-	testing.expect_value(t, settle(long_segs[:], 3, 25, 0, 0b0011, 0b0001, false), u16(14))
+	testing.expect_value(t, settle(long_segs[:], 3, 25, 0, 0b0011, 0b0001, 0, false), u16(14))
+	testing.expect_value(t, settle(long_segs[:], 3, 25, 0, 0b0011, 0b0001, 0b0010, false), long_segs[0].end)
+	testing.expect_value(t, settle(long_segs[:], 3, 25, 0, 0b0011, 0b0011, 0b0010, false), u16(14))
+	testing.expect_value(t, settle(long_segs[:], 3, 25, 0, 0b0011, 0b0001, 0b0010, true), u16(14))
 }
 
 @(test)
@@ -76,11 +79,11 @@ test_settle_and_commit_boundary :: proc(t: ^testing.T) {
 	}
 
 	// Only seg 0 has unchanged+covered (bit 0); seg 1 has unchanged (bit 1) and tail = 24 >= 8 -> settles too.
-	s := settle(segs_arr[:], 4, 42, 0, 0b0011, 0b0001, false)
+	s := settle(segs_arr[:], 4, 42, 0, 0b0011, 0b0001, 0, false)
 	testing.expect_value(t, s, u16(18))
 
 	// Settled boundary never moves back.
-	s2 := settle(segs_arr[:], 4, 42, 18, 0, 0, false)
+	s2 := settle(segs_arr[:], 4, 42, 18, 0, 0, 0, false)
 	testing.expect_value(t, s2, u16(18))
 
 	// Above 40 kana: cutoff = 42 - 24 = 18, settled = 18 -> commits 18.

@@ -14,6 +14,8 @@ In live conversion mode (Romaji or Kana), typing stays calm without mid-word fli
 - The unfinished last segment converts when a following segment starts or after a short typing pause (`120 ms`), and once shown converted it never falls back to kana when more is typed.
 - Pressing Return, Space, arrows, digits, Escape, function keys, changing focus, or triggering automatic long-text commits immediately takes the real current conversion, so committed text, candidates, and undo always match. Classic Space conversion is unchanged.
 
+With the language model enabled, live conversion can leave compound numbers such as 三万二千冊 open to revision while the model considers the existing candidates.
+
 For English words, digits, symbols, and enclosing marks in both Japanese modes (Kana and Romaji):
 - **All 94 printable ASCII keys (`0x21`–`0x7E`) belong to the typed-key log**,
   including all 32 symbols, digits `0`–`9`, voicing keys (`゛`/`゜` logged as

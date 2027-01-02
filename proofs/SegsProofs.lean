@@ -27,12 +27,12 @@ def specPartition (node_starts node_ends : Array UInt16) (break_before : Array B
 
 /-- Independent recursive specification of `settle` starting at index `i`. -/
 def specSettleFrom (segs : Array Segment) (seg_count : Nat) (reading_len : UInt16)
-    (unchanged_mask model_covered_mask : UInt64) (model_off : Bool)
+    (unchanged_mask model_covered_mask wait_for_model_mask : UInt64) (model_off : Bool)
     (i : Nat) (settled : UInt16) : UInt16 :=
   if h : i < seg_count ∧ i < segs.size then
     let seg := segs[i]'(h.2)
     if seg.u_end ≤ settled then
-      specSettleFrom segs seg_count reading_len unchanged_mask model_covered_mask model_off (i + 1) settled
+      specSettleFrom segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off (i + 1) settled
     else if seg.start > settled ∨ seg.u_end > reading_len then
       settled
     else
@@ -40,8 +40,8 @@ def specSettleFrom (segs : Array Segment) (seg_count : Nat) (reading_len : UInt1
       let bit : UInt64 := UInt64.ofNat ((2 ^ i) % 18446744073709551616)
       let unchanged := (unchanged_mask &&& bit) ≠ 0
       let covered := (model_covered_mask &&& bit) ≠ 0
-      if tail ≥ 4 ∧ unchanged ∧ (covered ∨ model_off ∨ tail ≥ 8) then
-        specSettleFrom segs seg_count reading_len unchanged_mask model_covered_mask model_off (i + 1) seg.u_end
+      if tail ≥ 4 ∧ unchanged ∧ (covered ∨ model_off ∨ ((wait_for_model_mask &&& bit) = 0 ∧ tail ≥ 8)) then
+        specSettleFrom segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off (i + 1) seg.u_end
       else
         settled
   else
@@ -746,9 +746,9 @@ theorem can_settle_reading_ok (reading_len : UInt16) :
   rfl
 
 private theorem specSettleFrom_mono (segs : Array Segment) (seg_count : Nat) (reading_len : UInt16)
-    (um cm : UInt64) (mo : Bool) :
+    (um cm wm : UInt64) (mo : Bool) :
     ∀ (rem i : Nat) (settled : UInt16), seg_count - i = rem →
-      settled.toNat ≤ (specSettleFrom segs seg_count reading_len um cm mo i settled).toNat := by
+      settled.toNat ≤ (specSettleFrom segs seg_count reading_len um cm wm mo i settled).toNat := by
   intro rem
   induction rem with
   | zero =>
@@ -774,7 +774,8 @@ private theorem specSettleFrom_mono (segs : Array Segment) (seg_count : Nat) (re
           by_cases hcond : reading_len.toNat - (segs[i]'h.2).u_end.toNat ≥ 4 ∧
               (um &&& UInt64.ofNat ((2 ^ i) % 18446744073709551616)) ≠ 0 ∧
               ((cm &&& UInt64.ofNat ((2 ^ i) % 18446744073709551616)) ≠ 0 ∨ mo = true ∨
-                reading_len.toNat - (segs[i]'h.2).u_end.toNat ≥ 8)
+                ((wm &&& UInt64.ofNat ((2 ^ i) % 18446744073709551616)) = 0 ∧
+                  reading_len.toNat - (segs[i]'h.2).u_end.toNat ≥ 8))
           · simp [hcond]
             have hrec := ih (i + 1) (segs[i]'h.2).u_end (by omega)
             exact Nat.le_trans (Nat.le_of_lt hgt) hrec
@@ -783,8 +784,8 @@ private theorem specSettleFrom_mono (segs : Array Segment) (seg_count : Nat) (re
     · simp [h]
 
 private theorem settle_loop_done (segs : Array Segment) (seg_count : UInt32) (reading_len : UInt16)
-    (um cm : UInt64) (mo : Bool) (settled : UInt16) (i : UInt32) (h : ¬ (i < seg_count)) :
-    settle__loop0 segs seg_count reading_len um cm mo settled i = .ok (none, settled, i) := by
+    (um cm wm : UInt64) (mo : Bool) (settled : UInt16) (i : UInt32) (h : ¬ (i < seg_count)) :
+    settle__loop0 segs seg_count reading_len um cm wm mo settled i = .ok (none, settled, i) := by
   rw [settle__loop0]
   simp only [h, decide_false, Bool.not_false, ↓reduceIte, pure, Except.pure]
 
@@ -801,20 +802,20 @@ private theorem shl_u64_one (i : Nat) (hi : i < 64) :
   rw [h3, Int.toNat_natCast]
 
 private theorem settle_loop_spec (segs : Array Segment) (seg_count : UInt32) (reading_len : UInt16)
-    (um cm : UInt64) (mo : Bool)
+    (um cm wm : UInt64) (mo : Bool)
     (hsc_le : seg_count.toNat ≤ segs.size)
     (hsc_max : seg_count.toNat ≤ MAX_SEGMENTS.toNat) :
     ∀ (rem : Nat) (settled : UInt16) (i : UInt32),
       seg_count.toNat - i.toNat = rem → i.toNat ≤ seg_count.toNat →
       ∃ (res : UInt16) (i' : UInt32),
-        settle__loop0 segs seg_count reading_len um cm mo settled i = .ok (none, res, i') ∧
-        res = specSettleFrom segs seg_count.toNat reading_len um cm mo i.toNat settled := by
+        settle__loop0 segs seg_count reading_len um cm wm mo settled i = .ok (none, res, i') ∧
+        res = specSettleFrom segs seg_count.toNat reading_len um cm wm mo i.toNat settled := by
   intro rem
   induction rem with
   | zero =>
     intro settled i hrem hle
     have hge : ¬ (i < seg_count) := by intro h; have := UInt32.lt_iff_toNat_lt.mp h; omega
-    refine ⟨settled, i, settle_loop_done segs seg_count reading_len um cm mo settled i hge, ?_⟩
+    refine ⟨settled, i, settle_loop_done segs seg_count reading_len um cm wm mo settled i hge, ?_⟩
     rw [specSettleFrom]
     have hnot : ¬ (i.toNat < seg_count.toNat ∧ i.toNat < segs.size) := by omega
     simp [hnot]
@@ -833,16 +834,16 @@ private theorem settle_loop_spec (segs : Array Segment) (seg_count : UInt32) (re
     let seg := segs[i.toNat]
     have hseg_eq : segs[i.toNat] = seg := rfl
     by_cases hle_s : seg.u_end ≤ settled
-    · have hbody : settle__loop0_body segs seg_count reading_len um cm mo settled i =
+    · have hbody : settle__loop0_body segs seg_count reading_len um cm wm mo settled i =
           .ok (0, none, settled, i + 1) := by
         unfold settle__loop0_body; dsimp only
         rw [aget_ok_val segs i.toNat hib, ebind_ok, hseg_eq]
         simp [hle_s, u32_add_ok h_iadd, bind, Except.bind, pure, Except.pure]
-      have hdec : settle__loop0_m segs seg_count reading_len um cm mo settled (i + 1) <
-                  settle__loop0_m segs seg_count reading_len um cm mo settled i := by
+      have hdec : settle__loop0_m segs seg_count reading_len um cm wm mo settled (i + 1) <
+                  settle__loop0_m segs seg_count reading_len um cm wm mo settled i := by
         unfold settle__loop0_m settle__loop0_measure; simp only [pure, Except.pure]; rw [h_i1]; omega
-      have hstep : settle__loop0 segs seg_count reading_len um cm mo settled i =
-          settle__loop0 segs seg_count reading_len um cm mo settled (i + 1) := by
+      have hstep : settle__loop0 segs seg_count reading_len um cm wm mo settled i =
+          settle__loop0 segs seg_count reading_len um cm wm mo settled (i + 1) := by
         rw [settle__loop0]
         simp only [hi, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
           settle__loop0_measure, pure, Except.pure, bind, Except.bind, hnonneg, hbody,
@@ -858,12 +859,12 @@ private theorem settle_loop_spec (segs : Array Segment) (seg_count : UInt32) (re
           cases hbrk with
           | inl h => simp [h]
           | inr h => simp [h]
-        have hbody : settle__loop0_body segs seg_count reading_len um cm mo settled i =
+        have hbody : settle__loop0_body segs seg_count reading_len um cm wm mo settled i =
             .ok (1, none, settled, i) := by
           unfold settle__loop0_body; dsimp only
           rw [aget_ok_val segs i.toNat hib, ebind_ok, hseg_eq]
           simp [hle_s, hbrk_b, pure, Except.pure]
-        have hres : settle__loop0 segs seg_count reading_len um cm mo settled i = .ok (none, settled, i) := by
+        have hres : settle__loop0 segs seg_count reading_len um cm wm mo settled i = .ok (none, settled, i) := by
           rw [settle__loop0]
           simp only [hi, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
             settle__loop0_measure, pure, Except.pure, bind, Except.bind, hnonneg, hbody]
@@ -885,26 +886,26 @@ private theorem settle_loop_spec (segs : Array Segment) (seg_count : UInt32) (re
           simp only [ge_iff_le, UInt16.le_iff_toNat_le, htail_to]; rfl
         have ht8 : decide ((reading_len - seg.u_end) ≥ (8 : UInt16)) = decide (reading_len.toNat - seg.u_end.toNat ≥ 8) := by
           simp only [ge_iff_le, UInt16.le_iff_toNat_le, htail_to]; rfl
-        by_cases hcond : reading_len.toNat - seg.u_end.toNat ≥ 4 ∧ (um &&& bit) ≠ 0 ∧ ((cm &&& bit) ≠ 0 ∨ mo = true ∨ reading_len.toNat - seg.u_end.toNat ≥ 8)
+        by_cases hcond : reading_len.toNat - seg.u_end.toNat ≥ 4 ∧ (um &&& bit) ≠ 0 ∧ ((cm &&& bit) ≠ 0 ∨ mo = true ∨ ((wm &&& bit) = 0 ∧ reading_len.toNat - seg.u_end.toNat ≥ 8))
         · have hcond_b : ((decide ((reading_len - seg.u_end) ≥ (4 : UInt16)) && decide ((um &&& bit) ≠ 0)) &&
-              ((decide ((cm &&& bit) ≠ 0) || mo) || decide ((reading_len - seg.u_end) ≥ (8 : UInt16)))) = true := by
+              ((decide ((cm &&& bit) ≠ 0) || mo) || (decide ((wm &&& bit) = 0) && decide ((reading_len - seg.u_end) ≥ (8 : UInt16))))) = true := by
             rw [ht4, ht8]
             obtain ⟨c1, c2, c3⟩ := hcond
-            rcases c3 with c3 | c3 | c3 <;> simp [c1, c2, c3]
-          have hbody : settle__loop0_body segs seg_count reading_len um cm mo settled i =
+            rcases c3 with c3 | c3 | ⟨c3, c4⟩ <;> simp [*]
+          have hbody : settle__loop0_body segs seg_count reading_len um cm wm mo settled i =
               .ok (0, none, seg.u_end, i + 1) := by
             unfold settle__loop0_body; dsimp only
             rw [aget_ok_val segs i.toNat hib, ebind_ok, hseg_eq]
             simp only [hle_s, decide_false, Bool.false_eq_true, ↓reduceIte, hbrk_b,
               u16_sub_ok hend_le, hshl, bind, Except.bind, pure, Except.pure]
             have hcb : ((decide (4 ≤ reading_len - seg.u_end) && decide ((um &&& bit) ≠ 0)) &&
-                ((decide ((cm &&& bit) ≠ 0) || mo) || decide (8 ≤ reading_len - seg.u_end))) = true := hcond_b
+                ((decide ((cm &&& bit) ≠ 0) || mo) || (decide ((wm &&& bit) = 0) && decide (8 ≤ reading_len - seg.u_end)))) = true := hcond_b
             simp only [show UInt64.ofNat (2 ^ i.toNat % 18446744073709551616) = bit from rfl, hcb, ↓reduceIte, u32_add_ok h_iadd]
-          have hdec : settle__loop0_m segs seg_count reading_len um cm mo seg.u_end (i + 1) <
-                      settle__loop0_m segs seg_count reading_len um cm mo settled i := by
+          have hdec : settle__loop0_m segs seg_count reading_len um cm wm mo seg.u_end (i + 1) <
+                      settle__loop0_m segs seg_count reading_len um cm wm mo settled i := by
             unfold settle__loop0_m settle__loop0_measure; simp only [pure, Except.pure]; rw [h_i1]; omega
-          have hstep : settle__loop0 segs seg_count reading_len um cm mo settled i =
-              settle__loop0 segs seg_count reading_len um cm mo seg.u_end (i + 1) := by
+          have hstep : settle__loop0 segs seg_count reading_len um cm wm mo settled i =
+              settle__loop0 segs seg_count reading_len um cm wm mo seg.u_end (i + 1) := by
             rw [settle__loop0]
             simp only [hi, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
               settle__loop0_measure, pure, Except.pure, bind, Except.bind, hnonneg, hbody,
@@ -918,31 +919,35 @@ private theorem settle_loop_spec (segs : Array Segment) (seg_count : UInt32) (re
           rw [← h_i1]
           exact hspec
         · have hcond_b : ((decide ((reading_len - seg.u_end) ≥ (4 : UInt16)) && decide ((um &&& bit) ≠ 0)) &&
-              ((decide ((cm &&& bit) ≠ 0) || mo) || decide ((reading_len - seg.u_end) ≥ (8 : UInt16)))) = false := by
+              ((decide ((cm &&& bit) ≠ 0) || mo) || (decide ((wm &&& bit) = 0) && decide ((reading_len - seg.u_end) ≥ (8 : UInt16))))) = false := by
             rw [ht4, ht8]
             by_cases c1 : reading_len.toNat - seg.u_end.toNat ≥ 4
             · by_cases c2 : (um &&& bit) ≠ 0
-              · have hc3 : ¬ ((cm &&& bit) ≠ 0 ∨ mo = true ∨ reading_len.toNat - seg.u_end.toNat ≥ 8) :=
+              · have hc3 : ¬ ((cm &&& bit) ≠ 0 ∨ mo = true ∨ ((wm &&& bit) = 0 ∧ reading_len.toNat - seg.u_end.toNat ≥ 8)) :=
                   fun h => hcond ⟨c1, c2, h⟩
                 have d1 : ¬ ((cm &&& bit) ≠ 0) := fun h => hc3 (Or.inl h)
                 have d2 : mo = false := by
                   cases hm : mo with
                   | false => rfl
                   | true => exact absurd (Or.inr (Or.inl hm)) hc3
-                have d3 : ¬ (reading_len.toNat - seg.u_end.toNat ≥ 8) := fun h => hc3 (Or.inr (Or.inr h))
-                simp [c1, c2, d1, d2, d3]
+                have d3 : ¬ ((wm &&& bit) = 0 ∧ reading_len.toNat - seg.u_end.toNat ≥ 8) :=
+                  fun h => hc3 (Or.inr (Or.inr h))
+                by_cases hd : (wm &&& bit) = 0
+                · have ht : ¬ (reading_len.toNat - seg.u_end.toNat ≥ 8) := fun h => d3 ⟨hd, h⟩
+                  simp [c1, c2, d1, d2, hd, ht]
+                · simp [c1, c2, d1, d2, hd]
               · simp [c1, c2]
             · simp [c1]
-          have hbody : settle__loop0_body segs seg_count reading_len um cm mo settled i =
+          have hbody : settle__loop0_body segs seg_count reading_len um cm wm mo settled i =
               .ok (1, none, settled, i) := by
             unfold settle__loop0_body; dsimp only
             rw [aget_ok_val segs i.toNat hib, ebind_ok, hseg_eq]
             simp only [hle_s, decide_false, Bool.false_eq_true, ↓reduceIte, hbrk_b,
               u16_sub_ok hend_le, hshl, bind, Except.bind, pure, Except.pure]
             have hcb : ((decide (4 ≤ reading_len - seg.u_end) && decide ((um &&& bit) ≠ 0)) &&
-                ((decide ((cm &&& bit) ≠ 0) || mo) || decide (8 ≤ reading_len - seg.u_end))) = false := hcond_b
+                ((decide ((cm &&& bit) ≠ 0) || mo) || (decide ((wm &&& bit) = 0) && decide (8 ≤ reading_len - seg.u_end)))) = false := hcond_b
             simp only [show UInt64.ofNat (2 ^ i.toNat % 18446744073709551616) = bit from rfl, hcb, Bool.false_eq_true, ↓reduceIte]
-          have hres : settle__loop0 segs seg_count reading_len um cm mo settled i = .ok (none, settled, i) := by
+          have hres : settle__loop0 segs seg_count reading_len um cm wm mo settled i = .ok (none, settled, i) := by
             rw [settle__loop0]
             simp only [hi, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
               settle__loop0_measure, pure, Except.pure, bind, Except.bind, hnonneg, hbody]
@@ -953,14 +958,14 @@ private theorem settle_loop_spec (segs : Array Segment) (seg_count : UInt32) (re
             show UInt64.ofNat (2 ^ i.toNat % 18446744073709551616) = bit from rfl, hcond]
 
 theorem settle_monotone (segs : Array Segment) (seg_count : UInt32) (reading_len prev_settled : UInt16)
-    (unchanged_mask model_covered_mask : UInt64) (model_off : Bool)
+    (unchanged_mask model_covered_mask wait_for_model_mask : UInt64) (model_off : Bool)
     (hsz : segs.size ≤ MAX_SEGMENTS.toNat) :
     ∃ res : UInt16,
-      settle segs seg_count reading_len prev_settled unchanged_mask model_covered_mask model_off = .ok res ∧
+      settle segs seg_count reading_len prev_settled unchanged_mask model_covered_mask wait_for_model_mask model_off = .ok res ∧
       prev_settled.toNat ≤ res.toNat ∧
       (reading_len.toNat ≤ CAP_KEEP_TAIL.toNat → res = prev_settled) ∧
       (reading_len.toNat > CAP_KEEP_TAIL.toNat ∧ seg_count.toNat ≤ segs.size ∧ seg_count.toNat ≤ MAX_SEGMENTS.toNat →
-        res = specSettleFrom segs seg_count.toNat reading_len unchanged_mask model_covered_mask model_off 0 prev_settled) ∧
+        res = specSettleFrom segs seg_count.toNat reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off 0 prev_settled) ∧
       (reading_len.toNat ≤ CAP_KEEP_TAIL.toNat ∨ seg_count.toNat > segs.size ∨ seg_count.toNat > MAX_SEGMENTS.toNat →
         res = prev_settled) := by
   have hmax : MAX_SEGMENTS.toNat = 64 := rfl
@@ -991,27 +996,27 @@ theorem settle_monotone (segs : Array Segment) (seg_count : UInt32) (reading_len
       have hngt2 : ¬ ((64 : UInt32) < seg_count) := fun h => by
         have := UInt32.lt_iff_toNat_lt.mp h; have : (64 : UInt32).toNat = 64 := rfl; omega
       obtain ⟨res, i', hloop, hspec⟩ :=
-        settle_loop_spec segs seg_count reading_len unchanged_mask model_covered_mask model_off
+        settle_loop_spec segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off
           hle1 hle2 seg_count.toNat prev_settled 0 (by simp) (by simp)
       refine ⟨res, ?_, ?_, fun h => by omega, fun _ => hspec, fun h => by omega⟩
       · unfold settle
         simp [hcsr, hgt_cap, hlen_ok, hngt1, hngt2, hloop, bind, Except.bind, pure, Except.pure]
       · rw [hspec]
-        exact specSettleFrom_mono segs seg_count.toNat reading_len unchanged_mask model_covered_mask model_off
+        exact specSettleFrom_mono segs seg_count.toNat reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off
           seg_count.toNat 0 prev_settled (by simp)
 
 theorem settle_ok (segs : Array Segment) (seg_count : UInt32) (reading_len prev_settled : UInt16)
-    (unchanged_mask model_covered_mask : UInt64) (model_off : Bool)
+    (unchanged_mask model_covered_mask wait_for_model_mask : UInt64) (model_off : Bool)
     (hsz : segs.size ≤ MAX_SEGMENTS.toNat) :
-    settle_no_fault segs seg_count reading_len prev_settled unchanged_mask model_covered_mask model_off := by
-  obtain ⟨r, hr, _⟩ := settle_monotone segs seg_count reading_len prev_settled unchanged_mask model_covered_mask model_off hsz
+    settle_no_fault segs seg_count reading_len prev_settled unchanged_mask model_covered_mask wait_for_model_mask model_off := by
+  obtain ⟨r, hr, _⟩ := settle_monotone segs seg_count reading_len prev_settled unchanged_mask model_covered_mask wait_for_model_mask model_off hsz
   unfold settle_no_fault; rw [hr]; rfl
 
 theorem settle_ok_witness :
-    ∃ (segs : Array Segment) (_ : UInt32) (_ _ : UInt16) (_ _ : UInt64) (_ : Bool),
+    ∃ (segs : Array Segment) (_ : UInt32) (_ _ : UInt16) (_ _ _ : UInt64) (_ : Bool),
       ∃ (_ : segs.size ≤ MAX_SEGMENTS.toNat),
         True :=
-  ⟨#[], 0, 0, 0, 0, 0, false, by decide, trivial⟩
+  ⟨#[], 0, 0, 0, 0, 0, 0, false, by decide, trivial⟩
 
 -- ============================================================================
 -- 4. commit_boundary

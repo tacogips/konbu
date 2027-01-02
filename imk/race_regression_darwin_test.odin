@@ -10,6 +10,7 @@ import "core:time"
 import NS "core:sys/darwin/Foundation"
 import "konbu:engine"
 import "konbu:model"
+import "konbu:panel"
 import "konbu:settings"
 import "konbu:worker"
 
@@ -665,13 +666,6 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 	st.now_mono_ns = race_clock_hook
 	st.is_secure_input = sec_hook
 
-	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
-		enabled            = true,
-		initial_model      = worker.Model_Config{adapter = race_mock_adapter(), dir = "race-pred", rank_deadline_ms = 5000},
-		initial_model_name = "race-pred",
-		handoff            = race_test_handoff,
-		use_context        = true,
-	}))
 	// Inject invented user-dictionary entries (never reads the real user dictionary of this Mac).
 	ud_entries := [?]engine.User_Dict_Input_Entry{
 		{"かいせき", "予測語テスト"},
@@ -680,6 +674,67 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 		{"そせな", "予測語テスト"},
 	}
 	testing.expect(t, session_table_set_user_dict_entries(st, ud_entries[:]))
+
+	// Exercise the unanswered-client timeout before worker delivery and randomized edits.
+	saw_timeout_dismiss := false
+	display_modes := [?]Predict_Display_Mode{.Inline, .Panel}
+	for display_mode in display_modes {
+		fc: Fake_Client
+		if !testing.expect(t, fake_client_init(&fc, "前置。", Fake_Client_Config{
+			bundle_id          = "com.apple.Terminal",
+			no_document_access = true,
+		})) {
+			return
+		}
+		defer fake_client_destroy(&fc)
+		// A zero-width caret falls back to the unattended panel.
+		fc.first_rect = Rect{x = 100, y = 200, w = 10 if display_mode == .Inline else 0, h = 20}
+		c := fake_client_table(&fc)
+
+		ctl := create_controller_for_test()
+		if !testing.expect(t, ctl != nil) do return
+		defer { controller_will_close(ctl); release_controller(ctl) }
+		id := controller_session_id(ctl)
+		if !testing.expect(t, session_set_client_override(st, id, &c)) do return
+		controller_activate(ctl)
+		controller_set_mode(ctl, INPUT_MODE_JAPANESE)
+		entry, found := session_table_lookup(st, id)
+		if !testing.expect(t, found) do return
+
+		testing.expect(t, send_ascii_string(ctl, "kaiseki"))
+		session_calm_timer_poll(st)
+		if !testing.expect(t, entry.sess.predict.visible) do return
+		testing.expect_value(t, entry.predict_display, display_mode)
+		deadline := g_race_clock_ns + PREDICT_UNANSWERED_TIMEOUT_MS * 1_000_000
+		testing.expect_value(t, entry.predict_dismiss_deadline_ns, deadline)
+		g_race_clock_ns = deadline - 1
+		session_calm_timer_poll(st)
+		testing.expect(t, entry.sess.predict.visible)
+		if display_mode == .Panel {
+			testing.expect_value(t, st.panel_mode, Panel_Mode.Predict)
+			testing.expect_value(t, st.panel_owner, entry.id)
+			testing.expect(t, panel.is_open(&st.cand_panel))
+		} else {
+			testing.expect_value(t, st.inline_predict_owner, entry.id)
+		}
+		g_race_clock_ns = deadline
+		session_calm_timer_poll(st)
+		testing.expect(t, !entry.sess.predict.visible)
+		testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
+		testing.expect_value(t, st.panel_mode, Panel_Mode.None)
+		testing.expect(t, !panel.is_open(&st.cand_panel))
+		testing.expect(t, st.inline_predict_owner != entry.id)
+		testing.expect(t, !strings.contains(fake_client_text(&fc), "予測語テスト"))
+		saw_timeout_dismiss = !entry.sess.predict.visible
+	}
+
+	testing.expect(t, session_table_configure_model(st, Model_Host_Config{
+		enabled            = true,
+		initial_model      = worker.Model_Config{adapter = race_mock_adapter(), dir = "race-pred", rank_deadline_ms = 5000},
+		initial_model_name = "race-pred",
+		handoff            = race_test_handoff,
+		use_context        = true,
+	}))
 
 	// Trigger worker ready once.
 	warm_ctl := create_controller_for_test()
@@ -709,7 +764,6 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 	saw_accepted_pred := false
 	saw_click_outside := false
 	saw_click_inside := false
-	saw_timeout_dismiss := false
 	saw_passed_tab := false
 
 	for trial in 0 ..< 80 {
@@ -875,7 +929,7 @@ test_race_seeded_async_schedules_with_predictions :: proc(t: ^testing.T) {
 						testing.expect(t, !entry.sess.predict.visible)
 						testing.expect_value(t, entry.predict_display, Predict_Display_Mode.None)
 						testing.expect_value(t, st.panel_mode, Panel_Mode.None)
-						saw_timeout_dismiss = true
+						saw_timeout_dismiss = saw_timeout_dismiss || !entry.sess.predict.visible
 					}
 				}
 			case 7, 10:

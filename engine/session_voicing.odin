@@ -4,7 +4,6 @@ import "core:strings"
 import "core:unicode/utf8"
 import "konbu:core/compose"
 import "konbu:core/kana"
-import "konbu:core/segs"
 
 @(private = "package")
 encode_direct_char :: proc(key: Key, style: Punctuation) -> ([4]u8, int) {
@@ -37,33 +36,12 @@ free_prepared_settle :: proc(ps: ^Prepared_Settle, allocator: ^Session) {
 
 // Compute and allocate any new settled segments and constraints for `disp` without mutating `s`.
 @(private = "file")
-prepare_settle_for_display :: proc(s: ^Session, comp: compose.Compose, disp: []Session_Segment) -> (Prepared_Settle, Error) {
-	if !can_settle_reading(comp, len(disp)) {
+prepare_settle_for_display :: proc(s: ^Session, prep: ^Prepared_Conversion) -> (Prepared_Settle, Error) {
+	disp := prep.display_segs[:]
+	if !can_settle_reading(s.comp, len(disp)) {
 		return {}, .None
 	}
-	m := min(len(disp), int(segs.MAX_SEGMENTS))
-	core_arr: [segs.MAX_SEGMENTS]segs.Segment
-	unchanged_mask: u64 = 0
-	model_cov_mask: u64 = 0
-	for i in 0 ..< m {
-		sg := disp[i]
-		core_arr[i] = segs.Segment{start = sg.start, end = sg.end}
-		if sg.unchanged_count >= 1 {
-			unchanged_mask |= (u64(1) << u64(i))
-		}
-		if sg.model_covered {
-			model_cov_mask |= (u64(1) << u64(i))
-		}
-	}
-	new_settled := segs.settle(
-		core_arr[:m],
-		u32(m),
-		comp.reading,
-		s.settled_end,
-		unchanged_mask,
-		model_cov_mask,
-		s.model_off,
-	)
+	new_settled := session_settle_boundary(s, disp, prep.cands, prep.lattice_epoch)
 	if new_settled <= s.settled_end {
 		return {}, .None
 	}
@@ -279,7 +257,7 @@ apply_kana_voicing :: proc(s: ^Session, mark: rune) -> (compose.Effect, bool, Er
 		free_prepared_conversion(&prep, s.allocator)
 	}
 
-	prep_settle, serr := prepare_settle_for_display(s, next_comp, prep.display_segs[:])
+	prep_settle, serr := prepare_settle_for_display(s, &prep)
 	if serr != .None {
 		s.comp = old_comp
 		copy(s.reading_buf[off:off + n], old_bytes[:n])

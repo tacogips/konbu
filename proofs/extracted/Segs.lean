@@ -1,11 +1,11 @@
 -- raven-ir extract-lean (raven-ir/1 lean)
 -- GENERATED from Odin source. Do not edit; regenerate with `raven-ir extract-lean`.
 -- source: core/segs
--- source-file: segs.odin sha256=3bbd9c283e9b262b2aeb3b08dfa3f9dc4848f4acf6c97cd10a62e199dc0014a1
+-- source-file: segs.odin sha256=0b918671957a9c3ff5e3d3d9809fb05e1ff246ca75eca2726c9581b303c287fa
 -- overflow-default: wrap
 -- fragment: advanced
 -- check-invariants: false
--- body-sha256: f67d40d9bc87505094fc09de108d99f334a908496df5f8675ca05fb80594c333
+-- body-sha256: c528afd518dd9ea0bd57fb8f4b1320a3b38d32ccb659684df6dee54eb2e84536
 set_option linter.unusedVariables false
 namespace Segs
 
@@ -250,10 +250,10 @@ def can_settle_reading (reading_len : UInt16) : Except RavenFault Bool := do
 -- proof obligation: a call of can_settle_reading does not fault
 def can_settle_reading_no_fault (reading_len : UInt16) : Prop := (_root_.Segs.can_settle_reading reading_len).toBool = true
 
-def settle__loop0_measure (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Except RavenFault Int := pure ((seg_count.toNat : Int) - (i.toNat : Int))
-def settle__loop0_m (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Nat := match settle__loop0_measure segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i with | .ok v => v.toNat | .error _ => 0
+def settle__loop0_measure (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (wait_for_model_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Except RavenFault Int := pure ((seg_count.toNat : Int) - (i.toNat : Int))
+def settle__loop0_m (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (wait_for_model_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Nat := match settle__loop0_measure segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i with | .ok v => v.toNat | .error _ => 0
 
-def settle__loop0_body (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Except RavenFault (Nat × (Option UInt16) × UInt16 × UInt32) := do
+def settle__loop0_body (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (wait_for_model_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Except RavenFault (Nat × (Option UInt16) × UInt16 × UInt32) := do
   let mut settled := settled
   let mut i := i
   let mut seg : Segment ← (raven_aget segs (i.toNat : Int))
@@ -267,7 +267,7 @@ def settle__loop0_body (segs : (Array Segment)) (seg_count : UInt32) (reading_le
   let mut bit : UInt64 ← (raven_shl_u64 (1 : UInt64) (i.toNat : Int))
   let mut unchanged : Bool := (decide ((unchanged_mask &&& bit) ≠ (0 : UInt64)))
   let mut covered : Bool := (decide ((model_covered_mask &&& bit) ≠ (0 : UInt64)))
-  if (((decide (tail ≥ (4 : UInt16))) && unchanged) && ((covered || model_off) || (decide (tail ≥ (8 : UInt16))))) then
+  if (((decide (tail ≥ (4 : UInt16))) && unchanged) && ((covered || model_off) || ((decide ((wait_for_model_mask &&& bit) = (0 : UInt64))) && (decide (tail ≥ (8 : UInt16)))))) then
     settled := seg.u_end
     let t7 ← (raven_add_u32 i (1 : UInt32))
     i := t7
@@ -275,27 +275,27 @@ def settle__loop0_body (segs : (Array Segment)) (seg_count : UInt32) (reading_le
     return (1, none, settled, i)
   return (0, none, settled, i)
 
-def settle__loop0 (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Except RavenFault ((Option UInt16) × UInt16 × UInt32) :=
-  let raven_mc : Nat := settle__loop0_m segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+def settle__loop0 (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (wait_for_model_mask : UInt64) (model_off : Bool) (settled : UInt16) (i : UInt32) : Except RavenFault ((Option UInt16) × UInt16 × UInt32) :=
+  let raven_mc : Nat := settle__loop0_m segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
   do
     let mut settled := settled
     let mut i := i
     if !(decide (i < seg_count)) then
       return (none, settled, i)
-    let raven_mcur ← settle__loop0_measure segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+    let raven_mcur ← settle__loop0_measure segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
     if raven_mcur < 0 then
       throw RavenFault.Measure_Negative
-    let raven_tb ← settle__loop0_body segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+    let raven_tb ← settle__loop0_body segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
     settled := raven_tb.2.2.1
     i := raven_tb.2.2.2
     if raven_tb.1 == 1 then
       return (none, settled, i)
-    let raven_mr := settle__loop0_measure segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+    let raven_mr := settle__loop0_measure segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
     let raven_okdec := match raven_mr with | .ok mn => decide (mn < raven_mcur) | .error _ => true
     if !raven_okdec then
       throw RavenFault.Measure_Not_Decreasing
-    if h : settle__loop0_m segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i < raven_mc then
-      settle__loop0 segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+    if h : settle__loop0_m segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i < raven_mc then
+      settle__loop0 segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
     else
       if (decide (i < seg_count)) then
         match raven_mr with
@@ -303,30 +303,30 @@ def settle__loop0 (segs : (Array Segment)) (seg_count : UInt32) (reading_len : U
         | .ok _ => throw RavenFault.Measure_Negative
       else
         return (none, settled, i)
-termination_by settle__loop0_m segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+termination_by settle__loop0_m segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
 decreasing_by all_goals exact h
 
 -- segs.odin:123:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
--- fault site segs.odin:132:53: Len_In_Range (u32)
--- fault site segs.odin:138:18: No_Overflow (u32)
--- fault site segs.odin:139:10: Index_In_Bounds (Segment)
--- fault site segs.odin:141:4: No_Overflow (u32)
--- fault site segs.odin:147:11: No_Overflow (u16)
--- fault site segs.odin:148:10: Shift_In_Range (u64)
--- fault site segs.odin:153:4: No_Overflow (u32)
-def settle (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (prev_settled : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (model_off : Bool) : Except RavenFault UInt16 := do
+-- fault site segs.odin:133:53: Len_In_Range (u32)
+-- fault site segs.odin:139:18: No_Overflow (u32)
+-- fault site segs.odin:140:10: Index_In_Bounds (Segment)
+-- fault site segs.odin:142:4: No_Overflow (u32)
+-- fault site segs.odin:148:11: No_Overflow (u16)
+-- fault site segs.odin:149:10: Shift_In_Range (u64)
+-- fault site segs.odin:155:4: No_Overflow (u32)
+def settle (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (prev_settled : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (wait_for_model_mask : UInt64) (model_off : Bool) : Except RavenFault UInt16 := do
   let t5 ← (do let x4 ← (do let x3 ← (do let x1 ← (_root_.Segs.can_settle_reading reading_len); pure (!x1)); (if x3 then pure true else (do let x2 ← (raven_len_u32 segs.size); pure (decide (seg_count > x2))))); pure (x4 || (decide (seg_count > (64 : UInt32)))))
   if t5 then
     return prev_settled
   let mut settled : UInt16 := prev_settled
   let mut i : UInt32 := (0 : UInt32)
-  let t8 ← settle__loop0 segs seg_count reading_len unchanged_mask model_covered_mask model_off settled i
+  let t8 ← settle__loop0 segs seg_count reading_len unchanged_mask model_covered_mask wait_for_model_mask model_off settled i
   settled := t8.2.1
   i := t8.2.2
   return settled
 -- proof obligation: a call of settle does not fault
-def settle_no_fault (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (prev_settled : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (model_off : Bool) : Prop := (_root_.Segs.settle segs seg_count reading_len prev_settled unchanged_mask model_covered_mask model_off).toBool = true
+def settle_no_fault (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (prev_settled : UInt16) (unchanged_mask : UInt64) (model_covered_mask : UInt64) (wait_for_model_mask : UInt64) (model_off : Bool) : Prop := (_root_.Segs.settle segs seg_count reading_len prev_settled unchanged_mask model_covered_mask wait_for_model_mask model_off).toBool = true
 
 def commit_boundary__loop0_measure (segs : (Array Segment)) (seg_count : UInt32) (settled : UInt16) (cutoff : UInt16) (best : UInt16) (i : UInt32) : Except RavenFault Int := pure ((seg_count.toNat : Int) - (i.toNat : Int))
 def commit_boundary__loop0_m (segs : (Array Segment)) (seg_count : UInt32) (settled : UInt16) (cutoff : UInt16) (best : UInt16) (i : UInt32) : Nat := match commit_boundary__loop0_measure segs seg_count settled cutoff best i with | .ok v => v.toNat | .error _ => 0
@@ -370,15 +370,15 @@ def commit_boundary__loop0 (segs : (Array Segment)) (seg_count : UInt32) (settle
 termination_by commit_boundary__loop0_m segs seg_count settled cutoff best i
 decreasing_by all_goals exact h
 
--- segs.odin:165:1
+-- segs.odin:167:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
--- fault site segs.odin:166:35: Len_In_Range (u32)
--- fault site segs.odin:169:12: No_Overflow (u16)
--- fault site segs.odin:173:18: No_Overflow (u32)
--- fault site segs.odin:174:10: Index_In_Bounds (Segment)
--- fault site segs.odin:178:3: No_Overflow (u32)
--- fault site segs.odin:183:32: Index_In_Bounds (Segment)
--- fault site segs.odin:184:10: Index_In_Bounds (Segment)
+-- fault site segs.odin:168:35: Len_In_Range (u32)
+-- fault site segs.odin:171:12: No_Overflow (u16)
+-- fault site segs.odin:175:18: No_Overflow (u32)
+-- fault site segs.odin:176:10: Index_In_Bounds (Segment)
+-- fault site segs.odin:180:3: No_Overflow (u32)
+-- fault site segs.odin:185:32: Index_In_Bounds (Segment)
+-- fault site segs.odin:186:10: Index_In_Bounds (Segment)
 def commit_boundary (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (settled : UInt16) : Except RavenFault UInt16 := do
   let t3 ← (do let x2 ← (if (decide (seg_count = (0 : UInt32))) then pure true else (do let x1 ← (raven_len_u32 segs.size); pure (decide (seg_count > x1)))); pure (x2 || (decide (reading_len ≤ (40 : UInt16)))))
   if t3 then
@@ -399,11 +399,11 @@ def commit_boundary (segs : (Array Segment)) (seg_count : UInt32) (reading_len :
 -- proof obligation: a call of commit_boundary does not fault
 def commit_boundary_no_fault (segs : (Array Segment)) (seg_count : UInt32) (reading_len : UInt16) (settled : UInt16) : Prop := (_root_.Segs.commit_boundary segs seg_count reading_len settled).toBool = true
 
--- segs.odin:191:1
+-- segs.odin:193:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
--- fault site segs.odin:192:17: Len_In_Range (u32)
--- fault site segs.odin:195:9: Index_In_Bounds (Segment)
--- fault site segs.odin:196:12: No_Overflow (i32)
+-- fault site segs.odin:194:17: Len_In_Range (u32)
+-- fault site segs.odin:197:9: Index_In_Bounds (Segment)
+-- fault site segs.odin:198:12: No_Overflow (i32)
 def resize (segs : (Array Segment)) (seg_count : UInt32) (seg_idx : UInt32) (delta : Int16) (reading_len : UInt16) : Except RavenFault Resize_Result := do
   let t3 ← (do let x2 ← (do let x1 ← (raven_len_u32 segs.size); pure (decide (seg_count > x1))); pure (x2 || (decide (seg_idx ≥ seg_count))))
   if t3 then
@@ -416,40 +416,40 @@ def resize (segs : (Array Segment)) (seg_count : UInt32) (seg_idx : UInt32) (del
 -- proof obligation: a call of resize does not fault
 def resize_no_fault (segs : (Array Segment)) (seg_count : UInt32) (seg_idx : UInt32) (delta : Int16) (reading_len : UInt16) : Prop := (_root_.Segs.resize segs seg_count seg_idx delta reading_len).toBool = true
 
--- segs.odin:206:1
+-- segs.odin:208:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
 def is_protected_codepoint (r : UInt32) : Except RavenFault Bool := do
   return ((decide (r ≥ (33 : UInt32))) && (decide (r ≤ (126 : UInt32))))
 -- proof obligation: a call of is_protected_codepoint does not fault
 def is_protected_codepoint_no_fault (r : UInt32) : Prop := (_root_.Segs.is_protected_codepoint r).toBool = true
 
--- segs.odin:213:1
+-- segs.odin:215:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
 def is_sentence_end_codepoint (r : UInt32) : Except RavenFault Bool := do
   return ((((((((decide (r = (12290 : UInt32))) || (decide (r = (65377 : UInt32)))) || (decide (r = (65281 : UInt32)))) || (decide (r = (65311 : UInt32)))) || (decide (r = (33 : UInt32)))) || (decide (r = (63 : UInt32)))) || (decide (r = (10 : UInt32)))) || (decide (r = (13 : UInt32))))
 -- proof obligation: a call of is_sentence_end_codepoint does not fault
 def is_sentence_end_codepoint_no_fault (r : UInt32) : Prop := (_root_.Segs.is_sentence_end_codepoint r).toBool = true
 
--- segs.odin:221:1
+-- segs.odin:223:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
 def is_closing_quote_codepoint (r : UInt32) : Except RavenFault Bool := do
   return ((((((((((decide (r = (12301 : UInt32))) || (decide (r = (12303 : UInt32)))) || (decide (r = (65289 : UInt32)))) || (decide (r = (12305 : UInt32)))) || (decide (r = (12297 : UInt32)))) || (decide (r = (12299 : UInt32)))) || (decide (r = (12309 : UInt32)))) || (decide (r = (65373 : UInt32)))) || (decide (r = (8221 : UInt32)))) || (decide (r = (8217 : UInt32))))
 -- proof obligation: a call of is_closing_quote_codepoint does not fault
 def is_closing_quote_codepoint_no_fault (r : UInt32) : Prop := (_root_.Segs.is_closing_quote_codepoint r).toBool = true
 
--- segs.odin:230:1
+-- segs.odin:232:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
 def is_clause_punct_codepoint (r : UInt32) : Except RavenFault Bool := do
   return (((((((((decide (r = (12289 : UInt32))) || (decide (r = (65380 : UInt32)))) || (decide (r = (65292 : UInt32)))) || (decide (r = (65307 : UInt32)))) || (decide (r = (65306 : UInt32)))) || (decide (r = (12288 : UInt32)))) || (decide (r = (32 : UInt32)))) || (decide (r = (44 : UInt32)))) || (decide (r = (59 : UInt32))))
 -- proof obligation: a call of is_clause_punct_codepoint does not fault
 def is_clause_punct_codepoint_no_fault (r : UInt32) : Prop := (_root_.Segs.is_clause_punct_codepoint r).toBool = true
 
--- segs.odin:238:1
+-- segs.odin:240:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
--- fault site segs.odin:239:7: Len_In_Range (u32)
--- fault site segs.odin:243:34: Index_In_Bounds (u32)
--- fault site segs.odin:243:40: No_Overflow (u32)
--- fault site segs.odin:243:76: Index_In_Bounds (u32)
+-- fault site segs.odin:241:7: Len_In_Range (u32)
+-- fault site segs.odin:245:34: Index_In_Bounds (u32)
+-- fault site segs.odin:245:40: No_Overflow (u32)
+-- fault site segs.odin:245:76: Index_In_Bounds (u32)
 def is_safe_chunk_cut (runes : (Array UInt32)) (cut : UInt32) : Except RavenFault Bool := do
   let mut n : UInt32 ← (raven_len_u32 runes.size)
   if ((decide (cut = (0 : UInt32))) || (decide (cut ≥ n))) then
@@ -589,24 +589,24 @@ def find_punctuation_cut__loop2 (runes : (Array UInt32)) (pos : UInt32) (rem2 : 
 termination_by find_punctuation_cut__loop2_m runes pos rem2
 decreasing_by all_goals exact h
 
--- segs.odin:251:1
+-- segs.odin:253:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
--- fault site segs.odin:252:7: Len_In_Range (u32)
--- fault site segs.odin:253:33: No_Overflow (u32)
--- fault site segs.odin:256:13: No_Overflow (u32)
--- fault site segs.odin:262:8: No_Overflow (u32)
--- fault site segs.odin:262:8: No_Overflow (u32)
--- fault site segs.odin:263:32: Index_In_Bounds (u32)
--- fault site segs.odin:264:9: No_Overflow (u32)
--- fault site segs.odin:265:50: Index_In_Bounds (u32)
--- fault site segs.odin:266:20: No_Overflow (u32)
--- fault site segs.odin:267:5: No_Overflow (u32)
--- fault site segs.odin:273:3: No_Overflow (u32)
--- fault site segs.odin:280:8: No_Overflow (u32)
--- fault site segs.odin:280:8: No_Overflow (u32)
--- fault site segs.odin:281:32: Index_In_Bounds (u32)
--- fault site segs.odin:282:9: No_Overflow (u32)
--- fault site segs.odin:287:3: No_Overflow (u32)
+-- fault site segs.odin:254:7: Len_In_Range (u32)
+-- fault site segs.odin:255:33: No_Overflow (u32)
+-- fault site segs.odin:258:13: No_Overflow (u32)
+-- fault site segs.odin:264:8: No_Overflow (u32)
+-- fault site segs.odin:264:8: No_Overflow (u32)
+-- fault site segs.odin:265:32: Index_In_Bounds (u32)
+-- fault site segs.odin:266:9: No_Overflow (u32)
+-- fault site segs.odin:267:50: Index_In_Bounds (u32)
+-- fault site segs.odin:268:20: No_Overflow (u32)
+-- fault site segs.odin:269:5: No_Overflow (u32)
+-- fault site segs.odin:275:3: No_Overflow (u32)
+-- fault site segs.odin:282:8: No_Overflow (u32)
+-- fault site segs.odin:282:8: No_Overflow (u32)
+-- fault site segs.odin:283:32: Index_In_Bounds (u32)
+-- fault site segs.odin:284:9: No_Overflow (u32)
+-- fault site segs.odin:289:3: No_Overflow (u32)
 def find_punctuation_cut (runes : (Array UInt32)) (pos : UInt32) (max_len : UInt32) : Except RavenFault Chunk_Cut := do
   let mut n : UInt32 ← (raven_len_u32 runes.size)
   let t2 ← (if ((decide (max_len = (0 : UInt32))) || (decide (pos ≥ n))) then pure true else (do let x1 ← (raven_sub_u32 n pos); pure (decide (x1 ≤ max_len))))
@@ -755,25 +755,25 @@ def choose_segment_cut__loop2 (runes : (Array UInt32)) (pos : UInt32) (rem : UIn
 termination_by choose_segment_cut__loop2_m runes pos rem
 decreasing_by all_goals exact h
 
--- segs.odin:299:1
+-- segs.odin:301:1
 -- overflow mode: checked (arithmetic that leaves the type range faults with Overflow)
--- fault site segs.odin:300:7: Len_In_Range (u32)
--- fault site segs.odin:304:5: No_Overflow (u32)
--- fault site segs.odin:307:13: No_Overflow (u32)
--- fault site segs.odin:310:16: No_Overflow (u32)
--- fault site segs.odin:312:12: Len_In_Range (u32)
--- fault site segs.odin:318:18: No_Overflow (u32)
--- fault site segs.odin:319:13: Index_In_Bounds (u16)
--- fault site segs.odin:320:65: No_Overflow (u32)
--- fault site segs.odin:323:3: No_Overflow (u32)
--- fault site segs.odin:326:10: No_Overflow (u32)
--- fault site segs.odin:333:18: No_Overflow (u32)
--- fault site segs.odin:334:13: Index_In_Bounds (u16)
--- fault site segs.odin:335:61: No_Overflow (u32)
--- fault site segs.odin:338:3: No_Overflow (u32)
--- fault site segs.odin:341:10: No_Overflow (u32)
--- fault site segs.odin:348:8: No_Overflow (u32)
--- fault site segs.odin:352:3: No_Overflow (u32)
+-- fault site segs.odin:302:7: Len_In_Range (u32)
+-- fault site segs.odin:306:5: No_Overflow (u32)
+-- fault site segs.odin:309:13: No_Overflow (u32)
+-- fault site segs.odin:312:16: No_Overflow (u32)
+-- fault site segs.odin:314:12: Len_In_Range (u32)
+-- fault site segs.odin:320:18: No_Overflow (u32)
+-- fault site segs.odin:321:13: Index_In_Bounds (u16)
+-- fault site segs.odin:322:65: No_Overflow (u32)
+-- fault site segs.odin:325:3: No_Overflow (u32)
+-- fault site segs.odin:328:10: No_Overflow (u32)
+-- fault site segs.odin:335:18: No_Overflow (u32)
+-- fault site segs.odin:336:13: Index_In_Bounds (u16)
+-- fault site segs.odin:337:61: No_Overflow (u32)
+-- fault site segs.odin:340:3: No_Overflow (u32)
+-- fault site segs.odin:343:10: No_Overflow (u32)
+-- fault site segs.odin:350:8: No_Overflow (u32)
+-- fault site segs.odin:354:3: No_Overflow (u32)
 def choose_segment_cut (runes : (Array UInt32)) (pos : UInt32) (max_len : UInt32) (seg_ends : (Array UInt16)) (lookahead : UInt32) : Except RavenFault UInt32 := do
   let mut n : UInt32 ← (raven_len_u32 runes.size)
   if ((decide (max_len = (0 : UInt32))) || (decide (pos ≥ n))) then

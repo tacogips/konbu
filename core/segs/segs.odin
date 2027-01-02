@@ -118,7 +118,7 @@ can_settle_reading :: proc(reading_len: u16) -> bool {
 // Never settles when `reading_len <= CAP_KEEP_TAIL` (24 kana).
 // Above that limit, a segment settles when at least 4 kana follow it, it was unchanged in
 // two consecutive displays, and either a model result covered it, the model is off, or at
-// least 8 kana follow it.
+// least 8 kana follow it and its bit in wait_for_model_mask is clear.
 @(raven_checked)
 settle :: proc(
 	segs: []Segment,
@@ -127,6 +127,7 @@ settle :: proc(
 	prev_settled: u16,
 	unchanged_mask: u64,
 	model_covered_mask: u64,
+	wait_for_model_mask: u64,
 	model_off: bool,
 ) -> u16 {
 	if !can_settle_reading(reading_len) || seg_count > u32(len(segs)) || seg_count > MAX_SEGMENTS {
@@ -148,7 +149,8 @@ settle :: proc(
 		bit := u64(1) << i
 		unchanged := (unchanged_mask & bit) != 0
 		covered := (model_covered_mask & bit) != 0
-		if tail >= SETTLE_TAIL_MIN && unchanged && (covered || model_off || tail >= SETTLE_TAIL_FORCE) {
+		if tail >= SETTLE_TAIL_MIN && unchanged &&
+		   (covered || model_off || ((wait_for_model_mask & bit) == 0 && tail >= SETTLE_TAIL_FORCE)) {
 			settled = seg.end
 			i += 1
 		} else {
