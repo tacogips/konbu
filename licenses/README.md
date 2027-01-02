@@ -17,6 +17,6 @@ provenance, and local quantization/conversion notices are documented in:
 - [CC-BY-SA-4.0.txt](CC-BY-SA-4.0.txt): Creative Commons Attribution-ShareAlike 4.0 International Public License
 
 The UI layer builds against the pinned first-party `tacogips/gekko` submodule
-(`vendor/gekko`, revision `983dc7c5bb9991b99adc330f4f8c795551987983`).
+(`vendor/gekko`, revision `754654df834670c1a6872eaa759d8ca21675c700`).
 
 These notices are bundled in `Konbu.app/Contents/Resources/licenses/`.

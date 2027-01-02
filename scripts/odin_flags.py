@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 RAVEN_SPEC_ROOT = "vendor/raven/tests/parity_native"
-GEKKO_PINNED_REV = "983dc7c5bb9991b99adc330f4f8c795551987983"
+GEKKO_PINNED_REV = "754654df834670c1a6872eaa759d8ca21675c700"
 ATTRIBUTES = ("raven_checked", "raven_wrap")
 
 
