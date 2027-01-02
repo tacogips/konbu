@@ -1,6 +1,6 @@
 # What Konbu added to Gekko
 
-These parts are in Gekko's own main branch since `eb44904`. Konbu pins a revision of that branch and keeps no patch. Change them in
+These parts are in Gekko's own main branch (the newest, click-through panels, since `983dc7c`). Konbu pins a revision of that branch and keeps no patch. Change them in
 the Gekko repository, following its `AGENTS.md`, and then move the submodule. They are general and know nothing of Konbu.
 
 `window.Config.utility_panel` and `status_item` are no substitutes: the first needs Gekko's own run loop, but in an input method
