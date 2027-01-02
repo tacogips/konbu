@@ -142,8 +142,8 @@ test_fetch_atomic_and_error_cases :: proc(t: ^testing.T) {
 	testing.expect(t, write_manifest(manifest_bad_hash, len(sf_bytes), bad_sha, csz, cfg_sha, tsz, tok_sha), "write manifest bad hash")
 	testing.expect(t, write_manifest(manifest_cut, len(sf_bytes) + 100, sf_sha, csz, cfg_sha, tsz, tok_sha), "write manifest cut")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -201,8 +201,8 @@ test_fetch_atomic_and_error_cases :: proc(t: ^testing.T) {
 	}
 
 	// 4. Subsequent failed fetch (e.g. bad hash or missing source) leaves the existing valid model usable!
-	encoded_tmp, _ := strings.replace_all(tmp_dir, " ", "%20", context.allocator)
-	defer delete(encoded_tmp)
+	encoded_tmp, encoded_tmp_owned := strings.replace_all(tmp_dir, " ", "%20", context.allocator)
+	defer if encoded_tmp_owned {delete(encoded_tmp)}
 	bad_url := fmt.aprintf("file://%s/nonexistent", encoded_tmp)
 	defer delete(bad_url)
 	r4 := fetch_model(Fetch_Options{

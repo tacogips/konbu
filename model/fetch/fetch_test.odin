@@ -180,8 +180,8 @@ test_progress_and_cancel :: proc(t: ^testing.T) {
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "tiny-gpt2", repo), "write manifest")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -266,8 +266,8 @@ test_unknown_adapter_and_custom_converter :: proc(t: ^testing.T) {
 	defer delete(manifest)
 	testing.expect(t, os.write_entire_file(manifest_path, transmute([]u8)manifest) == nil, "write manifest")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -462,8 +462,8 @@ test_ll1_stale_staging_cleanup_and_ll7_verified_files_kept :: proc(t: ^testing.T
 	testing.expect(t, mkdir_p(stale_dir), "mkdir stale staging")
 	testing.expect(t, os.write_entire_file(stale_file, transmute([]u8)string("leftover")) == nil, "write stale file")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -525,8 +525,8 @@ test_ll6_oversized_download_stopped_near_expected_size :: proc(t: ^testing.T) {
 	defer delete(m)
 	testing.expect(t, os.write_entire_file(manifest_path, transmute([]u8)m) == nil, "write manifest")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -571,8 +571,8 @@ test_ll6_stalled_fifo_times_out_with_clear_message :: proc(t: ^testing.T) {
 	defer delete(m)
 	testing.expect(t, os.write_entire_file(manifest_path, transmute([]u8)m) == nil, "write manifest")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -612,8 +612,8 @@ test_ll1_live_staging_protected_and_ll7_cancel_during_convert :: proc(t: ^testin
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "tiny-gpt2", repo), "write manifest")
 
-	encoded_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(encoded_repo)
+	encoded_repo, encoded_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if encoded_repo_owned {delete(encoded_repo)}
 	base_url := fmt.aprintf("file://%s", encoded_repo)
 	defer delete(base_url)
 
@@ -798,8 +798,8 @@ test_gpt2_manifest_and_fetch_convert_inspect :: proc(t: ^testing.T) {
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "tiny-gpt2", repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -846,8 +846,8 @@ test_cross_process_cancel_and_user_delete_marker :: proc(t: ^testing.T) {
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "tiny-gpt2", repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 

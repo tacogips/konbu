@@ -100,8 +100,8 @@ create_tiny_gpt2_model_dir :: proc(t: ^testing.T, root_dir, model_name: string) 
 	defer delete(manifest)
 	testing.expect(t, os.write_entire_file(manifest_path, transmute([]u8)manifest) == nil, "write gpt2 manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -604,8 +604,8 @@ test_m4_registry_unknown_adapter_and_third_binding :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file(manifest_path, transmute([]u8)manifest) == nil, "write third manifest")
 	testing.expect(t, os.write_entire_file(prompts_path, transmute([]u8)string("abc\nxyz\n")) == nil, "write prompts")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 

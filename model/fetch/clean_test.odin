@@ -80,8 +80,8 @@ test_clean_verified_sources_scores_unchanged_and_redownload :: proc(t: ^testing.
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_two_model_manifest(manifest_path, repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -191,8 +191,8 @@ test_clean_damaged_weights_keeps_sources :: proc(t: ^testing.T) {
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "genmai-90M", repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -364,8 +364,8 @@ test_clean_named_unused_model_and_guards :: proc(t: ^testing.T) {
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_two_model_manifest(manifest_path, repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -477,8 +477,8 @@ test_clean_active_download_left_alone_and_stale_cleaned :: proc(t: ^testing.T) {
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "genmai-90M", repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -608,8 +608,8 @@ test_clean_partial_failure_leaves_installed_model_usable :: proc(t: ^testing.T) 
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_tiny_gpt2_manifest(manifest_path, "genmai-90M", repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
@@ -725,8 +725,8 @@ test_clean_toctou_symlink_intermediate_folders_and_open_model :: proc(t: ^testin
 	defer destroy_tiny_gpt2_repo(&repo)
 	testing.expect(t, write_two_model_manifest(manifest_path, repo), "write manifest")
 
-	enc_repo, _ := strings.replace_all(repo_dir, " ", "%20", context.allocator)
-	defer delete(enc_repo)
+	enc_repo, enc_repo_owned := strings.replace_all(repo_dir, " ", "%20", context.allocator)
+	defer if enc_repo_owned {delete(enc_repo)}
 	base_url := fmt.aprintf("file://%s", enc_repo)
 	defer delete(base_url)
 
