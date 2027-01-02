@@ -5,7 +5,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+INITIAL_REVISION = "9c689bf12b316b184138447ec91661d797d20ef4"
 LINKS = (Path("quint-odin"),)
 OBSOLETE_LINKS = (
     Path("ir"),

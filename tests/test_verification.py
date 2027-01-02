@@ -327,7 +327,7 @@ class EvidenceTests(unittest.TestCase):
             ("refute_veil_timeout", True, (None, "", handoff, "timeout", "timed out"), True),
             # Verify path: child crashes & setup errors -> False; genuine Veil no verdict -> True
             ("verify_compile_sigkill", False, (3, "", "raven: no verdict: quint compile ended with exit 137 and no message\n", None, ""), False),
-            ("verify_bad_quint_version", False, (3, "", "raven: no verdict: Veil requires Quint 0.35.0\n", None, ""), False),
+            ("verify_bad_quint_version", False, (3, "", "raven: no verdict: Veil requires Quint 0.35.1\n", None, ""), False),
             ("verify_output_dir_error", False, (3, "", "raven: no verdict: cannot prepare the Raven output directory\n", None, ""), False),
             ("verify_direct_sigkill", False, (-9, "", "", None, ""), False),
             ("verify_veil_no_verdict", False, (3, "", "raven: engine veil (default): checks every reachable state; set fold uses Veil's iteration order\nraven: no verdict: Veil could not build a model checker\n", None, ""), True),

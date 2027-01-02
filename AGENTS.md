@@ -47,6 +47,12 @@ and remove work before running more of it in parallel. State the cause in the re
   verdicts instead of duplicating them and adds core mapping, Lean theorem and
   obligation audits, fault probes, branch-instrumented replay, and mutants.
 - Keep `raven.json` and `coverage/map.json` in lockstep (`tests/test_raven_manifest.py`).
+- A script that starts Quint, Lean or Veil outside `raven verify` is declared with
+  a reason in `outside` of `raven.json`. `bin/raven formal places` checks the counts
+  (part of `mise run test`).
+- Linked Git worktrees share passed models and proofs. Separate clones do not.
+- Unit tests stay pooled by `scripts/run_tests.py` (one process for many packages).
+  Raven's `tests` programs start one process per package, which was slower here.
 - Compiled Odin tests and builds in checkout scripts route through
   `bin/raven builds odin` (`scripts/odin_build.py` / `scripts/odin-build.py`) so
   unchanged test binaries are compiled once and reused.
@@ -102,8 +108,9 @@ Run `mise run verify:packages` after changing imports.
 
 ## Temporary files
 
-Bootstrap with `mise run build:cli` (builds `bin/raven` once per pin with
-`-o:size` via `scripts/build_once.py`). `scripts/raven-setup.py` maintains only
+Bootstrap with `mise run build:cli`. `scripts/build_raven.py` (written by
+`raven init --build-script`, never edited here) builds the pinned Raven once and
+shares it with every checkout on this computer. `scripts/raven-setup.py` maintains only
 the `quint-odin` link (root `ir` and `lean-odin/*` links are obsolete and
 removed). Resolve active output before changing HOME or writing verification
 results. References to `.raven` in workflow prompts mean this directory,

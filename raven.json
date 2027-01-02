@@ -7,7 +7,11 @@
     "-collection:raven=vendor/raven/tests/parity_native"
   ],
   "extractions": {
-    "proofs/extracted/Partition.lean": {"flags": ["--fragment=advanced"]}
+    "proofs/extracted/Partition.lean": {
+      "flags": [
+        "--fragment=advanced"
+      ]
+    }
   },
   "models": {
     "specs/request_spec.qnt": [
@@ -218,5 +222,50 @@
   },
   "skip": {
     "tests/coverage": "Small projects with deliberate faults, run by tests/coverage_negative.py"
+  },
+  "outside": {
+    "starters": [],
+    "places": {
+      ".riela/workflows/konbu-ime/gate.py::integrate": {
+        "count": 1,
+        "reason": "control",
+        "why": "asks only whether the shared Veil installation is ready; starts no check"
+      },
+      "mise.toml::verify:gekko": {
+        "count": 2,
+        "reason": "coverage",
+        "why": "prints the placement rows that Gekko's Odin test compares; raven verify has no part that runs a Lean driver"
+      },
+      "scripts/bounded_fallback.py::run_fallback": {
+        "count": 1,
+        "reason": "release",
+        "why": "the bounded Java record that the owner accepts when Veil gives no verdict; started by hand only"
+      },
+      "scripts/coverage.py": {
+        "count": 2,
+        "reason": "control",
+        "why": "words of two messages; starts nothing"
+      },
+      "scripts/coverage.py::probe_apalache_version": {
+        "count": 2,
+        "reason": "control",
+        "why": "looks up an installed checker and its version; checks no model"
+      },
+      "scripts/coverage.py::run_coverage": {
+        "count": 1,
+        "reason": "control",
+        "why": "words of an error message; starts nothing"
+      },
+      "tests/coverage_negative.py::CoverageNegativeTests": {
+        "count": 10,
+        "reason": "tamper",
+        "why": "small projects with planted faults that the coverage tool must refuse, and words of their messages"
+      },
+      "tests/test_verification.py::EvidenceTests": {
+        "count": 7,
+        "reason": "control",
+        "why": "recorded messages of failed tools as test input; starts nothing"
+      }
+    }
   }
 }

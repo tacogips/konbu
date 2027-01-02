@@ -3,7 +3,7 @@ python = "3.13.18"
 odin = "dev-2026-12"
 
 [tools."github:quint-co/quint"]
-version = "0.35.0"
+version = "0.35.1"
 format = "raw"
 bin = "quint"
 
@@ -334,6 +334,7 @@ python -B tests/test_packages.py
 python -B tests/test_tool_identity.py
 python -B tests/test_verification.py
 python -B tests/test_raven_manifest.py
+bin/raven formal places
 python -B scripts/run_tests.py
 python -B tests/test_ui.py
 python -B tests/test_model_fetch_lifecycle.py
@@ -450,29 +451,8 @@ run = "bin/raven builds migrate"
 
 [tasks."build:cli"]
 depends = ["raven:checkout"]
-description = "Build Raven from the pinned Git submodule"
-run = '''
-set -eu
-python3 -B scripts/build_once.py --out bin/raven --install \
-  --input 'vendor/raven/cli/*.odin' \
-  --input vendor/raven/cli/raven-builds.md \
-  --input 'vendor/raven/ir/*.odin' \
-  --input 'vendor/raven/ir/args/*.odin' \
-  --input 'vendor/raven/ir/cmd/*.odin' \
-  --input 'vendor/raven/ir/kernel/*.odin' \
-  --input 'vendor/raven/support/*.odin' \
-  --input 'vendor/raven/formal/*.odin' \
-  --input vendor/raven/formal/veil_fixture.json \
-  --input 'vendor/raven/formal/veil_testdata/*.json' \
-  --input 'vendor/raven/reuse/*.odin' \
-  --input 'vendor/raven/reuse/rule/*.odin' \
-  --input 'vendor/raven/quint-odin/*.odin' \
-  --input vendor/raven/lean-odin/Audit.lean \
-  --input vendor/raven/lean-odin/runtime.c \
-  --input 'vendor/raven/tests/parity_native/spec/*.odin' \
-  -- odin build vendor/raven/cli -o:size -out:{out}
-python3 -B scripts/tool_identity.py
-'''
+description = "Install the pinned Raven, shared by all checkouts with the same sources and compiler"
+run = "python3 -B scripts/build_raven.py"
 
 [tasks."build:ir"]
 description = "Build the IR worker in Raven's output directory when vendor/raven/ir changed"

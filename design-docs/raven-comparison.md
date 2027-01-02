@@ -2,7 +2,8 @@
 
 Old baseline pin: `19636c27f9bd2b46968aaa96343ecbfe8efcdb2c` (Apalache 0.62.4 bounded checks; see [raven-baseline.md](raven-baseline.md)).
 Intermediate pin: `d097364f9215b92769a6e1d103569eab4a623684` (Veil gave `no verdict` on all 10 invariants due to Lean `maxRecDepth` and multi-module sum-type collisions).
-New pin: `9fb5bc05a5e8e5299daec843e15e59b1f72c0258` (Quint `0.35.0` Veil backend, Lean `4.36.0`, `bin/raven verify` with content-addressed reuse).
+New pin: `9fb5bc05a5e8e5299daec843e15e59b1f72c0258` (Quint `0.35.0` Veil backend, Lean `4.36.0`, `bin/raven verify` with content-addressed reuse). The figures below were measured with it.
+Current pin: `9c689bf12b316b184138447ec91661d797d20ef4` (Quint `0.35.1`): all parts of `bin/raven verify` pass again, with the same invariants and bounds.
 
 ## Invariants (all 10)
 
