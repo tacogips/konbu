@@ -129,6 +129,519 @@ us_kana_key_for_ascii :: proc(c: u8) -> Key {
 	return Key{kind = .Char, r = r, latin = c, jis_kana = true}
 }
 
+@(test)
+test_bracket_readings_keep_typed_bodies_and_competing_closers :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"から", "から", 5, 5, 800}, {"かいぎ", "会議", 3, 3, 800},
+		{"くも", "雲", 3, 3, 800}, {"のりこ", "のりこ", 3, 3, 800},
+		{"なまえ", "名前", 3, 3, 800},
+		{"さくら", "桜", 3, 3, 800}, {"がめん", "画面", 3, 3, 800},
+		{"つかう", "使う", 3, 3, 800}, {"を", "を", 5, 5, 800},
+		{"の", "の", 5, 5, 800}, {"と", "と", 5, 5, 800},
+		{"です", "です", 5, 5, 800},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	cases := [?]struct {input, want: string}{
+		{"(VPN)をつかう", "(VPN)を使う"},
+		{"(VPN)をつかう", "(VPNを)使う"},
+		{"(VPN)から(SQL)", "(VPN)から(SQL)"},
+		{"(APIをつかう)", "(APIを使う)"},
+		{"(linux)", "(linux)"},
+		{"[42]", "[42]"},
+		{"(PII)", "(PII)"},
+		{"「Dell」のがめん", "「Dell」の画面"},
+		{"(かいぎ)と(API)", "(会議)と(API)"},
+		{"(さくら)です", "(桜)です"},
+		{"(のりこ)", "(のりこ)"},
+		{"(くも", "(雲"},
+		{"[Osaka]でつかう", "[Osaka]で使う"},
+		{"(Nagoya", "(Nagoya"},
+		{"「Osaka」と「BGM」", "「Osaka」と「BGM」"},
+	}
+	variants := [?]bool{false, true}
+	for tc, i in cases {
+		for jis in variants {
+			if jis && i == 1 do continue // Only US uses the same physical key for を and ).
+			for live in variants {
+				check_bracket_reading(t, &eng, tc.input, tc.want, jis, live)
+			}
+		}
+	}
+
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	type_bracket_test_keys(&s, "[uj5「", false) // ゛なまえ「
+	set, err := build_mixed_candidates(&s, regular = false)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer free_mixed_candidate_set(&set)
+	for &cand in set.brackets[:set.bracket_count] {
+		if len(cand.segs) > 1 && cand.segs[0].surface == "[" {
+			testing.expect(t, cand.segs[1].is_typed_ascii, cand.surface)
+		}
+	}
+}
+
+@(test)
+test_bracket_evidence_accounts_for_japanese_body :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"ふゆ", "冬", 3, 3, 800}, {"くち", "口", 3, 3, 800},
+		{"あう", "合う", 3, 3, 800}, {"よ", "よ", 3, 3, 800},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	cases := [?]struct {input, typed: string}{
+		{"(ふゆ)", "(28)"}, {"[ふゆ]", "[28]"}, {"「ふゆ」", "「28」"},
+		{"(あうよ)", "(349)"}, {"[あうよ]", "[349]"}, {"「あうよ」", "「349」"},
+		{"(うわあ)", "(403)"}, {"[えええ]", "[555]"},
+		{"[くち]", "[ha]"}, {"[42]", "[42]"},
+	}
+	for jis in ([?]bool{false, true}) {
+		for tc in cases {
+			s, serr := session_init(&eng, live = true, model_off = false)
+			if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+			defer session_destroy(&s)
+			s.kana_mode = true
+			type_bracket_test_keys(&s, tc.input, jis)
+			set, err := build_mixed_candidates(&s, regular = false)
+			if !testing.expect_value(t, err, Error.None) do return
+			defer free_mixed_candidate_set(&set)
+			found := false
+			for &candidate, i in set.brackets[:set.bracket_count] {
+				if candidate.surface != tc.typed do continue
+				found = true
+				base := model.Score{log_prob = -32, has_kkc_log_prob = true}
+				scores := [?]model.Score{{log_prob = -30, has_kkc_log_prob = true}}
+				reading := set.brackets[i:i + 1]
+				winner := bracket_winner(base, scores[:], reading)
+				testing.expectf(t, winner == -1, "%s against %s (JIS=%v)", tc.input, tc.typed, jis)
+				scores[0].log_prob = -2
+				testing.expect_value(t, bracket_winner(base, scores[:], reading), 0)
+			}
+			testing.expect(t, found, tc.typed)
+		}
+	}
+}
+
+@(test)
+test_bracket_space_refresh_requires_word_choice :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{{"かい", "会", 3, 3, 800}}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode, s.word_navigation = true, true
+	type_bracket_test_keys(&s, "(かい", false)
+	set, err := build_mixed_candidates(&s, regular = false)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer free_mixed_candidate_set(&set)
+	if !testing.expect(t, set.bracket_count > 0) do return
+	changed, apply_err := session_apply_mixed_sentence(&s, &set.brackets[0])
+	if !testing.expect(t, changed && apply_err == .None && len(s.display_segs) > 1) do return
+	if !testing.expect_value(t, open_seg_candidate_list(&s), Error.None) do return
+	testing.expect(t, !s.words.refresh)
+	if !testing.expect_value(t, pin_word(&s), Error.None) do return
+	if !testing.expect_value(t, open_seg_candidate_list(&s), Error.None) do return
+	testing.expect(t, s.words.refresh)
+}
+
+@(test)
+test_bracket_list_yields_duplicate_to_focused_user_dictionary :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{{"ふゆ", "冬", 3, 3, 800}}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	ud, uerr := user_dict_build([]User_Dict_Input_Entry{{"ふゆ", "(28)"}}, 1, context.allocator)
+	if !testing.expect_value(t, uerr, runtime.Allocator_Error.None) do return
+	defer user_dict_destroy(&ud)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	session_set_user_dict(&s, &ud)
+	type_bracket_test_keys(&s, "(ふゆ)", false)
+	if !testing.expect_value(t, apply_paired_choice(&s, 0), Error.None) do return
+	if !testing.expect(t, len(s.display_segs) > 1) do return
+	s.focused_seg = 1
+	if !testing.expect_value(t, s.display_segs[1].reading, "ふゆ") do return
+	if !testing.expect_value(t, place_typed_candidate(&s, "(28)", 0, .None, true, cand_kind = .Symbol, bracket_reading = true), Error.None) do return
+	if !testing.expect_value(t, prepend_user_dict_candidates(&s), Error.None) do return
+	if !testing.expect_value(t, len(s.seg_cands), 1) do return
+	testing.expect_value(t, s.seg_cands[0].kind, Seg_Candidate_Kind.User_Dict)
+	testing.expect(t, !s.seg_cands[0].whole_comp)
+}
+
+@(test)
+test_bracket_reading_rejects_overlapping_key_parts :: proc(t: ^testing.T) {
+	md := build_mixed_test_dict()
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	type_bracket_test_keys(&s, "(a", false)
+
+	path := Bracket_Path{count = 2}
+	path.edges[0] = {0, 1, '(', false}
+	path.edges[1] = path.edges[0]
+	candidate, err := build_bracket_reading(&s, &path, context.allocator)
+	defer free_single_mixed_cand(&candidate, context.allocator)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, candidate.surface, "")
+	testing.expect_value(t, len(candidate.segs), 0)
+}
+
+@(test)
+test_bracket_readings_offer_verified_body_beside_dictionary_conversion :: proc(t: ^testing.T) {
+	entries := []Mock_Entry{
+		{key = "くも", value = "雲", lid = 3, rid = 3, cost = 800},
+		{key = "くも", value = "蜘蛛", lid = 3, rid = 3, cost = 1000},
+		{key = "かいとかのののの", value = "試験", lid = 3, rid = 3, cost = 800},
+		{key = "かいとかのののの", value = "検査", lid = 3, rid = 3, cost = 1000},
+	}
+	md := build_mock_dict(8, entries)
+	defer mock_dict_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	cases := [?]struct {input, shown, ordinary, reused, whole: string}{
+		{"(くも", "ョ蜘蛛", "(雲", "(蜘蛛", ""},
+		{"(くも", "ュ蜘蛛", "(雲", "", ""},
+		{"(くも", "ョ青", "(雲", "", ""},
+		{"(くも", "ョクモ", "(雲", "", ""},
+		// Three shorter typed prefixes outrank the whole run on key evidence.
+		{"(testkkkk", "ョ検査", "(試験", "(検査", "(testkkkk"},
+	}
+	for tc in cases {
+		s, serr := session_init(&eng, live = true, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+		type_bracket_test_keys(&s, tc.input, false)
+		s.comp.has_result = true
+		clear_session_segs(&s.display_segs, s.allocator)
+		seg, cerr := clone_session_seg({
+			start = 0, end = s.comp.reading, reading = active_reading(&s),
+			surface = tc.shown, model_covered = true,
+		}, s.allocator)
+		if !testing.expect_value(t, cerr, runtime.Allocator_Error.None) do return
+		if _, aerr := append(&s.display_segs, seg); aerr != .None {
+			free_session_seg(&seg, s.allocator)
+			testing.expect_value(t, aerr, runtime.Allocator_Error.None)
+			return
+		}
+		set, err := build_mixed_candidates(&s, regular = false)
+		if !testing.expect_value(t, err, Error.None) do return
+		defer free_mixed_candidate_set(&set)
+		ordinary, reused, whole := false, false, false
+		for &candidate in set.brackets[:set.bracket_count] {
+			testing.expect(t, display_segs_valid(&s, candidate.segs[:]), candidate.surface)
+			whole = whole || candidate.surface == tc.whole
+			if len(candidate.segs) != 2 || candidate.segs[1].is_typed_ascii do continue
+			ordinary = ordinary || candidate.surface == tc.ordinary
+			if candidate.surface != tc.ordinary {
+				testing.expect_value(t, candidate.surface, tc.reused)
+				reused = true
+			}
+		}
+		testing.expect(t, ordinary, tc.shown)
+		testing.expect_value(t, reused, tc.reused != "")
+		if tc.whole != "" {
+			testing.expect_value(t, set.bracket_count, MAX_BRACKET_CANDS)
+			testing.expect(t, whole, tc.whole)
+		}
+	}
+}
+
+@(test)
+test_bracket_reading_preserves_ordinary_mixed_span_while_typing :: proc(t: ^testing.T) {
+	md := build_mixed_test_dict()
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	for close in ([?]bool{false, true}) {
+		s, serr := session_init(&eng, live = true, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+		type_bracket_test_keys(&s, "(Osakaの", false)
+		span := Mixed_Span{start = 1, end = 6, surf_len = 5, lid = eng.unknown_pos, rid = eng.unknown_pos}
+		copy(span.surf_buf[:], "Osaka")
+		ordinary, built, err := build_mixed_cand_from_spans(&s, {span}, 0, s.allocator)
+		if !testing.expect(t, built && err == .None) do return
+		defer free_single_mixed_cand(&ordinary, s.allocator)
+		changed, apply_err := session_apply_mixed_sentence(&s, &ordinary)
+		if !testing.expect(t, changed && apply_err == .None) do return
+		// This models the pause selecting a reading with only a mark edge,
+		// so the typed word will have to come from the live display.
+		s.comp.has_result = true
+		path := Bracket_Path{count = 1}
+		path.edges[0] = {0, 1, '(', false}
+		bracket, bracket_err := build_bracket_reading(&s, &path, s.allocator)
+		defer free_single_mixed_cand(&bracket, s.allocator)
+		if !testing.expect_value(t, bracket_err, Error.None) do return
+		if !testing.expect_value(t, bracket.surface, "(Osakaの") do return
+		testing.expect(t, !bracket.segs[1].is_typed_ascii)
+		changed, apply_err = session_apply_mixed_sentence(&s, &bracket)
+		if !testing.expect(t, changed && apply_err == .None) do return
+		testing.expect_value(t, s.decided_mixed_count, 1)
+		type_bracket_test_keys(&s, "みる)" if close else "みる", false)
+		out, key_err := session_key(&s, {kind = .Enter})
+		if !testing.expect_value(t, key_err, Error.None) do return
+		testing.expect(t, strings.contains(out.inserted, "Osaka"), out.inserted)
+	}
+}
+
+@(test)
+test_bracket_candidates_keep_decided_word_across_two_pauses :: proc(t: ^testing.T) {
+	md := build_mock_dict(8, []Mock_Entry{
+		{key = "おなじ", value = "同じ", lid = 3, rid = 3, cost = 800},
+	})
+	defer mock_dict_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	type_bracket_test_keys(&s, "(Figma", false)
+	path := Bracket_Path{count = 2}
+	path.edges[0] = {0, 1, '(', false}
+	path.edges[1] = {1, 6, 0, false}
+	first, err := build_bracket_reading(&s, &path, s.allocator)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer free_single_mixed_cand(&first, s.allocator)
+	changed, apply_err := session_apply_mixed_sentence(&s, &first)
+	if !testing.expect(t, changed && apply_err == .None) do return
+	for part, i in ([?]string{"とお", "ud゛"}) {
+		type_bracket_test_keys(&s, part, false)
+		set, build_err := build_mixed_candidates(&s)
+		if !testing.expect_value(t, build_err, Error.None) do return
+		defer free_mixed_candidate_set(&set)
+		want := "(Figmaとお" if i == 0 else "(Figmaと同じ"
+		kept := -1
+		extended := -1
+		for &cand, j in set.brackets[:set.bracket_count] {
+			if cand.surface == want do kept = j
+			if cand.surface == "(Figmas6" do extended = j
+		}
+		if !testing.expect(t, kept >= 0, want) do return
+		if i == 0 && testing.expect(t, extended >= 0) {
+			score :: proc(lp: f32) -> model.Score { return {log_prob = lp, has_kkc_log_prob = true} }
+			scores: [MAX_BRACKET_CANDS]model.Score
+			set.brackets[kept].cheap_score = -BRACKET_OPEN_MARK_COST
+			set.brackets[extended].cheap_score = 0
+			n := set.bracket_count
+			decided := s.decided_mixed[:s.decided_mixed_count]
+			scores[kept], scores[extended] = score(-20.14), score(-20.18)
+			testing.expect_value(t, bracket_winner(score(-30), scores[:n], set.brackets[:n], decided), kept)
+			scores[extended] = score(-19.55)
+			testing.expect_value(t, bracket_winner(score(-30), scores[:n], set.brackets[:n], decided), extended)
+		}
+		_, apply_err = session_apply_mixed_sentence(&s, &set.brackets[kept])
+		if !testing.expect_value(t, apply_err, Error.None) do return
+	}
+	out, key_err := session_key(&s, {kind = .Enter})
+	testing.expect_value(t, key_err, Error.None)
+	testing.expect_value(t, out.inserted, "(Figmaと同じ")
+}
+
+@(test)
+test_bracket_search_needs_a_model :: proc(t: ^testing.T) {
+	md := build_mock_dict(8, []Mock_Entry{{key = "かい", value = "会", lid = 3, rid = 3, cost = 800}})
+	defer mock_dict_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	for model_off in ([?]bool{false, true}) {
+		s, serr := session_init(&eng, live = true, model_off = model_off)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+		type_bracket_test_keys(&s, "(API", false)
+		testing.expect_value(t, session_may_have_bracket_span(&s), !model_off)
+		set, err := build_mixed_candidates(&s)
+		if !testing.expect_value(t, err, Error.None) do return
+		defer free_mixed_candidate_set(&set)
+		testing.expect_value(t, set.bracket_count > 0, !model_off)
+	}
+}
+
+@(test)
+test_bracket_ascii_closer_uses_paired_japanese_conversion :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{
+		{"さとう", "砂糖", 3, 3, 800}, {"さとう", "佐藤", 3, 3, 1000}, {"です", "です", 5, 5, 800},
+	}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	type_bracket_test_keys(&s, "[さとう]です", false)
+	s.comp.has_result = true
+	// A model result for the body can differ from the dictionary pair conversion.
+	shown, cerr := clone_session_seg({start = 1, end = 4, reading = "さとう", surface = "佐藤", model_covered = true}, s.allocator)
+	if !testing.expect_value(t, cerr, runtime.Allocator_Error.None) do return
+	clear_session_segs(&s.display_segs, s.allocator)
+	if _, aerr := append(&s.display_segs, shown); aerr != .None {
+		free_session_seg(&shown, s.allocator)
+		testing.expect_value(t, aerr, runtime.Allocator_Error.None)
+		return
+	}
+	set, err := build_mixed_candidates(&s, regular = false)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer free_mixed_candidate_set(&set)
+	if testing.expect(t, set.bracket_count > 0) do testing.expect_value(t, set.brackets[0].surface, "[砂糖]です")
+}
+
+@(test)
+test_bracket_space_list_keeps_one_entry_across_scopes :: proc(t: ^testing.T) {
+	md := build_mixed_test_dict()
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	for late in ([?]bool{false, true}) {
+		s, serr := session_init(&eng, live = false, model_off = false)
+		if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+		defer session_destroy(&s)
+		s.kana_mode = true
+		type_bracket_test_keys(&s, "(JTB)", false)
+		_, _ = session_key(&s, {kind = .Space})
+		if !testing.expect(t, len(s.display_segs) > 1) do return
+		if late {
+			_, _ = session_key(&s, {kind = .Space})
+			session_set_kana_list_decision(&s, s.comp.gen, true)
+			if !testing.expect(t, session_reorder_kana_letters_first(&s)) do return
+			testing.expect_value(t, s.seg_cands[1].surface, "(JTBを")
+			testing.expect_value(t, s.seg_cands[1].span_split, 4)
+		} else {
+			// The existing list can contain this text as a segment replacement.
+			if !testing.expect_value(t, place_typed_candidate(&s, "(JTBを", 0, .None, false), Error.None) do return
+			if !testing.expect_value(t, inject_typed_candidates(&s), Error.None) do return
+		}
+		candidates, _ := session_seg_candidates(&s)
+		count := 0
+		for cand in candidates do count += 1 if cand.surface == "(JTBを" else 0
+		testing.expect_value(t, count, 1)
+	}
+}
+
+@(test)
+test_bracket_winner_requires_model_margin_after_weak_key_evidence :: proc(t: ^testing.T) {
+	base := model.Score{log_prob = -2, has_kkc_log_prob = true}
+	cases := [?]struct {lead, key_evidence: f32, winner: int}{
+		{0.49, 0, -1},
+		{0.50, 0, -1},
+		{0.51, 0, 0},
+		{0.49, 1, -1},
+		{0.51, -0.02, -1},
+		{0.54, -0.02, 0},
+	}
+	for tc in cases {
+		scores := [?]model.Score{{log_prob = base.log_prob + tc.lead, has_kkc_log_prob = true}}
+		cands := [?]Mixed_Sentence_Cand{{cheap_score = tc.key_evidence}}
+		testing.expect_value(t, bracket_winner(base, scores[:], cands[:]), tc.winner)
+	}
+	// A stronger typed spelling must not outrank the better model reading.
+	scores := [?]model.Score{
+		{log_prob = -1, has_kkc_log_prob = true},
+		{log_prob = -1.25, has_kkc_log_prob = true},
+	}
+	cands := [?]Mixed_Sentence_Cand{{}, {cheap_score = 1}}
+	testing.expect_value(t, bracket_winner(base, scores[:], cands[:]), 0)
+}
+
+@(private = "file")
+check_bracket_reading :: proc(t: ^testing.T, eng: ^Engine, input, want: string, jis, live: bool) {
+	s, serr := session_init(eng, live = live, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	type_bracket_test_keys(&s, input, jis)
+	set, err := build_mixed_candidates(&s, regular = false)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer free_mixed_candidate_set(&set)
+	found := false
+	for &candidate in set.brackets[:set.bracket_count] {
+		found = found || candidate.surface == want
+		testing.expect(t, display_segs_valid(&s, candidate.segs[:]), candidate.surface)
+		for seg in candidate.segs {
+			if !seg.is_typed_ascii do continue
+			key_index := 0
+			for key in s.typed.entries[:s.typed.count] {
+				if u16(key.prev_reading) < seg.start || u16(key.reading) > seg.end do continue
+				if testing.expect(t, key_index < len(seg.surface), candidate.surface) {
+					testing.expect_value(t, seg.surface[key_index], key.latin)
+				}
+				key_index += 1
+			}
+			testing.expect_value(t, key_index, len(seg.surface))
+		}
+	}
+	if !testing.expectf(t, found, "%s from %s (JIS=%v, live=%v)", want, input, jis, live) {
+		for &candidate in set.brackets[:set.bracket_count] do testing.expectf(t, false, "offered %q", candidate.surface)
+	}
+}
+
+@(private = "file")
+type_bracket_test_keys :: proc(s: ^Session, input: string, jis: bool) {
+	voice: u8 = '@' if jis else '['
+	for r, offset in input {
+		k := Key{kind = .Char, jis_kana = true}
+		switch r {
+		case '(': k.r, k.latin = ('ゅ' if jis else 'ょ'), '('
+		case ')': k.r, k.latin = ('ょ' if jis else 'を'), ')'
+		case 'を': k.r, k.latin = 'を', ('0' if jis else ')')
+		case '[': k.r, k.latin = ('゜' if jis else '゛'), '['
+		case ']': k.r, k.latin = ('む' if jis else '゜'), ']'
+		case '「': k.r, k.latin = r, ('{' if jis else '}')
+		case '」': k.r, k.latin = r, ('}' if jis else '+')
+		case 'ら': k.r, k.latin = r, 'o'
+		case 'さ': k.r, k.latin = r, 'x'
+		case 'め': k.r, k.latin = r, '/'
+		case 'ぎ', 'が', 'で':
+			key := us_kana_key_for_ascii('g' if r == 'ぎ' else 't' if r == 'が' else 'w')
+			_, _ = session_key(s, key)
+			k.r, k.latin = '゛', voice
+		case 'V': k.r, k.latin = 'ゐ', 'V'
+		case:
+			width := 1 if r < 128 else 3
+			type_kana_mixed_str(s, input[offset:offset + width])
+			continue
+		}
+		_, _ = session_key(s, k)
+	}
+}
+
 @(private = "file")
 type_kana_mixed_str :: proc(s: ^Session, text: string) {
 	kana_to_lat :: proc(r: rune) -> (u8, bool) {
@@ -158,12 +671,14 @@ type_kana_mixed_str :: proc(s: ^Session, text: string) {
 		case 'し': return 'd', true
 		case 'た': return 'q', true
 		case 'や': return '7', true
+		case 'よ': return '9', true
 		case 'ま': return 'j', true
 		case 'ち': return 'a', true
 		case 'り': return 'l', true
 		case '゛': return '[', true
 		case 'へ': return '=', true
 		case 'ふ': return '2', true
+		case 'ゆ': return '8', true
 		case 'お': return '6', true
 		case 'わ': return '0', true
 		}

@@ -106,8 +106,17 @@ open_seg_candidate_list :: proc(s: ^Session, by_word := false) -> Error {
 	if count < 2 || count > len(s.words.other) do return open_current_list(s)
 	focus := clamp(s.focused_seg, 0, count-1)
 	s.words.count = count
+	// Fixed display segments also include marks rendered by mixed search.
+	// Only a saved choice should take precedence over whole-reading scores.
 	for sg in s.display_segs {
-		if sg.fixed && sg.start >= s.settled_end do s.words.refresh = true
+		if !sg.fixed || sg.start < s.settled_end do continue
+		for c in s.constraints {
+			if c.start == sg.start && c.end == sg.end && c.value != "" {
+				s.words.refresh = true
+				break
+			}
+		}
+		if s.words.refresh do break
 	}
 	for j in 1 ..= count {
 		i := (focus+j)%count

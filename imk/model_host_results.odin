@@ -230,7 +230,7 @@ apply_mixed_rank_result :: proc(st: ^Session_Table, entry: ^Session_Entry, clien
 	   res.job != nil && entry.sess.comp.reading > 0 &&
 	   entry_in_calm_live_edit(entry) && entry.sess.comp.gen == res.meta.gen {
 		sc := worker.result_scores(res)
-		if len(sc) == set.count + 1 {
+		if len(sc) == set.count + set.bracket_count + 1 {
 			dec := engine.decide_mixed_candidate(&entry.sess, &set, sc, req_left, req_right, req_ctx_range)
 			if st.mixed_ab_capture {
 				dec_no_kw := engine.decide_mixed_candidate(&entry.sess, &set, sc, req_left, req_right, req_ctx_range, use_keep_whole = false)
@@ -242,6 +242,20 @@ apply_mixed_rank_result :: proc(st: ^Session_Table, entry: ^Session_Entry, clien
 				entry.mixed_ab_no_guard_len = u16(min(len(s_no_gd), len(entry.mixed_ab_no_guard_buf)))
 				copy(entry.mixed_ab_no_guard_buf[:entry.mixed_ab_no_guard_len], transmute([]u8)s_no_gd[:entry.mixed_ab_no_guard_len])
 				entry.mixed_ab_valid = true
+			}
+			base := sc[0]
+			if dec.accept do base = sc[dec.winner_idx + 1]
+			previous: model.Score
+			if set.has_prev_decided && 0 <= set.prev_decided_idx && set.prev_decided_idx < set.count {
+				previous = sc[set.prev_decided_idx + 1]
+			}
+			decided := entry.sess.decided_mixed[:entry.sess.decided_mixed_count]
+			if idx := engine.bracket_winner(base, sc[set.count + 1:], set.brackets[:set.bracket_count], decided, previous); idx >= 0 {
+				if install_bracket_winner(entry, &set.brackets[idx]) {
+					entry.kana_english_attempt_gen = res.meta.gen
+					apply_bracket_preview(st, entry, client, res.meta.gen)
+					return
+				}
 			}
 			// Record list-lead decision ONLY when a sub-span mixed candidate did NOT win
 			// (otherwise setting whole-comp lead would displace the winning mixed segment at Space!).
@@ -342,7 +356,7 @@ capture_real_marked_eval :: proc(entry: ^Session_Entry, buf: []u8) -> (string, b
 // Capture the current real conversion marked string into `buf` (from `entry.sess.display_segs`
 // or `english_word` when `english.visible`), independent of any calm presentation deferral.
 @(private = "package")
-capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) {
+capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8, space_baseline := false) -> (string, bool) {
 	if entry == nil || !entry.has_sess {
 		return "", false
 	}
@@ -354,7 +368,18 @@ capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) 
 		copy(buf[:len(w)], transmute([]u8)w)
 		return string(buf[:len(w)]), true
 	}
-	if entry.sess.comp.mode == .Choose && entry.sess.mixed_span_preview && entry.sess.mixed_preview_len > 0 {
+	segs := engine.session_display_segs(&entry.sess)
+	restore_search_marks := false
+	if space_baseline {
+		// Restore the key reading before comparing a completed pair with Japanese.
+		for sg in segs {
+			if space_uses_mark_reading(&entry.sess, sg) {
+				restore_search_marks = true
+				break
+			}
+		}
+	}
+	if !restore_search_marks && entry.sess.comp.mode == .Choose && entry.sess.mixed_span_preview && entry.sess.mixed_preview_len > 0 {
 		w := string(entry.sess.mixed_preview_buf[:entry.sess.mixed_preview_len])
 		if len(w) > len(buf) {
 			return "", false
@@ -362,7 +387,7 @@ capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) 
 		copy(buf[:len(w)], transmute([]u8)w)
 		return string(buf[:len(w)]), true
 	}
-	if entry.sess.comp.mode == .Choose && entry.sess.whole_comp_preview &&
+	if !restore_search_marks && entry.sess.comp.mode == .Choose && entry.sess.whole_comp_preview &&
 	   entry.sess.focused_cand >= 0 && entry.sess.focused_cand < len(entry.sess.seg_cands) {
 		w := entry.sess.seg_cands[entry.sess.focused_cand].surface
 		if len(w) > len(buf) {
@@ -372,14 +397,12 @@ capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) 
 		return string(buf[:len(w)]), true
 	}
 	pos := 0
-	for sg in engine.session_display_segs(&entry.sess) {
-		if pos + len(sg.surface) > len(buf) {
+	for sg in segs {
+		surface := sg.reading if restore_search_marks && space_uses_mark_reading(&entry.sess, sg) else sg.surface
+		if pos + len(surface) > len(buf) {
 			return "", false
 		}
-		if len(sg.surface) > 0 {
-			copy(buf[pos:pos + len(sg.surface)], transmute([]u8)sg.surface)
-			pos += len(sg.surface)
-		}
+		pos += copy(buf[pos:], surface)
 	}
 	plen := int(entry.sess.kana_state.pending_len)
 	if plen > 0 {
@@ -390,6 +413,15 @@ capture_real_marked :: proc(entry: ^Session_Entry, buf: []u8) -> (string, bool) 
 		pos += plen
 	}
 	return string(buf[:pos]), true
+}
+
+@(private = "file")
+space_uses_mark_reading :: proc(s: ^engine.Session, sg: engine.Session_Segment) -> bool {
+	if !sg.search_mark || sg.start < s.settled_end do return false
+	for c in s.constraints {
+		if c.start < sg.end && sg.start < c.end && c.value != "" do return false
+	}
+	return true
 }
 
 @(private = "package")

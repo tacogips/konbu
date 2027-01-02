@@ -78,6 +78,7 @@ Session_Segment :: struct {
 	last_rid:        u16,
 	has_proper_noun: bool,
 	fixed:           bool,
+	search_mark:     bool, // the bracket search substituted this key's text with an ASCII mark
 	model_covered:   bool,
 	is_typed_ascii:  bool,
 	no_model_choice: bool,
@@ -214,6 +215,7 @@ Session :: struct {
 	last_commit_keys:             Typed_Keys,
 	last_commit_auto_space:       bool,
 	last_commit_left_brackets:    Bracket_Stack,
+	adjacent_kana_joiners:        bit_set[Kana_Joiner],
 
 	// Reusable output builders (borrowed by Step_Output).
 	out_inserted:        strings.Builder,
@@ -684,6 +686,7 @@ session_reset :: proc(s: ^Session) {
 	s.last_commit_keys = {}
 	s.last_commit_auto_space = false
 	s.last_commit_left_brackets = {}
+	s.adjacent_kana_joiners = {}
 	s.whole_comp_preview = false
 	s.kana_list_decided = false
 	s.kana_list_lead = false
@@ -738,6 +741,7 @@ session_reset :: proc(s: ^Session) {
 // moves to another field, while preserving controller identity, settings, and generation freshness (LP7).
 session_clear_field_context :: proc(s: ^Session) {
 	if s == nil do return
+	s.adjacent_kana_joiners = {}
 	s.bos_rid = 0
 	s.left_brackets = {}
 	s.right_blocks_space = false
@@ -837,6 +841,9 @@ session_commit_done :: proc(s: ^Session, status: compose.Commit_Result) -> compo
 	}
 	switch status {
 	case .Confirmed:
+		if s.comp.mode == .Empty && s.kana_mode {
+			s.adjacent_kana_joiners = commit_kana_joiners(strings.to_string(s.pending_commit_reading))
+		}
 		if s.comp.undo > 0 {
 			psurf := strings.to_string(s.pending_commit_surface)
 			pread := strings.to_string(s.pending_commit_reading)
@@ -870,6 +877,7 @@ session_commit_done :: proc(s: ^Session, status: compose.Commit_Result) -> compo
 		s.pending_commit_auto_space = false
 		s.pending_commit_left_brackets = {}
 	case .Failed:
+		s.adjacent_kana_joiners = {}
 		// Keep pending_commit_surface and pending_commit_reading intact for retry; undo is not offered.
 		s.left_brackets = s.pending_commit_left_brackets
 		strings.builder_reset(&s.last_commit_surface)
@@ -878,6 +886,7 @@ session_commit_done :: proc(s: ^Session, status: compose.Commit_Result) -> compo
 		s.last_commit_auto_space = false
 		s.last_commit_left_brackets = {}
 	case .Unknown:
+		s.adjacent_kana_joiners = {}
 		strings.builder_reset(&s.pending_commit_surface)
 		strings.builder_reset(&s.pending_commit_reading)
 		s.pending_commit_keys = {}
@@ -1177,6 +1186,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 		unchanged: u8 = 0
 		model_cov := false
 		is_typed_ascii := false
+		search_mark := false
 		from_no_model_choice := false
 		if pick != 0 {
 			same_as_base := false
@@ -1217,6 +1227,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 					has_proper_noun = prev_sg.has_proper_noun
 					model_cov = prev_sg.model_covered
 					is_typed_ascii = prev_sg.is_typed_ascii
+					search_mark = prev_sg.search_mark && prev_sg.reading == tsg.reading
 					fixed = fixed || prev_sg.fixed
 					unchanged = prev_sg.unchanged_count + 1 if prev_sg.unchanged_count < 255 else 255
 				}
@@ -1239,6 +1250,7 @@ prepare_conversion :: proc(s: ^Session, apply_keep: bool) -> (Prepared_Conversio
 			last_rid        = last_rid,
 			has_proper_noun = has_proper_noun,
 			fixed           = fixed,
+			search_mark     = search_mark,
 			model_covered   = model_cov,
 			is_typed_ascii  = is_typed_ascii,
 			no_model_choice = from_no_model_choice,

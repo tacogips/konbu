@@ -12,6 +12,7 @@ import "konbu:model"
 MAX_TYPED_KEYS :: 256
 
 Typed_Key :: struct {
+	original:     rune, // translated key before fitting or applying voicing
 	latin:        u8,   // printable ASCII 0x21..0x7E, or 0 if unknown
 	jis_kana:     bool, // true iff produced by a physical JIS kana key (or Kana mode chord)
 	is_voicing:   bool, // true iff in-place JIS voicing key (゛/゜) modifying reading[prev_reading - 1]
@@ -28,6 +29,20 @@ Typed_Keys :: struct {
 	count:          int,
 	overflowed:     bool,
 	prefix_trimmed: bool,
+	interior:       bool, // starts with a key that continues committed text
+}
+
+@(private = "package")
+Kana_Joiner :: enum {Yoon, Dakuten, Handakuten}
+
+@(private = "package")
+commit_kana_joiners :: proc(reading: string) -> bit_set[Kana_Joiner] {
+	tail, _ := utf8.decode_last_rune_in_string(reading)
+	joiners: bit_set[Kana_Joiner]
+	if is_yoon_base(tail) do joiners += {.Yoon}
+	if kana.apply_voicing(u32(tail), kana.KANA_DAKUTEN) != u32(tail) do joiners += {.Dakuten}
+	if kana.apply_voicing(u32(tail), kana.KANA_HANDAKUTEN) != u32(tail) do joiners += {.Handakuten}
+	return joiners
 }
 
 // Tracks the current composition's exact typed ASCII text (letters, digits, symbols) and
@@ -467,6 +482,7 @@ typed_keys_record_char :: proc(
 	pre_pending: u8,
 	pre_gen: u32,
 	pre_pending_insert: u16,
+	joiners: bit_set[Kana_Joiner],
 	out: ^Step_Output,
 ) {
 	if s == nil {
@@ -489,6 +505,7 @@ typed_keys_record_char :: proc(
 				if s.typed.count < MAX_TYPED_KEYS {
 					prev_r := u8(0) if (fresh || out.started_new_composition) else u8(pre_reading)
 					s.typed.entries[s.typed.count] = Typed_Key{
+						original     = key.r,
 						latin        = 0,
 						jis_kana     = key.jis_kana,
 						pending      = s.kana_state.pending_len,
@@ -509,6 +526,10 @@ typed_keys_record_char :: proc(
 	}
 	if fresh || out.started_new_composition {
 		s.typed = {}
+		adjacent := commit_kana_joiners(out.inserted_reading) if out.effect.insert > 0 else joiners
+		s.typed.interior = (out.effect.insert > 0 && pre_reading >= compose.MAX_READING) ||
+			(.Yoon in adjacent && (key.r == 'ょ' || key.r == 'ゅ')) ||
+			(.Dakuten in adjacent && key.r == '゛') || (.Handakuten in adjacent && key.r == '゜')
 	}
 	// In-place JIS voicing (`゛`/`゜`): modifies reading[pre_reading - 1] in place, while still
 	// being one typed character in the key log (`[` / `]` on US, `@` / `[` on JIS).
@@ -519,6 +540,7 @@ typed_keys_record_char :: proc(
 			if s.typed.count < MAX_TYPED_KEYS {
 				c := key.latin if is_printable_ascii(key.latin) else u8(0)
 				s.typed.entries[s.typed.count] = Typed_Key{
+					original     = key.r,
 					latin        = c,
 					jis_kana     = true,
 					is_voicing   = true,
@@ -561,6 +583,7 @@ typed_keys_record_char :: proc(
 	}
 	c := key.latin if is_printable_ascii(key.latin) else u8(0)
 	s.typed.entries[s.typed.count] = Typed_Key{
+		original     = key.r,
 		latin        = c,
 		jis_kana     = key.jis_kana || s.kana_mode,
 		pending      = s.kana_state.pending_len,
@@ -1049,6 +1072,7 @@ place_typed_candidate :: proc(
 	whole_comp: bool,
 	pair_form: u8 = 0,
 	cand_kind: Seg_Candidate_Kind = .Halfwidth_Ascii,
+	bracket_reading := false,
 ) -> Error {
 	if s == nil || len(word) == 0 {
 		return .None
@@ -1145,6 +1169,7 @@ place_typed_candidate :: proc(
 		whole_comp = whole_comp,
 		typed_slot = slot,
 		pair_form  = pair_form,
+		bracket_reading = bracket_reading,
 	}
 	if insert_at < n {
 		copy(expanded[insert_at + 1:], s.seg_cands[insert_at:])
@@ -1399,7 +1424,27 @@ inject_typed_candidates :: proc(s: ^Session) -> Error {
 	if err := inject_typed_keys(s); err != .None {
 		return err
 	}
-	return inject_letter_case_candidates(s)
+	if err := inject_letter_case_candidates(s); err != .None do return err
+	if s.focused_seg == 0 && session_may_have_bracket_span(s) {
+		set, err := build_mixed_candidates(s, s.allocator, regular = false)
+		if err != .None do return err
+		defer free_mixed_candidate_set(&set)
+		for &cand in set.brackets[:set.bracket_count] {
+			listed := false
+			for existing in s.seg_cands {
+				if existing.surface == cand.surface {
+					listed = true
+					break
+				}
+			}
+			if listed do continue
+			if ierr := place_typed_candidate(s, cand.surface, len(s.seg_cands), .None, true, 0, .Symbol, bracket_reading = true); ierr != .None {
+				return ierr
+			}
+		}
+	}
+
+	return .None
 }
 
 // Ensure typed ASCII text (letters, digits, symbols), also of one key, symbol/digit bidirectional

@@ -12,6 +12,7 @@ import "core:time"
 import NS "core:sys/darwin/Foundation"
 import "konbu:core/compose"
 import "konbu:engine"
+import "konbu:model"
 import "konbu:settings"
 import "konbu:worker"
 
@@ -95,6 +96,478 @@ reset_fake_client_doc :: proc(fc: ^Fake_Client, text_str: string) {
 	cfg := fc.config
 	fake_client_destroy(fc)
 	_ = fake_client_init(fc, text_str, cfg)
+}
+
+@(private = "file")
+with_bracket_test_client :: proc(
+	t: ^testing.T,
+	run: proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, choose_commit: bool),
+	choose_commit := false,
+	dict_entries: []Test_Dict_Entry = nil,
+) {
+	md := build_test_mock_dict(dict_entries, nil)
+	defer test_mock_dict_destroy(&md)
+	eng, alloc_err := new(engine.Engine)
+	if !testing.expect(t, alloc_err == .None) do return
+	defer free(eng)
+	value, err := engine.init(md.view)
+	if !testing.expect(t, err == .None) do return
+	eng^ = value
+	defer engine.destroy(eng)
+	if !testing.expect(t, runtime_init(eng, live_default = true, dict_error = false, use_system_secure_input = false, panel_unattended = true)) do return
+	defer runtime_destroy()
+	st := runtime_table()
+	fc: Fake_Client
+	if !testing.expect(t, fake_client_init(&fc, "", Fake_Client_Config{bundle_id = "com.apple.TextEdit"})) do return
+	defer fake_client_destroy(&fc)
+	client := fake_client_table(&fc)
+	ctl := create_controller_for_test()
+	if !testing.expect(t, ctl != nil) do return
+	defer release_controller(ctl)
+	id := controller_session_id(ctl)
+	if !testing.expect(t, session_set_client_override(st, id, &client)) do return
+	controller_activate(ctl)
+	entry, found := session_table_lookup(st, id)
+	if !testing.expect(t, found) do return
+	entry.input_mode = .Kana
+	entry.sess.kana_mode = true
+	run(t, st, entry, &fc, &client, ctl, choose_commit)
+}
+
+@(test)
+test_bracket_scores_arrive_after_space :: proc(t: ^testing.T) {
+	with_bracket_test_client(t, check_bracket_scores_after_space)
+}
+
+@(private = "file")
+check_bracket_scores_after_space :: proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, _: bool) {
+	word := "(VPN)"
+	for i in 0 ..< len(word) {
+		key := word[i:i + 1]
+		testing.expect(t, controller_send_key_event(ctl, make_raw_char_event(key, ks_ascii_keycode(key[0]), NSEVENT_MOD_SHIFT)))
+	}
+	entry.sess.model_off = false
+	cands := [?]string{"ょゐせみを", "(VPN)", "(ゐセミ)"}
+	job := worker.Job{candidates = cands[:]}
+	gen := entry.sess.comp.gen
+	entry.active_ticket = 1
+	entry.active_round = ENGLISH_ROUND
+	entry.english_req_has_ascii = true
+	entry.mixed_pending_set.bracket_count = 1
+	entry.has_mixed_pending = true
+	if !testing.expect(t, send_key(ctl, engine.Key{kind = .Space})) do return
+	if !testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Choose) do return
+	// The Choose transition releases the renderable candidates while the
+	// worker retains their score inputs. Deliver that job to the open list.
+	clear_entry_mixed_pending(entry)
+	res := worker.Result{ticket = 1, delivery = .Scores, status = .Scores, job = &job, score_count = len(cands)}
+	res.meta = {gen = gen, round = ENGLISH_ROUND}
+	res.scores[0] = model.Score{log_prob = -10, has_kkc_log_prob = true}
+	res.scores[1] = model.Score{log_prob = -1, has_kkc_log_prob = true}
+	res.scores[2] = model.Score{log_prob = -8, has_kkc_log_prob = true}
+	apply_english_rank_result(st, entry, client, &res)
+	testing.expect(t, entry.sess.kana_list_decided)
+	testing.expect_value(t, host_marked_text(fc), "(VPN)")
+	testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+	testing.expect_value(t, fake_client_text(fc), "(VPN)")
+}
+
+@(test)
+test_bracket_pause_keeps_first_typed_word :: proc(t: ^testing.T) {
+	with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, _: bool) {
+		pause :: proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, client: ^Client, want: string) {
+			session_fire_pause_now(st, entry.id)
+			entry.sess.model_off = false
+			set, err := engine.build_mixed_candidates(&entry.sess, regular = false)
+			if !testing.expect_value(t, err, engine.Error.None) do return
+			entry.mixed_pending_set = set
+			entry.has_mixed_pending = true
+			entry.active_ticket = 1
+			entry.active_round = ENGLISH_ROUND
+			cands: [1 + engine.MAX_BRACKET_CANDS]string
+			cands[0] = engine.session_reading(&entry.sess)
+			match := false
+			job := worker.Job{candidates = cands[:1 + set.bracket_count]}
+			res := worker.Result{ticket = 1, delivery = .Scores, status = .Scores, job = &job, score_count = len(job.candidates)}
+			res.meta = {gen = entry.sess.comp.gen, round = ENGLISH_ROUND}
+			res.scores[0] = model.Score{log_prob = -10, has_kkc_log_prob = true}
+			for &cand, i in set.brackets[:set.bracket_count] {
+				cands[i + 1] = cand.surface
+				match = match || cand.surface == want
+				res.scores[i + 1] = model.Score{log_prob = -1 if cand.surface == want else -20, has_kkc_log_prob = true}
+			}
+			testing.expect(t, match, want)
+			apply_english_rank_result(st, entry, client, &res)
+		}
+		first := "}HTTP+"
+		for r, i in "「くかかせ」" {
+			testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = first[i / 3], jis_kana = true}))
+			if r != '」' do session_fire_pause_now(st, entry.id)
+		}
+		pause(t, st, entry, client, "「HTTP」")
+		testing.expect_value(t, host_marked_text(fc), "「HTTP」")
+		testing.expect_value(t, entry.sess.decided_mixed_count, 1)
+		second := "s}TV+"
+		for r, i in "と「かゐ」" {
+			testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = second[i / 3], jis_kana = true}))
+			if r != '」' do session_fire_pause_now(st, entry.id)
+			testing.expect(t, strings.has_prefix(host_marked_text(fc), "「HTTP」"), host_marked_text(fc))
+		}
+		pause(t, st, entry, client, "「HTTP」と「TV」")
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(fc), "「HTTP」と「TV」")
+	})
+}
+
+@(test)
+test_bracket_scores_keep_decided_word_in_each_round :: proc(t: ^testing.T) {
+	with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, _: bool) {
+		KEPT :: "(Figmaとお"
+		EXTENDED :: "(Figmas6"
+		// The model prefers `want` by `lead`. Key evidence favors the extension.
+		pause :: proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, client: ^Client, round: u8, want: string, lead: f32) -> bool {
+			session_fire_pause_now(st, entry.id)
+			entry.sess.model_off = false
+			mixed := round == MIXED_ROUND
+			set, err := engine.build_mixed_candidates(&entry.sess, regular = mixed)
+			if !testing.expect_value(t, err, engine.Error.None) do return false
+			cands: [model.MAX_CANDIDATES]string
+			res := worker.Result{ticket = 1, delivery = .Scores, status = .Scores}
+			base_count := set.count + 1 if mixed else 1
+			cands[0] = engine.session_reading(&entry.sess)
+			for &score in res.scores do score = {log_prob = -40, has_kkc_log_prob = true}
+			for &cand, i in set.cands[:set.count] do cands[i + 1] = cand.surface
+			found := 0
+			for &cand, i in set.brackets[:set.bracket_count] {
+				cands[base_count + i] = cand.surface
+				switch cand.surface {
+				case want:
+					res.scores[base_count + i].log_prob = -20
+					found += 1
+				case KEPT, EXTENDED:
+					res.scores[base_count + i].log_prob = -20 - lead
+					found += 1
+				}
+				if cand.surface == KEPT do cand.cheap_score = -0.25
+				if cand.surface == EXTENDED do cand.cheap_score = 0
+			}
+			entry.mixed_pending_set = set
+			entry.has_mixed_pending = true
+			entry.english_req_has_ascii, entry.english_req_has_pair = false, false
+			gen := entry.sess.comp.gen
+			entry.active_ticket = 1
+			entry.active_round = round
+			entry.mixed_attempt_gen = gen
+			res.meta = {gen = gen, round = round}
+			res.score_count = base_count + set.bracket_count
+			job := worker.Job{candidates = cands[:res.score_count]}
+			res.job = &job
+			if !testing.expect_value(t, found, 1 if lead == 0 else 2) do return false
+			if mixed {
+				apply_mixed_rank_result(st, entry, client, &res)
+			} else {
+				apply_english_rank_result(st, entry, client, &res)
+			}
+			return true
+		}
+		type_keys :: proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, client: ^Client, kana, latin: string) {
+			for r, i in kana {
+				testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = latin[i / 3], jis_kana = true}))
+			}
+		}
+		for round in ([?]u8{ENGLISH_ROUND, MIXED_ROUND}) {
+			// Inside the margin the decided word stays. Beyond it the extension wins.
+			for tc in ([?]struct {want: string, prefer: string, lead: f32}{{KEPT, KEPT, 0.04}, {KEPT, EXTENDED, 0.4}, {EXTENDED, EXTENDED, 0.7}}) {
+				type_keys(t, st, entry, client, "ょはにきもち", "(Figma")
+				if !pause(t, st, entry, client, round, "(Figma", 0) do return
+				testing.expect_value(t, host_marked_text(fc), "(Figma")
+				testing.expect_value(t, entry.sess.decided_mixed_count, 1)
+				type_keys(t, st, entry, client, "とお", "s6")
+				if !pause(t, st, entry, client, round, tc.prefer, tc.lead) do return
+				testing.expect_value(t, host_marked_text(fc), tc.want)
+				testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+				reset_fake_client_doc(fc, "")
+			}
+		}
+	})
+}
+
+@(test)
+test_bracket_scores_respect_ordinary_winner_in_each_round :: proc(t: ^testing.T) {
+	entries := [?]Test_Dict_Entry{{"かい", "会", 3, 3, 800}}
+	with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, _: bool) {
+		for kind in 0 ..< 3 {
+			// An open composition uses the mixed round. Closed pairs exercise both
+			// legacy English-round winners, with the same small bracket score lead.
+			paired, closed := kind == 2, kind > 0
+			latin := "(test)" if closed else "(test"
+			kana := "ょかいとかを" if closed else "ょかいとか"
+			for r, i in kana {
+				if !testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = latin[i / 3], jis_kana = true})) do return
+			}
+			session_fire_pause_now(st, entry.id)
+			entry.sess.model_off = false
+			set, err := engine.build_mixed_candidates(&entry.sess, regular = !closed)
+			if !testing.expect_value(t, err, engine.Error.None) do return
+			entry.mixed_pending_set = set
+			entry.has_mixed_pending = true
+
+			cands: [model.MAX_CANDIDATES]string
+			res := worker.Result{ticket = 1, delivery = .Scores, status = .Scores}
+			cands[0] = engine.session_reading(&entry.sess)
+			res.scores[0] = {log_prob = -20, has_kkc_log_prob = true}
+			best := ""
+			base_count := set.count + 1
+			round := MIXED_ROUND
+			if closed {
+				round = ENGLISH_ROUND
+				base_count = 2
+				best = latin
+				entry.english_req_has_pair = paired
+				entry.english_req_has_ascii = !paired
+				if paired {
+					pair, ok := engine.session_paired_candidate(&entry.sess, entry.english_req_pair_buf[:])
+					if !testing.expect(t, ok && len(pair) > 0) do return
+					entry.english_req_pair_len = u16(len(pair))
+					best = pair
+				}
+				cands[1] = best
+				res.scores[1] = {log_prob = -10, has_kkc_log_prob = true}
+			} else {
+				if !testing.expect(t, set.count > 0) do return
+				best = set.cands[0].surface
+				for &cand, i in set.cands[:set.count] {
+					cands[i + 1] = cand.surface
+					res.scores[i + 1] = {log_prob = -10 if i == 0 else -30, has_kkc_log_prob = true}
+				}
+			}
+			challenger := ""
+			for &cand, i in set.brackets[:set.bracket_count] {
+				cands[base_count + i] = cand.surface
+				pick := challenger == "" && cand.surface != best && cand.cheap_score > -8
+				res.scores[base_count + i] = {log_prob = -9.75 if pick else -30, has_kkc_log_prob = true}
+				if pick do challenger = cand.surface
+			}
+			if !testing.expect(t, challenger != "") do return
+			best_buf: [256]u8
+			want := string(best_buf[:copy(best_buf[:], best)])
+			gen := entry.sess.comp.gen
+			entry.active_ticket = 1
+			entry.active_round = round
+			entry.mixed_attempt_gen = gen
+			res.meta = {gen = gen, round = round}
+			res.score_count = base_count + set.bracket_count
+			job := worker.Job{candidates = cands[:res.score_count]}
+			res.job = &job
+			if closed {
+				apply_english_rank_result(st, entry, client, &res)
+			} else {
+				apply_mixed_rank_result(st, entry, client, &res)
+			}
+			testing.expect_value(t, host_marked_text(fc), want)
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+			reset_fake_client_doc(fc, "")
+		}
+	}, dict_entries = entries[:])
+}
+
+@(test)
+test_bracket_space_after_body_pause :: proc(t: ^testing.T) {
+	entries := [?]Test_Dict_Entry{
+		{"かい", "会", 3, 3, 800}, {"てがみ", "手紙", 3, 3, 800}, {"なまえ", "名前", 3, 3, 800},
+	}
+	for jis in ([?]bool{false, true}) {
+		with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, jis: bool) {
+			// lifetime: this test owns the mock until the model worker is joined.
+			mock := Host_Mock_Ctrl{rank_deadline_ms = 500}
+			dir, slot := host_mock_register(&mock)
+			defer host_mock_unregister(slot)
+			adapter := host_mock_adapter(500)
+			adapter.score = proc(_: model.Handle, req: model.Request, _: ^u32, scores: []model.Score) -> model.Status {
+				for cand, i in req.candidates {
+					want := cand == "(会" || cand == "(会)" || cand == "(API" || cand == "(API)" ||
+					        cand == "(手紙" || cand == "(手紙)" || cand == "(名前" || cand == "(名前)"
+					// A previously rendered opening would make the unclosed noun with を win.
+					want = want || cand == "(手紙を" || cand == "(名前を"
+					scores[i] = {log_prob = -1 if want else -20, has_kkc_log_prob = true, diverge_at = -1}
+				}
+				return .Done
+			}
+			cfg := Model_Host_Config{
+				enabled = true, initial_model = {adapter = adapter, dir = dir}, initial_model_name = "bracket-space-test",
+				use_context = true,
+			}
+			if !testing.expect(t, session_table_configure_model(st, cfg)) do return
+			defer _ = session_table_configure_model(st, {})
+			model_host_on_activate(st)
+			snap, ready := worker.wait_for_have(session_table_worker(st), 1, 2 * time.Second)
+			if !testing.expect(t, ready && snap.model_state == .Ready, "mock model ready") do return
+			sync_model_status_from_worker(st)
+			entry.sess.word_navigation = true
+			settle :: proc(entry: ^Session_Entry) -> bool {
+				deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+				for time.tick_diff(time.tick_now(), deadline) > 0 {
+					if entry.active_ticket == 0 && !entry.sess.comp.held do return true
+					pump_main_runloop(0.001)
+				}
+				return false
+			}
+
+			cases := [?]struct {body, latin, open, closed, left: string}{
+				{"かい", "te", "(会", "(会)", ""},
+				{"ちせに", "API", "(API", "(API)", ""},
+				{"てか゛み", "wt[n", "(手紙", "(手紙)", ""},
+				{"なまえ", "uj5", "(名前", "(名前)", "これは"},
+			}
+			for tc in cases {
+				reset_fake_client_doc(fc, tc.left)
+				fake_client_set_cursor_byte(fc, u32(len(tc.left)))
+				opener, closer := 'ょ', 'を'
+				if jis do opener, closer = 'ゅ', 'ょ'
+				testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = opener, latin = '(', jis_kana = true, mods = {.Shift}}))
+				for r, i in tc.body {
+					latin := tc.latin[i / 3]
+					if r == '゛' && jis do latin = '@'
+					mods: engine.Key_Mods = {.Shift} if latin >= 'A' && latin <= 'Z' else {}
+					testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = latin, jis_kana = true, mods = mods}))
+				}
+				if !testing.expect(t, settle(entry)) do return
+				session_fire_pause_now(st, entry.id)
+				if !testing.expect(t, settle(entry)) do return
+				if host_marked_text(fc) != tc.open {
+					// Select the bracket reading explicitly if the mock gave the
+					// same lead to a whole-ASCII reading. Space uses real routing below.
+					set, err := engine.build_mixed_candidates(&entry.sess, regular = false)
+					if !testing.expect_value(t, err, engine.Error.None) do return
+					defer engine.free_mixed_candidate_set(&set)
+					for &cand in set.brackets[:set.bracket_count] {
+						if cand.surface != tc.open do continue
+						changed, apply_err := engine.session_apply_mixed_sentence(&entry.sess, &cand)
+						if !testing.expect(t, changed && apply_err == .None) do return
+						apply_bracket_preview(st, entry, client, entry.sess.comp.gen)
+						break
+					}
+				}
+				testing.expect_value(t, host_marked_text(fc), tc.open)
+				testing.expect(t, len(entry.sess.constraints) == 0)
+				if testing.expect(t, len(entry.sess.display_segs) > 1) {
+					testing.expect(t, entry.sess.display_segs[0].fixed)
+				}
+				testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = closer, latin = ')', jis_kana = true, mods = {.Shift}}))
+				testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+				if !testing.expect(t, settle(entry)) do return
+				testing.expect(t, entry.sess.kana_list_decided)
+				testing.expect_value(t, host_marked_text(fc), tc.closed)
+				testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+				committed := fake_client_text(fc)
+				if testing.expect(t, strings.has_prefix(committed, tc.left)) {
+					testing.expect_value(t, committed[len(tc.left):], tc.closed)
+				}
+			}
+		}, jis, entries[:])
+	}
+}
+
+@(test)
+test_space_baseline_keeps_user_chosen_mark :: proc(t: ^testing.T) {
+	entries := [?]Test_Dict_Entry{{"かい", "会", 3, 3, 800}}
+	with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, _: bool) {
+		s := &entry.sess
+		latin := "(te"
+		for r, i in "ょかい" {
+			if !testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = latin[i / 3], jis_kana = true})) do return
+		}
+		s.model_off = false
+		set, err := engine.build_mixed_candidates(s, regular = false)
+		if !testing.expect_value(t, err, engine.Error.None) do return
+		defer engine.free_mixed_candidate_set(&set)
+		if !testing.expect(t, set.bracket_count > 0) do return
+		if !testing.expect_value(t, set.brackets[0].surface, "(会") do return
+		changed, apply_err := engine.session_apply_mixed_sentence(s, &set.brackets[0])
+		if !testing.expect(t, changed && apply_err == .None) do return
+		apply_bracket_preview(st, entry, client, s.comp.gen)
+		s.word_navigation = true
+		s.focused_seg = 0
+		if !testing.expect(t, send_key(ctl, engine.Key{kind = .Space, mods = {.Option}})) do return
+		if !testing.expect_value(t, s.focused_seg, 0) do return
+		mark := -1
+		for cand, i in s.seg_cands {
+			if cand.surface == "(" && !cand.whole_comp && cand.span_start == cand.span_end {
+				mark = i
+				break
+			}
+		}
+		if !testing.expect(t, mark >= 0) do return
+		buf: [32]u8
+		before, before_ok := capture_real_marked(entry, buf[:], space_baseline = true)
+		testing.expect(t, before_ok && before == "ょ会", before)
+		_, choice_err := engine.session_choose(s, mark)
+		if !testing.expect_value(t, choice_err, engine.Error.None) do return
+		if !testing.expect(t, s.display_segs[0].search_mark && len(s.constraints) == 1) do return
+		after, after_ok := capture_real_marked(entry, buf[:], space_baseline = true)
+		testing.expect(t, after_ok && after == "(会", after)
+	}, dict_entries = entries[:])
+}
+
+@(test)
+test_bracket_backspace_keeps_japanese_in_direct_quotes :: proc(t: ^testing.T) {
+	entries := [?]Test_Dict_Entry{
+		{"かみ", "神", 3, 3, 800},
+		{"みる", "見る", 3, 3, 800},
+	}
+	with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, _: bool) {
+		keys := "}tn+)n."
+		for r, i in "「かみ」をみる" {
+			testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = keys[i / 3], jis_kana = true}))
+			session_fire_pause_now(st, entry.id)
+		}
+		testing.expect_value(t, host_marked_text(fc), "「神」を見る")
+		for _ in 0 ..< 2 do testing.expect(t, send_key(ctl, engine.Key{kind = .Backspace}))
+		session_fire_pause_now(st, entry.id)
+		testing.expect_value(t, host_marked_text(fc), "「神」を")
+		entry.sess.model_off = false
+		set, err := engine.build_mixed_candidates(&entry.sess, regular = false)
+		if !testing.expect_value(t, err, engine.Error.None) do return
+		defer engine.free_mixed_candidate_set(&set)
+		testing.expect(t, set.bracket_count > 0)
+		for &cand in set.brackets[:set.bracket_count] do testing.expect(t, cand.span_count > 0, cand.surface)
+		testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+		testing.expect_value(t, fake_client_text(fc), "「神」を")
+	}, dict_entries = entries[:])
+}
+
+@(test)
+test_bracket_open_after_commit_respects_kana_continuation :: proc(t: ^testing.T) {
+	commit_modes := [?]bool{false, true}
+	for choose_commit in commit_modes {
+		with_bracket_test_client(t, proc(t: ^testing.T, st: ^Session_Table, entry: ^Session_Entry, fc: ^Fake_Client, client: ^Client, ctl: rawptr, choose: bool) {
+			// Space then Enter, and typing on from the Space list, both split しゅ.
+			testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = 'し', latin = 'd', jis_kana = true}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Space}))
+			testing.expect_value(t, entry.sess.comp.mode, compose.Mode.Choose)
+			if !choose do testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+			keys := "(20"
+			for r, i in "ゅふを" {
+				testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = keys[i / 3], jis_kana = true}))
+			}
+			entry.sess.model_off = false
+			testing.expect(t, !engine.session_may_have_bracket_span(&entry.sess))
+			testing.expect_value(t, host_marked_text(fc), "ゅふを")
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+			testing.expect(t, strings.has_suffix(fake_client_text(fc), "ゅふを"))
+
+			// A real opening after a commit is eligible when its key cannot join that kana.
+			testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = 'は', latin = 'f', jis_kana = true}))
+			testing.expect(t, send_key(ctl, engine.Key{kind = .Enter}))
+			opening := "(tf"
+			for r, i in "ゅかふ" {
+				testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = r, latin = opening[i / 3], jis_kana = true}))
+			}
+			testing.expect(t, session_handle_key(st, entry.id, client, {kind = .Char, r = '゛', latin = '@', jis_kana = true}))
+			entry.sess.model_off = false
+			testing.expect(t, engine.session_may_have_bracket_span(&entry.sess))
+		}, choose_commit)
+	}
 }
 
 // ---------------------------------------------------------------------------

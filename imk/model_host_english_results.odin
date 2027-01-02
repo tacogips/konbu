@@ -16,13 +16,19 @@ apply_english_rank_result :: proc(st: ^Session_Table, entry: ^Session_Entry, cli
 	entry.active_ticket = 0
 	entry.active_round = 0
 
+	brackets := entry.mixed_pending_set
+	entry.mixed_pending_set = {}
+	entry.has_mixed_pending = false
+	defer engine.free_mixed_candidate_set(&brackets)
+
 	params := effective_rank_params(st)
 	prev_buf: [1024]u8
 	prev_marked, has_prev := capture_real_marked(entry, prev_buf[:])
 	en_word := engine.typed_ascii_word(&entry.sess)
 	pair_surf := string(entry.english_req_pair_buf[:entry.english_req_pair_len])
 	if res.meta.round == ENGLISH_ROUND {
-		apply_english_scores(st, entry, client, res, params, en_word, pair_surf, prev_marked, has_prev)
+		apply_english_scores(st, entry, client, res, params, en_word, pair_surf, prev_marked, has_prev,
+		                     brackets.brackets[:brackets.bracket_count])
 		return
 	}
 	apply_english_baseline_scores(st, entry, client, res, params, en_word, pair_surf, prev_marked, has_prev)
@@ -37,20 +43,25 @@ apply_english_scores :: proc(
 	params: engine.Rank_Params,
 	en_word, pair_surf, prev_marked: string,
 	has_prev: bool,
+	brackets: []engine.Mixed_Sentence_Cand,
 ) {
 	clear_entry_english_pending(entry)
 	has_ascii := entry.english_req_has_ascii
 	has_pair := entry.english_req_has_pair
 	romaji_complete := entry.english_req_romaji_complete
 	want_n := 1 + (1 if has_ascii else 0) + (1 if has_pair else 0)
+	bracket_n := len(brackets)
 	ascii_idx := 1 if has_ascii else -1
 	pair_idx := (2 if has_ascii else 1) if has_pair else -1
 
 	if entry.sess.comp.mode == .Choose {
 		if res.delivery == .Scores && res.status == .Scores &&
-		   res.job != nil && len(res.job.candidates) == want_n {
+		   res.job != nil && len(res.job.candidates) >= want_n &&
+		   len(res.job.candidates) <= want_n + engine.MAX_BRACKET_CANDS {
 			sc := worker.result_scores(res)
-			if len(sc) == want_n {
+			// Space releases the rendered bracket set. The job still owns the
+			// scored surfaces, with the existing list leaders at the front.
+			if len(sc) == len(res.job.candidates) {
 				lead_ascii := has_ascii && engine.should_lead_kana_letters_list(sc[0], sc[ascii_idx])
 				lead_pair := has_pair && engine.should_prefer_kana_letters(sc[0], sc[pair_idx])
 				if lead_ascii && lead_pair {
@@ -75,9 +86,9 @@ apply_english_scores :: proc(
 	if res.delivery == .Scores && res.status == .Scores &&
 	   !entry.sess.english.visible &&
 	   entry.sess.comp.mode == .Edit && entry.sess.comp.live && !entry.sess.comp.escaped && !entry.sess.comp.secure &&
-	   res.job != nil && len(res.job.candidates) == want_n {
+	   res.job != nil && len(res.job.candidates) == want_n + bracket_n {
 		sc := worker.result_scores(res)
-		if len(sc) == want_n {
+		if len(sc) == want_n + bracket_n {
 			if has_pair && len(pair_surf) > 0 && res.job.candidates[pair_idx] == pair_surf {
 				prefer_pair = engine.should_prefer_kana_letters(sc[0], sc[pair_idx])
 				lead_pair = prefer_pair
@@ -133,6 +144,20 @@ apply_english_scores :: proc(
 			}
 			if lead_ascii && lead_pair {
 				lead_ascii, lead_pair = compare_english_forms(sc[0], sc[ascii_idx], sc[pair_idx])
+			}
+			base := sc[0]
+			if prefer_en do base = sc[ascii_idx]
+			if prefer_pair do base = sc[pair_idx]
+			if !entry.sess.comp.held && entry_in_calm_live_edit(entry) &&
+			   entry.mark_state != .None && !entry_has_deferred_stop(entry) {
+				decided := entry.sess.decided_mixed[:entry.sess.decided_mixed_count]
+				if idx := engine.bracket_winner(base, sc[want_n:], brackets, decided); idx >= 0 {
+					if install_bracket_winner(entry, &brackets[idx]) {
+						engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, false, false)
+						apply_bracket_preview(st, entry, client, res.meta.gen)
+						return
+					}
+				}
 			}
 			engine.session_set_kana_list_decision(&entry.sess, res.meta.gen, lead_ascii, lead_pair)
 		}
@@ -295,11 +320,28 @@ finish_english_decision :: proc(
 		return
 	}
 
+	apply_bracket_preview(st, entry, client, res.meta.gen)
+}
+
+// A winner that is already on screen reports no change. It still wins, so the
+// ordinary decision must not replace it.
+@(private = "package")
+install_bracket_winner :: proc(entry: ^Session_Entry, cand: ^engine.Mixed_Sentence_Cand) -> bool {
+	changed, err := engine.session_apply_mixed_sentence(&entry.sess, cand)
+	if err != .None do return false
+	if changed do return true
+	buf: [1024]u8
+	shown, ok := capture_real_marked(entry, buf[:])
+	return ok && shown == cand.surface
+}
+
+@(private = "package")
+apply_bracket_preview :: proc(st: ^Session_Table, entry: ^Session_Entry, client: ^Client, gen: u32) {
 	entry.calm.fallback_deadline_ns = 0
 	entry.calm.fallback_gen = 0
-	entry.calm.nonfinal_updated_gen = res.meta.gen
-	if entry.calm.pause_applied_gen == res.meta.gen {
-		aok, drew := calm_apply_post_pause_to_client(st, entry, client, res.meta.gen)
+	entry.calm.nonfinal_updated_gen = gen
+	if entry.calm.pause_applied_gen == gen {
+		aok, drew := calm_apply_post_pause_to_client(st, entry, client, gen)
 		if entry.closed || !aok {
 			return
 		}
@@ -310,7 +352,7 @@ finish_english_decision :: proc(
 	} else {
 		calm_sync_entry_pause(st, entry)
 	}
-	entry.last_applied_gen = res.meta.gen
+	entry.last_applied_gen = gen
 	engine.session_scrub_buffers(&entry.sess)
 }
 

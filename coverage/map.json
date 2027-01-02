@@ -1,5 +1,11 @@
 {
   "packages": {
+    "partition": {
+      "kind": "lean",
+      "extracted": "proofs/extracted/Partition.lean",
+      "namespace": "Partition",
+      "proof": "proofs/PartitionProofs.lean"
+    },
     "text": {
       "kind": "lean",
       "extracted": "proofs/extracted/Text.lean",
@@ -236,6 +242,16 @@
     }
   },
   "procedures": {
+    "partition.part_fits": {
+      "lean": ["Partition.part_fits_spec"],
+      "no_fault": {"theorem": "Partition.part_fits_ok"},
+      "proof": "proofs/PartitionProofs.lean"
+    },
+    "partition.complete": {
+      "lean": ["Partition.complete_spec", "Partition.complete_iff", "Partition.complete_covers"],
+      "no_fault": {"theorem": "Partition.complete_ok", "witness": "Partition.complete_ok_witness"},
+      "proof": "proofs/PartitionProofs.lean"
+    },
     "text.lead_units": {
       "lean": ["Text.lead_units_spec"],
       "no_fault": {

@@ -1362,6 +1362,12 @@ session_auto_empty_pair :: proc(s: ^Session, buf: []u8) -> (surface: string, ok:
 
 MAX_PAIR_MARKS :: 16
 
+@(private = "package")
+is_yoon_base :: proc "contextless" (r: rune) -> bool {
+	return r == 'き' || r == 'し' || r == 'ち' || r == 'に' || r == 'ひ' ||
+		r == 'み' || r == 'り' || r == 'ぎ' || r == 'じ' || r == 'び' || r == 'ぴ'
+}
+
 Pair_Mark_Role :: enum u8 {
 	Open,
 	Close,
@@ -1375,6 +1381,10 @@ Pair_Mark :: struct {
 	is_voicing: bool,  // true iff this key voiced reading[rune_pos]
 	voicing_r:  rune,  // '゛' or '゜' when is_voicing
 	ascii:      u8,
+	// Override for a literal translated mark or a typed span in a mixed reading.
+	literal:    string,
+	rune_end:   u16,
+	typed:      bool,
 }
 
 Pair_Plan :: struct {
@@ -1384,6 +1394,8 @@ Pair_Plan :: struct {
 	primary_kind:  Pair_Kind, // kind of the outermost / first pair (drives variant list)
 	tail_start:    u16,       // unsettled tail start (== s.settled_end)
 	unmatched:     bool,      // true when only an opening or only a closing mark is present
+	keep_display:  bool,      // inherit complete model-ranked Japanese segments
+	reuse_fused_body: bool,   // use a verified body from a segment fused to the opener
 }
 
 @(private = "file")
@@ -1426,10 +1438,6 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 	Stack_Item :: struct {
 		mark:         Pair_Mark,
 		natural_kana: bool, // true for voicing `[` on a kana or yoon `(` (`ょ`) after き/し/ち/に/ひ/み/り/ぎ/じ/び/ぴ
-	}
-	is_yoon_base :: proc "contextless" (r: rune) -> bool {
-		return r == 'き' || r == 'し' || r == 'ち' || r == 'に' || r == 'ひ' ||
-			r == 'み' || r == 'り' || r == 'ぎ' || r == 'じ' || r == 'び' || r == 'ぴ'
 	}
 	mark_is_natural_kana :: proc(s: ^Session, m: Pair_Mark, tail_start: u16) -> bool {
 		if m.is_voicing {
@@ -1738,6 +1746,7 @@ analyze_enclosing_pairs :: proc(s: ^Session) -> (plan: Pair_Plan, ok: bool) {
 Built_Pair :: struct {
 	surface: string,
 	segs:    [dynamic]Session_Segment,
+	has_fused_body: bool,
 }
 
 free_built_pair :: proc(bp: ^Built_Pair, allocator: runtime.Allocator) {
@@ -1813,7 +1822,7 @@ build_paired_conversion :: proc(
 					free_session_seg(&cl, allocator)
 					return {}, .Out_Of_Memory
 				}
-				strings.write_string(&sb, cl.surface)
+				if strings.write_string(&sb, cl.surface) != len(cl.surface) do return {}, .Out_Of_Memory
 				cov = sg.end
 			} else {
 				break
@@ -1907,7 +1916,7 @@ build_paired_conversion :: proc(
 							delete(sc, allocator)
 							return .Out_Of_Memory
 						}
-						strings.write_string(sb, sc)
+						if strings.write_string(sb, sc) != len(sc) do return .Out_Of_Memory
 					}
 					return .None
 				}
@@ -1945,15 +1954,63 @@ build_paired_conversion :: proc(
 			delete(sc, allocator)
 			return .Out_Of_Memory
 		}
-		strings.write_string(sb, sc)
+		if strings.write_string(sb, sc) != len(sc) do return .Out_Of_Memory
 		return .None
 	}
 
+	append_japanese :: proc(
+		s: ^Session, rd: string, start, end: u16,
+		segs: ^[dynamic]Session_Segment, sb: ^strings.Builder,
+		allocator: runtime.Allocator, plan: ^Pair_Plan,
+		keep_japanese, after_literal_open: bool, has_fused_body: ^bool,
+	) -> Error {
+		cursor := start
+		if plan.keep_display {
+			for shown in s.display_segs {
+				sg := shown
+				// A generated segment can join an opener's kana to its body.
+				// A verified body can compete with the ordinary conversion.
+				if after_literal_open && keep_japanese && sg.model_covered && !sg.fixed &&
+				   !sg.is_typed_ascii && cursor == start && sg.start + 1 == start &&
+				   sg.end <= end && s.eng != nil {
+					sr, sw := utf8.decode_rune_in_string(sg.surface)
+					rr, rw := utf8.decode_rune_in_string(sg.reading)
+					if sw > 0 && rw > 0 && map_to_hiragana(sr) == map_to_hiragana(rr) &&
+					   !is_complete_kana(sg.surface[sw:]) &&
+					   verify_reading(s.eng.dict, sg.reading[rw:], sg.surface[sw:]) {
+						has_fused_body^ = true
+						if !plan.reuse_fused_body do continue
+						sg.start, sg.reading, sg.surface = start, sg.reading[rw:], sg.surface[sw:]
+						sg.first_lid, sg.unchanged_count = 0, 0
+					}
+				}
+				if sg.start < cursor || sg.end > end || sg.end <= sg.start do continue
+				if !sg.is_typed_ascii && !keep_japanese do continue
+				if err := append_jp_chunk(s, rd, cursor, sg.start, segs, sb, allocator); err != .None do return err
+				cl, cerr := clone_session_seg(sg, allocator)
+				if cerr != .None do return .Out_Of_Memory
+				if _, aerr := append(segs, cl); aerr != .None {
+					free_session_seg(&cl, allocator)
+					return .Out_Of_Memory
+				}
+				if strings.write_string(sb, cl.surface) != len(cl.surface) do return .Out_Of_Memory
+				cursor = sg.end
+			}
+		}
+		return append_jp_chunk(s, rd, cursor, end, segs, sb, allocator)
+	}
+
 	cur: u16 = plan.tail_start
+	after_literal_open := false
+	has_fused_body := false
 	for mi in 0 ..< plan.mark_count {
 		m := plan.marks[mi]
-		mark_str := pair_mark_surface(m, plan.primary_kind, form_idx)
+		mark_str := m.literal
+		if len(mark_str) == 0 {
+			mark_str = pair_mark_surface(m, plan.primary_kind, form_idx)
+		}
 		if m.is_voicing {
+			if m.literal != "" && m.rune_pos < cur do return {}, .None
 			// Voicing key modified `reading[m.rune_pos]` (e.g. `こうもく` + `[` -> `こうもぐ`):
 			// unvoice `reading[m.rune_pos]` back onto the preceding Japanese chunk `[cur, m.rune_pos + 1)`
 			// so the full preceding word converts intact (`項目`) before appending `mark_str` (`[`),
@@ -1965,16 +2022,21 @@ build_paired_conversion :: proc(
 				return {}, .None
 			}
 			cur = m.rune_pos + 1
+			after_literal_open = false
 			continue
 		}
 
 		if m.rune_pos > cur {
-			if err := append_jp_chunk(s, rd, cur, m.rune_pos, &segs_out, &sb, allocator); err != .None {
+			// An ASCII pair uses the original paired conversion for its Japanese body.
+			// Direct Japanese marks can reuse the Japanese already shown inside them.
+			keep_japanese := !(m.role == .Close && len(m.literal) == 1 && mi > 0 && !plan.marks[mi - 1].typed)
+			if err := append_japanese(s, rd, cur, m.rune_pos, &segs_out, &sb, allocator, plan, keep_japanese, after_literal_open, &has_fused_body); err != .None {
 				return {}, err
 			}
 		}
+		mark_end := m.rune_pos + 1 if m.rune_end == 0 else m.rune_end
 		mb0 := int(s.rune_offs[m.rune_pos])
-		mb1 := int(s.rune_offs[m.rune_pos + 1])
+		mb1 := int(s.rune_offs[mark_end])
 		mark_rd := rd[mb0:mb1]
 
 		surf_str, scerr := strings.clone(mark_str, allocator)
@@ -1987,23 +2049,27 @@ build_paired_conversion :: proc(
 		p := translit_pos_id(s.eng, surf_str, .Symbol) if s.eng != nil else u16(0)
 		if _, aerr := append(&segs_out, Session_Segment{
 			start     = m.rune_pos,
-			end       = m.rune_pos + 1,
+			end       = mark_end,
 			reading   = rc,
 			surface   = surf_str,
 			first_lid = p,
 			last_rid  = p,
 			fixed     = true,
+			search_mark = !m.typed && len(m.literal) == 1 && mark_end == m.rune_pos + 1 && mark_str != mark_rd,
+			is_typed_ascii = m.typed,
 		}); aerr != .None {
 			delete(rc, allocator)
 			delete(surf_str, allocator)
 			return {}, .Out_Of_Memory
 		}
-		strings.write_string(&sb, surf_str)
-		cur = m.rune_pos + 1
+		if strings.write_string(&sb, surf_str) != len(surf_str) do return {}, .Out_Of_Memory
+		cur = mark_end
+		after_literal_open = m.role == .Open && !m.typed && mark_end == m.rune_pos + 1 &&
+		                     utf8.rune_count_in_string(m.literal) == 1
 	}
 
 	if cur < s.comp.reading {
-		if err := append_jp_chunk(s, rd, cur, s.comp.reading, &segs_out, &sb, allocator); err != .None {
+		if err := append_japanese(s, rd, cur, s.comp.reading, &segs_out, &sb, allocator, plan, true, after_literal_open, &has_fused_body); err != .None {
 			return {}, err
 		}
 	}
@@ -2017,6 +2083,7 @@ build_paired_conversion :: proc(
 	return Built_Pair{
 		surface = full_surf,
 		segs    = segs_out,
+		has_fused_body = has_fused_body,
 	}, .None
 }
 

@@ -94,6 +94,8 @@ Mixed_Candidate_Set :: struct {
 	jp_segs:          [dynamic]Session_Segment,
 	cands:            [MAX_MIXED_CANDS]Mixed_Sentence_Cand,
 	count:            int,
+	brackets:         [MAX_BRACKET_CANDS]Mixed_Sentence_Cand,
+	bracket_count:    int,
 	skipped:          bool,
 	has_prev_decided: bool,
 	prev_decided_idx: int,
@@ -129,6 +131,9 @@ free_mixed_candidate_set :: proc(set: ^Mixed_Candidate_Set) {
 		}
 		clear_session_segs(&set.cands[i].segs, alloc)
 		delete(set.cands[i].segs)
+	}
+	for i in 0 ..< set.bracket_count {
+		free_single_mixed_cand(&set.brackets[i], alloc)
 	}
 	set^ = {}
 }
@@ -447,7 +452,7 @@ is_mixed_secondary_symbol :: proc "contextless" (c: u8) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "package")
 is_mixed_word_char :: proc "contextless" (c: u8) -> bool {
 	return is_ascii_alnum(c) || is_mixed_inner_symbol(c)
 }
@@ -712,7 +717,7 @@ Jp_Cost_Profile :: struct {
 	node_bound:   [int(compose.MAX_READING) + 1]bool,
 }
 
-@(private = "file")
+@(private = "package")
 compute_jp_cost_profile :: proc(e: ^Engine, jp_cand: ^Candidate_Output, n_runes: u16) -> Jp_Cost_Profile {
 	prof := Jp_Cost_Profile{n_runes = n_runes}
 	if e == nil || jp_cand == nil || n_runes == 0 {
@@ -2315,6 +2320,24 @@ maximal_unbroken_span :: proc(s: ^Session, bm: ^Key_Boundary_Map, a: u16, b: u16
 // lattice + cheap evidence. Sets `set.skipped = true` and does zero mixed-lattice work when
 // Japanese is good everywhere (Point 7).
 build_mixed_candidates :: proc(
+	s: ^Session, allocator := context.allocator, regular := true,
+) -> (Mixed_Candidate_Set, Error) {
+	set := Mixed_Candidate_Set{allocator = allocator}
+	if regular {
+		head, err := build_regular_mixed_candidates(s, allocator)
+		if err != .None do return {}, err
+		set = head
+		set.allocator = allocator
+	}
+	if err := append_bracket_readings(s, &set, allocator); err != .None {
+		free_mixed_candidate_set(&set)
+		return {}, err
+	}
+	return set, .None
+}
+
+@(private = "file")
+build_regular_mixed_candidates :: proc(
 	s: ^Session,
 	allocator := context.allocator,
 ) -> (set: Mixed_Candidate_Set, err: Error) {
@@ -3682,6 +3705,13 @@ prepare_mixed_scoring_candidates :: proc(
 		out_cands[n] = si
 		n += 1
 	}
+	for &cand in set.brackets[:set.bracket_count] {
+		if n == len(out_cands) do break
+		surface, ok := write_one(arena_buf, &pos, cand.surface, add_eos, eos)
+		if !ok do break
+		out_cands[n] = surface
+		n += 1
+	}
 	return n, add_eos
 }
 
@@ -4019,8 +4049,11 @@ session_apply_mixed_decision :: proc(
 	if dec.winner_idx < 0 || dec.winner_idx >= set.count {
 		return false, .None
 	}
-	win := &set.cands[dec.winner_idx]
-	if len(win.segs) == 0 || !display_segs_valid(s, win.segs[:]) {
+	return session_apply_mixed_sentence(s, &set.cands[dec.winner_idx])
+}
+
+session_apply_mixed_sentence :: proc(s: ^Session, win: ^Mixed_Sentence_Cand) -> (bool, Error) {
+	if s == nil || win == nil || len(win.segs) == 0 || !display_segs_valid(s, win.segs[:]) {
 		return false, .None
 	}
 	// Verify every winning mixed span matches the current composition's exact typed keys
@@ -4061,14 +4094,11 @@ session_apply_mixed_decision :: proc(
 	is_whole_single := win.span_count == 1 && win.spans[0].start == 0 && win.spans[0].end == s.comp.reading &&
 		s.english.count > 0 && typed_ascii_word(s) == win.surface
 
-	// Record active decided mixed spans (Point 5 persistence).
-	s.decided_mixed = {}
-	s.decided_mixed_count = min(win.span_count, MAX_DECIDED_MIXED)
-	for i in 0 ..< s.decided_mixed_count {
-		s.decided_mixed[i] = win.spans[i]
-	}
 
 	if is_whole_single {
+		s.decided_mixed = {}
+		s.decided_mixed_count = 1
+		s.decided_mixed[0] = win.spans[0]
 		// Whole-composition single typed word: keep `display_segs` uncollapsed (preserving
 		// Japanese segment structure for Space) and display via `english.visible = true`.
 		s.english.pair_visible = false
@@ -4085,6 +4115,13 @@ session_apply_mixed_decision :: proc(
 		clear_session_segs(&next_disp, s.allocator)
 		delete(next_disp)
 		return false, .Out_Of_Memory
+	}
+
+	// Record active decided mixed spans (Point 5 persistence).
+	s.decided_mixed = {}
+	s.decided_mixed_count = min(win.span_count, MAX_DECIDED_MIXED)
+	for i in 0 ..< s.decided_mixed_count {
+		s.decided_mixed[i] = win.spans[i]
 	}
 
 	fpos, has_fpos := focused_reading_pos(s)
@@ -4115,26 +4152,33 @@ place_span_candidate :: proc(
 	if s == nil || len(surface) == 0 || span_end <= span_start {
 		return .None
 	}
-	// Deduplicate by (surface, span_start, span_end, span_split).
 	for c, i in s.seg_cands {
-		if c.surface == surface &&
-		   ((c.span_start == span_start && c.span_end == span_end && c.span_split == span_split) ||
-		    (c.whole_comp && span_start == 0 && span_end == s.comp.reading && span_split == 0)) {
-			// Promote to target_idx if currently later and not focused.
-			dst := clamp(target_idx, 1, max(1, len(s.seg_cands) - 1))
-			if i > dst && s.focused_cand != i {
-				item := s.seg_cands[i]
-				for j := i; j > dst; j -= 1 {
-					s.seg_cands[j] = s.seg_cands[j - 1]
-				}
-				s.seg_cands[dst] = item
-				if s.focused_cand >= dst && s.focused_cand < i {
-					s.focused_cand += 1
-				}
-				sync_cand_scroll_to_focus(s)
-			}
-			return .None
+		if c.surface != surface do continue
+		if c.bracket_reading {
+			// Late letters-first scores can add the original span after the bracket
+			// reading. Keep the original scope and position without a second row.
+			p := translit_pos_id(s.eng, surface, cand_kind) if s.eng != nil else u16(0)
+			s.seg_cands[i] = {surface = c.surface, kind = cand_kind, first_lid = p, last_rid = p,
+			                  span_start = span_start, span_end = span_end, span_split = span_split}
+		} else {
+			same_span := c.span_start == span_start && c.span_end == span_end && c.span_split == span_split
+			whole_span := c.whole_comp && span_start == 0 && span_end == s.comp.reading && span_split == 0
+			if !same_span && !whole_span do continue
 		}
+		// Promote to target_idx if currently later and not focused.
+		dst := clamp(target_idx, 1, max(1, len(s.seg_cands) - 1))
+		if i > dst && s.focused_cand != i {
+			item := s.seg_cands[i]
+			for j := i; j > dst; j -= 1 {
+				s.seg_cands[j] = s.seg_cands[j - 1]
+			}
+			s.seg_cands[dst] = item
+			if s.focused_cand >= dst && s.focused_cand < i {
+				s.focused_cand += 1
+			}
+			sync_cand_scroll_to_focus(s)
+		}
+		return .None
 	}
 
 	cloned, cerr := strings.clone(surface, s.allocator)

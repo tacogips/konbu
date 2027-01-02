@@ -76,11 +76,13 @@ apply_pending_model_to_display :: proc(s: ^Session) -> (applied: bool, err: Erro
 		}
 		unchanged: u8 = 0
 		fixed := false
+		search_mark := false
 		for old_sg in s.display_segs {
 			if old_sg.start == csg.start && old_sg.end == csg.end {
 				fixed = old_sg.fixed
 				if old_sg.surface == csg.surface {
 					unchanged = old_sg.unchanged_count + 1 if old_sg.unchanged_count < 255 else 255
+					search_mark = old_sg.search_mark && old_sg.reading == csg.reading
 				}
 				break
 			}
@@ -101,6 +103,7 @@ apply_pending_model_to_display :: proc(s: ^Session) -> (applied: bool, err: Erro
 			last_rid        = csg.last_rid,
 			has_proper_noun = csg.has_proper_noun,
 			fixed           = fixed,
+			search_mark     = search_mark,
 			model_covered   = true,
 			unchanged_count = unchanged,
 		}); aerr != .None {
@@ -1548,6 +1551,7 @@ handle_backspace_key :: proc(s: ^Session) -> (Step_Output, Error) {
 				if sg.surface != "" do delete(sg.surface, s.allocator)
 				sg.surface = sc
 				sg.fixed = false
+				sg.search_mark = false
 				sg.model_covered = false
 				sg.unchanged_count = 0
 			}
@@ -1897,6 +1901,8 @@ handle_horiz_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 // Process one key event in the typing session (design 5.1, 7.1, 7.2, 7.3).
 session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 	begin_step(s)
+	joiners := s.adjacent_kana_joiners
+	if s.comp.mode == .Empty do s.adjacent_kana_joiners = {}
 
 	if s.comp.secure {
 		return build_step_output(s, compose.Effect{pass = true}, true)
@@ -1961,7 +1967,7 @@ session_key :: proc(s: ^Session, key: Key) -> (Step_Output, Error) {
 				session_clear_kana_list_decision(s)
 			}
 			if eff_kind == .Char {
-				typed_keys_record_char(s, key, fresh, pre_reading, pre_pending, pre_gen, pre_pending_insert, &out)
+				typed_keys_record_char(s, key, fresh, pre_reading, pre_pending, pre_gen, pre_pending_insert, joiners, &out)
 			} else {
 				typed_keys_on_backspace(s)
 			}

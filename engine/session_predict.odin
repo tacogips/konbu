@@ -509,7 +509,7 @@ prepend_user_dict_candidates :: proc(s: ^Session) -> Error {
 	for existing in s.seg_cands {
 		dup := false
 		for k in 0 ..< coll_n {
-			if existing.surface == collected[k].phrase && (existing.whole_comp == collected[k].whole_comp || single_whole) {
+			if existing.surface == collected[k].phrase && (existing.whole_comp == collected[k].whole_comp || single_whole || existing.bracket_reading) {
 				dup = true
 				break
 			}
@@ -552,7 +552,7 @@ prepend_user_dict_candidates :: proc(s: ^Session) -> Error {
 	for &existing in s.seg_cands {
 		dup := false
 		for k in 0 ..< coll_n {
-			if existing.surface == collected[k].phrase && (existing.whole_comp == collected[k].whole_comp || single_whole) {
+			if existing.surface == collected[k].phrase && (existing.whole_comp == collected[k].whole_comp || single_whole || existing.bracket_reading) {
 				dup = true
 				break
 			}

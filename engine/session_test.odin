@@ -3408,6 +3408,38 @@ test_l1_lt2_oom_live_cap_trim_and_rollovers :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_bracket_eligibility_after_full_buffer_commit :: proc(t: ^testing.T) {
+	entries := STANDARD_TEST_ENTRIES
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, runtime.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = false, model_off = false)
+	if !testing.expect_value(t, serr, runtime.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+
+	// Seed the hard limit directly to exercise overflow independently of soft trimming.
+	s.comp.mode = .Edit
+	s.comp.reading = compose.MAX_READING
+	for i in 0 ..< int(compose.MAX_READING) {
+		if !testing.expect(t, append_reading_utf8(&s, transmute([]u8)string("あ"), i)) do return
+	}
+	if !testing.expect_value(t, set_raw_kana_display(&s), runtime.Allocator_Error.None) do return
+	open := Key{kind = .Char, r = 'ょ', latin = '(', jis_kana = true}
+	st, err := session_key(&s, open)
+	if !testing.expect_value(t, err, Error.None) do return
+	if !testing.expect_value(t, st.effect.insert, compose.MAX_READING) do return
+	testing.expect(t, st.started_new_composition)
+	_, err = session_key(&s, {kind = .Char, r = 'ふ', latin = '2', jis_kana = true})
+	if !testing.expect_value(t, err, Error.None) do return
+	testing.expect(t, s.typed.interior)
+	testing.expect(t, !session_may_have_bracket_span(&s))
+}
+
 // L1: Entering secure mode at exact MAX_READING (64) with pending romaji and pending_insert == 0
 // must flush all 64 displayed kana plus the flushed pending romaji instead of dropping them.
 @(test)

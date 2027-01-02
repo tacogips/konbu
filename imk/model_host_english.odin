@@ -60,7 +60,7 @@ publish_pause_english_decision :: proc(
 	}
 
 	jp_buf: [1024]u8
-	jp_surf, jp_ok := capture_real_marked(entry, jp_buf[:])
+	jp_surf, jp_ok := capture_real_marked(entry, jp_buf[:], space_baseline = for_choose)
 	if !jp_ok || len(jp_surf) == 0 {
 		return false
 	}
@@ -106,7 +106,9 @@ publish_pause_english_decision :: proc(
 		}
 	}
 
-	if !has_ascii && !has_pair && (for_choose || entry.mixed_attempt_gen == gen || !engine.session_may_need_mixed(&entry.sess)) {
+	brackets_eligible := !for_choose && entry.sess.comp.live && engine.session_may_have_bracket_span(&entry.sess)
+	if !has_ascii && !has_pair && !brackets_eligible &&
+	   (for_choose || entry.mixed_attempt_gen == gen || !engine.session_may_need_mixed(&entry.sess)) {
 		return false
 	}
 
@@ -144,8 +146,8 @@ publish_pause_english_decision :: proc(
 		set, merr := engine.build_mixed_candidates(&entry.sess, st.allocator)
 		if merr == .None && !set.skipped && set.count > 0 {
 			if !engine.mixed_set_is_simple_whole_word(&entry.sess, &set) {
-				score_cands: [engine.MAX_MIXED_CANDS + 1]string
-				arena_buf: [(engine.MAX_MIXED_CANDS + 1) * (engine.MAX_MIXED_SURF_BYTES + 8)]u8
+				score_cands: [engine.MAX_MIXED_CANDS + engine.MAX_BRACKET_CANDS + 1]string
+				arena_buf: [(engine.MAX_MIXED_CANDS + engine.MAX_BRACKET_CANDS + 1) * (engine.MAX_MIXED_SURF_BYTES + 8)]u8
 				n_sc, _ := engine.prepare_mixed_scoring_candidates(&set, right, ctx_range, score_cands[:], arena_buf[:])
 				if n_sc >= 2 {
 					deadline_ms := worker.rank_deadline_ms(st.model_worker)
@@ -202,16 +204,19 @@ publish_pause_english_decision :: proc(
 			// for whole-composition symbol tokens (`a==b`, `(ok)`, `a[0]`, `~/tmp`, `*.txt`) or
 			// short <= 3-key Kana words (for Space/live parity on 2-3 char tokens).
 			if !(has_ascii && (engine.has_whole_ascii_symbol_token(ascii_word) || (entry.sess.kana_mode && len(ascii_word) <= 3))) {
-				return false
+				if !brackets_eligible do return false
+				// The existing skip gate would keep Japanese. Any ASCII or pair
+				// reading that competes here comes from the bracket search.
+				has_ascii, has_pair = false, false
 			}
 		}
 	}
 
-	if !has_ascii && !has_pair {
+	if !has_ascii && !has_pair && !brackets_eligible {
 		return false
 	}
 
-	cands: [3]string
+	cands: [3 + engine.MAX_BRACKET_CANDS]string
 	n_cands := 1
 	cands[0] = jp_surf
 	if has_ascii {
@@ -222,6 +227,17 @@ publish_pause_english_decision :: proc(
 		cands[n_cands] = pair_surf
 		n_cands += 1
 	}
+
+	set: engine.Mixed_Candidate_Set
+	defer engine.free_mixed_candidate_set(&set)
+	if brackets_eligible {
+		set, _ = engine.build_mixed_candidates(&entry.sess, st.allocator, regular = false)
+		for &cand in set.brackets[:set.bracket_count] {
+			cands[n_cands] = cand.surface
+			n_cands += 1
+		}
+	}
+	if n_cands < 2 do return false
 
 	deadline_ms := worker.rank_deadline_ms(st.model_worker)
 	deadline := time.tick_add(time.tick_now(), time.Duration(deadline_ms) * time.Millisecond)
@@ -252,6 +268,11 @@ publish_pause_english_decision :: proc(
 	ticket, pok := worker.publish(st.model_worker, .Rank, meta, req)
 	if !pok {
 		return false
+	}
+	if set.bracket_count > 0 {
+		entry.mixed_pending_set = set
+		entry.has_mixed_pending = true
+		set = {}
 	}
 	entry.kana_english_attempt_gen = gen
 	entry.active_ticket = ticket
@@ -286,6 +307,7 @@ entry_needs_pause_english :: proc(st: ^Session_Table, entry: ^Session_Entry) -> 
 	if entry.kana_english_attempt_gen == entry.sess.comp.gen {
 		return false
 	}
+	if entry.sess.comp.live && engine.session_may_have_bracket_span(&entry.sess) do return true
 	if w, romaji_complete, ok := engine.typed_english_candidate(&entry.sess); ok {
 		_ = w
 		if !romaji_complete {

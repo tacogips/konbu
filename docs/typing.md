@@ -124,6 +124,31 @@ already settled surfaces keep their first place, and their alternatives can
 change order. Editing a candidate prevents a late score from replacing the
 preview. The remaining candidates stay available in their original order.
 
+### Kana brackets
+
+On US and JIS layouts, a calm pause can compare complete readings of an
+eligible opening mark and its contents. The model can choose `(APIを使う)`
+or `「Dell」の画面` using the same keys as the Japanese reading. The current
+reading keeps priority within the usual score margin. A reading can include
+several bracketed spans, and an ambiguous key can compete as either a closer
+or kana. The model can compare a whole typed run with readings that split it
+into letters and Japanese. After a pause decides a typed word, the next pause
+can keep it while converting the new kana. Replacing the decided word
+requires the usual model score margin over the reading that keeps it.
+A typed form needs a stronger model lead when the same keys also
+spell a Japanese dictionary word or when the same digit keys can be read
+as kana. Numbers remain available in the Space list.
+Kana that continues a reading across a commit keeps priority over an
+ambiguous opening.
+Space offers the alternatives after the existing choices in live and classic
+modes. When you type a closer and press Space after pausing inside the pair,
+the model compares the completed pair against the kana behind marks supplied
+by the pause preview. An explicitly pinned word keeps its normal candidate
+refresh. The additional readings require an active model. A Latin word after
+Japanese inside the same pair can still convert as kana, as with `NASA` in
+`(せかいのNASA)`. An ambiguous opening key in the middle of an existing
+composition can remain kana, as in `きょうは(USB)をみる`.
+
 ### Preferring your own choices
 
 When `learn_choices` is enabled (the default; toggled via **よく選ぶ変換を優先する**

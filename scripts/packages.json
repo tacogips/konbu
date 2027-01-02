@@ -104,6 +104,12 @@
   },
   "packages": [
     {
+      "path": "core/partition",
+      "kind": "core",
+      "portable": true,
+      "test_group": "cli"
+    },
+    {
       "path": "core/text",
       "kind": "core",
       "portable": true,
@@ -205,6 +211,7 @@
         "core/compose",
         "core/dict",
         "core/lattice",
+        "core/partition",
         "core/segs",
         "core/rank",
         "core/choice",

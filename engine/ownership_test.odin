@@ -105,6 +105,29 @@ test_fail_allocator_proc :: proc(
 	return fa.backing.procedure(fa.backing.data, mode, size, alignment, old, old_size, loc)
 }
 
+@(test)
+test_ineligible_composition_skips_bracket_search_allocation :: proc(t: ^testing.T) {
+	entries := [?]Sess_Mock_Entry{{"きょう", "今日", 3, 3, 800}}
+	romaji := STANDARD_TEST_ROMAJI
+	md := build_sess_mock_dict(entries[:], romaji[:])
+	defer sess_mock_destroy(&md)
+	eng, eerr := init(md.view)
+	if !testing.expect_value(t, eerr, mem.Allocator_Error.None) do return
+	defer destroy(&eng)
+	s, serr := session_init(&eng, live = true, model_off = false)
+	if !testing.expect_value(t, serr, mem.Allocator_Error.None) do return
+	defer session_destroy(&s)
+	s.kana_mode = true
+	latin := "g(4f"
+	for r, i in "きょうは" do _, _ = session_key(&s, {kind = .Char, r = r, latin = latin[i / 3], jis_kana = true})
+	fa := Test_Fail_Allocator{backing = context.allocator, fail_at = 0}
+	set: Mixed_Candidate_Set
+	defer free_mixed_candidate_set(&set)
+	testing.expect_value(t, append_bracket_readings(&s, &set, test_fail_allocator(&fa)), Error.None)
+	testing.expect_value(t, fa.count, 0)
+	testing.expect_value(t, set.bracket_count, 0)
+}
+
 @(private = "file")
 slice_lies_within :: proc(owner: string, sub: string) -> bool {
 	if len(sub) == 0 {

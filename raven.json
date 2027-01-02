@@ -6,6 +6,9 @@
     "-collection:gekko=vendor/gekko",
     "-collection:raven=vendor/raven/tests/parity_native"
   ],
+  "extractions": {
+    "proofs/extracted/Partition.lean": {"flags": ["--fragment=advanced"]}
+  },
   "models": {
     "specs/request_spec.qnt": [
       {

@@ -47,7 +47,7 @@ map_to_fullwidth_katakana :: proc(r: rune) -> rune {
 	return r
 }
 
-@(private = "file")
+@(private = "package")
 map_to_hiragana :: proc(r: rune) -> rune {
 	if r >= 0x30A1 && r <= 0x30F6 {
 		return r - 0x60
