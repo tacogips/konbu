@@ -7,7 +7,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch the pinned Gekko and odin-toml
-        run: git submodule update --init -- vendor/gekko vendor/odin-toml
+      - name: Fetch the pinned Gekko, odin-toml and Raven
+        run: git submodule update --init -- vendor/gekko vendor/odin-toml vendor/raven
       - uses: jdx/mise-action@v3
       - run: mise run test
